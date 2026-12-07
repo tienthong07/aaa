@@ -1028,39 +1028,90 @@ local function FarmBones()
 end
 
 ---------------------------------------------------------------------
--- BƯỚC 2: DOJO TRAINER (đảo Hydra) - làm lần lượt từng đai
+-- BƯỚC 2: DOJO TRAINER (đảo Hydra) - làm lần lượt Đai Trắng -> Đai Vàng
 ---------------------------------------------------------------------
-getgenv().DojoWhiteMinLevel = 2800   -- đai trắng: chỉ đánh quái level >= số này
-getgenv().DojoSeaEventKeywords = {   -- đai vàng: tên (viết thường) của quái sự kiện biển
+getgenv().DojoWhiteMinLevel = 2800
+getgenv().DojoSeaEventKeywords = {
     "shark", "terrorshark", "piranha", "fish crew", "brigade", "ghost"
 }
-getgenv().DojoSeaEventExclude = { "sea beast", "seabeast" } -- KHÔNG đánh sea beast
-getgenv().DojoSeaSearchPos = nil     -- (tuỳ chọn) CFrame ngoài biển để đi tìm sự kiện
+getgenv().DojoSeaEventExclude = { "sea beast", "seabeast" }
+getgenv().DojoSeaSearchPos = nil -- (tuỳ chọn) CFrame ngoài biển để đi tìm sự kiện
 
--- !!! KIỂM TRA LẠI bằng Remote Spy: tên remote/tham số của Dojo Trainer
-local DOJO_REMOTE = "DojoQuestProgress"
+local DOJO_TRAINER_POS = CFrame.new(5862.036621, 1208.302124, 872.385437)
 
-local function DojoCall(...)
-    local commf = CommF()
-    if not commf then
-        return nil
-    end
-    local args = { ... }
-    local ok, res = pcall(function()
-        return commf:InvokeServer(unpack(args))
+-- ====== KIỂM TRA ĐAI TRONG INVENTORY (theo BFNEW ở 2 file mẫu) ======
+local InventoryController, ItemConfig, ItemService, KEYS
+local InventoryReady = false
+
+local function InitInventoryModules(timeout)
+    if InventoryReady then return true end
+    local ok = pcall(function()
+        InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
+        ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
+        ItemService = ItemService or require(ReplicatedStorage.ItemReplicationService)
+        KEYS = KEYS or require(ReplicatedStorage.ItemReplicationService.KEYS)
     end)
-    print("[Dojo]", table.concat(table.pack(unpack(args)), " "), "=>", ok, typeof(res), tostring(res))
-    if type(res) == "table" then
-        for k, v in pairs(res) do
-            print("   ", k, v)
+    if not ok then return false end
+
+    local deadline = tick() + (tonumber(timeout) or 10)
+    repeat
+        local ready = false
+        pcall(function()
+            ready = InventoryController:GetIfInitialized() == true
+        end)
+        if ready and ItemService.IsInitialized == true then
+            InventoryReady = true
+            return true
         end
-    end
-    if ok then
-        return res
-    end
-    return nil
+        task.wait(0.2)
+    until tick() >= deadline
+    return false
 end
 
+local function HasDojoItem(itemName)
+    if type(itemName) ~= "string" or itemName == "" then return false end
+
+    if InitInventoryModules(10) then
+        local okTiles, tiles = pcall(function()
+            return InventoryController:GetTiles() or {}
+        end)
+        if okTiles and type(tiles) == "table" then
+            for _, tile in pairs(tiles) do
+                local id = tile and tile.ItemId
+                if id then
+                    local okCfg, cfg = pcall(function()
+                        return ItemConfig.match(id):unwrap()
+                    end)
+                    if okCfg and type(cfg) == "table" then
+                        local display = cfg.Display or {}
+                        local index = cfg.Index or {}
+                        if display.Name == itemName or index.StorageKey == itemName or index.DebugLabel == itemName then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- dự phòng CommF_
+    local commf = CommF()
+    if commf then
+        local okInv, inv = pcall(function()
+            return commf:InvokeServer("getInventory")
+        end)
+        if okInv and type(inv) == "table" then
+            for _, item in pairs(inv) do
+                if type(item) == "table" and item.Name == itemName then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- ====== HỖ TRỢ LỌC QUÁI ======
 local function GetMobLevel(mob)
     local hum = mob:FindFirstChild("Humanoid")
     local text = hum and hum.DisplayName ~= "" and hum.DisplayName or mob.Name
@@ -1078,294 +1129,113 @@ local function NameHasAny(name, list)
     return false
 end
 
-local function GoToHydraDojo()
-    -- đã ở Sea 3 (script đã TravelZou ở đầu file), bay tới Dojo trên đảo Hydra
+-- ====== TƯƠNG TÁC DOJO TRAINER (RF/InteractDragonQuest) ======
+local function GoToDojoTrainer()
     local root = HumanoidRootPart()
-    if root and (root.Position - dragonTalonBuyPos.Position).Magnitude > 30 then
-        TweenTo(dragonTalonBuyPos, 200)
-        task.wait(1)
+    if not root or (root.Position - DOJO_TRAINER_POS.Position).Magnitude > 12 then
+        TweenTo(DOJO_TRAINER_POS, 200)
+        task.wait(0.4)
     end
 end
 
-local function TalkToDojoTrainer()
-    local npcs = workspace:FindFirstChild("NPCs")
-    local npc = npcs and (npcs:FindFirstChild("Dojo Trainer") or npcs:FindFirstChild("DojoTrainer"))
-    local hrp = npc and npc:FindFirstChild("HumanoidRootPart")
-    if hrp then
-        TweenTo(hrp.CFrame * CFrame.new(0, 0, 4), 200)
-    else
-        GoToHydraDojo()
-    end
-end
-
--- Đọc kết quả từ server: true nếu đai này đã hoàn thành
--- ====== REMOTE THẬT (lấy từ file auto_dai_trade_va_drop) ======
-local function DojoQuestRemote()
-    local net = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("Net")
+local function GetDragonQuestRF()
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    local net = modules and modules:FindFirstChild("Net")
     return net and net:FindFirstChild("RF/InteractDragonQuest")
 end
 
-local function DojoQuestCommand(command)
-    local rf = DojoQuestRemote()
+local function InvokeDojo(command)
+    local rf = GetDragonQuestRF()
     if not rf then
-        warn("[Dojo] Không thấy remote RF/InteractDragonQuest")
+        warn("[Dojo] Không tìm thấy RF/InteractDragonQuest")
         return false, nil
     end
     local ok, res = pcall(function()
-        return rf:InvokeServer({ NPC = "Dojo Trainer", Command = command })
+        return rf:InvokeServer({
+            NPC = "Dojo Trainer",
+            Command = command
+        })
     end)
-    print("[Dojo]", command, "=>", ok, typeof(res), tostring(res))
-    if type(res) == "table" then
-        for k, v in pairs(res) do print("   ", k, v) end
-    end
-    return ok and res ~= false and res ~= nil, res
+    return ok, res
 end
 
--- Xong đai = ClaimQuest trả về thành công (server chỉ cho claim khi đã đủ điều kiện)
-local function DojoBeltDone(beltName)
-    local ok = DojoQuestCommand("ClaimQuest")
-    return ok == true
-end
-
--- ====== NHẬN NHIỆM VỤ THẬT SỰ (tương tác NPC + bấm đúng đai) ======
-local BeltTexts = {
-    White  = { "đai trắng", "white belt" },
-    Yellow = { "đai vàng", "yellow belt" },
-}
-
-local function DojoGetNpc()
-    local npcs = workspace:FindFirstChild("NPCs")
-    return npcs and (npcs:FindFirstChild("Dojo Trainer") or npcs:FindFirstChild("DojoTrainer"))
-end
-
--- bấm 1 GuiButton bằng nhiều cách (executor nào cũng có ít nhất 1 cách chạy)
-local function DojoPressButton(btn)
-    local ok = false
-    if getconnections then
-        for _, ev in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
-            pcall(function()
-                for _, c in ipairs(getconnections(btn[ev])) do
-                    c:Fire()
-                    ok = true
-                end
-            end)
-        end
-    end
-    if not ok and firesignal then
-        pcall(function() firesignal(btn.MouseButton1Click) ok = true end)
-        pcall(function() firesignal(btn.Activated) ok = true end)
-    end
-    if not ok then
-        local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
-        local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2 + 36
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-        task.wait(0.05)
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-        ok = true
-    end
-    return ok
-end
-
--- tìm nút/nhãn có chữ khớp trong PlayerGui (chỉ cái đang hiện)
-local function DojoFindGui(patterns)
-    for _, g in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
-        if (g:IsA("TextButton") or g:IsA("TextLabel")) and g.Visible then
-            local txt = tostring(g.Text):lower()
-            for _, p in ipairs(patterns) do
-                if txt:find(p, 1, true) then
-                    -- nếu là TextLabel thì lấy nút cha gần nhất
-                    local node = g
-                    while node and not node:IsA("GuiButton") do
-                        node = node.Parent
-                    end
-                    return node or g, g
-                end
-            end
-        end
-    end
-    return nil
-end
-
--- mở hội thoại: tìm MỌI ProximityPrompt gần người chơi (không phụ thuộc tên NPC)
-local function DojoNearbyPrompts(range)
-    local root = HumanoidRootPart()
-    local list = {}
-    if not root then return list end
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("ProximityPrompt") then
-            local part = d.Parent
-            local pos
-            if part and part:IsA("BasePart") then
-                pos = part.Position
-            elseif part and part:IsA("Attachment") then
-                pos = part.WorldPosition
-            elseif part and part:IsA("Model") then
-                pos = part:GetPivot().Position
-            end
-            if pos and (pos - root.Position).Magnitude <= range then
-                table.insert(list, d)
-            end
-        end
-    end
-    return list
-end
-
-local function DojoHoldE(seconds)
-    VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-    task.wait(seconds)
-    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-end
-
--- tìm NPC Dojo ở bất kỳ đâu trong workspace
-local function DojoFindNpcAnywhere()
-    local npc = DojoGetNpc()
-    if npc then return npc end
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("Model") and d.Name:lower():find("dojo") and d:FindFirstChild("HumanoidRootPart") then
-            return d
-        end
-    end
-    return nil
-end
-
--- click vào vị trí NPC trên màn hình (giống người chơi chạm vào chữ "Tương tác")
-local function DojoClickNpcOnScreen(npc)
-    local cam = workspace.CurrentCamera
-    local hrp = npc and npc:FindFirstChild("HumanoidRootPart")
-    if not (cam and hrp) then return false end
-    local v, onScreen = cam:WorldToScreenPoint(hrp.Position)
-    if not onScreen then return false end
-    -- WorldToScreenPoint đã tính sẵn GuiInset, SendMouseButtonEvent cũng dùng toạ độ này
-    VirtualInputManager:SendMouseMoveEvent(v.X, v.Y, game)
-    task.wait(0.1)
-    VirtualInputManager:SendMouseButtonEvent(v.X, v.Y, 0, true, game, 1)
-    task.wait(0.08)
-    VirtualInputManager:SendMouseButtonEvent(v.X, v.Y, 0, false, game, 1)
-    return true
-end
-
-local function DojoOpenDialogue()
-    local npc = DojoFindNpcAnywhere()
-    print("[Dojo] NPC:", npc and npc:GetFullName() or "KHÔNG THẤY")
-
-    -- cách 1: ProximityPrompt gần đây (nếu có)
-    for _, d in ipairs(DojoNearbyPrompts(25)) do
-        pcall(function()
-            d.Enabled = true
-            d.HoldDuration = 0
-            d.RequiresLineOfSight = false
-            d.MaxActivationDistance = 50
-        end)
-        if fireproximityprompt then
-            pcall(function() fireproximityprompt(d) end)
-        end
+-- Đọc trạng thái nhiệm vụ hiện tại giống file auto đai tím
+local function GetDojoQuestState(beltKeyLower)
+    local ok, state = InvokeDojo("RequestQuest")
+    if not ok or type(state) ~= "table" then
+        return nil, "request_failed"
     end
 
-    -- cách 2: ClickDetector trên NPC
-    if npc and fireclickdetector then
-        for _, d in ipairs(npc:GetDescendants()) do
-            if d:IsA("ClickDetector") then
-                pcall(function() fireclickdetector(d) end)
-                pcall(function() fireclickdetector(d, 0) end)
-            end
-        end
-    end
+    local quest = state.Quest
+    if type(quest) == "table" then
+        local progress = tonumber(quest.Progress) or 0
+        local goal = tonumber(quest.Goal) or math.huge
+        local beltName = string.lower(tostring(quest.BeltName or ""))
 
-    -- cách 3: xoay mặt nhìn NPC rồi nhấn E nhiều kiểu
-    local root = HumanoidRootPart()
-    if root and npc and npc:FindFirstChild("HumanoidRootPart") then
-        local npos = npc.HumanoidRootPart.Position
-        root.CFrame = CFrame.lookAt(root.Position, Vector3.new(npos.X, root.Position.Y, npos.Z))
-        task.wait(0.2)
-    end
-    DojoHoldE(0.3)
-    if keypress and keyrelease then
-        pcall(function() keypress(0x45) task.wait(0.3) keyrelease(0x45) end)
-    end
-
-    -- cách 4: click thẳng vào NPC / chữ "Tương tác" trên màn hình
-    DojoClickNpcOnScreen(npc)
-    local btn = DojoFindGui({ "tương tác", "interact" })
-    if btn and btn:IsA("GuiButton") then
-        DojoPressButton(btn)
-    end
-    return npc ~= nil
-end
-
--- debug: in ra mọi nút đang hiện để bạn chỉnh text nếu server dùng chữ khác
-local function DojoDumpGui()
-    if not getgenv().DojoDebug then return end
-    print("[Dojo] --- GUI đang hiện ---")
-    for _, g in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
-        local full = g:GetFullName()
-        if (g:IsA("TextButton") or g:IsA("TextLabel")) and g.Visible and g.Text ~= ""
-            and not full:find("Topbar") and not full:find("BossBar") then
-            print("   ", full, "=>", g.Text)
-        end
-    end
-end
-
--- Trả về true CHỈ KHI đã nhận được nhiệm vụ. Không nhận được thì KHÔNG đi farm.
-local function DojoTakeQuest(beltName)
-    -- cách chính: gọi thẳng remote, không cần mở hội thoại
-    for i = 1, 3 do
-        local ok = DojoQuestCommand("RequestQuest")
-        if ok then
-            print("[Dojo] Đã nhận nhiệm vụ đai", beltName, "(remote)")
-            return true
-        end
-        task.wait(1)
-    end
-    -- dự phòng: mở hội thoại và bấm
-    local patterns = BeltTexts[beltName] or { beltName:lower() }
-    for attempt = 1, 8 do
-        TalkToDojoTrainer()
-        task.wait(0.5)
-        DojoOpenDialogue()
-        task.wait(1)
-
-        -- chờ nút đai xuất hiện rồi bấm
-        local belt
-        for _ = 1, 10 do
-            belt = DojoFindGui(patterns)
-            if belt then break end
-            task.wait(0.3)
+        if progress >= goal then
+            return state, "ready_to_claim", progress, goal, beltName
         end
 
-        if belt then
-            DojoPressButton(belt)
-            task.wait(1)
-            -- nút đai biến mất = server đã nhận lựa chọn
-            local still = DojoFindGui(patterns)
-            -- thử thêm các nút xác nhận phổ biến
-            local confirm = DojoFindGui({ "nhận", "chấp nhận", "bắt đầu", "accept", "start" })
-            if confirm and confirm:IsA("GuiButton") then
-                DojoPressButton(confirm)
-                task.wait(1)
-            end
-            DojoCall(DOJO_REMOTE, "Start", beltName) -- gọi thêm remote để chắc chắn
+        if beltName == "" or string.find(beltName, beltKeyLower, 1, true) then
+            return state, "active", progress, goal, beltName
+        end
+
+        return state, "other_belt", progress, goal, beltName
+    end
+
+    if state.Completed then
+        return state, "completed"
+    end
+    if state.Timeout then
+        return state, "timeout"
+    end
+    return state, "not_ready"
+end
+
+-- Bay tới Dojo, Claim nếu có quest cũ đã xong, rồi RequestQuest mới
+local function EnsureDojoQuest(belt)
+    GoToDojoTrainer()
+
+    for attempt = 1, 5 do
+        local _, reason, progress, goal, activeBelt = GetDojoQuestState(belt.key)
+        print(string.format("[Dojo] %s (lần %d) => %s | %s/%s | active=%s",
+            belt.name, attempt, tostring(reason), tostring(progress), tostring(goal), tostring(activeBelt)))
+
+        if HasDojoItem(belt.itemName) then
+            return "owned"
+        end
+
+        if reason == "ready_to_claim" then
+            InvokeDojo("ClaimQuest")
             task.wait(0.5)
-            if not still or not still.Visible then
-                print("[Dojo] Đã nhận nhiệm vụ đai", beltName)
-                return true
+            if HasDojoItem(belt.itemName) then
+                return "owned"
             end
+        elseif reason == "active" then
+            return "active"
+        elseif reason == "completed" then
+            return "owned"
+        elseif reason == "timeout" then
+            warn("[Dojo] Đã chạm giới hạn nhiệm vụ hôm nay (Timeout)")
+            return "timeout"
         else
-            DojoDumpGui()
+            -- Thử Claim rồi Request lại giống dojoInteract() ở file trade/drop
+            InvokeDojo("ClaimQuest")
+            task.wait(0.5)
+            InvokeDojo("RequestQuest")
+            task.wait(0.5)
         end
-        print("[Dojo] Chưa nhận được nhiệm vụ, thử lại lần", attempt)
-        task.wait(1)
     end
-    return false
-end
 
-local function DojoClaim(beltName)
-    DojoQuestCommand("ClaimQuest")
+    return "failed"
 end
 
 local Belts = {
     {
         name = "White",
-        -- Đai trắng: đánh quái level 2800
+        key = "white",
+        itemName = "Dojo Belt (White)",
+        -- Đai trắng: đánh quái lv >= 2800
         filter = function(mob)
             return GetMobLevel(mob) >= getgenv().DojoWhiteMinLevel
         end,
@@ -1375,7 +1245,9 @@ local Belts = {
     },
     {
         name = "Yellow",
-        -- Đai vàng: đánh sự kiện biển, bỏ qua Sea Beast
+        key = "yellow",
+        itemName = "Dojo Belt (Yellow)",
+        -- Đai vàng: đánh sự kiện biển ngoại trừ sea beast
         filter = function(mob)
             return NameHasAny(mob.Name, getgenv().DojoSeaEventKeywords)
                 and not NameHasAny(mob.Name, getgenv().DojoSeaEventExclude)
@@ -1390,18 +1262,37 @@ local Belts = {
 }
 
 local function DoDojoTrainer()
-    GoToHydraDojo()
     for _, belt in ipairs(Belts) do
-        if not DojoBeltDone(belt.name) then
-            if not DojoTakeQuest(belt.name) then
-                warn("[Dojo] KHÔNG nhận được nhiệm vụ đai " .. belt.name .. " -> dừng, không đi farm")
+        if HasDojoItem(belt.itemName) then
+            print("[Dojo] Đã có sẵn", belt.itemName, "-> chuyển đai tiếp theo")
+        else
+            local status = EnsureDojoQuest(belt)
+            if status == "timeout" then
                 return
+            elseif status == "failed" then
+                warn("[Dojo] Không nhận được nhiệm vụ đai " .. belt.name .. " -> dừng")
+                return
+            elseif status == "active" then
+                print("[Dojo] Bắt đầu làm đai:", belt.name)
+                FarmUntil(belt.filter, function()
+                    if HasDojoItem(belt.itemName) then
+                        return true
+                    end
+                    local _, reason, progress, goal = GetDojoQuestState(belt.key)
+                    if reason == "ready_to_claim" or reason == "completed" then
+                        print(string.format("[Dojo] Đủ tiến độ đai %s (%s/%s) -> về trả quest",
+                            belt.name, tostring(progress), tostring(goal)))
+                        return true
+                    end
+                    return false
+                end, belt.roam)
+
+                -- Bay về Dojo Trainer để trả nhiệm vụ nhận đai
+                GoToDojoTrainer()
+                InvokeDojo("ClaimQuest")
+                task.wait(0.6)
+                print("[Dojo] Đã trả nhiệm vụ đai:", belt.name)
             end
-            FarmUntil(belt.filter, function()
-                return DojoBeltDone(belt.name)
-            end, belt.roam)
-            DojoClaim(belt.name)
-            print("Dojo: xong đai", belt.name)
         end
     end
 end
@@ -1418,7 +1309,7 @@ local function proo()
         return false, "No Dragon Talon"
     end
     if mas(tool) < 500 then
-        FarmBones() -- chạy tới khi đủ 500 mastery rồi tự thoát
+        FarmBones()
     end
     DoDojoTrainer()
     return true, mas(HasDragonTalon())
