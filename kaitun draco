@@ -356,8 +356,6 @@ function module:topos(targetCF, moveOptions)
     if not character or not humanoid or not root or humanoid.Health <= 0 then return false end
     moveOptions = type(moveOptions) == "table" and moveOptions or {}
     local targetPosition = targetCF.Position
-    local targetPosition = targetCF.Position
-    local targetPosition = targetCF.Position
     targetCF = CFrame.new(targetPosition) * (targetCF - targetCF.Position)
     local wasActive = activeMoveEnabled
     local previousTarget = activeMoveTarget
@@ -1344,8 +1342,12 @@ end
 
 local function GetDojoQuestState(beltKeyLower)
     local ok, state = InvokeDojo("RequestQuest")
-    if not ok or type(state) ~= "table" then
-        return nil, "request_failed"
+    if not ok then
+        return nil, "request_failed", 0, 0, "", tostring(state)
+    end
+    if type(state) ~= "table" then
+        -- server trả nil/bool/string: chưa có quest hoặc chưa đứng đủ gần NPC
+        return nil, "no_quest", 0, 0, "", tostring(state)
     end
 
     local quest = state.Quest
@@ -1355,35 +1357,40 @@ local function GetDojoQuestState(beltKeyLower)
         local beltName = string.lower(tostring(quest.BeltName or ""))
 
         if progress >= goal then
-            return state, "ready_to_claim", progress, goal, beltName
+            return state, "ready_to_claim", progress, goal, beltName, "table"
         end
         if beltName == "" or string.find(beltName, beltKeyLower, 1, true) then
-            return state, "active", progress, goal, beltName
+            return state, "active", progress, goal, beltName, "table"
         end
-        return state, "other_belt", progress, goal, beltName
+        return state, "other_belt", progress, goal, beltName, "table"
     end
 
-    if state.Completed then return state, "completed" end
-    if state.Timeout then return state, "timeout" end
-    return state, "not_ready"
+    if state.Completed then return state, "completed", 0, 0, "", "table" end
+    if state.Timeout then return state, "timeout", 0, 0, "", "table" end
+    return state, "not_ready", 0, 0, "", "table"
 end
 
 -- Nhận nhiệm vụ tự động (ClaimQuest -> RequestQuest)
 local function TakeDojoQuest(belt)
-    GoToDojoTrainer()
+    for attempt = 1, 8 do
+        -- luôn đứng sát Dojo Trainer trước khi gọi remote
+        GoToDojoTrainer()
 
-    for attempt = 1, 5 do
         if HasDojoItem(belt.itemName) then
             return "owned"
         end
 
-        -- Gọi ClaimQuest trước rồi RequestQuest giống file mẫu
-        InvokeDojo("ClaimQuest")
-        task.wait(0.4)
+        local _, reason, progress, goal, _, raw = GetDojoQuestState(belt.key)
 
-        local _, reason, progress, goal, activeBelt = GetDojoQuestState(belt.key)
-        SetDojoStatus(string.format("Đai %s (lần %d): %s (%s/%s)",
-            belt.name, attempt, tostring(reason), tostring(progress or 0), tostring(goal or "?")))
+        -- chưa có quest -> nhận quest rồi hỏi lại
+        if reason == "no_quest" or reason == "request_failed" or reason == "not_ready" or reason == "other_belt" then
+            InvokeDojo("ClaimQuest")
+            task.wait(0.6)
+            _, reason, progress, goal, _, raw = GetDojoQuestState(belt.key)
+        end
+
+        SetDojoStatus(string.format("Đai %s (lần %d): %s (%s/%s) [%s]",
+            belt.name, attempt, tostring(reason), tostring(progress or 0), tostring(goal or "?"), tostring(raw)))
 
         if HasDojoItem(belt.itemName) or reason == "completed" then
             return "owned"
@@ -1396,7 +1403,7 @@ local function TakeDojoQuest(belt)
             SetDojoStatus("Đã chạm giới hạn quest hôm nay (Timeout)")
             return "timeout"
         end
-        task.wait(0.6)
+        task.wait(1)
     end
 
     return "failed"
@@ -1595,10 +1602,10 @@ local function DoDojoTrainer()
             SetDojoProgress(displayBelt, 0, 0)
             local status = TakeDojoQuest(belt)
             if status == "timeout" then
-                return
+                return false
             elseif status == "failed" then
-                SetDojoStatus("Không nhận được nhiệm vụ " .. displayBelt)
-                return
+                SetDojoStatus("Không nhận được nhiệm vụ " .. displayBelt .. " -> thử lại sau 10s")
+                return false
             elseif status == "active" then
                 SetDojoStatus("Đang làm " .. displayBelt .. "...")
                 FarmUntil(belt.filter, function()
@@ -1627,6 +1634,7 @@ local function DoDojoTrainer()
 
     SetDojoProgress("Hoàn thành tất cả", 1, 1)
     SetDojoStatus("Đã xong Đai Trắng & Đai Vàng!")
+    return true
 end
 
 ---------------------------------------------------------------------
@@ -1643,9 +1651,19 @@ local function proo()
     if mas(tool) < 500 then
         FarmBones()
     end
-    DoDojoTrainer()
-    return true, mas(HasDragonTalon())
+    local done = DoDojoTrainer()
+    return done == true, mas(HasDragonTalon())
 end
 
-local ok, result = proo()
-print("check:", ok, result)
+-- Chạy lại cho tới khi hoàn thành (không dừng im khi nhận quest lỗi)
+while true do
+    local ok, done = pcall(proo)
+    if ok and done == true then
+        break
+    end
+    if not ok then
+        warn("[Kaitun] lỗi:", done)
+    end
+    task.wait(10)
+end
+print("[Kaitun] Hoàn thành")
