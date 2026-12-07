@@ -1114,9 +1114,143 @@ local function DojoBeltDone(beltName)
     return false
 end
 
+-- ====== NHẬN NHIỆM VỤ THẬT SỰ (tương tác NPC + bấm đúng đai) ======
+local BeltTexts = {
+    White  = { "đai trắng", "white belt" },
+    Yellow = { "đai vàng", "yellow belt" },
+}
+
+local function DojoGetNpc()
+    local npcs = workspace:FindFirstChild("NPCs")
+    return npcs and (npcs:FindFirstChild("Dojo Trainer") or npcs:FindFirstChild("DojoTrainer"))
+end
+
+-- bấm 1 GuiButton bằng nhiều cách (executor nào cũng có ít nhất 1 cách chạy)
+local function DojoPressButton(btn)
+    local ok = false
+    if getconnections then
+        for _, ev in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+            pcall(function()
+                for _, c in ipairs(getconnections(btn[ev])) do
+                    c:Fire()
+                    ok = true
+                end
+            end)
+        end
+    end
+    if not ok and firesignal then
+        pcall(function() firesignal(btn.MouseButton1Click) ok = true end)
+        pcall(function() firesignal(btn.Activated) ok = true end)
+    end
+    if not ok then
+        local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
+        local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2 + 36
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+        ok = true
+    end
+    return ok
+end
+
+-- tìm nút/nhãn có chữ khớp trong PlayerGui (chỉ cái đang hiện)
+local function DojoFindGui(patterns)
+    for _, g in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+        if (g:IsA("TextButton") or g:IsA("TextLabel")) and g.Visible then
+            local txt = tostring(g.Text):lower()
+            for _, p in ipairs(patterns) do
+                if txt:find(p, 1, true) then
+                    -- nếu là TextLabel thì lấy nút cha gần nhất
+                    local node = g
+                    while node and not node:IsA("GuiButton") do
+                        node = node.Parent
+                    end
+                    return node or g, g
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- mở hội thoại: giữ E / fire ProximityPrompt của NPC
+local function DojoOpenDialogue()
+    local npc = DojoGetNpc()
+    if not npc then
+        return false
+    end
+    for _, d in ipairs(npc:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            if fireproximityprompt then
+                pcall(function() fireproximityprompt(d, 1) end)
+            else
+                d.HoldDuration = 0
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                task.wait(0.1)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            end
+            return true
+        end
+    end
+    -- không thấy prompt: thử bấm nút "Tương tác" trên màn hình
+    local btn = DojoFindGui({ "tương tác", "interact" })
+    if btn and btn:IsA("GuiButton") then
+        return DojoPressButton(btn)
+    end
+    return false
+end
+
+-- debug: in ra mọi nút đang hiện để bạn chỉnh text nếu server dùng chữ khác
+local function DojoDumpGui()
+    print("[Dojo] --- GUI đang hiện ---")
+    for _, g in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+        if (g:IsA("TextButton") or g:IsA("TextLabel")) and g.Visible and g.Text ~= "" then
+            print("   ", g:GetFullName(), "=>", g.Text)
+        end
+    end
+end
+
+-- Trả về true CHỈ KHI đã nhận được nhiệm vụ. Không nhận được thì KHÔNG đi farm.
 local function DojoTakeQuest(beltName)
-    TalkToDojoTrainer()
-    DojoCall(DOJO_REMOTE, "Start", beltName)
+    local patterns = BeltTexts[beltName] or { beltName:lower() }
+    for attempt = 1, 8 do
+        TalkToDojoTrainer()
+        task.wait(0.5)
+        DojoOpenDialogue()
+        task.wait(1)
+
+        -- chờ nút đai xuất hiện rồi bấm
+        local belt
+        for _ = 1, 10 do
+            belt = DojoFindGui(patterns)
+            if belt then break end
+            task.wait(0.3)
+        end
+
+        if belt then
+            DojoPressButton(belt)
+            task.wait(1)
+            -- nút đai biến mất = server đã nhận lựa chọn
+            local still = DojoFindGui(patterns)
+            -- thử thêm các nút xác nhận phổ biến
+            local confirm = DojoFindGui({ "nhận", "chấp nhận", "bắt đầu", "accept", "start" })
+            if confirm and confirm:IsA("GuiButton") then
+                DojoPressButton(confirm)
+                task.wait(1)
+            end
+            DojoCall(DOJO_REMOTE, "Start", beltName) -- gọi thêm remote để chắc chắn
+            task.wait(0.5)
+            if not still or not still.Visible then
+                print("[Dojo] Đã nhận nhiệm vụ đai", beltName)
+                return true
+            end
+        else
+            DojoDumpGui()
+        end
+        print("[Dojo] Chưa nhận được nhiệm vụ, thử lại lần", attempt)
+        task.wait(1)
+    end
+    return false
 end
 
 local function DojoClaim(beltName)
@@ -1155,7 +1289,10 @@ local function DoDojoTrainer()
     GoToHydraDojo()
     for _, belt in ipairs(Belts) do
         if not DojoBeltDone(belt.name) then
-            DojoTakeQuest(belt.name)
+            if not DojoTakeQuest(belt.name) then
+                warn("[Dojo] KHÔNG nhận được nhiệm vụ đai " .. belt.name .. " -> dừng, không đi farm")
+                return
+            end
             FarmUntil(belt.filter, function()
                 return DojoBeltDone(belt.name)
             end, belt.roam)
