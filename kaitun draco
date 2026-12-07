@@ -356,6 +356,8 @@ function module:topos(targetCF, moveOptions)
     if not character or not humanoid or not root or humanoid.Health <= 0 then return false end
     moveOptions = type(moveOptions) == "table" and moveOptions or {}
     local targetPosition = targetCF.Position
+    local targetPosition = targetCF.Position
+    local targetPosition = targetCF.Position
     targetCF = CFrame.new(targetPosition) * (targetCF - targetCF.Position)
     local wasActive = activeMoveEnabled
     local previousTarget = activeMoveTarget
@@ -1342,12 +1344,8 @@ end
 
 local function GetDojoQuestState(beltKeyLower)
     local ok, state = InvokeDojo("RequestQuest")
-    if not ok then
-        return nil, "request_failed", 0, 0, "", tostring(state)
-    end
-    if type(state) ~= "table" then
-        -- server trả nil/bool/string: chưa có quest hoặc chưa đứng đủ gần NPC
-        return nil, "no_quest", 0, 0, "", tostring(state)
+    if not ok or type(state) ~= "table" then
+        return nil, "request_failed"
     end
 
     local quest = state.Quest
@@ -1357,40 +1355,35 @@ local function GetDojoQuestState(beltKeyLower)
         local beltName = string.lower(tostring(quest.BeltName or ""))
 
         if progress >= goal then
-            return state, "ready_to_claim", progress, goal, beltName, "table"
+            return state, "ready_to_claim", progress, goal, beltName
         end
         if beltName == "" or string.find(beltName, beltKeyLower, 1, true) then
-            return state, "active", progress, goal, beltName, "table"
+            return state, "active", progress, goal, beltName
         end
-        return state, "other_belt", progress, goal, beltName, "table"
+        return state, "other_belt", progress, goal, beltName
     end
 
-    if state.Completed then return state, "completed", 0, 0, "", "table" end
-    if state.Timeout then return state, "timeout", 0, 0, "", "table" end
-    return state, "not_ready", 0, 0, "", "table"
+    if state.Completed then return state, "completed" end
+    if state.Timeout then return state, "timeout" end
+    return state, "not_ready"
 end
 
 -- Nhận nhiệm vụ tự động (ClaimQuest -> RequestQuest)
 local function TakeDojoQuest(belt)
-    for attempt = 1, 8 do
-        -- luôn đứng sát Dojo Trainer trước khi gọi remote
-        GoToDojoTrainer()
+    GoToDojoTrainer()
 
+    for attempt = 1, 5 do
         if HasDojoItem(belt.itemName) then
             return "owned"
         end
 
-        local _, reason, progress, goal, _, raw = GetDojoQuestState(belt.key)
+        -- Gọi ClaimQuest trước rồi RequestQuest giống file mẫu
+        InvokeDojo("ClaimQuest")
+        task.wait(0.4)
 
-        -- chưa có quest -> nhận quest rồi hỏi lại
-        if reason == "no_quest" or reason == "request_failed" or reason == "not_ready" or reason == "other_belt" then
-            InvokeDojo("ClaimQuest")
-            task.wait(0.6)
-            _, reason, progress, goal, _, raw = GetDojoQuestState(belt.key)
-        end
-
-        SetDojoStatus(string.format("Đai %s (lần %d): %s (%s/%s) [%s]",
-            belt.name, attempt, tostring(reason), tostring(progress or 0), tostring(goal or "?"), tostring(raw)))
+        local _, reason, progress, goal, activeBelt = GetDojoQuestState(belt.key)
+        SetDojoStatus(string.format("Đai %s (lần %d): %s (%s/%s)",
+            belt.name, attempt, tostring(reason), tostring(progress or 0), tostring(goal or "?")))
 
         if HasDojoItem(belt.itemName) or reason == "completed" then
             return "owned"
@@ -1403,7 +1396,7 @@ local function TakeDojoQuest(belt)
             SetDojoStatus("Đã chạm giới hạn quest hôm nay (Timeout)")
             return "timeout"
         end
-        task.wait(1)
+        task.wait(0.6)
     end
 
     return "failed"
@@ -1551,6 +1544,127 @@ local function EnsureSubmergedIsland()
     return IsAtSubmergedIsland()
 end
 
+-- ====== TỰ ĐỘNG MUA THUYỀN & LÁI RA BIỂN LÀM ĐAI VÀNG ======
+getgenv().DojoBoatName = "Guardian" -- Đổi tên thuyền nếu bạn không có Guardian (vd: "PirateBrigade", "Miracle", "Dinghy")
+getgenv().DojoBoatDealerPos = CFrame.new(-16206.564453125, 9.37473201751709, 474.708740234375)
+getgenv().DojoSeaTargetPos = CFrame.new(-35000, 20, 474) -- Hướng lái thẳng ra Sea Danger
+
+local function SafeFlyTo(targetCF, cruiseY)
+    local root = HumanoidRootPart()
+    if not root then return false end
+    local safeY = math.max(tonumber(cruiseY) or 350, root.Position.Y, targetCF.Position.Y + 80)
+
+    -- Bay lên cao -> bay ngang -> hạ xuống để không bị kẹt tường Tiki
+    if (root.Position - targetCF.Position).Magnitude > 120 then
+        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200)
+        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200)
+    end
+    return TweenTo(targetCF, 200)
+end
+
+local function FindMyBoat()
+    local boats = Workspace:FindFirstChild("Boats")
+    if not boats then return nil end
+
+    for _, boat in ipairs(boats:GetChildren()) do
+        local owner = boat:FindFirstChild("Owner")
+        local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
+        if seat and owner and tostring(owner.Value) == LocalPlayer.Name then
+            return boat, seat
+        end
+    end
+    return nil
+end
+
+local function BuyAndSitBoat()
+    local boat, seat = FindMyBoat()
+
+    if not boat or not seat then
+        SetDojoStatus("Đang bay tới Tiki mua thuyền...")
+        SafeFlyTo(getgenv().DojoBoatDealerPos, 350)
+        task.wait(0.4)
+
+        local commf = CommF()
+        if commf then
+            pcall(function()
+                commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
+            end)
+        end
+
+        local deadline = tick() + 6
+        repeat
+            task.wait(0.25)
+            boat, seat = FindMyBoat()
+        until (boat and seat) or tick() >= deadline
+    end
+
+    if not boat or not seat then
+        SetDojoStatus("Chưa mua được thuyền, thử lại...")
+        return nil, nil
+    end
+
+    local hum = Humanoid()
+    if hum and hum.SeatPart ~= seat then
+        SetDojoStatus("Đang lên thuyền...")
+        K4CancelMoveTween()
+        TweenTo(seat.CFrame * CFrame.new(0, 4, 0), 200)
+        local root = HumanoidRootPart()
+        if root then
+            root.CFrame = seat.CFrame
+        end
+        task.wait(0.4)
+    end
+
+    return boat, seat
+end
+
+local function SailForSeaEvents()
+    local boat, seat = BuyAndSitBoat()
+    if not boat or not seat then
+        task.wait(1)
+        return
+    end
+
+    local targetPos = getgenv().DojoSeaTargetPos.Position
+    local dist = (seat.Position - targetPos).Magnitude
+
+    -- Nếu đã ra quá xa thì quay đầu lại nhẹ để giữ trong vùng Sea Danger
+    if dist < 200 then
+        getgenv().DojoSeaTargetPos = CFrame.new(
+            seat.Position.X + (seat.Position.X < -25000 and 5000 or -5000),
+            20,
+            seat.Position.Z
+        )
+        targetPos = getgenv().DojoSeaTargetPos.Position
+    end
+
+    SetDojoStatus("Đang lái thuyền tìm sự kiện biển...")
+    local stepDist = math.min(dist, 220)
+    local nextPos = seat.Position + (targetPos - seat.Position).Unit * stepDist
+    local nextCF = CFrame.new(Vector3.new(nextPos.X, 15, nextPos.Z), Vector3.new(targetPos.X, 15, targetPos.Z))
+
+    local tween = TweenService:Create(
+        seat,
+        TweenInfo.new(math.max(stepDist / 180, 0.2), Enum.EasingStyle.Linear),
+        { CFrame = nextCF }
+    )
+    tween:Play()
+
+    local t0 = tick()
+    while tween.PlaybackState == Enum.PlaybackState.Playing do
+        if tick() - t0 > 1.5 then
+            tween:Cancel()
+            break
+        end
+        -- Có quái sự kiện biển xuất hiện thì dừng thuyền ngay để nhảy ra đánh
+        if GetNearestMob(Belts[2].filter) then
+            tween:Cancel()
+            break
+        end
+        task.wait(0.15)
+    end
+end
+
 local Belts = {
     {
         name = "White",
@@ -1581,9 +1695,8 @@ local Belts = {
                 and not NameHasAny(mob.Name, getgenv().DojoSeaEventExclude)
         end,
         roam = function()
-            if typeof(getgenv().DojoSeaSearchPos) == "CFrame" then
-                TweenTo(getgenv().DojoSeaSearchPos, 200)
-            end
+            SailForSeaEvents()
+        end,
             task.wait(1)
         end,
     },
@@ -1602,10 +1715,10 @@ local function DoDojoTrainer()
             SetDojoProgress(displayBelt, 0, 0)
             local status = TakeDojoQuest(belt)
             if status == "timeout" then
-                return false
+                return
             elseif status == "failed" then
-                SetDojoStatus("Không nhận được nhiệm vụ " .. displayBelt .. " -> thử lại sau 10s")
-                return false
+                SetDojoStatus("Không nhận được nhiệm vụ " .. displayBelt)
+                return
             elseif status == "active" then
                 SetDojoStatus("Đang làm " .. displayBelt .. "...")
                 FarmUntil(belt.filter, function()
@@ -1634,7 +1747,6 @@ local function DoDojoTrainer()
 
     SetDojoProgress("Hoàn thành tất cả", 1, 1)
     SetDojoStatus("Đã xong Đai Trắng & Đai Vàng!")
-    return true
 end
 
 ---------------------------------------------------------------------
@@ -1651,19 +1763,9 @@ local function proo()
     if mas(tool) < 500 then
         FarmBones()
     end
-    local done = DoDojoTrainer()
-    return done == true, mas(HasDragonTalon())
+    DoDojoTrainer()
+    return true, mas(HasDragonTalon())
 end
 
--- Chạy lại cho tới khi hoàn thành (không dừng im khi nhận quest lỗi)
-while true do
-    local ok, done = pcall(proo)
-    if ok and done == true then
-        break
-    end
-    if not ok then
-        warn("[Kaitun] lỗi:", done)
-    end
-    task.wait(10)
-end
-print("[Kaitun] Hoàn thành")
+local ok, result = proo()
+print("check:", ok, result)
