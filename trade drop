@@ -1,1620 +1,578 @@
-repeat task.wait() until game:IsLoaded()
-getgenv().Config = getgenv().Config or {}
-local Config = getgenv().Config
-Config.TEAM = Config.TEAM or "Marines"
-Config.SPEED = tonumber(Config.SPEED) or 160
+-- ============================================================================
+-- BLOX FRUITS MULTI-ACCOUNT AUTO TRADE SCANNER & DUPLICATE RESET RESOLVER
+-- Tương thích: Luau & Lua 5.1+ (Hỗ trợ cấu hình qua getgenv() từ Loader)
+-- ============================================================================
 
-local TeamConfig = getgenv().Config
-repeat task.wait()
-until game.Players.LocalPlayer
-local TeamPlayer = game:GetService("Players").LocalPlayer
-local TeamRemote = game:GetService("ReplicatedStorage"):WaitForChild("Remotes"):WaitForChild("CommF_")
-if TeamPlayer.Team == nil then
-	local SelectedTeam = Config.TEAM == "Marines" and "Marines" or "Pirates"
-	repeat
-		pcall(function()
-			TeamRemote:InvokeServer("SetTeam2", SelectedTeam)
-		end)
-		if TeamPlayer.Team == nil then
-			task.wait(0.75)
-		end
-	until TeamPlayer.Team ~= nil and game:IsLoaded()
-	repeat task.wait()
-	until TeamPlayer.Character and TeamPlayer.Character:IsDescendantOf(workspace:WaitForChild("Characters"))
-	task.wait(1)
+local env = (getgenv and getgenv()) or _G
+local userCfg = (type(env.TradeConfig) == "table" and env.TradeConfig) or {}
+
+local TradeCoordinator = {}
+
+-- Shim tương thích đa môi trường (Luau task API / Lua coroutine chuẩn)
+local spawnTask = (task and task.spawn) or function(fn, ...)
+    local co = coroutine.create(fn)
+    local ok, err = coroutine.resume(co, ...)
+    if not ok then
+        print("[ERROR] Coroutine failed: " .. tostring(err))
+    end
+    return co
 end
 
-repeat task.wait() until game:GetService("Players").LocalPlayer
-repeat task.wait() until game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
+local waitTask = (task and task.wait) or function(sec)
+    return sec or 0
+end
 
-local TweenService = game:GetService("TweenService")
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local UserInputService = game:GetService("UserInputService")
-
-local plr = Players.LocalPlayer
-local CommF_ = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
-
-local SPEED = Config.SPEED
-
-local SEATS = {
-    {Name = "Chair 1", CFrame = CFrame.new(-12591.058594, 337.443481, -7544.756836)},
-    {Name = "Chair 2", CFrame = CFrame.new(-12602.312500, 337.442780, -7544.756836)},
-    {Name = "Chair 3", CFrame = CFrame.new(-12602.312500, 337.442780, -7556.756836)},
-    {Name = "Chair 4", CFrame = CFrame.new(-12591.058594, 337.443481, -7556.756836)},
-    {Name = "Chair 5", CFrame = CFrame.new(-12591.058594, 337.443481, -7568.756836)},
-    {Name = "Chair 6", CFrame = CFrame.new(-12602.312500, 337.442780, -7568.756836)},
+-- Cấu hình an toàn (ưu tiên giá trị truyền từ getgenv().TradeConfig)
+local CONFIG = {
+    MaxTradeSlots = userCfg.MaxTradeSlots or 4,
+    MaxComboCandidates = userCfg.MaxComboCandidates or 12,
+    MaxResetValue = userCfg.MaxResetValue or 1000000,
+    ResetBlacklist = userCfg.ResetBlacklist or {
+        ["buddha-buddha"] = true,
+        ["portal-portal"] = true,
+        ["dough-dough"] = true,
+        ["leopard-leopard"] = true,
+        ["kitsune-kitsune"] = true,
+        ["dragon-dragon"] = true,
+        ["gas-gas"] = true,
+        ["yeti-yeti"] = true,
+    }
 }
 
-local DOJO_POS  = CFrame.new(5862.036621, 1208.302124, 872.385437)
-local EXTRA_POS = CFrame.new(5801.733887, 1208.568481, 877.088684)
-local AFTER_QUEST_POS = CFrame.new(-12545.984375, 337.190063, -7546.318848)
+-- Danh mục trái sắp xếp tuần tự từ thấp đến cao (chuẩn tên nội bộ "name-name")
+local FRUIT_CATALOG = {
+    { name = "rocket-rocket",   value = 5000 },
+    { name = "spin-spin",       value = 7500 },
+    { name = "blade-blade",     value = 30000 },
+    { name = "chop-chop",       value = 30000 },
+    { name = "spring-spring",   value = 60000 },
+    { name = "bomb-bomb",       value = 80000 },
+    { name = "smoke-smoke",     value = 100000 },
+    { name = "spike-spike",     value = 180000 },
+    { name = "flame-flame",     value = 250000 },
+    { name = "falcon-falcon",   value = 300000 },
+    { name = "ice-ice",         value = 350000 },
+    { name = "sand-sand",       value = 420000 },
+    { name = "dark-dark",       value = 500000 },
+    { name = "diamond-diamond", value = 600000 },
+    { name = "light-light",     value = 650000 },
+    { name = "rubber-rubber",   value = 750000 },
+    { name = "barrier-barrier", value = 800000 },
+    { name = "ghost-ghost",     value = 940000 },
+    { name = "magma-magma",     value = 960000 },
+    { name = "quake-quake",     value = 1000000 },
+    { name = "buddha-buddha",   value = 1200000 },
+    { name = "love-love",       value = 1300000 },
+    { name = "spider-spider",   value = 1500000 },
+    { name = "sound-sound",     value = 1700000 },
+    { name = "phoenix-phoenix", value = 1800000 },
+    { name = "portal-portal",   value = 1900000 },
+    { name = "rumble-rumble",   value = 2100000 },
+    { name = "pain-pain",       value = 2300000 },
+    { name = "blizzard-blizzard", value = 2400000 },
+    { name = "gravity-gravity", value = 2500000 },
+    { name = "mammoth-mammoth", value = 2700000 },
+    { name = "t-rex-t-rex",     value = 2700000 },
+    { name = "dough-dough",     value = 2800000 },
+    { name = "shadow-shadow",   value = 2900000 },
+    { name = "venom-venom",     value = 3000000 },
+    { name = "control-control", value = 3200000 },
+    { name = "gas-gas",         value = 3200000 },
+    { name = "spirit-spirit",   value = 3400000 },
+    { name = "leopard-leopard", value = 5000000 },
+    { name = "yeti-yeti",       value = 5000000 },
+    { name = "kitsune-kitsune", value = 8000000 },
+    { name = "dragon-dragon",   value = 15000000 },
+}
 
-local InventoryController
-local ItemConfig
-local ItemService
-local KEYS
-local inventoryModulesReady = false
+local FRUIT_VALUES = {}
+local FRUIT_ORDER = {}
+for idx, entry in ipairs(FRUIT_CATALOG) do
+    FRUIT_VALUES[entry.name] = entry.value
+    FRUIT_ORDER[entry.name] = idx
+end
 
-local function initInventoryModules(timeout)
-    if inventoryModulesReady then
-        return true
-    end
+local function normalizeName(rawName)
+    return string.lower(tostring(rawName or ""))
+end
 
-    local ok, err = pcall(function()
-        InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
-        ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
-        ItemService = ItemService or require(ReplicatedStorage.ItemReplicationService)
-        KEYS = KEYS or require(ReplicatedStorage.ItemReplicationService.KEYS)
-    end)
+local function getFruitValue(fruitName)
+    return FRUIT_VALUES[normalizeName(fruitName)] or 0
+end
 
-    if not ok then
-        warn("[Inventory] Module load failed:", err)
+-- Kiểm tra luật chênh lệch <= 40% bằng số nguyên chính xác (tránh sai số dấu phẩy động)
+-- |A - B| / max(A, B) <= 0.40  <=>  min(A, B) * 100 >= max(A, B) * 60
+local function isWithin40Percent(valA, valB)
+    if valA <= 0 or valB <= 0 then
         return false
     end
+    local maxVal = math.max(valA, valB)
+    local minVal = math.min(valA, valB)
+    return (minVal * 100) >= (maxVal * 60)
+end
 
-    local deadline = tick() + (tonumber(timeout) or 15)
-    repeat
-        local controllerReady = false
-        pcall(function()
-            controllerReady = InventoryController:GetIfInitialized() == true
-        end)
+local function calcDiffPercent(valA, valB)
+    local maxVal = math.max(valA, valB)
+    local minVal = math.min(valA, valB)
+    if maxVal <= 0 then
+        return 100
+    end
+    return ((maxVal - minVal) / maxVal) * 100
+end
 
-        inventoryModulesReady = controllerReady and ItemService.IsInitialized == true
-        if inventoryModulesReady then
-            return true
+local function canResetFruit(fruitName)
+    local norm = normalizeName(fruitName)
+    if CONFIG.ResetBlacklist[norm] then
+        return false
+    end
+    local val = getFruitValue(norm)
+    return val > 0 and val <= CONFIG.MaxResetValue
+end
+
+-- ============================================================================
+-- TẦNG GIAO TIẾP GAME (GAME BRIDGE ADAPTER)
+-- Thay nội dung các hàm bên dưới bằng thao tác UI / hệ thống đồng bộ của bạn
+-- ============================================================================
+local GameBridge = {}
+
+function GameBridge.unstoreFruit(account, fruitName)
+    print(string.format("  [UNSTORE] %s lấy trái '%s' từ kho ra balo", account.id, fruitName))
+    -- Cập nhật trạng thái kho sau khi lấy ra balo
+    local cur = account.fruits[fruitName] or 0
+    if cur > 0 then
+        account.fruits[fruitName] = cur - 1
+        if account.fruits[fruitName] == 0 then
+            account.fruits[fruitName] = nil
         end
-        task.wait(0.2)
-    until tick() >= deadline
-
-    warn("[Inventory] BFNEW inventory init timeout")
+        account.backpackFruit = fruitName
+        return true
+    end
     return false
 end
 
-local function getInventory()
-    local invList = {}
-
-    for _, command in ipairs({"getInventory", "getInventoryWeapons"}) do
-        local ok, result = pcall(function()
-            return CommF_:InvokeServer(command)
-        end)
-
-        if ok and type(result) == "table" then
-            for _, item in pairs(result) do
-                if type(item) == "table" then
-                    table.insert(invList, item)
-                end
-            end
-        end
-    end
-
-    return invList
-end
-
-local function getConfigFromItemId(itemId)
-    if not initInventoryModules(15) then
-        return nil
-    end
-
-    local ok, config = pcall(function()
-        return ItemConfig.match(itemId):unwrap()
-    end)
-
-    if ok and type(config) == "table" then
-        return config
-    end
-
-    return nil
-end
-
-local function getDisplayNameFromStorageKey(storageKey)
-    if type(storageKey) ~= "string" then
-        return "Unknown Fruit"
-    end
-
-    for index = 1, #storageKey do
-        if storageKey:sub(index, index) == "-" then
-            local left = storageKey:sub(1, index - 1)
-            local right = storageKey:sub(index + 1)
-            if left == right then
-                return left
-            end
-        end
-    end
-
-    return storageKey
-end
-
-local function getQuantityMap()
-    local amounts = {}
-    if not initInventoryModules(15) then
-        return amounts
-    end
-
-    local ok, items = pcall(function()
-        return ItemService:GetItems(KEYS.QUANTITY) or {}
-    end)
-
-    if ok and type(items) == "table" then
-        for _, item in pairs(items) do
-            if type(item) == "table" and item.ItemId then
-                amounts[item.ItemId] = (amounts[item.ItemId] or 0) + (tonumber(item.Value) or 0)
-            end
-        end
-    end
-
-    return amounts
-end
-
-local function getFruitsFromInventory()
-    local fruits = {}
-
-    if initInventoryModules(15) then
-        local amounts = getQuantityMap()
-        local checked = {}
-        local ok, tiles = pcall(function()
-            return InventoryController:GetTiles() or {}
-        end)
-
-        if ok and type(tiles) == "table" then
-            for _, tile in pairs(tiles) do
-                local itemId = tile and tile.ItemId
-                if itemId and not checked[itemId] then
-                    checked[itemId] = true
-                    local config = getConfigFromItemId(itemId)
-                    local index = config and config.Index
-
-                    if index and index.IdType == "PhysicalMoveset" and type(index.StorageKey) == "string" then
-                        local displayName = config.Display and config.Display.Name
-                        if type(displayName) ~= "string" or displayName == "" then
-                            displayName = getDisplayNameFromStorageKey(index.StorageKey)
-                        end
-
-                        table.insert(fruits, {
-                            ItemId = itemId,
-                            StorageKey = index.StorageKey,
-                            DisplayName = displayName,
-                            Count = math.max(tonumber(amounts[itemId]) or 1, 1)
-                        })
-                    end
-                end
-            end
-        end
-    end
-
-    if #fruits == 0 then
-        local checked = {}
-        for _, item in pairs(getInventory()) do
-            local itemType = tostring(item.Type or "")
-            local name = item.Name
-            if type(name) == "string" and not checked[name] and (itemType == "Blox Fruit" or itemType == "Fruit") then
-                checked[name] = true
-                table.insert(fruits, {
-                    StorageKey = name,
-                    DisplayName = getDisplayNameFromStorageKey(name),
-                    Count = math.max(tonumber(item.Count or item.Value) or 1, 1)
-                })
-            end
-        end
-    end
-
-    table.sort(fruits, function(a, b)
-        return string.lower(a.DisplayName) < string.lower(b.DisplayName)
-    end)
-
-    return fruits
-end
-
-local function hasInventoryItem(itemName)
-    if type(itemName) ~= "string" or itemName == "" then
-        return false
-    end
-
-    if initInventoryModules(10) then
-        local ok, tiles = pcall(function()
-            return InventoryController:GetTiles() or {}
-        end)
-
-        if ok and type(tiles) == "table" then
-            for _, tile in pairs(tiles) do
-                local config = tile and tile.ItemId and getConfigFromItemId(tile.ItemId)
-                if config then
-                    local index = config.Index or {}
-                    local display = config.Display or {}
-                    if index.StorageKey == itemName or display.Name == itemName or index.DebugLabel == itemName then
-                        return true
-                    end
-                end
-            end
-        end
-    end
-
-    for _, item in pairs(getInventory()) do
-        if item and item.Name == itemName then
-            return true
-        end
-    end
-
-    return false
-end
-
-local function isPhysicalFruitTool(instance)
-    if not instance or not instance:IsA("Tool") then
-        return false
-    end
-
-    if type(instance:GetAttribute("OriginalName")) == "string" then
-        return true
-    end
-
-    return instance:FindFirstChild("EatRemote", true) ~= nil
-end
-
-local function getPhysicalFruitTools()
-    local tools = {}
-    local seen = {}
-
-    for _, container in ipairs({plr:FindFirstChildOfClass("Backpack"), plr.Character}) do
-        if container then
-            for _, child in ipairs(container:GetChildren()) do
-                if isPhysicalFruitTool(child) and not seen[child] then
-                    seen[child] = true
-                    table.insert(tools, child)
-                end
-            end
-        end
-    end
-
-    return tools
-end
-
-local function snapshotPhysicalFruitTools()
-    local snapshot = {}
-    for _, tool in ipairs(getPhysicalFruitTools()) do
-        snapshot[tool] = true
-    end
-    return snapshot
-end
-
-local function waitForNewPhysicalFruit(snapshot, expectedStorageKey, timeout)
-    local deadline = tick() + (tonumber(timeout) or 8)
-
-    repeat
-        for _, tool in ipairs(getPhysicalFruitTools()) do
-            if not snapshot[tool] then
-                local originalName = tool:GetAttribute("OriginalName")
-                if not expectedStorageKey or originalName == expectedStorageKey or tool.Name == expectedStorageKey then
-                    return tool
-                end
-            end
-        end
-        task.wait(0.1)
-    until tick() >= deadline
-
-    return nil
-end
-
-local function resetCharacter()
-    local char = plr.Character or plr.CharacterAdded:Wait()
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then
-        return false
-    end
-
-    hum.Health = 0
+function GameBridge.resetCharacter(account)
+    local lost = account.backpackFruit or "none"
+    account.backpackFruit = nil
+    waitTask(0.2)
+    print(string.format("  [RESET]   %s đã Reset nhân vật -> hủy thành công trái '%s'", account.id, lost))
     return true
 end
 
-local function loadFruitThenReset(fruitInfo)
-    local storageKey = type(fruitInfo) == "table" and fruitInfo.StorageKey or fruitInfo
-    if type(storageKey) ~= "string" or storageKey == "" then
-        return false, "Invalid fruit storage key"
-    end
+function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
+    print(string.format(
+        "  [TRADE]   %s đưa [%s] <---> %s đưa [%s]",
+        accA.id, table.concat(giveA, ", "),
+        accB.id, table.concat(giveB, ", ")
+    ))
 
-    local snapshot = snapshotPhysicalFruitTools()
-    local ok, result = pcall(function()
-        return CommF_:InvokeServer("LoadFruit", storageKey)
-    end)
-
-    if not ok then
-        return false, result
-    end
-
-    local loadedTool = waitForNewPhysicalFruit(snapshot, storageKey, 6)
-    if not loadedTool then
-        if result == false or type(result) == "string" then
-            return false, result
-        end
-        return false, "Server did not create the fruit tool"
-    end
-
-    task.wait(0.2)
-    resetCharacter()
-    return true, result, loadedTool
-end
-
--- ============================================
--- BYPASS TELEPORT (FAST TRAVEL) MECHANISM
--- ============================================
-local RunService = game:GetService("RunService")
-local isTeleporting = false
-local collisionStates = setmetatable({}, {__mode = "k"})
-
-local function restoreCharacterCollision()
-    for part, canCollide in pairs(collisionStates) do
-        if part and part.Parent then
-            part.CanCollide = canCollide
-        end
-        collisionStates[part] = nil
-    end
-end
-
-local function Convert_CFrame(x)
-    if not x then return end
-    if typeof(x) == "Vector3" then return CFrame.new(x)
-    elseif typeof(x) == "CFrame" then return x
-    elseif typeof(x) == "Model" then return x:GetPivot()
-    elseif x.CFrame then return x.CFrame end
-    return nil
-end
-
-local function GetDistance_Bypass(POS_1, POS_2, NO_Y)
-    if POS_1 == nil then return 9e9 end
-    local Character = plr.Character
-    if not Character then return 9e9 end
-    local Humanoid = Character:FindFirstChild("Humanoid")
-    if not Humanoid or Humanoid.Health <= 0 then return 9e9 end
-    
-    if POS_2 == nil then
-        POS_2 = Character:FindFirstChild("HumanoidRootPart")
-        if not POS_2 then return 9e9 end
-    end
-    
-    local pos1 = Convert_CFrame(POS_1)
-    local pos2 = Convert_CFrame(POS_2)
-    if not pos1 or not pos2 then return 9e9 end
-    
-    if NO_Y then return (Vector3.new(pos1.X, 0, pos1.Z) - Vector3.new(pos2.X, 0, pos2.Z)).Magnitude
-    else return (pos1.Position - pos2.Position).Magnitude end
-end
-
-local function InArea(POS)
-    local WorldOrigin = workspace:FindFirstChild("_WorldOrigin")
-    local Locations = WorldOrigin and WorldOrigin:FindFirstChild("Locations")
-    local pos = Convert_CFrame(POS)
-    if not Locations or not pos then return {Name = ""} end
-    for _, v in next, Locations:GetChildren() do
-        if v:FindFirstChild("Mesh") and (pos.Position - v.Position).Magnitude <= v.Mesh.Scale.X then return v end
-    end
-    return {Name = ""}
-end
-
-local function GetSpawnPoint(x)
-    local Spawns = workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("PlayerSpawns")
-    if not Spawns then return end
-    for _, teamSpawns in ipairs({Spawns:FindFirstChild("Pirates"), Spawns:FindFirstChild("Marines")}) do
-        if teamSpawns then
-            for i,v in next, teamSpawns:GetChildren() do
-                if v:FindFirstChild("Part") and (v.Part.Position - x.Position).Magnitude <= 2500 then return v end
-            end
+    -- Kiểm tra lại sức chứa thực tế ngay trước khi xác nhận giao dịch
+    for _, f in ipairs(giveA) do
+        if (accA.fruits[f] or 0) < 1 or (accB.fruits[f] or 0) >= accB.maxStorage then
+            return false, "Kho không hợp lệ phía nhận " .. accB.id
         end
     end
-end
-
-local function HasItem_Bypass(itemName)
-    if plr.Backpack:FindFirstChild(itemName) or (plr.Character and plr.Character:FindFirstChild(itemName)) then
-        return true
-    end
-    local ok, inv = pcall(function() return CommF_:InvokeServer("getInventory") end)
-    if ok and type(inv) == "table" then
-        for _, item in pairs(inv) do
-            if type(item) == "table" and item.Name == itemName then return true end
+    for _, f in ipairs(giveB) do
+        if (accB.fruits[f] or 0) < 1 or (accA.fruits[f] or 0) >= accA.maxStorage then
+            return false, "Kho không hợp lệ phía nhận " .. accA.id
         end
     end
-    return false
-end
 
-local function CheckLegendaryItems()
-    local legendary = {"God's Chalice", "Fist of Darkness", "Sweet Chalice", "Hallow Essence", "Flower1"}
-    for _, item in ipairs(legendary) do
-        if HasItem_Bypass(item) then return true end
+    -- Cập nhật kho của cả 2 acc sau khi đếm ngược hoàn tất
+    for _, f in ipairs(giveA) do
+        accA.fruits[f] = accA.fruits[f] - 1
+        if accA.fruits[f] <= 0 then accA.fruits[f] = nil end
+        accB.fruits[f] = (accB.fruits[f] or 0) + 1
     end
-    return false
-end
-
-local function WaitForHumanoid()
-    local Character = plr.Character
-    if not Character then return nil end
-    local Humanoid = Character:FindFirstChild("Humanoid")
-    if Humanoid then return Humanoid end
-    local timeout = tick() + 5
-    while tick() < timeout do
-        Humanoid = Character:FindFirstChild("Humanoid")
-        if Humanoid then return Humanoid end
-        task.wait(0.1)
+    for _, f in ipairs(giveB) do
+        accB.fruits[f] = accB.fruits[f] - 1
+        if accB.fruits[f] <= 0 then accB.fruits[f] = nil end
+        accA.fruits[f] = (accA.fruits[f] or 0) + 1
     end
-    return nil
-end
 
-local function CanBypassTeleport(x)
-    local AreaName = InArea(x).Name
-    if AreaName:find("Dimension") or AreaName:find("Submerged") or AreaName == "Sealed Cavern" or AreaName:lower():find("under") or CheckLegendaryItems() then return false end
-    if plr.Data and plr.Data:FindFirstChild("LastSpawnPoint") and plr.Data.LastSpawnPoint.Value == "SubmergedIsland" then return false end
-    if GetDistance_Bypass(x.Position) <= 3000 then return false end
+    accA.tradesLeft = (accA.tradesLeft or 5) - 1
+    accB.tradesLeft = (accB.tradesLeft or 5) - 1
     return true
 end
 
-local function GetBypassCFrame(x)
-    local Max = math.huge
-    local Pos
-    local PlayerSpawns = workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("PlayerSpawns")
-    if not PlayerSpawns then return nil end
-    local HRP = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-    if not HRP then return nil end
-    
-    local allSpawns = {}
-    if PlayerSpawns:FindFirstChild("Pirates") then for _,v in ipairs(PlayerSpawns.Pirates:GetChildren()) do table.insert(allSpawns, v) end end
-    if PlayerSpawns:FindFirstChild("Marines") then for _,v in ipairs(PlayerSpawns.Marines:GetChildren()) do table.insert(allSpawns, v) end end
-    
-    for i,v in ipairs(allSpawns) do
-        if v:FindFirstChild("Part") then
-            if (x.Position - HRP.Position).Magnitude >= 3000 and GetSpawnPoint(v.Part) ~= GetSpawnPoint(HRP) and (v.Part.Position - HRP.Position).Magnitude <= 10000 and (v.Part.Position - x.Position).Magnitude <= Max then
-                Max = (v.Part.Position - x.Position).Magnitude
-                Pos = v
+-- ============================================================================
+-- THUẬT TOÁN QUÉT TRÁI & TÌM PHƯƠNG ÁN TRADE TỐI ƯU
+-- ============================================================================
+
+-- Lấy danh sách các trái mà giver đang có và receiver CÒN CHỖ TRỐNG (theo thứ tự từ rẻ -> đắt)
+local function getEmptySlotCandidates(giver, receiver)
+    local list = {}
+    for _, entry in ipairs(FRUIT_CATALOG) do
+        local fName = entry.name
+        local giverCount = giver.fruits[fName] or 0
+        if giverCount > 0 then
+            local receiverCount = receiver.fruits[fName] or 0
+            local freeSlots = math.max(0, receiver.maxStorage - receiverCount)
+            local canSend = math.min(giverCount, freeSlots, CONFIG.MaxTradeSlots)
+            for _ = 1, canSend do
+                table.insert(list, { name = fName, value = entry.value })
             end
         end
     end
-    return Pos
+    return list
 end
 
-local function BypassTP(Target)
-    local Character = plr.Character
-    local Humanoid = WaitForHumanoid()
-    if not Character or not Humanoid or Humanoid.Health <= 0 then
-        return false
-    end
+-- Sinh các tổ hợp từ 1..MaxTradeSlots trái không trùng lặp để ghép giá trị <= 40%
+local function generateSubsets(candidates, maxPick)
+    local results = {}
+    local n = math.min(#candidates, CONFIG.MaxComboCandidates)
+    local limit = math.min(maxPick, n)
 
-    if not CanBypassTeleport(Target) then
-        return false
-    end
-
-    local TargetTP = GetBypassCFrame(Target)
-    if not TargetTP or not TargetTP:FindFirstChild("Part") then
-        return false
-    end
-
-    if Character:FindFirstChild("LastSpawnPoint") then
-        Character.LastSpawnPoint.Disabled = true
-    end
-
-    local setSpawnOk = pcall(function()
-        CommF_:InvokeServer("SetLastSpawnPoint", TargetTP.Name)
-        CommF_:InvokeServer("SetSpawnPoint")
-    end)
-
-    if not setSpawnOk then
-        return false
-    end
-
-    Character:PivotTo(TargetTP.Part.CFrame)
-    Humanoid.Health = 0
-    Humanoid:ChangeState(15)
-    Character:BreakJoints()
-
-    local deadline = tick() + 15
-    repeat
-        task.wait(0.1)
-        local newCharacter = plr.Character
-        local newHumanoid = newCharacter and newCharacter:FindFirstChildOfClass("Humanoid")
-        if newHumanoid and newHumanoid.Health > 0 and newCharacter:FindFirstChild("HumanoidRootPart") then
-            task.wait(0.8)
-            return true
+    local function backtrack(startIdx, currentFruits, currentSum, nameSet)
+        if #currentFruits > 0 then
+            local copyFruits = {}
+            local copySet = {}
+            for i = 1, #currentFruits do
+                copyFruits[i] = currentFruits[i]
+            end
+            for k, v in pairs(nameSet) do
+                copySet[k] = v
+            end
+            table.insert(results, {
+                fruits = copyFruits,
+                totalValue = currentSum,
+                nameSet = copySet,
+            })
         end
-    until tick() >= deadline
 
-    return false
-end
-
--- ============================================
--- DI CHUYỂN MƯỢT MÀ & ANTI-FALL (Heartbeat PartTele)
--- ============================================
-RunService.Heartbeat:Connect(function()
-    pcall(function()
-        local character = plr.Character
-        local hrp = character and character:FindFirstChild("HumanoidRootPart")
-        if not character or not hrp then
-            restoreCharacterCollision()
+        if #currentFruits >= limit then
             return
         end
 
-        if isTeleporting then
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            for _, part in ipairs(character:GetDescendants()) do
-                if part:IsA("BasePart") and part.Name ~= "PartTele" then
-                    if collisionStates[part] == nil then
-                        collisionStates[part] = part.CanCollide
-                    end
-                    part.CanCollide = false
-                end
-            end
-        else
-            restoreCharacterCollision()
-        end
-
-        local partTele = character:FindFirstChild("PartTele")
-        if not partTele then
-            partTele = Instance.new("Part")
-            partTele.Name = "PartTele"
-            partTele.Size = Vector3.new(10, 1, 10)
-            partTele.Anchored = true
-            partTele.Transparency = 1
-            partTele.CanTouch = false
-            partTele.CanQuery = false
-            partTele.Parent = character
-        end
-
-        partTele.CanCollide = isTeleporting
-        partTele.CFrame = hrp.CFrame * CFrame.new(0, -4.5, 0)
-    end)
-end)
-
-local function toposition(Pos, onDone)
-    local char = plr.Character or plr.CharacterAdded:Wait()
-    local hrp = char:WaitForChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-
-    local distance = (Pos.Position - hrp.Position).Magnitude
-
-    -- Bypass Teleport: nếu quá xa (> 2000 studs) thì dùng BypassTP (nhảy cóc qua các đảo)
-    if distance > 2000 then
-        local bypassed = false
-        pcall(function()
-            bypassed = BypassTP(Pos)
-        end)
-
-        if bypassed then
-            char = plr.Character or plr.CharacterAdded:Wait()
-            hrp = char:WaitForChild("HumanoidRootPart")
-            hum = char:FindFirstChildOfClass("Humanoid")
-            distance = (Pos.Position - hrp.Position).Magnitude
-        end
-    end
-
-    local xTweenPosition = {}
-
-    if hum and hum.Sit then hum.Sit = false end
-
-    if distance <= 1 then
-        if typeof(onDone) == "function" then onDone() end
-        return xTweenPosition
-    end
-
-    isTeleporting = true
-    local currentTween = TweenService:Create(
-        hrp,
-        TweenInfo.new(math.max(distance / SPEED, 0.05), Enum.EasingStyle.Linear),
-        {CFrame = Pos}
-    )
-    currentTween:Play()
-
-    function xTweenPosition:Stop()
-        pcall(function() currentTween:Cancel() end)
-        isTeleporting = false
-        restoreCharacterCollision()
-    end
-
-    while isTeleporting do
-        local currentCharacter = plr.Character
-        local currentHumanoid = currentCharacter and currentCharacter:FindFirstChildOfClass("Humanoid")
-        if not currentCharacter or not currentCharacter:FindFirstChild("HumanoidRootPart") or not currentHumanoid or currentHumanoid.Health <= 0 then
-            isTeleporting = false
-            currentTween:Cancel()
-            break
-        end
-
-        local pState = currentTween.PlaybackState
-        if (Pos.Position - plr.Character.HumanoidRootPart.Position).Magnitude <= 3 or pState == Enum.PlaybackState.Completed or pState == Enum.PlaybackState.Cancelled then
-            isTeleporting = false
-            currentTween:Cancel()
-            break
-        end
-        task.wait(0.05)
-    end
-
-    restoreCharacterCollision()
-    task.wait(0.15)
-    if typeof(onDone) == "function" then onDone() end
-
-    return xTweenPosition
-end
-
-local function requestQuest()
-    local args = { [1] = { NPC = "Dojo Trainer", Command = "RequestQuest" } }
-    local res = nil
-    local ok = pcall(function()
-        res = ReplicatedStorage
-            :WaitForChild("Modules")
-            :WaitForChild("Net")
-            :FindFirstChild("RF/InteractDragonQuest")
-            :InvokeServer(unpack(args))
-    end)
-    if ok then warn("[RequestQuest] OK:", res) else warn("[RequestQuest] FAILED:", res) end
-    return ok and (res ~= false and res ~= nil), res
-end
-
-local function claimQuest()
-    local args = { [1] = { NPC = "Dojo Trainer", Command = "ClaimQuest" } }
-    local res = nil
-    local ok = pcall(function()
-        res = ReplicatedStorage
-            :WaitForChild("Modules")
-            :WaitForChild("Net")
-            :FindFirstChild("RF/InteractDragonQuest")
-            :InvokeServer(unpack(args))
-    end)
-    if ok then warn("[ClaimQuest] OK:", res) else warn("[ClaimQuest] FAILED:", res) end
-    return ok and (res ~= false and res ~= nil), res
-end
-
-local function dojoInteract()
-    claimQuest()
-    task.wait(0.5)
-    requestQuest()
-end
-
-local function closeFruitWindows()
-    pcall(function()
-        local gachaWindow = require(ReplicatedStorage.Controllers.UI.GachaWindow)
-        if gachaWindow and type(gachaWindow.Close) == "function" then
-            gachaWindow:Close(true)
-        end
-    end)
-
-    pcall(function()
-        local playerGui = plr:FindFirstChildOfClass("PlayerGui")
-        local main = playerGui and playerGui:FindFirstChild("Main")
-        local dialogue = main and main:FindFirstChild("Dialogue")
-        if dialogue then
-            dialogue.Visible = false
-        end
-    end)
-end
-
-local function getRandomFruitBoxType()
-    local boxType = "ZiolesGacha"
-
-    pcall(function()
-        local BannerClient = require(ReplicatedStorage.Controllers.BannerClient)
-        local activeBanner = nil
-
-        if type(BannerClient.TryGetBannerItemIfActive) == "function" then
-            activeBanner = BannerClient.TryGetBannerItemIfActive()
-        end
-
-        if not activeBanner and type(BannerClient.TryGetBannerItemIfActiveAsync) == "function" then
-            activeBanner = BannerClient.TryGetBannerItemIfActiveAsync()
-        end
-
-        if activeBanner and type(activeBanner.BoxName) == "string" and activeBanner.BoxName ~= "" then
-            boxType = activeBanner.BoxName
-        end
-    end)
-
-    return boxType
-end
-
-local function getGachaErrorMessage(value)
-    if type(value) == "table" then
-        if type(value.ErrorMessage) == "string" and value.ErrorMessage ~= "" then
-            return value.ErrorMessage
-        end
-        if type(value.Message) == "string" and value.Message ~= "" then
-            return value.Message
-        end
-        if type(value.Reason) == "string" and value.Reason ~= "" then
-            return value.Reason
-        end
-    end
-
-    if type(value) == "string" and value ~= "" then
-        return value
-    end
-
-    return tostring(value or "Gacha purchase failed")
-end
-
-local function getGachaClient()
-    local ok, client = pcall(function()
-        return require(ReplicatedStorage.Controllers.GachaClient)
-    end)
-
-    if ok and type(client) == "table" then
-        return client
-    end
-
-    return nil
-end
-
-local function getGachaNetworkRF()
-    local ok, remote = pcall(function()
-        local Net = require(ReplicatedStorage.Modules.Net)
-        return Net:RemoteFunction("GachaNetworkRF")
-    end)
-
-    if ok then
-        return remote
-    end
-
-    return nil
-end
-
-local function checkZiolesGacha()
-    local client = getGachaClient()
-
-    if client and type(client.CheckGachaAsync) == "function" then
-        local ok, result = pcall(function()
-            return client.CheckGachaAsync("ZiolesGacha", "Blox Fruit Gacha")
-        end)
-
-        if ok and type(result) == "table" then
-            return true, result
-        end
-    end
-
-    local remote = getGachaNetworkRF()
-    if not remote then
-        return false, "GachaNetworkRF not found"
-    end
-
-    local ok, result = pcall(function()
-        return remote:InvokeServer({
-            Context = "Check",
-            BoxName = "ZiolesGacha",
-            SpokeNPC = "Blox Fruit Gacha"
-        })
-    end)
-
-    if not ok then
-        return false, result
-    end
-
-    if type(result) ~= "table" then
-        return false, "Invalid Zioles gacha check response"
-    end
-
-    return true, result
-end
-
-local function purchaseZiolesGacha(boxType)
-    local client = getGachaClient()
-
-    if client and type(client.PurchaseGachaAsync) == "function" then
-        local ok, purchased, errInfo = pcall(function()
-            return client.PurchaseGachaAsync(boxType)
-        end)
-
-        if ok then
-            return purchased == true, errInfo
-        end
-    end
-
-    local remote = getGachaNetworkRF()
-    if not remote then
-        return false, "GachaNetworkRF not found"
-    end
-
-    local ok, purchased, errInfo = pcall(function()
-        return remote:InvokeServer({
-            Context = "Purchase",
-            BoxName = boxType
-        })
-    end)
-
-    if not ok then
-        return false, purchased
-    end
-
-    return purchased == true, errInfo
-end
-
-local function randomFruit()
-    local boxType = getRandomFruitBoxType()
-    local checkOk, checkData = checkZiolesGacha()
-
-    if not checkOk then
-        closeFruitWindows()
-        warn("[RandomFruit] Check failed:", checkData)
-        return false, getGachaErrorMessage(checkData)
-    end
-
-    local levelData = checkData.Level
-    if type(levelData) == "table" and levelData.RequirementMet == false then
-        local requiredLevel = levelData.Value or 50
-        local currentLevel = levelData.Current
-        local message = "Cần level " .. tostring(requiredLevel)
-        if currentLevel ~= nil then
-            message = message .. " | hiện tại " .. tostring(currentLevel)
-        end
-        closeFruitWindows()
-        return false, message
-    end
-
-    local snapshot = snapshotPhysicalFruitTools()
-    local purchased, purchaseInfo = purchaseZiolesGacha(boxType)
-    closeFruitWindows()
-
-    if not purchased then
-        local message = getGachaErrorMessage(purchaseInfo)
-        warn("[RandomFruit] Purchase failed:", message)
-        return false, message
-    end
-
-    local tool = waitForNewPhysicalFruit(snapshot, nil, 10)
-    if not tool then
-        return false, "Random thành công nhưng chưa tìm thấy physical fruit mới"
-    end
-
-    local originalName = tool:GetAttribute("OriginalName")
-    local displayName = getDisplayNameFromStorageKey(originalName or tool.Name)
-    warn("[RandomFruit] Received:", originalName or tool.Name)
-    return true, displayName, tool
-end
-
-local function hideDialogueIfAny()
-    closeFruitWindows()
-end
-
-local function EquipWeapon(toolOrName)
-    local char = plr.Character or plr.CharacterAdded:Wait()
-    local humanoid = char:FindFirstChildOfClass("Humanoid")
-    if not humanoid or humanoid.Health <= 0 then
-        return nil
-    end
-
-    local tool = typeof(toolOrName) == "Instance" and toolOrName or nil
-    if not tool and type(toolOrName) == "string" then
-        tool = char:FindFirstChild(toolOrName)
-        if not tool then
-            local backpack = plr:FindFirstChildOfClass("Backpack")
-            tool = backpack and backpack:FindFirstChild(toolOrName)
-        end
-    end
-
-    if not tool or not tool:IsA("Tool") then
-        return nil
-    end
-
-    pcall(function()
-        humanoid:EquipTool(tool)
-    end)
-
-    local deadline = tick() + 2
-    repeat
-        if tool.Parent == char then
-            return tool
-        end
-        task.wait(0.05)
-    until tick() >= deadline
-
-    return tool.Parent == char and tool or nil
-end
-
-local function dropPhysicalFruitTool(tool)
-    if not isPhysicalFruitTool(tool) then
-        return false, "Not a physical fruit"
-    end
-
-    local equippedTool = EquipWeapon(tool)
-    if not equippedTool then
-        return false, "Cannot equip fruit"
-    end
-
-    hideDialogueIfAny()
-    local eatRemote = equippedTool:FindFirstChild("EatRemote", true)
-    if not eatRemote then
-        return false, "EatRemote not found"
-    end
-
-    local ok, result = pcall(function()
-        if eatRemote:IsA("RemoteFunction") then
-            return eatRemote:InvokeServer("Drop")
-        elseif eatRemote:IsA("RemoteEvent") then
-            eatRemote:FireServer("Drop")
-            return true
-        end
-        error("EatRemote is not RemoteFunction/RemoteEvent")
-    end)
-
-    closeFruitWindows()
-
-    if not ok then
-        return false, result
-    end
-
-    return result == true, result
-end
-
-local function DropFruits()
-    local dropped = 0
-    local failed = 0
-    local tools = getPhysicalFruitTools()
-
-    for _, tool in ipairs(tools) do
-        local success = select(1, dropPhysicalFruitTool(tool))
-        if success then
-            dropped += 1
-        else
-            failed += 1
-        end
-        task.wait(0.12)
-    end
-
-    return dropped, failed
-end
-
-local function collectFruits(success)
-    if not success then
-        return 0, 0
-    end
-
-    local targets = {}
-    local character = plr.Character or plr.CharacterAdded:Wait()
-    local hrp = character:WaitForChild("HumanoidRootPart")
-
-    for _, instance in ipairs(workspace:GetChildren()) do
-        local handle = instance:FindFirstChild("Handle")
-        local looksLikeFruit = isPhysicalFruitTool(instance) or string.find(instance.Name, "Fruit", 1, true) ~= nil
-        if looksLikeFruit and handle and handle:IsA("BasePart") then
-            table.insert(targets, instance)
-        end
-    end
-
-    table.sort(targets, function(a, b)
-        local handleA = a:FindFirstChild("Handle")
-        local handleB = b:FindFirstChild("Handle")
-        if not handleA then return false end
-        if not handleB then return true end
-        return (handleA.Position - hrp.Position).Magnitude < (handleB.Position - hrp.Position).Magnitude
-    end)
-
-    local collected = 0
-    local failed = 0
-
-    for _, fruit in ipairs(targets) do
-        local handle = fruit.Parent == workspace and fruit:FindFirstChild("Handle")
-        if handle and handle:IsA("BasePart") then
-            toposition(handle.CFrame * CFrame.new(0, 2.5, 0))
-
-            local currentCharacter = plr.Character
-            local currentHrp = currentCharacter and currentCharacter:FindFirstChild("HumanoidRootPart")
-            if currentHrp and fruit.Parent == workspace then
-                pcall(function()
-                    currentHrp.CFrame = handle.CFrame * CFrame.new(0, 1.5, 0)
-                    if firetouchinterest then
-                        firetouchinterest(currentHrp, handle, 0)
-                        task.wait()
-                        firetouchinterest(currentHrp, handle, 1)
-                    end
-                end)
-            end
-
-            local deadline = tick() + 1.5
-            repeat
-                task.wait(0.1)
-            until fruit.Parent ~= workspace or tick() >= deadline
-
-            if fruit.Parent ~= workspace then
-                collected += 1
-            else
-                failed += 1
-            end
-        end
-    end
-
-    return collected, failed
-end
-
-local function hasGreenDojoBelt()
-    return hasInventoryItem("Dojo Belt (Green)")
-end
-
-local lastTrigger = 0
-local COOLDOWN = 6
-
-local function screenHasTradeText()
-    local pg = plr:FindFirstChild("PlayerGui")
-    if not pg then return false end
-
-    for _, obj in ipairs(pg:GetDescendants()) do
-        if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
-            local t = obj.Text
-            if type(t) == "string" and t ~= "" then
-                if string.find(t, "Trade completed", 1, true) or string.find(t, "Check your Inventory", 1, true) then
-                    return true
-                end
-            end
-        end
-    end
-    return false
-end
-
-
-local pg = plr:WaitForChild("PlayerGui")
-pcall(function()
-    local old = pg:FindFirstChild("DojoSeatHubGUI")
-    if old then old:Destroy() end
-end)
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "DojoSeatHubGUI"
-gui.ResetOnSpawn = false
-gui.Parent = pg
-
-local frame = Instance.new("Frame")
-frame.Parent = gui
-frame.Size = UDim2.new(0, 280, 0, 380)
-frame.Position = UDim2.new(0, 20, 0.5, -190)
-frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-frame.BorderSizePixel = 0
-Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 14)
-
-local titleBar = Instance.new("Frame")
-titleBar.Parent = frame
-titleBar.Size = UDim2.new(1, 0, 0, 52)
-titleBar.BackgroundTransparency = 1
-titleBar.Active = true
-
-local title = Instance.new("TextLabel")
-title.Parent = titleBar
-title.BackgroundTransparency = 1
-title.Position = UDim2.new(0, 12, 0, 0)
-title.Size = UDim2.new(1, -120, 1, 0)
-title.Text = "Auto Dojo Quest"
-title.Font = Enum.Font.GothamBold
-title.TextSize = 16
-title.TextColor3 = Color3.fromRGB(255, 255, 255)
-title.TextXAlignment = Enum.TextXAlignment.Left
-
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Parent = titleBar
-toggleBtn.Size = UDim2.new(0, 34, 0, 28)
-toggleBtn.Position = UDim2.new(1, -42, 0, 12)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-toggleBtn.BorderSizePixel = 0
-toggleBtn.TextColor3 = Color3.fromRGB(235, 235, 235)
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 16
-toggleBtn.Text = "–"
-Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
-
-local status = Instance.new("TextLabel")
-status.Parent = frame
-status.BackgroundTransparency = 1
-status.Position = UDim2.new(0, 12, 0, 48)
-status.Size = UDim2.new(1, -24, 0, 18)
-status.Text = "Auto: chuẩn bị RequestQuest..."
-status.Font = Enum.Font.Gotham
-status.TextSize = 12
-status.TextColor3 = Color3.fromRGB(200, 200, 200)
-status.TextXAlignment = Enum.TextXAlignment.Left
-
-local tabBar = Instance.new("Frame")
-tabBar.Parent = frame
-tabBar.BackgroundTransparency = 1
-tabBar.Position = UDim2.new(0, 12, 0, 72)
-tabBar.Size = UDim2.new(1, -24, 0, 34)
-
-local function makeTab(text, xScale, wScale)
-    local b = Instance.new("TextButton")
-    b.Parent = tabBar
-    b.Size = UDim2.new(wScale, -6, 1, 0)
-    b.Position = UDim2.new(xScale, 0, 0, 0)
-    b.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-    b.BorderSizePixel = 0
-    b.Text = text
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 13
-    b.TextColor3 = Color3.fromRGB(235, 235, 235)
-    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 10)
-    return b
-end
-
-
-local tabDrop  = makeTab("Drop", 0/3, 1/3)
-local tabTrade = makeTab("Trade", 1/3, 1/3)
-local tabFruit = makeTab("Fruit", 2/3, 1/3)
-
-local content = Instance.new("Frame")
-content.Parent = frame
-content.BackgroundTransparency = 1
-content.Position = UDim2.new(0, 0, 0, 110)
-content.Size = UDim2.new(1, 0, 1, -110)
-
-local dojoPage = Instance.new("Frame")
-dojoPage.Parent = content
-dojoPage.BackgroundTransparency = 1
-dojoPage.Size = UDim2.new(1, 0, 1, 0)
-
-local seatsPage = Instance.new("Frame")
-seatsPage.Parent = content
-seatsPage.BackgroundTransparency = 1
-seatsPage.Size = UDim2.new(1, 0, 1, 0)
-seatsPage.Visible = false
-
-local fruitPage = Instance.new("Frame")
-fruitPage.Parent = content
-fruitPage.BackgroundTransparency = 1
-fruitPage.Size = UDim2.new(1, 0, 1, 0)
-fruitPage.Visible = false
-
-local currentTab = "Drop"
-local function setActiveTab(tabName)
-    currentTab = tabName
-
-    dojoPage.Visible  = (tabName == "Drop")
-    seatsPage.Visible = (tabName == "Trade")
-    fruitPage.Visible = (tabName == "Fruit")
-
-    tabDrop.BackgroundColor3  = (tabName == "Drop")  and Color3.fromRGB(55, 55, 55) or Color3.fromRGB(35, 35, 35)
-    tabTrade.BackgroundColor3 = (tabName == "Trade") and Color3.fromRGB(55, 55, 55) or Color3.fromRGB(35, 35, 35)
-    tabFruit.BackgroundColor3 = (tabName == "Fruit") and Color3.fromRGB(55, 55, 55) or Color3.fromRGB(35, 35, 35)
-end
-
-tabDrop.MouseButton1Click:Connect(function() setActiveTab("Drop") end)
-tabTrade.MouseButton1Click:Connect(function() setActiveTab("Trade") end)
-tabFruit.MouseButton1Click:Connect(function() setActiveTab("Fruit") end)
-
-
-do
-    local dragging = false
-    local dragStartPos
-    local startFramePos
-    local dragInput
-
-    local function update(input)
-        local delta = input.Position - dragStartPos
-        frame.Position = UDim2.new(
-            startFramePos.X.Scale, startFramePos.X.Offset + delta.X,
-            startFramePos.Y.Scale, startFramePos.Y.Offset + delta.Y
-        )
-    end
-
-    titleBar.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStartPos = input.Position
-            startFramePos = frame.Position
-
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
-        end
-    end)
-
-    titleBar.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            dragInput = input
-        end
-    end)
-
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and input == dragInput then
-            update(input)
-        end
-    end)
-end
-
-
-local expandedSize = frame.Size
-local collapsedSize = UDim2.new(0, 280, 0, 52)
-local isCollapsed = false
-
-local function setCollapsed(state)
-    isCollapsed = state
-    content.Visible = not state
-    tabBar.Visible = not state
-    status.Visible = not state
-    toggleBtn.Text = state and "+" or "–"
-
-    local goal = { Size = state and collapsedSize or expandedSize }
-    TweenService:Create(frame, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), goal):Play()
-end
-
-toggleBtn.MouseButton1Click:Connect(function()
-    setCollapsed(not isCollapsed)
-end)
-
-
-local function makeBtn(parent, text, y)
-    local b = Instance.new("TextButton")
-    b.Parent = parent
-    b.Size = UDim2.new(1, -24, 0, 44)
-    b.Position = UDim2.new(0, 12, 0, y)
-    b.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-    b.BorderSizePixel = 0
-    b.Text = text
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 13
-    b.TextColor3 = Color3.fromRGB(235, 235, 235)
-    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 12)
-    return b
-end
-
-
-local btnClaim   = makeBtn(dojoPage, "CLAIM QUEST (GO DOJO)", 8)
-local btnDrop    = makeBtn(dojoPage, "DROP FRUITS", 60)
-local btnGo      = makeBtn(dojoPage, "GO TO COORD", 112)
-local btnCollect = makeBtn(dojoPage, "COLLECT FRUITS", 164)
-local btnRandom  = makeBtn(dojoPage, "RANDOM FRUIT", 216)
-
-local busy = true
-local function lockDojoButtons(isLocked)
-    local v = not isLocked
-    btnClaim.AutoButtonColor   = v
-    btnDrop.AutoButtonColor    = v
-    btnGo.AutoButtonColor      = v
-    btnCollect.AutoButtonColor = v
-    btnRandom.AutoButtonColor  = v
-end
-
-
-local y = 8
-for i = 1, #SEATS do
-    local seat = SEATS[i]
-    local btn = Instance.new("TextButton")
-    btn.Parent = seatsPage
-    btn.Size = UDim2.new(1, -24, 0, 36)
-    btn.Position = UDim2.new(0, 12, 0, y)
-    btn.Text = seat.Name
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 13
-    btn.TextColor3 = Color3.fromRGB(235, 235, 235)
-    btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-    btn.BorderSizePixel = 0
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
-
-    btn.MouseButton1Click:Connect(function()
-        status.Text = "Seats: bay tới " .. seat.Name .. "..."
-        toposition(seat.CFrame, function()
-            status.Text = "Seats: tới " .. seat.Name .. "!"
-        end)
-    end)
-
-    y = y + 42
-end
-
-
-local fruitTop = Instance.new("Frame")
-fruitTop.Parent = fruitPage
-fruitTop.BackgroundTransparency = 1
-fruitTop.Position = UDim2.new(0, 12, 0, 8)
-fruitTop.Size = UDim2.new(1, -24, 0, 36)
-
-local fruitRefresh = Instance.new("TextButton")
-fruitRefresh.Parent = fruitTop
-fruitRefresh.Size = UDim2.new(1, 0, 1, 0)
-fruitRefresh.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-fruitRefresh.BorderSizePixel = 0
-fruitRefresh.Text = "REFRESH / CHECK FRUITS"
-fruitRefresh.Font = Enum.Font.GothamBold
-fruitRefresh.TextSize = 13
-fruitRefresh.TextColor3 = Color3.fromRGB(235, 235, 235)
-Instance.new("UICorner", fruitRefresh).CornerRadius = UDim.new(0, 12)
-
-local fruitScroll = Instance.new("ScrollingFrame")
-fruitScroll.Parent = fruitPage
-fruitScroll.Position = UDim2.new(0, 12, 0, 52)
-fruitScroll.Size = UDim2.new(1, -24, 1, -60)
-fruitScroll.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
-fruitScroll.BorderSizePixel = 0
-fruitScroll.ScrollBarThickness = 6
-fruitScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-Instance.new("UICorner", fruitScroll).CornerRadius = UDim.new(0, 12)
-
-local fruitPad = Instance.new("UIPadding")
-fruitPad.Parent = fruitScroll
-fruitPad.PaddingTop = UDim.new(0, 10)
-fruitPad.PaddingLeft = UDim.new(0, 10)
-fruitPad.PaddingRight = UDim.new(0, 10)
-fruitPad.PaddingBottom = UDim.new(0, 10)
-
-local fruitLayout = Instance.new("UIListLayout")
-fruitLayout.Parent = fruitScroll
-fruitLayout.Padding = UDim.new(0, 8)
-fruitLayout.SortOrder = Enum.SortOrder.LayoutOrder
-
-local function clearFruitButtons()
-    for _, child in ipairs(fruitScroll:GetChildren()) do
-        if child:IsA("GuiObject") then
-            child:Destroy()
-        end
-    end
-end
-
-local function makeFruitButton(fruitInfo)
-    local btn = Instance.new("TextButton")
-    btn.Name = "FruitEntry"
-    btn.Size = UDim2.new(1, 0, 0, 36)
-    btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-    btn.BorderSizePixel = 0
-
-    local countText = fruitInfo.Count > 1 and (" x" .. tostring(fruitInfo.Count)) or ""
-    btn.Text = fruitInfo.DisplayName .. countText .. "  (Load + Reset)"
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 13
-    btn.TextColor3 = Color3.fromRGB(235, 235, 235)
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
-
-    local debounce = false
-    btn.MouseButton1Click:Connect(function()
-        if debounce or busy then
-            return
-        end
-
-        debounce = true
-        busy = true
-        lockDojoButtons(true)
-        status.Text = "Fruit: Loading " .. fruitInfo.DisplayName .. "..."
-
-        local ok, result = loadFruitThenReset(fruitInfo)
-        if ok then
-            status.Text = "Fruit: Loaded " .. fruitInfo.DisplayName .. " -> RESET"
-        else
-            status.Text = "Fruit: Load error: " .. tostring(result)
-        end
-
-        busy = false
-        lockDojoButtons(false)
-        debounce = false
-    end)
-
-    return btn
-end
-
-local function renderFruitList()
-    status.Text = "Fruit: checking inventory..."
-    clearFruitButtons()
-
-    local fruits = getFruitsFromInventory()
-    if #fruits == 0 then
-        local lbl = Instance.new("TextLabel")
-        lbl.Name = "FruitEntry"
-        lbl.Parent = fruitScroll
-        lbl.BackgroundTransparency = 1
-        lbl.Size = UDim2.new(1, 0, 0, 24)
-        lbl.Text = "Không có fruit đã lưu trong inventory."
-        lbl.Font = Enum.Font.Gotham
-        lbl.TextSize = 12
-        lbl.TextColor3 = Color3.fromRGB(200, 200, 200)
-        lbl.TextXAlignment = Enum.TextXAlignment.Left
-        status.Text = "Fruit: Không tìm thấy fruit đã lưu."
-    else
-        local total = 0
-        for _, fruitInfo in ipairs(fruits) do
-            total += fruitInfo.Count
-            makeFruitButton(fruitInfo).Parent = fruitScroll
-        end
-        status.Text = "Fruit: " .. tostring(#fruits) .. " loại / " .. tostring(total) .. " fruit."
-    end
-
-    task.wait()
-    fruitScroll.CanvasSize = UDim2.new(0, 0, 0, fruitLayout.AbsoluteContentSize.Y + 20)
-end
-
-fruitRefresh.MouseButton1Click:Connect(renderFruitList)
-
-task.spawn(function()
-    lockDojoButtons(true)
-    status.Text = "Auto: bay lên Dojo..."
-
-    toposition(DOJO_POS, function()
-        task.wait(0.25)
-
-        status.Text = "Auto: Dojo Quest (Claim + Request)..."
-        dojoInteract()
-
-        if hasGreenDojoBelt() then
-            status.Text = "Auto: Có Green Belt -> Hoàn thành!"
-            lockDojoButtons(false)
-            busy = false
-            return
-        end
-
-        status.Text = "Auto: Tương tác Dojo xong -> Tele tới ghế..."
-        task.wait(0.25)
-
-        toposition(AFTER_QUEST_POS, function()
-            status.Text = "Auto done: Đã tele tới vị trí sau quest! (Ready)"
-            lockDojoButtons(false)
-            busy = false
-        end)
-    end)
-end)
-
-
-btnClaim.MouseButton1Click:Connect(function()
-    if busy then return end
-    busy = true
-    lockDojoButtons(true)
-    btnClaim.Text = "RUNNING..."
-    status.Text = "Bay lên Dojo..."
-
-    toposition(DOJO_POS, function()
-        task.wait(0.25)
-        status.Text = "Trả & Nhận Quest tại Dojo..."
-        dojoInteract()
-        task.wait(0.5)
-
-        if hasGreenDojoBelt() then
-            status.Text = "Đã có Green Belt!"
-            btnClaim.Text = "CLAIM QUEST (GO DOJO)"
-            lockDojoButtons(false)
-            busy = false
-        else
-            status.Text = "Tương tác xong -> Bay về vị trí ghế..."
-            toposition(AFTER_QUEST_POS, function()
-                status.Text = "Ready: Đã về lại vị trí sau quest!"
-                btnClaim.Text = "CLAIM QUEST (GO DOJO)"
-                lockDojoButtons(false)
-                busy = false
-            end)
-        end
-    end)
-end)
-
-btnDrop.MouseButton1Click:Connect(function()
-    if busy then return end
-    busy = true
-    lockDojoButtons(true)
-    btnDrop.Text = "DROPPING..."
-    status.Text = "Dropping fruits..."
-
-    local ok, dropped, failed = pcall(DropFruits)
-
-    if ok then
-        status.Text = "Dropped: " .. tostring(dropped) .. " | Failed: " .. tostring(failed)
-    else
-        status.Text = "Drop error: " .. tostring(dropped)
-    end
-    task.wait(0.8)
-
-    btnDrop.Text = "DROP FRUITS"
-    lockDojoButtons(false)
-    busy = false
-end)
-
-btnGo.MouseButton1Click:Connect(function()
-    if busy then return end
-    busy = true
-    lockDojoButtons(true)
-    btnGo.Text = "MOVING..."
-    status.Text = "Bay tới tọa độ..."
-
-    toposition(EXTRA_POS, function()
-        status.Text = "Đã tới tọa độ!"
-        task.wait(0.8)
-        btnGo.Text = "GO TO COORD"
-        lockDojoButtons(false)
-        busy = false
-    end)
-end)
-
-btnCollect.MouseButton1Click:Connect(function()
-    if busy then return end
-    busy = true
-    lockDojoButtons(true)
-    btnCollect.Text = "COLLECTING..."
-    status.Text = "Đang kéo fruit về người..."
-
-    local ok, collected, failed = pcall(collectFruits, true)
-
-    if ok then
-        status.Text = "Collect: " .. tostring(collected) .. " | Failed: " .. tostring(failed)
-    else
-        status.Text = "Collect error: " .. tostring(collected)
-    end
-    task.wait(0.8)
-
-    btnCollect.Text = "COLLECT FRUITS"
-    lockDojoButtons(false)
-    busy = false
-end)
-
-btnRandom.MouseButton1Click:Connect(function()
-    if busy then return end
-    busy = true
-    lockDojoButtons(true)
-    btnRandom.Text = "ROLLING..."
-    status.Text = "Random fruit theo BFNEW..."
-
-    local ok, message = randomFruit()
-    status.Text = ok and ("Random OK: " .. tostring(message)) or ("Random FAIL: " .. tostring(message))
-
-    if ok then
-        task.delay(0.5, renderFruitList)
-    end
-
-    task.wait(0.8)
-    btnRandom.Text = "RANDOM FRUIT"
-    lockDojoButtons(false)
-    busy = false
-end)
-
-
-task.spawn(function()
-    local tradeTextLatched = false
-    local tradeTaskBusy = false
-
-    while task.wait(0.5) do
-        local detected = screenHasTradeText()
-
-        if not detected then
-            tradeTextLatched = false
-        elseif not tradeTextLatched and not tradeTaskBusy and not busy and (tick() - lastTrigger) > COOLDOWN then
-            tradeTextLatched = true
-            tradeTaskBusy = true
-            busy = true
-            lockDojoButtons(true)
-            lastTrigger = tick()
-            warn("[DETECT] Trade completed -> Trả Quest tại Dojo")
-            status.Text = "Detect: Trade completed -> đi Dojo..."
-
-            task.wait(1.2)
-            toposition(DOJO_POS, function()
-                task.wait(0.25)
-                dojoInteract()
-                task.wait(0.5)
-
-                if hasGreenDojoBelt() then
-                    status.Text = "Detect: Đã có Green Belt!"
-                    tradeTaskBusy = false
-                    busy = false
-                    lockDojoButtons(false)
+        for i = startIdx, n do
+            if not (i > startIdx and candidates[i].name == candidates[i - 1].name) then
+                local item = candidates[i]
+                table.insert(currentFruits, item.name)
+                local prev = nameSet[item.name] or 0
+                nameSet[item.name] = prev + 1
+
+                backtrack(i + 1, currentFruits, currentSum + item.value, nameSet)
+
+                table.remove(currentFruits)
+                if prev == 0 then
+                    nameSet[item.name] = nil
                 else
-                    status.Text = "Detect: Trả Quest xong -> Bay về ghế..."
-                    toposition(AFTER_QUEST_POS, function()
-                        status.Text = "Ready: Đã về vị trí sau quest!"
-                        tradeTaskBusy = false
-                        busy = false
-                        lockDojoButtons(false)
-                    end)
+                    nameSet[item.name] = prev
                 end
-            end)
+            end
         end
     end
-end)
 
+    backtrack(1, {}, 0, {})
 
-UserInputService.InputBegan:Connect(function(input)
-    if input.KeyCode == Enum.KeyCode.LeftControl
-    or input.KeyCode == Enum.KeyCode.RightControl
-    or input.KeyCode == Enum.KeyCode.RightShift then
-        gui.Enabled = not gui.Enabled
+    table.sort(results, function(a, b)
+        if #a.fruits ~= #b.fruits then
+            return #a.fruits < #b.fruits
+        end
+        return a.totalValue < b.totalValue
+    end)
+
+    return results
+end
+
+local function hasOverlap(setA, setB)
+    for fruitName, _ in pairs(setA) do
+        if setB[fruitName] then
+            return true
+        end
     end
-end)
+    return false
+end
 
+-- TẦNG 1: Tìm cặp 1-1 hoặc combo 2-4 trái CÒN TRỐNG mà không cần Reset
+local function findZeroResetPlan(accA, accB)
+    local candA = getEmptySlotCandidates(accA, accB)
+    local candB = getEmptySlotCandidates(accB, accA)
+    if #candA == 0 or #candB == 0 then
+        return nil
+    end
 
-setActiveTab("Drop")
-renderFruitList()
+    -- 1A. Quét nhanh 1-1 tuần tự
+    for _, itemA in ipairs(candA) do
+        for _, itemB in ipairs(candB) do
+            if itemA.name ~= itemB.name and isWithin40Percent(itemA.value, itemB.value) then
+                return {
+                    tier = 1,
+                    mode = "DIRECT_1V1",
+                    accA = accA,
+                    accB = accB,
+                    resets = {},
+                    giveA = { itemA.name },
+                    giveB = { itemB.name },
+                    valA = itemA.value,
+                    valB = itemB.value,
+                }
+            end
+        end
+    end
+
+    -- 1B. Nếu 1-1 lệch quá 40%, thử gộp combo 2..4 trái còn trống
+    local subsetsA = generateSubsets(candA, CONFIG.MaxTradeSlots)
+    local subsetsB = generateSubsets(candB, CONFIG.MaxTradeSlots)
+
+    for _, subA in ipairs(subsetsA) do
+        for _, subB in ipairs(subsetsB) do
+            if not (#subA.fruits == 1 and #subB.fruits == 1) then
+                if not hasOverlap(subA.nameSet, subB.nameSet)
+                    and isWithin40Percent(subA.totalValue, subB.totalValue)
+                then
+                    return {
+                        tier = 1,
+                        mode = "COMBO_EMPTY_SLOTS",
+                        accA = accA,
+                        accB = accB,
+                        resets = {},
+                        giveA = subA.fruits,
+                        giveB = subB.fruits,
+                        valA = subA.totalValue,
+                        valB = subB.totalValue,
+                    }
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+-- TẦNG 2: Chỉ cần 1 bên Reset trái bị trùng (tiết kiệm 1 trái so với Reset cả 2 bên)
+local function findSingleResetPlan(accA, accB)
+    for _, entry1 in ipairs(FRUIT_CATALOG) do
+        local f1 = entry1.name
+        local v1 = entry1.value
+        for _, entry2 in ipairs(FRUIT_CATALOG) do
+            local f2 = entry2.name
+            local v2 = entry2.value
+
+            if f1 ~= f2 and isWithin40Percent(v1, v2) then
+                -- Trường hợp A đưa f1 (B đang đầy f1 -> B reset f1), B đưa f2 (A ĐÃ trống f2)
+                if (accA.fruits[f1] or 0) >= 1
+                    and (accB.fruits[f1] or 0) >= accB.maxStorage
+                    and canResetFruit(f1)
+                    and (accB.fruits[f2] or 0) >= 1
+                    and (accA.fruits[f2] or 0) < accA.maxStorage
+                then
+                    return {
+                        tier = 2,
+                        mode = "SINGLE_RESET",
+                        accA = accA,
+                        accB = accB,
+                        resets = {
+                            { account = accB, fruit = f1 }
+                        },
+                        giveA = { f1 },
+                        giveB = { f2 },
+                        valA = v1,
+                        valB = v2,
+                    }
+                end
+
+                -- Trường hợp ngược lại: A đang đầy f2 -> A reset f2, B ĐÃ trống f1
+                if (accA.fruits[f1] or 0) >= 1
+                    and (accB.fruits[f1] or 0) < accB.maxStorage
+                    and (accB.fruits[f2] or 0) >= 1
+                    and (accA.fruits[f2] or 0) >= accA.maxStorage
+                    and canResetFruit(f2)
+                then
+                    return {
+                        tier = 2,
+                        mode = "SINGLE_RESET",
+                        accA = accA,
+                        accB = accB,
+                        resets = {
+                            { account = accA, fruit = f2 }
+                        },
+                        giveA = { f1 },
+                        giveB = { f2 },
+                        valA = v1,
+                        valB = v2,
+                    }
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- TẦNG 3: Cả 2 acc đều trùng trái -> AccA reset trái 1, AccB reset trái 2 rồi trade chéo
+local function findMutualResetPlan(accA, accB)
+    for i = 1, #FRUIT_CATALOG do
+        local f1 = FRUIT_CATALOG[i].name
+        local v1 = FRUIT_CATALOG[i].value
+
+        if canResetFruit(f1) then
+            for j = i + 1, #FRUIT_CATALOG do
+                local f2 = FRUIT_CATALOG[j].name
+                local v2 = FRUIT_CATALOG[j].value
+
+                if canResetFruit(f2) and isWithin40Percent(v1, v2) then
+                    -- AccA đầy f1 và đang có f2; AccB đầy f2 và đang có f1
+                    local aHasF1Full = (accA.fruits[f1] or 0) >= accA.maxStorage and (accA.fruits[f1] or 0) >= 1
+                    local aHasF2     = (accA.fruits[f2] or 0) >= 1
+                    local bHasF2Full = (accB.fruits[f2] or 0) >= accB.maxStorage and (accB.fruits[f2] or 0) >= 1
+                    local bHasF1     = (accB.fruits[f1] or 0) >= 1
+
+                    if aHasF1Full and aHasF2 and bHasF2Full and bHasF1 then
+                        return {
+                            tier = 3,
+                            mode = "MUTUAL_RESET",
+                            accA = accA,
+                            accB = accB,
+                            resets = {
+                                { account = accA, fruit = f1 }, -- VD: Acc 1 reset mất ice-ice
+                                { account = accB, fruit = f2 }, -- VD: Acc 2 reset mất sand-sand
+                            },
+                            giveA = { f2 }, -- Acc 1 còn sand-sand đưa cho Acc 2
+                            giveB = { f1 }, -- Acc 2 còn ice-ice đưa cho Acc 1
+                            valA = v2,
+                            valB = v1,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Quét toàn bộ danh sách tài khoản cùng lúc và phân luồng chạy song song
+function TradeCoordinator.scanAndDispatchAll(accounts)
+    -- Chuẩn hóa tên trái và sắp xếp tài khoản theo ID cố định để chống xung đột vai trò
+    local activeAccounts = {}
+    for _, acc in ipairs(accounts) do
+        local normalizedFruits = {}
+        for k, count in pairs(acc.fruits or {}) do
+            if count and count > 0 then
+                normalizedFruits[normalizeName(k)] = count
+            end
+        end
+        acc.fruits = normalizedFruits
+        acc.maxStorage = acc.maxStorage or 1
+        acc.tradesLeft = acc.tradesLeft or 5
+
+        if not acc.busy and acc.tradesLeft > 0 then
+            table.insert(activeAccounts, acc)
+        end
+    end
+
+    table.sort(activeAccounts, function(a, b)
+        return tostring(a.id) < tostring(b.id)
+    end)
+
+    -- Báo cáo nhanh ma trận quét trái trên tất cả các acc cùng lúc
+    print("=== BẮT ĐẦU QUÉT ĐỒNG THỜI TRÊN " .. tostring(#activeAccounts) .. " TÀI KHOẢN ===")
+    for _, entry in ipairs(FRUIT_CATALOG) do
+        local holders = {}
+        for _, acc in ipairs(activeAccounts) do
+            local c = acc.fruits[entry.name] or 0
+            if c > 0 then
+                table.insert(holders, string.format("%s(x%d/%d)", acc.id, c, acc.maxStorage))
+            end
+        end
+        if #holders > 0 then
+            print(string.format("  • %-16s [%8d$] -> %s", entry.name, entry.value, table.concat(holders, ", ")))
+        end
+    end
+
+    -- Tìm tất cả phương án khả thi giữa các cặp tài khoản, ưu tiên Tầng 1 -> Tầng 2 -> Tầng 3
+    local candidatePlans = {}
+    for i = 1, #activeAccounts do
+        for j = i + 1, #activeAccounts do
+            local accA = activeAccounts[i]
+            local accB = activeAccounts[j]
+            local plan = findZeroResetPlan(accA, accB)
+                or findSingleResetPlan(accA, accB)
+                or findMutualResetPlan(accA, accB)
+
+            if plan then
+                table.insert(candidatePlans, plan)
+            end
+        end
+    end
+
+    table.sort(candidatePlans, function(p1, p2)
+        if p1.tier ~= p2.tier then
+            return p1.tier < p2.tier
+        end
+        return (p1.valA + p1.valB) < (p2.valA + p2.valB)
+    end)
+
+    -- Khóa tài khoản theo cặp rời nhau để thực thi song song cùng lúc
+    local locked = {}
+    local selectedPlans = {}
+    for _, plan in ipairs(candidatePlans) do
+        if not locked[plan.accA.id] and not locked[plan.accB.id] then
+            locked[plan.accA.id] = true
+            locked[plan.accB.id] = true
+            plan.accA.busy = true
+            plan.accB.busy = true
+            table.insert(selectedPlans, plan)
+        end
+    end
+
+    if #selectedPlans == 0 then
+        print("=> Không tìm thấy cặp tài khoản nào đủ điều kiện trade hoặc Reset an toàn.")
+        return 0
+    end
+
+    -- Thực thi song song từng cặp tài khoản
+    for idx, plan in ipairs(selectedPlans) do
+        spawnTask(function()
+            local diff = calcDiffPercent(plan.valA, plan.valB)
+            print(string.format(
+                "\n[JOB #%d | %s] %s <-> %s (Chênh lệch: %.2f%% <= 40%%)",
+                idx, plan.mode, plan.accA.id, plan.accB.id, diff
+            ))
+
+            -- Bước 1: Thực hiện Unstore + Reset nếu rơi vào Tầng 2 hoặc Tầng 3
+            local resetOk = true
+            for _, action in ipairs(plan.resets) do
+                local unstored = GameBridge.unstoreFruit(action.account, action.fruit)
+                if not unstored or not GameBridge.resetCharacter(action.account) then
+                    resetOk = false
+                    break
+                end
+            end
+
+            -- Bước 2: Ngồi vào bàn trade và trao đổi trái
+            if resetOk then
+                local ok, err = GameBridge.executeTradeOnTable(
+                    plan.accA, plan.accB, plan.giveA, plan.giveB
+                )
+                if ok then
+                    print(string.format("  [DONE]    Hoàn tất giao dịch giữa %s và %s!", plan.accA.id, plan.accB.id))
+                else
+                    print(string.format("  [ABORT]   Hủy giao dịch: %s", tostring(err)))
+                end
+            end
+
+            plan.accA.busy = false
+            plan.accB.busy = false
+        end)
+    end
+
+    return #selectedPlans
+end
+
+-- ============================================================================
+-- CHẠY KIỂM THỬ ĐỒNG THỜI 6 TÀI KHOẢN VỚI ĐỦ 3 TÌNH HUỐNG THỰC TẾ
+-- ============================================================================
+local mockAccounts = {
+    -- Cặp 1 (Acc_1 & Acc_2): Trùng toàn bộ kho (chỉ có ice-ice và sand-sand) -> Tự Reset chéo
+    { id = "Acc_1", maxStorage = 1, fruits = { ["ice-ice"] = 1, ["sand-sand"] = 1 } },
+    { id = "Acc_2", maxStorage = 1, fruits = { ["ice-ice"] = 1, ["sand-sand"] = 1 } },
+
+    -- Cặp 2 (Acc_3 & Acc_4): Trái trống 1-1 lệch > 40% (Light 650k vs Ice 350k), tự gộp Ice + Flame = 600k (0 Reset)
+    { id = "Acc_3", maxStorage = 1, fruits = { ["light-light"] = 1 } },
+    { id = "Acc_4", maxStorage = 1, fruits = { ["ice-ice"] = 1, ["flame-flame"] = 1 } },
+
+    -- Cặp 3 (Acc_5 & Acc_6): Trái trống lệch 99% (Rocket 5k vs Light 650k), chỉ Acc_6 cần Reset sand-sand (1 Reset)
+    { id = "Acc_5", maxStorage = 1, fruits = { ["rocket-rocket"] = 1, ["sand-sand"] = 1 } },
+    { id = "Acc_6", maxStorage = 1, fruits = { ["light-light"] = 1, ["sand-sand"] = 1 } },
+}
+
+TradeCoordinator.scanAndDispatchAll(mockAccounts)
