@@ -130,12 +130,78 @@ local function canResetFruit(fruitName)
 end
 
 -- ============================================================================
--- TẦNG GIAO TIẾP GAME THẬT (BLOX FRUITS REAL GAME BRIDGE)
--- Đọc kho thật qua CommF_, tự động Unstore (LoadFruit) và Reset nhân vật
+-- TẦNG GIAO TIẾP GAME THẬT (ĐỌC KHO TRÁI TỪ UI + UNSTORE + RESET)
+-- Dùng khi CommF_:InvokeServer("getInventory") trả về nil
 -- ============================================================================
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
+
+-- Tạo bảng tra cứu nhanh từ tên ngắn ("ice", "t-rex") và tên đầy đủ ("ice-ice") -> chuẩn "name-name"
+local SHORT_TO_CANONICAL = {}
+for _, entry in ipairs(FRUIT_CATALOG) do
+    local full = entry.name
+    SHORT_TO_CANONICAL[full] = full
+    -- Tách phần tên ngắn: "t-rex-t-rex" -> "t-rex", "ice-ice" -> "ice"
+    local halfLen = math.floor((#full - 1) / 2)
+    if halfLen > 0 and full:sub(halfLen + 1, halfLen + 1) == "-" then
+        local leftPart = full:sub(1, halfLen)
+        local rightPart = full:sub(halfLen + 2)
+        if leftPart == rightPart then
+            SHORT_TO_CANONICAL[leftPart] = full
+            SHORT_TO_CANONICAL[leftPart .. " fruit"] = full
+            SHORT_TO_CANONICAL[leftPart .. " blox fruit"] = full
+        end
+    end
+end
+
+local function matchFruitFromText(rawText)
+    if type(rawText) ~= "string" or rawText == "" then
+        return nil
+    end
+    local clean = string.lower(rawText):gsub("^%s+", ""):gsub("%s+$", "")
+    if SHORT_TO_CANONICAL[clean] then
+        return SHORT_TO_CANONICAL[clean]
+    end
+    -- Loại bỏ các hậu tố phổ biến như " (x2)", " x2", " [2]"
+    local stripped = clean:gsub("%s*[%(%[]?x?%d+[%)%]]?$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if SHORT_TO_CANONICAL[stripped] then
+        return SHORT_TO_CANONICAL[stripped]
+    end
+    return nil
+end
+
+local function extractCountFromContainer(container)
+    local bestCount = 1
+    for _, desc in ipairs(container:GetDescendants()) do
+        if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+            local txt = tostring(desc.Text or "")
+            -- Dạng "x2", "X3"
+            local xNum = txt:match("[xX]%s*(%d+)")
+            if xNum then
+                local n = tonumber(xNum)
+                if n and n > bestCount then bestCount = n end
+            else
+                -- Dạng "2/5" (lấy số hiện có ở bên trái)
+                local curNum = txt:match("^(%d+)%s*/%s*%d+$")
+                if curNum then
+                    local n = tonumber(curNum)
+                    if n and n > bestCount then bestCount = n end
+                else
+                    -- Dạng chỉ có số thuần "2" (nhỏ hơn 100 để tránh nhầm giá Beli)
+                    local pureNum = txt:match("^%s*(%d+)%s*$")
+                    if pureNum then
+                        local n = tonumber(pureNum)
+                        if n and n >= 1 and n < 100 and n > bestCount then
+                            bestCount = n
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestCount
+end
 
 local function getCommF()
     local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
@@ -149,7 +215,6 @@ local function getCommF()
     return commF
 end
 
--- Chuyển tên chuẩn nội bộ ("ice-ice", "t-rex-t-rex") sang định dạng Blox Fruits ("Ice-Ice", "T-Rex-T-Rex")
 local ORIGINAL_FRUIT_NAMES = {}
 
 local function toGameFruitName(fruitName)
@@ -157,11 +222,9 @@ local function toGameFruitName(fruitName)
     if ORIGINAL_FRUIT_NAMES[norm] then
         return ORIGINAL_FRUIT_NAMES[norm]
     end
-    -- Tự động viết hoa chữ cái đầu sau mỗi dấu gạch ngang
     return (norm:gsub("(^%a)", string.upper):gsub("(%-%a)", string.upper))
 end
 
--- Tìm Tool trái ác quỷ đang nằm trong Balo hoặc trên tay nhân vật
 local function findFruitToolInBackpack(fruitName)
     local shortName = normalizeName(fruitName):match("^([^-]+)") or normalizeName(fruitName)
     local containers = { LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }
@@ -181,44 +244,120 @@ local function findFruitToolInBackpack(fruitName)
     return nil
 end
 
-local GameBridge = {}
+-- Tìm khung InventoryContainer trong PlayerGui
+local function findInventoryContainer()
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui", 15)
+    if not playerGui then return nil end
 
--- 1. ĐỌC KHO TRÁI THẬT TỪ SERVER BLOX FRUITS
-function GameBridge.getRealInventory()
-    local commF, err = getCommF()
-    if not commF then
-        warn("[INVENTORY] " .. tostring(err))
-        return {}, 1
+    local mainGui = playerGui:FindFirstChild("Main")
+    if mainGui then
+        local inv = mainGui:FindFirstChild("InventoryContainer")
+            or mainGui:FindFirstChild("Inventory")
+        if inv then return inv end
     end
 
-    local ok, rawInv = pcall(function()
-        return commF:InvokeServer("getInventory")
-    end)
+    for _, desc in ipairs(playerGui:GetDescendants()) do
+        if desc:IsA("GuiObject") and (desc.Name == "InventoryContainer" or desc.Name == "Inventory") then
+            return desc
+        end
+    end
+    return nil
+end
 
-    if not ok or type(rawInv) ~= "table" then
-        warn("[INVENTORY] Lỗi khi gọi getInventory: " .. tostring(rawInv))
-        return {}, 1
+local GameBridge = {}
+
+-- 1. ĐỌC KHO TRÁI THẬT TỪ GIAO DIỆN UI (PLAYERGUI)
+function GameBridge.getRealInventory()
+    local invContainer = findInventoryContainer()
+    if not invContainer then
+        warn("[INVENTORY-UI] Không tìm thấy InventoryContainer trong PlayerGui. Hãy thử mở bảng Items 1 lần rồi chạy lại.")
+        return {}, userCfg.MaxStorage or 1
+    end
+
+    -- Nếu bảng Inventory đang đóng, tạm bật lên 0.4 giây để game nạp danh sách item vào ScrollingFrame
+    local wasVisible = invContainer.Visible
+    if not wasVisible then
+        invContainer.Visible = true
+        waitTask(0.4)
     end
 
     local fruits = {}
     local maxCountSeen = 1
 
-    for _, item in ipairs(rawInv) do
-        if type(item) == "table" and item.Type == "Blox Fruit" and item.Name then
-            local count = tonumber(item.Count) or 1
-            if count > 0 then
-                local norm = normalizeName(item.Name)
-                ORIGINAL_FRUIT_NAMES[norm] = item.Name
-                fruits[norm] = count
-                if count > maxCountSeen then
-                    maxCountSeen = count
+    -- Tìm các khung chứa item (ưu tiên ScrollingFrame bên trong InventoryContainer)
+    local scrollFrames = {}
+    for _, desc in ipairs(invContainer:GetDescendants()) do
+        if desc:IsA("ScrollingFrame") then
+            table.insert(scrollFrames, desc)
+        end
+    end
+
+    local scanRoots = (#scrollFrames > 0) and scrollFrames or { invContainer }
+
+    for _, root in ipairs(scanRoots) do
+        for _, child in ipairs(root:GetDescendants()) do
+            if child:IsA("GuiButton") or child:IsA("Frame") then
+                -- Kiểm tra tên của chính object hoặc các TextLabel con bên trong
+                local matchedFruit = matchFruitFromText(child.Name)
+                local rawMatchedName = child.Name
+
+                if not matchedFruit then
+                    for _, sub in ipairs(child:GetChildren()) do
+                        if sub:IsA("TextLabel") or sub:IsA("TextButton") then
+                            local m = matchFruitFromText(sub.Text)
+                            if m then
+                                matchedFruit = m
+                                rawMatchedName = sub.Text
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if matchedFruit then
+                    local count = extractCountFromContainer(child)
+                    if not fruits[matchedFruit] or count > fruits[matchedFruit] then
+                        fruits[matchedFruit] = count
+                    end
+                    if rawMatchedName and rawMatchedName:find("-", 1, true) then
+                        ORIGINAL_FRUIT_NAMES[matchedFruit] = rawMatchedName
+                    end
+                    if count > maxCountSeen then
+                        maxCountSeen = count
+                    end
                 end
             end
         end
     end
 
+    -- Khôi phục lại trạng thái ẩn/hiện ban đầu của bảng Inventory
+    if not wasVisible then
+        invContainer.Visible = false
+    end
+
     local maxStorage = userCfg.MaxStorage or maxCountSeen
     return fruits, maxStorage
+end
+
+-- Hàm hỗ trợ kiểm tra nhanh cấu trúc UI nếu chưa quét ra trái
+function GameBridge.debugPrintUI()
+    local inv = findInventoryContainer()
+    if not inv then
+        print("[DEBUG-UI] Không tìm thấy InventoryContainer")
+        return
+    end
+    print("[DEBUG-UI] Đường dẫn:", inv:GetFullName(), "| Visible:", inv.Visible)
+    local shown = 0
+    for _, desc in ipairs(inv:GetDescendants()) do
+        if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Text ~= "" then
+            print("  •", desc.Parent and desc.Parent.Name or "?", "->", desc.Name, "=", desc.Text)
+            shown = shown + 1
+            if shown >= 30 then
+                print("  ... (đã cắt bớt sau 30 dòng)")
+                break
+            end
+        end
+    end
 end
 
 -- Tạo object tài khoản thật cho LocalPlayer hiện tại
@@ -261,7 +400,6 @@ function GameBridge.unstoreFruit(account, fruitName)
         return false
     end
 
-    -- Chờ tối đa 4 giây để xác nhận trái đã xuất hiện trong Balo
     local deadline = os.clock() + 4
     local tool = nil
     while os.clock() < deadline do
@@ -273,11 +411,10 @@ function GameBridge.unstoreFruit(account, fruitName)
     end
 
     if not tool then
-        warn(string.format("  [UNSTORE] Không thấy trái '%s' trong Balo sau khi LoadFruit (có thể kho trống hoặc đang có sẵn trái trong balo).", gameName))
+        warn(string.format("  [UNSTORE] Không thấy trái '%s' trong Balo sau khi LoadFruit.", gameName))
         return false
     end
 
-    -- Cập nhật lại dữ liệu kho trong bộ nhớ
     if account and account.fruits then
         local cur = account.fruits[norm] or 0
         if cur > 1 then
@@ -310,7 +447,6 @@ function GameBridge.resetCharacter(account)
 
     print(string.format("  [RESET]   %s đang Reset nhân vật để hủy trái '%s'...", LocalPlayer.Name, tostring(lost)))
 
-    -- Ghi nhận sự kiện hồi sinh trước khi đặt Health = 0
     local respawned = false
     local conn
     conn = LocalPlayer.CharacterAdded:Connect(function()
@@ -320,10 +456,8 @@ function GameBridge.resetCharacter(account)
         end
     end)
 
-    -- Thực hiện Reset nhân vật
     humanoid.Health = 0
 
-    -- Chờ nhân vật hồi sinh (tối đa 12 giây)
     local deadline = os.clock() + 12
     while not respawned and os.clock() < deadline do
         waitTask(0.25)
@@ -332,7 +466,6 @@ function GameBridge.resetCharacter(account)
         conn:Disconnect()
     end
 
-    -- Chờ Humanoid và HumanoidRootPart sẵn sàng sau khi hồi sinh
     local newChar = LocalPlayer.Character
     if newChar then
         newChar:WaitForChild("Humanoid", 5)
@@ -348,7 +481,6 @@ function GameBridge.resetCharacter(account)
     return true
 end
 
--- Hàm tiện ích: Unstore + Reset 1 trái bất kỳ (có kiểm tra an toàn Blacklist & MaxResetValue)
 function GameBridge.unstoreAndReset(fruitName, forceIgnoreSafety)
     local norm = normalizeName(fruitName)
     if not forceIgnoreSafety and not canResetFruit(norm) then
@@ -368,7 +500,6 @@ function GameBridge.unstoreAndReset(fruitName, forceIgnoreSafety)
     return false
 end
 
--- Placeholder cho thao tác bàn trade (cần đồng bộ nhiều tab nếu chạy đa acc)
 function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
     print(string.format(
         "  [TRADE]   %s đưa [%s] <---> %s đưa [%s]",
