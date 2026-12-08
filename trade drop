@@ -365,7 +365,218 @@ function GameBridge.unstoreAndReset(fruitName, forceIgnoreSafety)
     return false
 end
 
--- Placeholder cho thao tác bàn trade (cần đồng bộ nhiều tab nếu chạy đa acc)
+-- ============================================================================
+-- 4. TỰ ĐỘNG TÌM BÀN TRADE, DI CHUYỂN, NGỒI GHẾ, ĐẶT TRÁI & ACCEPT
+-- ============================================================================
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+
+local function getTradeRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then return nil end
+    return remotes:FindFirstChild("TradeFunction")
+end
+
+-- Tìm danh sách các bàn Trade trong Map (Cafe Sea 2 / Mansion Sea 3)
+function GameBridge.findTradeTables()
+    local tables = {}
+    local map = Workspace:FindFirstChild("Map")
+    if not map then return tables end
+
+    local searchRoots = {
+        map:FindFirstChild("Dressrosa"), -- Sea 2 (Cafe)
+        map:FindFirstChild("Turtle"),    -- Sea 3 (Mansion)
+        map,                             -- Fallback toàn Map
+    }
+
+    local seen = {}
+    for _, root in ipairs(searchRoots) do
+        if root then
+            for _, obj in ipairs(root:GetDescendants()) do
+                if obj.Name == "TradeTable" and not seen[obj] then
+                    seen[obj] = true
+                    local p1 = obj:FindFirstChild("P1")
+                    local p2 = obj:FindFirstChild("P2")
+                    -- Nếu không đặt tên P1/P2, tìm 2 Seat bất kỳ bên trong TradeTable
+                    if not (p1 and p2) then
+                        local seats = {}
+                        for _, d in ipairs(obj:GetDescendants()) do
+                            if d:IsA("Seat") then
+                                table.insert(seats, d)
+                            end
+                        end
+                        p1 = p1 or seats[1]
+                        p2 = p2 or seats[2]
+                    end
+                    if p1 and p2 and p1:IsA("Seat") and p2:IsA("Seat") then
+                        table.insert(tables, { model = obj, p1 = p1, p2 = p2 })
+                    end
+                end
+            end
+        end
+        if #tables > 0 then break end
+    end
+
+    -- Sắp xếp cố định theo tọa độ X, Z để mọi tab đều đánh số bàn giống hệt nhau
+    table.sort(tables, function(a, b)
+        local pa, pb = a.p1.Position, b.p1.Position
+        if math.abs(pa.X - pb.X) > 1 then
+            return pa.X < pb.X
+        end
+        return pa.Z < pb.Z
+    end)
+
+    return tables
+end
+
+-- Di chuyển mượt (Tween) hoặc dịch chuyển tới vị trí đích
+function GameBridge.moveToCFrame(targetCFrame)
+    local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    local hrp = char:WaitForChild("HumanoidRootPart", 10)
+    local hum = char:WaitForChild("Humanoid", 10)
+    if not (hrp and hum) then return false end
+
+    if hum.Sit then
+        hum.Sit = false
+        waitTask(0.2)
+    end
+
+    local dist = (hrp.Position - targetCFrame.Position).Magnitude
+    local speed = userCfg.TweenSpeed or 300
+    if dist <= 15 or userCfg.InstantTeleport then
+        hrp.CFrame = targetCFrame
+        return true
+    end
+
+    local duration = math.clamp(dist / speed, 0.2, 15)
+    local tween = TweenService:Create(
+        hrp,
+        TweenInfo.new(duration, Enum.EasingStyle.Linear),
+        { CFrame = targetCFrame }
+    )
+    tween:Play()
+    tween.Completed:Wait()
+    return true
+end
+
+-- Ngồi vào ghế bàn Trade theo số thứ tự bàn và vị trí (1 = P1, 2 = P2)
+function GameBridge.sitAtTradeTable(tableIndex, seatSlot)
+    local tables = GameBridge.findTradeTables()
+    if #tables == 0 then
+        warn("[TRADE-TABLE] Không tìm thấy TradeTable nào trong Map hiện tại (hãy đảm bảo acc đang ở Sea 2 Cafe hoặc Sea 3 Mansion).")
+        return false
+    end
+
+    local idx = ((tableIndex - 1) % #tables) + 1
+    local tbl = tables[idx]
+    local seat = (seatSlot == 1) and tbl.p1 or tbl.p2
+
+    print(string.format("  [SEAT]    %s đang di chuyển tới Bàn #%d (Ghế P%d)...", LocalPlayer.Name, idx, seatSlot))
+    GameBridge.moveToCFrame(seat.CFrame * CFrame.new(0, 2, 0))
+    waitTask(0.3)
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function()
+            seat:Sit(hum)
+        end)
+    end
+
+    -- Chờ xác nhận đã ngồi lên ghế
+    local deadline = os.clock() + 6
+    while os.clock() < deadline do
+        char = LocalPlayer.Character
+        hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Sit then
+            return true
+        end
+        if char and char:FindFirstChild("HumanoidRootPart") then
+            char.HumanoidRootPart.CFrame = seat.CFrame
+        end
+        waitTask(0.3)
+    end
+
+    warn("  [SEAT]    Không thể ngồi vào ghế P" .. tostring(seatSlot))
+    return false
+end
+
+function GameBridge.standUp()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Sit then
+        hum.Jump = true
+        hum.Sit = false
+        waitTask(0.3)
+    end
+end
+
+local function isTradeGuiOpen()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local main = pg and pg:FindFirstChild("Main")
+    local tradeGui = main and main:FindFirstChild("Trade")
+    return tradeGui ~= nil and tradeGui.Visible == true
+end
+
+-- Thực hiện 1 phiên Trade thật trên bàn cho LocalPlayer
+function GameBridge.executeLocalTrade(myGiveFruits, tableIndex, seatSlot, partnerName)
+    local tradeRemote = getTradeRemote()
+    if not tradeRemote then
+        warn("  [TRADE]   Không tìm thấy Remote TradeFunction!")
+        return false, "Thiếu TradeFunction"
+    end
+
+    if not GameBridge.sitAtTradeTable(tableIndex, seatSlot) then
+        return false, "Không ngồi được vào ghế bàn Trade"
+    end
+
+    -- Chờ đối tác ngồi đối diện và giao diện Trade mở lên (tối đa 35 giây)
+    print(string.format("  [TRADE]   %s đã ngồi ghế, đang chờ %s ngồi vào bàn...", LocalPlayer.Name, tostring(partnerName)))
+    local openDeadline = os.clock() + 35
+    while not isTradeGuiOpen() and os.clock() < openDeadline do
+        waitTask(0.4)
+    end
+
+    if not isTradeGuiOpen() then
+        GameBridge.standUp()
+        return false, "Hết thời gian chờ giao diện Trade mở"
+    end
+
+    waitTask(1.0)
+
+    -- Đặt từng trái lên bàn Trade
+    for _, fruitName in ipairs(myGiveFruits) do
+        local gameName = toGameFruitName(fruitName)
+        print(string.format("  [TRADE]   %s đặt trái '%s' lên bàn...", LocalPlayer.Name, gameName))
+        local ok, res = pcall(function()
+            return tradeRemote:InvokeServer("addItem", gameName)
+        end)
+        if not ok then
+            warn("  [TRADE]   Lỗi khi addItem " .. tostring(gameName) .. ": " .. tostring(res))
+        end
+        waitTask(0.5)
+    end
+
+    -- Chờ đối tác đặt xong trái rồi bấm Accept
+    waitTask(2.0)
+    print(string.format("  [TRADE]   %s đang bấm Accept...", LocalPlayer.Name))
+    pcall(function()
+        tradeRemote:InvokeServer("accept")
+    end)
+
+    -- Chờ giao dịch đếm ngược hoàn tất (UI Trade tự đóng) trong tối đa 25 giây
+    local finishDeadline = os.clock() + 25
+    while isTradeGuiOpen() and os.clock() < finishDeadline do
+        waitTask(0.5)
+    end
+
+    GameBridge.standUp()
+    waitTask(1.0)
+    return true
+end
+
+-- Giữ tương thích với TradeCoordinator cũ
 function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
     print(string.format(
         "  [TRADE]   %s đưa [%s] <---> %s đưa [%s]",
@@ -373,6 +584,99 @@ function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
         accB.id, table.concat(giveB, ", ")
     ))
     return true
+end
+
+-- ============================================================================
+-- 5. ĐỒNG BỘ NHIỀU TAB ROBLOX TRÊN CÙNG 1 PC QUA THƯ MỤC WORKSPACE
+-- ============================================================================
+local SyncManager = {}
+local SYNC_FOLDER = userCfg.SyncFolder or "BF_AutoTradeSync"
+local SERVER_ID = (game.JobId ~= "" and game.JobId) or "LOCAL_STUDIO"
+
+local function hasFileAPI()
+    return type(writefile) == "function"
+        and type(readfile) == "function"
+        and type(isfile) == "function"
+        and type(listfiles) == "function"
+end
+
+local function ensureSyncFolder()
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        if not isfolder(SYNC_FOLDER) then
+            pcall(makefolder, SYNC_FOLDER)
+        end
+    end
+end
+
+local function safeWriteJson(path, tbl)
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(tbl)
+    end)
+    if ok then
+        pcall(writefile, path, encoded)
+        return true
+    end
+    return false
+end
+
+local function safeReadJson(path)
+    if not isfile(path) then return nil end
+    local ok, raw = pcall(readfile, path)
+    if not ok or type(raw) ~= "string" or raw == "" then return nil end
+    local ok2, decoded = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if ok2 and type(decoded) == "table" then
+        return decoded
+    end
+    return nil
+end
+
+function SyncManager.getMyStatusPath()
+    return SYNC_FOLDER .. "/acc_" .. LocalPlayer.Name .. ".json"
+end
+
+function SyncManager.getJobsPath()
+    return SYNC_FOLDER .. "/jobs_" .. SERVER_ID .. ".json"
+end
+
+-- Ghi trạng thái kho thật + heartbeat của tab hiện tại ra file JSON
+function SyncManager.publishMyStatus(busyState, currentJobId)
+    ensureSyncFolder()
+    local acc = GameBridge.buildLocalAccount()
+    acc.jobId = SERVER_ID
+    acc.placeId = game.PlaceId
+    acc.busy = busyState or false
+    acc.currentJobId = currentJobId or ""
+    acc.updatedAt = os.time()
+    safeWriteJson(SyncManager.getMyStatusPath(), acc)
+    return acc
+end
+
+-- Đọc danh sách tất cả các tab đang hoạt động trong CÙNG SERVER (heartbeat <= 20 giây)
+function SyncManager.readActivePeers()
+    ensureSyncFolder()
+    local peers = {}
+    local now = os.time()
+    local ok, files = pcall(listfiles, SYNC_FOLDER)
+    if not ok or type(files) ~= "table" then return peers end
+
+    for _, filePath in ipairs(files) do
+        local normalizedPath = tostring(filePath):gsub("\\", "/")
+        if normalizedPath:find("/acc_", 1, true) and normalizedPath:sub(-5) == ".json" then
+            local data = safeReadJson(filePath)
+            if data and data.id and data.jobId == SERVER_ID then
+                if (now - (tonumber(data.updatedAt) or 0)) <= 20 then
+                    table.insert(peers, data)
+                end
+            end
+        end
+    end
+
+    table.sort(peers, function(a, b)
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return peers
 end
 
 -- ============================================================================
@@ -740,10 +1044,182 @@ function TradeCoordinator.scanAndDispatchAll(accounts)
 end
 
 -- ============================================================================
+-- 6. VÒNG LẶP ĐIỀU PHỐI & THỰC THI ĐA TÀI KHOẢN TỰ ĐỘNG (MULTI-TAB ENGINE)
+-- ============================================================================
+local runningLoop = false
+local completedJobIds = {}
+
+-- Leader (tab có tên nhỏ nhất theo bảng chữ cái trong cùng server) tính toán và ghi danh sách Job
+function SyncManager.computeAndPublishJobs(peers)
+    local activeAccounts = {}
+    for _, acc in ipairs(peers) do
+        if not acc.busy and (acc.tradesLeft or 5) > 0 then
+            table.insert(activeAccounts, acc)
+        end
+    end
+
+    if #activeAccounts < 2 then
+        return
+    end
+
+    local candidatePlans = {}
+    for i = 1, #activeAccounts do
+        for j = i + 1, #activeAccounts do
+            local accA = activeAccounts[i]
+            local accB = activeAccounts[j]
+            local plan = findZeroResetPlan(accA, accB)
+                or findSingleResetPlan(accA, accB)
+                or findMutualResetPlan(accA, accB)
+            if plan then
+                table.insert(candidatePlans, plan)
+            end
+        end
+    end
+
+    table.sort(candidatePlans, function(p1, p2)
+        if p1.tier ~= p2.tier then return p1.tier < p2.tier end
+        return (p1.valA + p1.valB) < (p2.valA + p2.valB)
+    end)
+
+    local locked = {}
+    local publishedJobs = {}
+    local tableIdx = 1
+
+    for _, plan in ipairs(candidatePlans) do
+        if not locked[plan.accA.id] and not locked[plan.accB.id] then
+            locked[plan.accA.id] = true
+            locked[plan.accB.id] = true
+
+            local simpleResets = {}
+            for _, r in ipairs(plan.resets) do
+                table.insert(simpleResets, { accountId = r.account.id, fruit = r.fruit })
+            end
+
+            table.insert(publishedJobs, {
+                jobUid = string.format("%s_%s_%d", plan.accA.id, plan.accB.id, os.time()),
+                mode = plan.mode,
+                tableIndex = tableIdx,
+                accA = plan.accA.id,
+                accB = plan.accB.id,
+                giveA = plan.giveA,
+                giveB = plan.giveB,
+                resets = simpleResets,
+                createdAt = os.time(),
+            })
+            tableIdx = tableIdx + 1
+        end
+    end
+
+    if #publishedJobs > 0 then
+        safeWriteJson(SyncManager.getJobsPath(), {
+            leader = LocalPlayer.Name,
+            updatedAt = os.time(),
+            jobs = publishedJobs,
+        })
+        print(string.format("[LEADER] Đã phân bổ %d cặp trade vào %s", #publishedJobs, SyncManager.getJobsPath()))
+    end
+end
+
+-- Thực thi 1 Job được giao cho LocalPlayer
+function SyncManager.executeAssignedJob(job)
+    local isA = (job.accA == LocalPlayer.Name)
+    local partner = isA and job.accB or job.accA
+    local myGive = isA and job.giveA or job.giveB
+    local mySeat = isA and 1 or 2
+
+    print(string.format(
+        "\n[JOB %s | %s] %s (P%d) <-> %s | Bàn #%d | Đưa: [%s]",
+        job.jobUid, job.mode, LocalPlayer.Name, mySeat, partner, job.tableIndex, table.concat(myGive, ", ")
+    ))
+
+    SyncManager.publishMyStatus(true, job.jobUid)
+
+    -- Bước 1: Kiểm tra xem acc của mình có cần Unstore + Reset trước khi trade không
+    local resetOk = true
+    local localAcc = GameBridge.buildLocalAccount()
+    for _, r in ipairs(job.resets or {}) do
+        if r.accountId == LocalPlayer.Name then
+            local okU = GameBridge.unstoreFruit(localAcc, r.fruit)
+            if not okU or not GameBridge.resetCharacter(localAcc) then
+                resetOk = false
+                break
+            end
+        end
+    end
+
+    -- Bước 2: Chờ 1.5s cho cả 2 bên đồng bộ sau Reset rồi ra bàn Trade
+    if resetOk then
+        waitTask(1.5)
+        local ok, err = GameBridge.executeLocalTrade(myGive, job.tableIndex, mySeat, partner)
+        if ok then
+            print(string.format("  [DONE]    Hoàn tất giao dịch giữa %s và %s!", LocalPlayer.Name, partner))
+        else
+            warn(string.format("  [ABORT]   Hủy giao dịch (%s): %s", LocalPlayer.Name, tostring(err)))
+        end
+    else
+        warn("  [ABORT]   Reset thất bại, hủy giao dịch " .. job.jobUid)
+    end
+
+    completedJobIds[job.jobUid] = true
+    SyncManager.publishMyStatus(false, "")
+end
+
+function SyncManager.startAutoLoop()
+    if runningLoop then
+        print("[SYNC] Vòng lặp Auto Trade đã đang chạy.")
+        return
+    end
+    if not hasFileAPI() then
+        warn("[SYNC] Executor của bạn không hỗ trợ writefile/readfile/listfiles nên không thể đồng bộ nhiều tab qua workspace.")
+        return
+    end
+
+    runningLoop = true
+    print("=== BẮT ĐẦU ĐỒNG BỘ ĐA TAB (Server: " .. SERVER_ID .. " | Folder: " .. SYNC_FOLDER .. ") ===")
+
+    spawnTask(function()
+        while runningLoop do
+            -- 1. Cập nhật kho thật của bản thân lên file JSON
+            SyncManager.publishMyStatus(false, "")
+
+            -- 2. Đọc danh sách các tab đang mở cùng server
+            local peers = SyncManager.readActivePeers()
+
+            -- 3. Kiểm tra xem có Job nào đang giao cho mình không
+            local jobData = safeReadJson(SyncManager.getJobsPath())
+            local myJob = nil
+            if jobData and type(jobData.jobs) == "table" and (os.time() - (tonumber(jobData.updatedAt) or 0)) <= 45 then
+                for _, job in ipairs(jobData.jobs) do
+                    if not completedJobIds[job.jobUid] and (job.accA == LocalPlayer.Name or job.accB == LocalPlayer.Name) then
+                        myJob = job
+                        break
+                    end
+                end
+            end
+
+            if myJob then
+                SyncManager.executeAssignedJob(myJob)
+            elseif #peers >= 2 and peers[1].id == LocalPlayer.Name then
+                -- Tab có tên nhỏ nhất làm Leader để ghép cặp
+                SyncManager.computeAndPublishJobs(peers)
+            end
+
+            waitTask(userCfg.PollInterval or 3)
+        end
+    end)
+end
+
+function SyncManager.stopAutoLoop()
+    runningLoop = false
+    print("[SYNC] Đã dừng vòng lặp Auto Trade.")
+end
+
+-- ============================================================================
 -- KHỞI CHẠY THẬT TRÊN TÀI KHOẢN HIỆN TẠI
 -- ============================================================================
 env.TradeCoordinator = TradeCoordinator
 env.GameBridge = GameBridge
+env.SyncManager = SyncManager
 
 local localAccount = GameBridge.buildLocalAccount()
 
@@ -762,15 +1238,14 @@ if totalTypes == 0 then
     print("  (Kho hiện không có trái nào hoặc chưa tải xong dữ liệu)")
 end
 
--- Nếu người dùng chủ động khai báo trái cần Reset trong Loader:
--- getgenv().TradeConfig.AutoResetFruit = "rocket-rocket"
-if type(userCfg.AutoResetFruit) == "string" and userCfg.AutoResetFruit ~= "" then
-    print("=> Đang thực hiện tự động Unstore + Reset theo cấu hình: " .. userCfg.AutoResetFruit)
-    GameBridge.unstoreAndReset(userCfg.AutoResetFruit)
+-- Tự động chạy vòng lặp đồng bộ & Auto Trade nếu bật AutoStart = true (mặc định bật)
+if userCfg.AutoStart ~= false then
+    SyncManager.startAutoLoop()
 end
 
 return {
     TradeCoordinator = TradeCoordinator,
     GameBridge = GameBridge,
+    SyncManager = SyncManager,
     LocalAccount = localAccount,
 }
