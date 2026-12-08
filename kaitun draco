@@ -898,11 +898,12 @@ local function goo(mob)
     local mobHum = mob and mob:FindFirstChild("Humanoid")
     local mobHRP = mob and mob:FindFirstChild("HumanoidRootPart")
     if not mob or not mobHum or not mobHRP or mobHum.Health <= 0 then
-        return
+        return false
     end
 
     local hoverY = GetHoverHeight(mob)
     local stuckTick = tick()
+    local killed = false
 
     local followOpts = {
         Speed = 200,
@@ -934,6 +935,7 @@ local function goo(mob)
         end
         local distance = (root.Position - mobHRP.Position).Magnitude
         if mobHum.Health <= 0 then
+            killed = true
             break
         end
         if distance < hoverY + 15 then
@@ -944,7 +946,13 @@ local function goo(mob)
         end
         task.wait(0.05)
     end
+
+    if not mob.Parent or not mobHum.Parent or mobHum.Health <= 0 then
+        killed = true
+    end
+
     K4CancelMoveTween()
+    return killed
 end
 
 ---------------------------------------------------------------------
@@ -971,13 +979,12 @@ local function GetNearestMob(filter)
     return nearest
 end
 
-local function FarmUntil(filter, isDone, roam)
+local function FarmUntil(filter, isDone, roam, onKill)
     LoadAttack()
     CurrentTargetFilter = filter
     Farming = true
     local lastCheck, done = 0, false
     while not done do
-        -- chỉ kiểm tra điều kiện xong mỗi 2 giây để đỡ spam remote
         if tick() - lastCheck >= 2 then
             lastCheck = tick()
             done = isDone() == true
@@ -990,7 +997,14 @@ local function FarmUntil(filter, isDone, roam)
                 EquipDragonTalon()
                 local mob = GetNearestMob(filter)
                 if mob then
-                    goo(mob)
+                    local killed = goo(mob)
+                    if killed and type(onKill) == "function" then
+                        onKill(mob)
+                        -- Kiểm tra lại ngay khi vừa hạ quái
+                        if isDone() == true then
+                            done = true
+                        end
+                    end
                 elseif roam then
                     roam()
                 else
@@ -1766,6 +1780,23 @@ Belts = {
     },
 }
 
+local function ResetCharacterAndWait()
+    K4CancelMoveTween()
+    activeSailBoat = nil
+    SetDojoStatus("Đang reset nhân vật...")
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health > 0 then
+        hum.Health = 0
+    end
+
+    local newChar = LocalPlayer.CharacterAdded:Wait()
+    newChar:WaitForChild("HumanoidRootPart", 15)
+    newChar:WaitForChild("Humanoid", 15)
+    task.wait(1.5)
+end
+
 local function DoDojoTrainer()
     UpdateBeltSummary(HasDojoItem("Dojo Belt (White)"), HasDojoItem("Dojo Belt (Yellow)"))
 
@@ -1784,25 +1815,89 @@ local function DoDojoTrainer()
                 SetDojoStatus("Không nhận được nhiệm vụ " .. displayBelt)
                 return
             elseif status == "active" then
-                SetDojoStatus("Đang làm " .. displayBelt .. "...")
-                FarmUntil(belt.filter, function()
-                    if HasDojoItem(belt.itemName) then
-                        SetDojoProgress(displayBelt, 1, 1)
-                        return true
-                    end
-                    local _, reason, progress, goal = GetDojoQuestState(belt.key)
-                    if progress and goal then
-                        SetDojoProgress(displayBelt, progress, goal)
-                    end
-                    return reason == "ready_to_claim" or reason == "completed"
-                end, belt.roam)
+                if belt.name == "White" then
+                    -- ===== ĐAI TRẮNG: ĐÁNH ĐỦ 30 CON QUÁI LV 2725 -> VỀ DOJO NHẬN ĐAI =====
+                    local killCount = 0
+                    local targetKills = 30
+                    SetDojoProgress(displayBelt, 0, targetKills)
+                    SetDojoStatus("Đang đánh 30 quái Lv 2725...")
 
-                SetDojoProgress(displayBelt, 1, 1)
-                SetDojoStatus("Đủ 100% -> về Dojo trả nhiệm vụ...")
-                GoToDojoTrainer()
-                InvokeDojo("ClaimQuest")
-                task.wait(0.6)
-                SetDojoStatus("Đã trả xong " .. displayBelt)
+                    FarmUntil(
+                        belt.filter,
+                        function()
+                            if HasDojoItem(belt.itemName) then
+                                return true
+                            end
+                            return killCount >= targetKills
+                        end,
+                        belt.roam,
+                        function()
+                            killCount += 1
+                            SetDojoProgress(displayBelt, killCount, targetKills)
+                            SetDojoStatus(string.format("Đã hạ %d/%d quái Lv 2725", killCount, targetKills))
+                        end
+                    )
+
+                    SetDojoProgress(displayBelt, targetKills, targetKills)
+                    SetDojoStatus("Đủ 30 quái -> bay về Dojo nhận Đai Trắng...")
+                    GoToDojoTrainer()
+                    InvokeDojo("ClaimQuest")
+                    task.wait(0.8)
+                    SetDojoStatus("Đã nhận xong " .. displayBelt)
+
+                elseif belt.name == "Yellow" then
+                    -- ===== ĐAI VÀNG: ĐÁNH 10 PHÚT -> RESET -> VỀ DOJO CHECK -> CHƯA 100% THÌ ĐI TIẾP =====
+                    local sessionSeconds = 600 -- 10 phút
+
+                    while not HasDojoItem(belt.itemName) do
+                        local startTime = tick()
+                        SetDojoStatus("Đang đánh sự kiện biển (10 phút về check)...")
+
+                        FarmUntil(
+                            belt.filter,
+                            function()
+                                if HasDojoItem(belt.itemName) then
+                                    return true
+                                end
+                                local elapsed = tick() - startTime
+                                local remain = math.max(0, math.ceil(sessionSeconds - elapsed))
+                                local mins = math.floor(remain / 60)
+                                local secs = remain % 60
+                                SetDojoStatus(string.format("Đang farm biển | Còn %02d:%02d về Dojo check", mins, secs))
+                                return elapsed >= sessionSeconds
+                            end,
+                            belt.roam
+                        )
+
+                        if HasDojoItem(belt.itemName) then
+                            break
+                        end
+
+                        -- Hết 10 phút -> Reset nhân vật -> Teleport tới Dojo Trainer kiểm tra
+                        ResetCharacterAndWait()
+                        GoToDojoTrainer()
+                        SetDojoStatus("Đang kiểm tra tiến độ Đai Vàng tại Dojo...")
+
+                        local _, reason, progress, goal = GetDojoQuestState(belt.key)
+                        if progress and goal and goal > 0 then
+                            SetDojoProgress(displayBelt, progress, goal)
+                        end
+
+                        if reason == "ready_to_claim" or reason == "completed" or HasDojoItem(belt.itemName) then
+                            InvokeDojo("ClaimQuest")
+                            task.wait(0.8)
+                            if HasDojoItem(belt.itemName) or reason == "completed" then
+                                SetDojoProgress(displayBelt, 1, 1)
+                                SetDojoStatus("Đủ 100% -> Đã nhận Đai Vàng!")
+                                break
+                            end
+                        else
+                            SetDojoStatus(string.format("Chưa đủ 100%% (%s/%s) -> Lái thuyền đi đánh tiếp...",
+                                tostring(progress or 0), tostring(goal or "?")))
+                            task.wait(1)
+                        end
+                    end
+                end
             end
         end
 
