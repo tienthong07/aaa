@@ -130,67 +130,251 @@ local function canResetFruit(fruitName)
 end
 
 -- ============================================================================
--- TẦNG GIAO TIẾP GAME (GAME BRIDGE ADAPTER)
--- Thay nội dung các hàm bên dưới bằng thao tác UI / hệ thống đồng bộ của bạn
+-- TẦNG GIAO TIẾP GAME THẬT (BLOX FRUITS REAL GAME BRIDGE)
+-- Đọc kho thật qua CommF_, tự động Unstore (LoadFruit) và Reset nhân vật
 -- ============================================================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local function getCommF()
+    local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+    if not remotes then
+        return nil, "Không tìm thấy ReplicatedStorage.Remotes"
+    end
+    local commF = remotes:WaitForChild("CommF_", 15)
+    if not commF then
+        return nil, "Không tìm thấy Remote CommF_"
+    end
+    return commF
+end
+
+-- Chuyển tên chuẩn nội bộ ("ice-ice", "t-rex-t-rex") sang định dạng Blox Fruits ("Ice-Ice", "T-Rex-T-Rex")
+local ORIGINAL_FRUIT_NAMES = {}
+
+local function toGameFruitName(fruitName)
+    local norm = normalizeName(fruitName)
+    if ORIGINAL_FRUIT_NAMES[norm] then
+        return ORIGINAL_FRUIT_NAMES[norm]
+    end
+    -- Tự động viết hoa chữ cái đầu sau mỗi dấu gạch ngang
+    return (norm:gsub("(^%a)", string.upper):gsub("(%-%a)", string.upper))
+end
+
+-- Tìm Tool trái ác quỷ đang nằm trong Balo hoặc trên tay nhân vật
+local function findFruitToolInBackpack(fruitName)
+    local shortName = normalizeName(fruitName):match("^([^-]+)") or normalizeName(fruitName)
+    local containers = { LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }
+
+    for _, container in ipairs(containers) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item:IsA("Tool") then
+                    local lowerTool = string.lower(item.Name)
+                    if lowerTool:find("fruit", 1, true) and lowerTool:find(shortName, 1, true) then
+                        return item
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local GameBridge = {}
 
-function GameBridge.unstoreFruit(account, fruitName)
-    print(string.format("  [UNSTORE] %s lấy trái '%s' từ kho ra balo", account.id, fruitName))
-    -- Cập nhật trạng thái kho sau khi lấy ra balo
-    local cur = account.fruits[fruitName] or 0
-    if cur > 0 then
-        account.fruits[fruitName] = cur - 1
-        if account.fruits[fruitName] == 0 then
-            account.fruits[fruitName] = nil
+-- 1. ĐỌC KHO TRÁI THẬT TỪ SERVER BLOX FRUITS
+function GameBridge.getRealInventory()
+    local commF, err = getCommF()
+    if not commF then
+        warn("[INVENTORY] " .. tostring(err))
+        return {}, 1
+    end
+
+    local ok, rawInv = pcall(function()
+        return commF:InvokeServer("getInventory")
+    end)
+
+    if not ok or type(rawInv) ~= "table" then
+        warn("[INVENTORY] Lỗi khi gọi getInventory: " .. tostring(rawInv))
+        return {}, 1
+    end
+
+    local fruits = {}
+    local maxCountSeen = 1
+
+    for _, item in ipairs(rawInv) do
+        if type(item) == "table" and item.Type == "Blox Fruit" and item.Name then
+            local count = tonumber(item.Count) or 1
+            if count > 0 then
+                local norm = normalizeName(item.Name)
+                ORIGINAL_FRUIT_NAMES[norm] = item.Name
+                fruits[norm] = count
+                if count > maxCountSeen then
+                    maxCountSeen = count
+                end
+            end
         end
-        account.backpackFruit = fruitName
-        return true
+    end
+
+    local maxStorage = userCfg.MaxStorage or maxCountSeen
+    return fruits, maxStorage
+end
+
+-- Tạo object tài khoản thật cho LocalPlayer hiện tại
+function GameBridge.buildLocalAccount()
+    local fruits, maxStorage = GameBridge.getRealInventory()
+    return {
+        id = LocalPlayer.Name,
+        userId = LocalPlayer.UserId,
+        maxStorage = maxStorage,
+        tradesLeft = userCfg.TradesLeft or 5,
+        fruits = fruits,
+        busy = false,
+        isLocal = true,
+    }
+end
+
+-- 2. TỰ ĐỘNG UNSTORE (LẤY TRÁI TỪ KHO RA BALO)
+function GameBridge.unstoreFruit(account, fruitName)
+    local norm = normalizeName(fruitName)
+    if account and account.id and account.id ~= LocalPlayer.Name then
+        warn(string.format("[UNSTORE] Bỏ qua vì %s không phải LocalPlayer (%s)", tostring(account.id), LocalPlayer.Name))
+        return false
+    end
+
+    local commF, err = getCommF()
+    if not commF then
+        warn("[UNSTORE] " .. tostring(err))
+        return false
+    end
+
+    local gameName = toGameFruitName(norm)
+    print(string.format("  [UNSTORE] %s đang lấy trái '%s' từ kho ra balo...", LocalPlayer.Name, gameName))
+
+    local ok, res = pcall(function()
+        return commF:InvokeServer("LoadFruit", gameName)
+    end)
+
+    if not ok then
+        warn("  [UNSTORE] Lỗi Remote LoadFruit: " .. tostring(res))
+        return false
+    end
+
+    -- Chờ tối đa 4 giây để xác nhận trái đã xuất hiện trong Balo
+    local deadline = os.clock() + 4
+    local tool = nil
+    while os.clock() < deadline do
+        tool = findFruitToolInBackpack(norm)
+        if tool then
+            break
+        end
+        waitTask(0.2)
+    end
+
+    if not tool then
+        warn(string.format("  [UNSTORE] Không thấy trái '%s' trong Balo sau khi LoadFruit (có thể kho trống hoặc đang có sẵn trái trong balo).", gameName))
+        return false
+    end
+
+    -- Cập nhật lại dữ liệu kho trong bộ nhớ
+    if account and account.fruits then
+        local cur = account.fruits[norm] or 0
+        if cur > 1 then
+            account.fruits[norm] = cur - 1
+        else
+            account.fruits[norm] = nil
+        end
+        account.backpackFruit = norm
+    end
+
+    print(string.format("  [UNSTORE] Thành công! Đã lấy '%s' ra Balo.", tool.Name))
+    return true
+end
+
+-- 3. TỰ ĐỘNG RESET NHÂN VẬT ĐỂ HỦY TRÁI TRONG BALO
+function GameBridge.resetCharacter(account)
+    if account and account.id and account.id ~= LocalPlayer.Name then
+        warn(string.format("[RESET] Bỏ qua vì %s không phải LocalPlayer (%s)", tostring(account.id), LocalPlayer.Name))
+        return false
+    end
+
+    local lost = (account and account.backpackFruit) or "unknown"
+    local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    if not humanoid then
+        warn("  [RESET] Không tìm thấy Humanoid để Reset.")
+        return false
+    end
+
+    print(string.format("  [RESET]   %s đang Reset nhân vật để hủy trái '%s'...", LocalPlayer.Name, tostring(lost)))
+
+    -- Ghi nhận sự kiện hồi sinh trước khi đặt Health = 0
+    local respawned = false
+    local conn
+    conn = LocalPlayer.CharacterAdded:Connect(function()
+        respawned = true
+        if conn then
+            conn:Disconnect()
+        end
+    end)
+
+    -- Thực hiện Reset nhân vật
+    humanoid.Health = 0
+
+    -- Chờ nhân vật hồi sinh (tối đa 12 giây)
+    local deadline = os.clock() + 12
+    while not respawned and os.clock() < deadline do
+        waitTask(0.25)
+    end
+    if conn then
+        conn:Disconnect()
+    end
+
+    -- Chờ Humanoid và HumanoidRootPart sẵn sàng sau khi hồi sinh
+    local newChar = LocalPlayer.Character
+    if newChar then
+        newChar:WaitForChild("Humanoid", 5)
+        newChar:WaitForChild("HumanoidRootPart", 5)
+    end
+    waitTask(0.5)
+
+    if account then
+        account.backpackFruit = nil
+    end
+
+    print(string.format("  [RESET]   %s đã hồi sinh -> hủy thành công trái '%s'", LocalPlayer.Name, tostring(lost)))
+    return true
+end
+
+-- Hàm tiện ích: Unstore + Reset 1 trái bất kỳ (có kiểm tra an toàn Blacklist & MaxResetValue)
+function GameBridge.unstoreAndReset(fruitName, forceIgnoreSafety)
+    local norm = normalizeName(fruitName)
+    if not forceIgnoreSafety and not canResetFruit(norm) then
+        warn(string.format("[SAFEGUARD] Từ chối Reset trái '%s' (nằm trong ResetBlacklist hoặc giá > %d$).", norm, CONFIG.MaxResetValue))
+        return false
+    end
+
+    local localAcc = GameBridge.buildLocalAccount()
+    if (localAcc.fruits[norm] or 0) < 1 then
+        warn(string.format("[SAFEGUARD] Kho của %s không có trái '%s'.", LocalPlayer.Name, norm))
+        return false
+    end
+
+    if GameBridge.unstoreFruit(localAcc, norm) then
+        return GameBridge.resetCharacter(localAcc)
     end
     return false
 end
 
-function GameBridge.resetCharacter(account)
-    local lost = account.backpackFruit or "none"
-    account.backpackFruit = nil
-    waitTask(0.2)
-    print(string.format("  [RESET]   %s đã Reset nhân vật -> hủy thành công trái '%s'", account.id, lost))
-    return true
-end
-
+-- Placeholder cho thao tác bàn trade (cần đồng bộ nhiều tab nếu chạy đa acc)
 function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
     print(string.format(
         "  [TRADE]   %s đưa [%s] <---> %s đưa [%s]",
         accA.id, table.concat(giveA, ", "),
         accB.id, table.concat(giveB, ", ")
     ))
-
-    -- Kiểm tra lại sức chứa thực tế ngay trước khi xác nhận giao dịch
-    for _, f in ipairs(giveA) do
-        if (accA.fruits[f] or 0) < 1 or (accB.fruits[f] or 0) >= accB.maxStorage then
-            return false, "Kho không hợp lệ phía nhận " .. accB.id
-        end
-    end
-    for _, f in ipairs(giveB) do
-        if (accB.fruits[f] or 0) < 1 or (accA.fruits[f] or 0) >= accA.maxStorage then
-            return false, "Kho không hợp lệ phía nhận " .. accA.id
-        end
-    end
-
-    -- Cập nhật kho của cả 2 acc sau khi đếm ngược hoàn tất
-    for _, f in ipairs(giveA) do
-        accA.fruits[f] = accA.fruits[f] - 1
-        if accA.fruits[f] <= 0 then accA.fruits[f] = nil end
-        accB.fruits[f] = (accB.fruits[f] or 0) + 1
-    end
-    for _, f in ipairs(giveB) do
-        accB.fruits[f] = accB.fruits[f] - 1
-        if accB.fruits[f] <= 0 then accB.fruits[f] = nil end
-        accA.fruits[f] = (accA.fruits[f] or 0) + 1
-    end
-
-    accA.tradesLeft = (accA.tradesLeft or 5) - 1
-    accB.tradesLeft = (accB.tradesLeft or 5) - 1
     return true
 end
 
@@ -559,20 +743,37 @@ function TradeCoordinator.scanAndDispatchAll(accounts)
 end
 
 -- ============================================================================
--- CHẠY KIỂM THỬ ĐỒNG THỜI 6 TÀI KHOẢN VỚI ĐỦ 3 TÌNH HUỐNG THỰC TẾ
+-- KHỞI CHẠY THẬT TRÊN TÀI KHOẢN HIỆN TẠI
 -- ============================================================================
-local mockAccounts = {
-    -- Cặp 1 (Acc_1 & Acc_2): Trùng toàn bộ kho (chỉ có ice-ice và sand-sand) -> Tự Reset chéo
-    { id = "Acc_1", maxStorage = 1, fruits = { ["ice-ice"] = 1, ["sand-sand"] = 1 } },
-    { id = "Acc_2", maxStorage = 1, fruits = { ["ice-ice"] = 1, ["sand-sand"] = 1 } },
+env.TradeCoordinator = TradeCoordinator
+env.GameBridge = GameBridge
 
-    -- Cặp 2 (Acc_3 & Acc_4): Trái trống 1-1 lệch > 40% (Light 650k vs Ice 350k), tự gộp Ice + Flame = 600k (0 Reset)
-    { id = "Acc_3", maxStorage = 1, fruits = { ["light-light"] = 1 } },
-    { id = "Acc_4", maxStorage = 1, fruits = { ["ice-ice"] = 1, ["flame-flame"] = 1 } },
+local localAccount = GameBridge.buildLocalAccount()
 
-    -- Cặp 3 (Acc_5 & Acc_6): Trái trống lệch 99% (Rocket 5k vs Light 650k), chỉ Acc_6 cần Reset sand-sand (1 Reset)
-    { id = "Acc_5", maxStorage = 1, fruits = { ["rocket-rocket"] = 1, ["sand-sand"] = 1 } },
-    { id = "Acc_6", maxStorage = 1, fruits = { ["light-light"] = 1, ["sand-sand"] = 1 } },
+print("=== KHO TRÁI THẬT CỦA " .. tostring(localAccount.id) .. " (MaxStorage: " .. tostring(localAccount.maxStorage) .. ") ===")
+local totalTypes = 0
+for _, entry in ipairs(FRUIT_CATALOG) do
+    local c = localAccount.fruits[entry.name]
+    if c and c > 0 then
+        totalTypes = totalTypes + 1
+        local resetFlag = canResetFruit(entry.name) and "Có thể Reset" or "Bảo vệ (Không Reset)"
+        print(string.format("  • %-18s x%d  [%9d$]  (%s)", entry.name, c, entry.value, resetFlag))
+    end
+end
+
+if totalTypes == 0 then
+    print("  (Kho hiện không có trái nào hoặc chưa tải xong dữ liệu)")
+end
+
+-- Nếu người dùng chủ động khai báo trái cần Reset trong Loader:
+-- getgenv().TradeConfig.AutoResetFruit = "rocket-rocket"
+if type(userCfg.AutoResetFruit) == "string" and userCfg.AutoResetFruit ~= "" then
+    print("=> Đang thực hiện tự động Unstore + Reset theo cấu hình: " .. userCfg.AutoResetFruit)
+    GameBridge.unstoreAndReset(userCfg.AutoResetFruit)
+end
+
+return {
+    TradeCoordinator = TradeCoordinator,
+    GameBridge = GameBridge,
+    LocalAccount = localAccount,
 }
-
-TradeCoordinator.scanAndDispatchAll(mockAccounts)
