@@ -1255,11 +1255,12 @@ local function SetDojoProgress(questName, current, goal)
     ):Play()
 end
 
-local function UpdateBeltSummary(hasWhite, hasYellow)
+local function UpdateBeltSummary(hasWhite, hasYellow, hasOrange)
     BeltSummaryLabel.Text = string.format(
-        "Đai Trắng: %s  |  Đai Vàng: %s",
+        "Trắng: %s | Vàng: %s | Cam: %s",
         hasWhite and "Xong" or "Chưa",
-        hasYellow and "Xong" or "Chưa"
+        hasYellow and "Xong" or "Chưa",
+        hasOrange and "Xong" or "Chưa"
     )
 end
 
@@ -1745,6 +1746,48 @@ local function SailForSeaEvents()
     activeSailBoat = nil
 end
 
+-- ====== TỰ ĐỘNG LÀM ĐAI CAM: TRADE FRUIT ======
+getgenv().DojoTradeSeatIndex = 1 -- Đổi 1..6 nếu chạy nhiều acc (vd: acc 1 ngồi ghế 1, acc 2 ngồi ghế 2)
+
+local TRADE_SEATS = {
+    CFrame.new(-12591.058594, 337.443481, -7544.756836), -- Chair 1
+    CFrame.new(-12602.312500, 337.442780, -7544.756836), -- Chair 2
+    CFrame.new(-12602.312500, 337.442780, -7556.756836), -- Chair 3
+    CFrame.new(-12591.058594, 337.443481, -7556.756836), -- Chair 4
+    CFrame.new(-12591.058594, 337.443481, -7568.756836), -- Chair 5
+    CFrame.new(-12602.312500, 337.442780, -7568.756836), -- Chair 6
+}
+local TRADE_LOBBY_POS = CFrame.new(-12545.984375, 337.190063, -7546.318848)
+
+local function ScreenHasTradeText()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, obj in ipairs(pg:GetDescendants()) do
+        if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+            local t = obj.Text
+            if type(t) == "string" and t ~= "" then
+                if string.find(t, "Trade completed", 1, true)
+                    or string.find(t, "Check your Inventory", 1, true)
+                then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function GoToTradeSeat()
+    local idx = math.clamp(tonumber(getgenv().DojoTradeSeatIndex) or 1, 1, #TRADE_SEATS)
+    local seatCF = TRADE_SEATS[idx] or TRADE_LOBBY_POS
+
+    SetDojoStatus("Đang bay tới bàn Trade (Ghế " .. tostring(idx) .. ")...")
+    SafeFlyTo(TRADE_LOBBY_POS, 450)
+    task.wait(0.3)
+    TweenTo(seatCF, 200)
+    K4CancelMoveTween()
+end
+
 Belts = {
     {
         name = "White",
@@ -1778,6 +1821,13 @@ Belts = {
             SailForSeaEvents()
         end,
     },
+	{
+        name = "Orange",
+        key = "orange",
+        itemName = "Dojo Belt (Orange)",
+        filter = function() return false end,
+        roam = function() task.wait(1) end,
+    },
 }
 
 local function ResetCharacterAndWait()
@@ -1798,10 +1848,15 @@ local function ResetCharacterAndWait()
 end
 
 local function DoDojoTrainer()
-    UpdateBeltSummary(HasDojoItem("Dojo Belt (White)"), HasDojoItem("Dojo Belt (Yellow)"))
+    UpdateBeltSummary(
+    HasDojoItem("Dojo Belt (White)"),
+    HasDojoItem("Dojo Belt (Yellow)"),
+    HasDojoItem("Dojo Belt (Orange)")
+)
 
     for _, belt in ipairs(Belts) do
-        local displayBelt = belt.name == "White" and "Đai Trắng (Quái Lv 2725)" or "Đai Vàng (Sự kiện biển)"
+        local displayBelt = belt.name == "White" and "Đai Trắng (Quái Lv 2725)"
+            or (belt.name == "Yellow" and "Đai Vàng (Sự kiện biển)" or "Đai Cam (Trade Fruit)")
 
         if HasDojoItem(belt.itemName) then
             SetDojoProgress(displayBelt, 1, 1)
@@ -1892,21 +1947,59 @@ local function DoDojoTrainer()
                                 break
                             end
                         else
+                            else
                             SetDojoStatus(string.format("Chưa đủ 100%% (%s/%s) -> Lái thuyền đi đánh tiếp...",
                                 tostring(progress or 0), tostring(goal or "?")))
                             task.wait(1)
+                        end -- (1) đóng if reason == ...
+                    end -- (2) đóng while not HasDojoItem(...) của Đai Vàng
+
+                -- ⬇️ DÁN TOÀN BỘ ĐOẠN `elseif belt.name == "Orange" then` VÀO ĐÚNG CHỖ NÀY ⬇️
+                elseif belt.name == "Orange" then
+                    -- ===== ĐAI CAM: BAY TỚI GHẾ TRADE -> CHỜ TRADE XONG -> VỀ DOJO NHẬN ĐAI =====
+                    SetDojoProgress(displayBelt, 0, 1)
+                    GoToTradeSeat()
+                    SetDojoStatus("Đã tới ghế Trade | Đang chờ hoàn thành Trade...")
+
+                    local lastCheck = 0
+                    while not HasDojoItem(belt.itemName) do
+                        local tradeDone = ScreenHasTradeText()
+
+                        if not tradeDone and tick() - lastCheck >= 3 then
+                            lastCheck = tick()
+                            local _, reason, progress, goal = GetDojoQuestState(belt.key)
+                            if progress and goal and goal > 0 then
+                                SetDojoProgress(displayBelt, progress, goal)
+                            end
+                            if reason == "ready_to_claim" or reason == "completed" then
+                                tradeDone = true
+                            end
                         end
+
+                        if tradeDone then
+                            SetDojoProgress(displayBelt, 1, 1)
+                            SetDojoStatus("Phát hiện Trade xong -> về Dojo nhận Đai Cam...")
+                            task.wait(1.2)
+                            GoToDojoTrainer()
+                            InvokeDojo("ClaimQuest")
+                            task.wait(0.8)
+
+                            if HasDojoItem(belt.itemName) then
+                                SetDojoStatus("Đã nhận xong " .. displayBelt)
+                                break
+                            else
+                                SetDojoStatus("Chưa nhận được Đai Cam -> quay lại ghế Trade...")
+                                GoToTradeSeat()
+                            end
+                        end
+
+                        task.wait(0.5)
                     end
-                end
-            end
-        end
+                -- ⬆️ HẾT ĐOẠN DÁN ⬆️
 
-        UpdateBeltSummary(HasDojoItem("Dojo Belt (White)"), HasDojoItem("Dojo Belt (Yellow)"))
-    end
-
-    SetDojoProgress("Hoàn thành tất cả", 1, 1)
-    SetDojoStatus("Đã xong Đai Trắng & Đai Vàng!")
-end
+                end -- (3) đóng if belt.name == "White"
+            end -- (4) đóng elseif status == "active"
+        end -- (5) đóng if HasDojoItem(belt.itemName)
 
 ---------------------------------------------------------------------
 -- CHẠY CHÍNH
