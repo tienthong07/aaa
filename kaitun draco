@@ -2081,6 +2081,193 @@ do
         VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
     end
 
+    -- ====== QUÉT KHO TRÁI & TÍNH CHÊNH LỆCH <= 40% ======
+    local MAX_DIFF = 0.40 -- Chênh lệch tối đa 40%
+    local blockedFruits = {} -- Trái đối phương đã đầy capacity -> bỏ qua
+    local skippedFruits = {} -- Trái đã thử nhưng đối phương không khớp được -> bỏ qua
+    local placedFruits = {}  -- Danh sách trái mình đã bỏ lên bàn
+    local lastActionAt = 0
+    local initiatorPlacedAt = 0
+
+    local function getTradeRemote()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        return remotes and remotes:FindFirstChild("TradeFunction")
+    end
+
+    -- Quét tất cả Blox Fruit trong kho đồ kèm giá trị Beli
+    local function getInventoryFruits()
+        local fruits = {}
+        local commf = CommF()
+        if not commf then return fruits end
+
+        local ok, inv = pcall(function()
+            return commf:InvokeServer("getInventory")
+        end)
+        if not ok or type(inv) ~= "table" then return fruits end
+
+        for _, item in ipairs(inv) do
+            if type(item) == "table" and item.Type == "Blox Fruit" then
+                local name = tostring(item.Name or "")
+                local val = tonumber(item.Value) or 0
+                local count = tonumber(item.Count) or 1
+                if name ~= "" and val > 0 and count > 0 and not blockedFruits[name] then
+                    table.insert(fruits, {
+                        name = name,
+                        shortName = name:match("^([^%-]+)") or name,
+                        value = val,
+                        count = count,
+                    })
+                end
+            end
+        end
+
+        -- Sắp xếp từ trái rẻ nhất đến đắt nhất để ưu tiên trade trái rác
+        table.sort(fruits, function(a, b)
+            return a.value < b.value
+        end)
+        return fruits
+    end
+
+    -- Đọc giá trị Value bên mình và bên đối phương trực tiếp từ GUI Trade
+    local function readTradeValues()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return 0, 0 end
+
+        local found = {}
+        for _, obj in ipairs(pg:GetDescendants()) do
+            if obj:IsA("TextLabel") and guiShown(obj) and not (StatusGui and obj:IsDescendantOf(StatusGui)) then
+                local txt = tostring(obj.Text or "")
+                if txt:find("Value:", 1, true) then
+                    local digits = txt:gsub("[^%d]", "")
+                    local num = tonumber(digits) or 0
+                    table.insert(found, { x = obj.AbsolutePosition.X, value = num })
+                end
+            end
+        end
+
+        if #found < 2 then return 0, 0 end
+        -- Bảng bên trái là của mình, bên phải là của đối phương
+        table.sort(found, function(a, b) return a.x < b.x end)
+        return found[1].value, found[2].value
+    end
+
+    -- Kiểm tra xem màn hình có báo lỗi "cannot receive <Fruit>" không
+    local function detectCapacityError()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return nil end
+        for _, obj in ipairs(pg:GetDescendants()) do
+            if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and guiShown(obj) then
+                local t = tostring(obj.Text or "")
+                local fruit = t:match('cannot receive "([^"]+)"')
+                if fruit then
+                    return fruit
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Công thức tính % chênh lệch của Blox Fruits
+    local function calcDiff(v1, v2)
+        if v1 <= 0 or v2 <= 0 then return 1 end
+        local hi = math.max(v1, v2)
+        return math.abs(v1 - v2) / hi
+    end
+
+    -- Tìm tổ hợp 1 đến 4 trái có tổng giá trị chênh lệch <= 40% so với targetValue
+    local function findBestCombination(fruits, targetValue)
+        if targetValue <= 0 or #fruits == 0 then return nil end
+
+        local bestCombo = nil
+        local bestDiff = math.huge
+
+        local function tryCombo(combo, sumVal)
+            local d = calcDiff(sumVal, targetValue)
+            if d <= MAX_DIFF and d < bestDiff then
+                bestDiff = d
+                bestCombo = combo
+            end
+        end
+
+        local n = #fruits
+        -- 1 trái
+        for i = 1, n do
+            tryCombo({ fruits[i] }, fruits[i].value)
+        end
+        if bestCombo then return bestCombo, bestDiff end
+
+        -- 2 trái
+        for i = 1, n do
+            for j = i + 1, n do
+                tryCombo({ fruits[i], fruits[j] }, fruits[i].value + fruits[j].value)
+            end
+        end
+        if bestCombo then return bestCombo, bestDiff end
+
+        -- 3 trái
+        for i = 1, n do
+            for j = i + 1, n do
+                for k = j + 1, n do
+                    tryCombo(
+                        { fruits[i], fruits[j], fruits[k] },
+                        fruits[i].value + fruits[j].value + fruits[k].value
+                    )
+                end
+            end
+        end
+        if bestCombo then return bestCombo, bestDiff end
+
+        -- 4 trái (ghép thêm 1 trái vào tổ hợp gần nhất)
+        local limit = math.min(n, 20)
+        for i = 1, limit do
+            for j = i + 1, limit do
+                for k = j + 1, limit do
+                    for l = k + 1, limit do
+                        tryCombo(
+                            { fruits[i], fruits[j], fruits[k], fruits[l] },
+                            fruits[i].value + fruits[j].value + fruits[k].value + fruits[l].value
+                        )
+                    end
+                end
+            end
+        end
+
+        return bestCombo, bestDiff
+    end
+
+    local function addFruitToTrade(fruitObj)
+        local remote = getTradeRemote()
+        if remote then
+            local ok = pcall(function()
+                remote:InvokeServer("addItem", fruitObj.name)
+            end)
+            if ok then return true end
+        end
+        -- Dự phòng: click trực tiếp tên trái trên GUI
+        local want = normalizeText(fruitObj.shortName)
+        local tile = findShownText(function(t)
+            return t == want or string.find(t, want, 1, true) ~= nil
+        end)
+        if tile then
+            clickTextObject(tile)
+            return true
+        end
+        return false
+    end
+
+    local function clearMyTradeItems()
+        local remote = getTradeRemote()
+        if remote then
+            for _, f in ipairs(placedFruits) do
+                pcall(function()
+                    remote:InvokeServer("removeItem", f.name)
+                end)
+                task.wait(0.15)
+            end
+        end
+        placedFruits = {}
+    end
+
     local CONFIRM_WORDS = {
         ["accept"] = true,
         ["confirm"] = true,
@@ -2094,7 +2281,7 @@ do
         local myIdx = mySeatIndex()
         local partner = partnerAcross()
 
-        -- Nếu mình đang ngồi 1 mình mà thấy bàn khác có người đang ngồi chờ -> tự chuyển sang ngồi đối diện người đó
+        -- Nếu ngồi 1 mình mà thấy bàn khác có người -> chuyển sang ngồi đối diện
         if myIdx and not partner then
             local better = pickBestSeat()
             local betterOpp = oppositeOf(better)
@@ -2104,38 +2291,109 @@ do
                 sitOn(better)
                 return
             end
-            pickedFruit = false
+            blockedFruits = {}
+            skippedFruits = {}
+            placedFruits = {}
             return
         end
 
         if not partner then return end
         if not getgenv().DojoAutoTradeFruit then return end
-        if tick() - lastAssist < 1.5 then return end
-        lastAssist = tick()
+        if tick() - lastActionAt < 1.2 then return end
+        lastActionAt = tick()
 
-        -- 1) Chọn fruit bỏ vào bàn trade
-        if not pickedFruit then
-            local fruit = getgenv().DojoTradeFruitName
-            local tile = nil
-            if type(fruit) == "string" and fruit ~= "" then
-                local want = normalizeText(fruit)
-                tile = findShownText(function(t)
-                    return t == want or string.find(t, want, 1, true) ~= nil
-                end)
+        -- 1) Kiểm tra lỗi đầy capacity từ màn hình để loại trái đó ra
+        local errFruit = detectCapacityError()
+        if errFruit then
+            local errLow = errFruit:lower()
+            for _, f in ipairs(getInventoryFruits()) do
+                if f.shortName:lower() == errLow or f.name:lower():find(errLow, 1, true) then
+                    blockedFruits[f.name] = true
+                end
             end
-            if tile then
-                SetDojoStatus("Trade: chọn trái " .. tostring(tile.Text))
-                clickTextObject(tile)
-                pickedFruit = true
-                return
-            end
+            SetDojoStatus("Đối phương đầy trái " .. errFruit .. " -> đổi trái khác...")
+            clearMyTradeItems()
+            return
         end
 
-        -- 2) Bấm Accept / Confirm
-        local btn = findShownText(function(t) return CONFIRM_WORDS[t] == true end)
-        if btn then
-            SetDojoStatus("Trade: bấm " .. tostring(btn.Text))
-            clickTextObject(btn)
+        local myVal, theirVal = readTradeValues()
+        local diff = calcDiff(myVal, theirVal)
+
+        -- 2) Nếu cả 2 đã có trái và chênh lệch <= 40% -> bấm Accept
+        if myVal > 0 and theirVal > 0 and diff <= MAX_DIFF then
+            local remote = getTradeRemote()
+            if remote then
+                pcall(function() remote:InvokeServer("accept") end)
+            end
+            local btn = findShownText(function(t) return CONFIRM_WORDS[t] == true end)
+            if btn then
+                SetDojoStatus(string.format("Trade khớp (lệch %d%%) -> bấm Accept!", math.floor(diff * 100)))
+                clickTextObject(btn)
+            end
+            return
+        end
+
+        -- 3) Phân vai tự động theo UserId để 2 acc không bỏ trùng/lệch nhau:
+        --    - Acc có UserId nhỏ hơn: Đặt trước 1 trái
+        --    - Acc có UserId lớn hơn: Đọc giá đối phương rồi chọn 1-4 trái khớp <= 40%
+        local isInitiator = LocalPlayer.UserId < partner.UserId
+        local invFruits = getInventoryFruits()
+
+        if isInitiator then
+            if myVal == 0 then
+                for _, f in ipairs(invFruits) do
+                    if not skippedFruits[f.name] then
+                        SetDojoStatus(string.format("Đặt trước: %s ($%d)", f.shortName, f.value))
+                        addFruitToTrade(f)
+                        placedFruits = { f }
+                        initiatorPlacedAt = tick()
+                        return
+                    end
+                end
+                -- Nếu đã thử hết kho mà chưa khớp -> reset danh sách skip để thử lại
+                skippedFruits = {}
+            elseif theirVal == 0 and (tick() - initiatorPlacedAt) > 10 then
+                -- Quá 10s đối phương không có trái khớp -> đổi sang trái tiếp theo
+                if placedFruits[1] then
+                    skippedFruits[placedFruits[1].name] = true
+                end
+                SetDojoStatus("Đối phương chưa khớp được -> đổi trái khác...")
+                clearMyTradeItems()
+            end
+        else
+            -- Bên khớp giá: chờ bên kia đặt trái lên trước
+            if theirVal <= 0 then
+                if myVal > 0 then
+                    clearMyTradeItems()
+                end
+                SetDojoStatus("Đang chờ đối phương đặt trái...")
+                return
+            end
+
+            -- Nếu hiện tại chưa đạt <= 40% -> tính tổ hợp 1-4 trái phù hợp nhất
+            if myVal == 0 or diff > MAX_DIFF then
+                if myVal > 0 then
+                    clearMyTradeItems()
+                    task.wait(0.3)
+                end
+                local combo, comboDiff = findBestCombination(invFruits, theirVal)
+                if combo then
+                    local names = {}
+                    for _, f in ipairs(combo) do
+                        table.insert(names, f.shortName)
+                        addFruitToTrade(f)
+                        table.insert(placedFruits, f)
+                        task.wait(0.25)
+                    end
+                    SetDojoStatus(string.format(
+                        "Khớp trái: %s (lệch %d%%)",
+                        table.concat(names, " + "),
+                        math.floor((comboDiff or 0) * 100)
+                    ))
+                else
+                    SetDojoStatus("Kho không có trái khớp <= 40%, chờ đối phương đổi trái...")
+                end
+            end
         end
     end
 end
