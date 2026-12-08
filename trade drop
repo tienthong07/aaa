@@ -587,96 +587,106 @@ function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
 end
 
 -- ============================================================================
--- 5. ĐỒNG BỘ NHIỀU TAB ROBLOX TRÊN CÙNG 1 PC QUA THƯ MỤC WORKSPACE
+-- 5. ĐỒNG BỘ NHIỀU TAB LDPLAYER QUA HTTP SERVER TRÊN WINDOWS (v6)
+-- Không cần dùng chung thư mục workspace; hoạt động cho mọi số lượng LDPlayer
 -- ============================================================================
 local SyncManager = {}
-local SYNC_FOLDER = userCfg.SyncFolder or "BF_AutoTradeSync"
 local SERVER_ID = (game.JobId ~= "" and game.JobId) or "LOCAL_STUDIO"
+local SYNC_SERVER_URL = tostring(userCfg.ServerUrl or "http://10.0.2.2:5000"):gsub("/+$", "")
 
-local function hasFileAPI()
-    return type(writefile) == "function"
-        and type(readfile) == "function"
-        and type(isfile) == "function"
-        and type(listfiles) == "function"
-end
+-- Tự động tìm hàm HTTP request của Executor (Delta, Codex, Fluxus, Arceus X, Synapse, v.v.)
+local httpRequestFn = (type(request) == "function" and request)
+    or (type(http_request) == "function" and http_request)
+    or (type(http) == "table" and type(http.request) == "function" and http.request)
+    or (type(syn) == "table" and type(syn.request) == "function" and syn.request)
+    or (type(fluxus) == "table" and type(fluxus.request) == "function" and fluxus.request)
+    or nil
 
-local function ensureSyncFolder()
-    if type(isfolder) == "function" and type(makefolder) == "function" then
-        if not isfolder(SYNC_FOLDER) then
-            pcall(makefolder, SYNC_FOLDER)
+local function httpRequestJson(method, endpoint, payloadTable)
+    if not httpRequestFn then
+        return nil, "Executor không hỗ trợ hàm request / http_request"
+    end
+
+    local url = SYNC_SERVER_URL .. endpoint
+    local reqOptions = {
+        Url = url,
+        Method = method,
+        Headers = {
+            ["Content-Type"] = "application/json",
+        },
+    }
+
+    if payloadTable ~= nil then
+        local okEnc, encoded = pcall(function()
+            return HttpService:JSONEncode(payloadTable)
+        end)
+        if not okEnc then
+            return nil, "Lỗi JSONEncode: " .. tostring(encoded)
         end
+        reqOptions.Body = encoded
     end
-end
 
-local function safeWriteJson(path, tbl)
-    local ok, encoded = pcall(function()
-        return HttpService:JSONEncode(tbl)
+    local okReq, response = pcall(httpRequestFn, reqOptions)
+    if not okReq or type(response) ~= "table" then
+        return nil, "Không kết nối được tới " .. url .. " (" .. tostring(response) .. ")"
+    end
+
+    local statusCode = tonumber(response.StatusCode or response.Status or 0)
+    if statusCode < 200 or statusCode >= 300 then
+        return nil, string.format("HTTP %d từ %s", statusCode, url)
+    end
+
+    local body = response.Body or ""
+    if body == "" then
+        return {}, nil
+    end
+
+    local okDec, decoded = pcall(function()
+        return HttpService:JSONDecode(body)
     end)
-    if ok then
-        pcall(writefile, path, encoded)
-        return true
+    if not okDec or type(decoded) ~= "table" then
+        return nil, "Lỗi JSONDecode từ server"
     end
-    return false
+
+    return decoded, nil
 end
 
-local function safeReadJson(path)
-    if not isfile(path) then return nil end
-    local ok, raw = pcall(readfile, path)
-    if not ok or type(raw) ~= "string" or raw == "" then return nil end
-    local ok2, decoded = pcall(function()
-        return HttpService:JSONDecode(raw)
-    end)
-    if ok2 and type(decoded) == "table" then
-        return decoded
+function SyncManager.pingServer()
+    local res, err = httpRequestJson("GET", "/ping", nil)
+    if res and res.ok then
+        return true, res.serverTime
     end
-    return nil
+    return false, err
 end
 
-function SyncManager.getMyStatusPath()
-    return SYNC_FOLDER .. "/acc_" .. LocalPlayer.Name .. ".json"
-end
-
-function SyncManager.getJobsPath()
-    return SYNC_FOLDER .. "/jobs_" .. SERVER_ID .. ".json"
-end
-
--- Ghi trạng thái kho thật + heartbeat của tab hiện tại ra file JSON
-function SyncManager.publishMyStatus(busyState, currentJobId)
-    ensureSyncFolder()
+-- Gửi kho trái thật + trạng thái của tab hiện tại lên Python Server và nhận lại danh sách peers + jobData
+function SyncManager.syncMyStatus(busyState, currentJobId)
     local acc = GameBridge.buildLocalAccount()
     acc.jobId = SERVER_ID
     acc.placeId = game.PlaceId
     acc.busy = busyState or false
     acc.currentJobId = currentJobId or ""
-    acc.updatedAt = os.time()
-    safeWriteJson(SyncManager.getMyStatusPath(), acc)
-    return acc
-end
 
--- Đọc danh sách tất cả các tab đang hoạt động trong CÙNG SERVER (heartbeat <= 20 giây)
-function SyncManager.readActivePeers()
-    ensureSyncFolder()
-    local peers = {}
-    local now = os.time()
-    local ok, files = pcall(listfiles, SYNC_FOLDER)
-    if not ok or type(files) ~= "table" then return peers end
-
-    for _, filePath in ipairs(files) do
-        local normalizedPath = tostring(filePath):gsub("\\", "/")
-        if normalizedPath:find("/acc_", 1, true) and normalizedPath:sub(-5) == ".json" then
-            local data = safeReadJson(filePath)
-            if data and data.id and data.jobId == SERVER_ID then
-                if (now - (tonumber(data.updatedAt) or 0)) <= 20 then
-                    table.insert(peers, data)
-                end
-            end
-        end
+    local res, err = httpRequestJson("POST", "/sync", acc)
+    if not res or not res.ok then
+        return nil, nil, err
     end
 
-    table.sort(peers, function(a, b)
-        return tostring(a.id) < tostring(b.id)
-    end)
-    return peers
+    return res.peers or {}, res.jobData, nil
+end
+
+function SyncManager.publishJobsToServer(publishedJobs)
+    local payload = {
+        jobId = SERVER_ID,
+        leader = LocalPlayer.Name,
+        jobs = publishedJobs,
+    }
+    local res, err = httpRequestJson("POST", "/jobs", payload)
+    if not res or not res.ok then
+        warn("[LEADER] Gửi Job lên server thất bại: " .. tostring(err))
+        return false
+    end
+    return true
 end
 
 -- ============================================================================
@@ -1044,12 +1054,12 @@ function TradeCoordinator.scanAndDispatchAll(accounts)
 end
 
 -- ============================================================================
--- 6. VÒNG LẶP ĐIỀU PHỐI & THỰC THI ĐA TÀI KHOẢN TỰ ĐỘNG (MULTI-TAB ENGINE)
+-- 6. VÒNG LẶP ĐIỀU PHỐI & THỰC THI ĐA TAB LDPLAYER TỰ ĐỘNG (v6 HTTP ENGINE)
 -- ============================================================================
 local runningLoop = false
 local completedJobIds = {}
 
--- Leader (tab có tên nhỏ nhất theo bảng chữ cái trong cùng server) tính toán và ghi danh sách Job
+-- Leader (tab có tên nhỏ nhất theo bảng chữ cái trong cùng server) tính toán và gửi Job lên PC Server
 function SyncManager.computeAndPublishJobs(peers)
     local activeAccounts = {}
     for _, acc in ipairs(peers) do
@@ -1111,12 +1121,9 @@ function SyncManager.computeAndPublishJobs(peers)
     end
 
     if #publishedJobs > 0 then
-        safeWriteJson(SyncManager.getJobsPath(), {
-            leader = LocalPlayer.Name,
-            updatedAt = os.time(),
-            jobs = publishedJobs,
-        })
-        print(string.format("[LEADER] Đã phân bổ %d cặp trade vào %s", #publishedJobs, SyncManager.getJobsPath()))
+        if SyncManager.publishJobsToServer(publishedJobs) then
+            print(string.format("[LEADER] Đã phân bổ %d cặp trade lên Server %s", #publishedJobs, SYNC_SERVER_URL))
+        end
     end
 end
 
@@ -1132,7 +1139,7 @@ function SyncManager.executeAssignedJob(job)
         job.jobUid, job.mode, LocalPlayer.Name, mySeat, partner, job.tableIndex, table.concat(myGive, ", ")
     ))
 
-    SyncManager.publishMyStatus(true, job.jobUid)
+    SyncManager.syncMyStatus(true, job.jobUid)
 
     -- Bước 1: Kiểm tra xem acc của mình có cần Unstore + Reset trước khi trade không
     local resetOk = true
@@ -1161,47 +1168,56 @@ function SyncManager.executeAssignedJob(job)
     end
 
     completedJobIds[job.jobUid] = true
-    SyncManager.publishMyStatus(false, "")
+    SyncManager.syncMyStatus(false, "")
 end
 
 function SyncManager.startAutoLoop()
     if runningLoop then
-        print("[SYNC] Vòng lặp Auto Trade đã đang chạy.")
+        print("[SYNC-HTTP] Vòng lặp Auto Trade đã đang chạy.")
         return
     end
-    if not hasFileAPI() then
-        warn("[SYNC] Executor của bạn không hỗ trợ writefile/readfile/listfiles nên không thể đồng bộ nhiều tab qua workspace.")
+    if not httpRequestFn then
+        warn("[SYNC-HTTP] Executor của bạn không hỗ trợ request / http_request!")
         return
+    end
+
+    local okPing, pingErr = SyncManager.pingServer()
+    if okPing then
+        print("=== ĐÃ KẾT NỐI PC SYNC SERVER: " .. SYNC_SERVER_URL .. " (Game Server: " .. SERVER_ID .. ") ===")
+    else
+        warn("[SYNC-HTTP] Không kết nối được tới " .. SYNC_SERVER_URL .. " -> " .. tostring(pingErr))
+        warn("  -> Hãy kiểm tra xem đã chạy 'python trade_sync_server.py' trên Windows chưa, hoặc đổi ServerUrl sang IP mạng LAN (VD: http://192.168.1.x:5000).")
     end
 
     runningLoop = true
-    print("=== BẮT ĐẦU ĐỒNG BỘ ĐA TAB (Server: " .. SERVER_ID .. " | Folder: " .. SYNC_FOLDER .. ") ===")
+    local lastPeerCount = -1
 
     spawnTask(function()
         while runningLoop do
-            -- 1. Cập nhật kho thật của bản thân lên file JSON
-            SyncManager.publishMyStatus(false, "")
+            local peers, jobData, syncErr = SyncManager.syncMyStatus(false, "")
+            if syncErr then
+                warn("[SYNC-HTTP] Lỗi đồng bộ: " .. tostring(syncErr))
+            else
+                if #peers ~= lastPeerCount then
+                    lastPeerCount = #peers
+                    print(string.format("[SYNC-HTTP] Số tab LDPlayer cùng server hiện tại: %d", #peers))
+                end
 
-            -- 2. Đọc danh sách các tab đang mở cùng server
-            local peers = SyncManager.readActivePeers()
-
-            -- 3. Kiểm tra xem có Job nào đang giao cho mình không
-            local jobData = safeReadJson(SyncManager.getJobsPath())
-            local myJob = nil
-            if jobData and type(jobData.jobs) == "table" and (os.time() - (tonumber(jobData.updatedAt) or 0)) <= 45 then
-                for _, job in ipairs(jobData.jobs) do
-                    if not completedJobIds[job.jobUid] and (job.accA == LocalPlayer.Name or job.accB == LocalPlayer.Name) then
-                        myJob = job
-                        break
+                local myJob = nil
+                if type(jobData) == "table" and type(jobData.jobs) == "table" then
+                    for _, job in ipairs(jobData.jobs) do
+                        if not completedJobIds[job.jobUid] and (job.accA == LocalPlayer.Name or job.accB == LocalPlayer.Name) then
+                            myJob = job
+                            break
+                        end
                     end
                 end
-            end
 
-            if myJob then
-                SyncManager.executeAssignedJob(myJob)
-            elseif #peers >= 2 and peers[1].id == LocalPlayer.Name then
-                -- Tab có tên nhỏ nhất làm Leader để ghép cặp
-                SyncManager.computeAndPublishJobs(peers)
+                if myJob then
+                    SyncManager.executeAssignedJob(myJob)
+                elseif #peers >= 2 and peers[1].id == LocalPlayer.Name then
+                    SyncManager.computeAndPublishJobs(peers)
+                end
             end
 
             waitTask(userCfg.PollInterval or 3)
@@ -1211,7 +1227,7 @@ end
 
 function SyncManager.stopAutoLoop()
     runningLoop = false
-    print("[SYNC] Đã dừng vòng lặp Auto Trade.")
+    print("[SYNC-HTTP] Đã dừng vòng lặp Auto Trade.")
 end
 
 -- ============================================================================
@@ -1238,7 +1254,6 @@ if totalTypes == 0 then
     print("  (Kho hiện không có trái nào hoặc chưa tải xong dữ liệu)")
 end
 
--- Tự động chạy vòng lặp đồng bộ & Auto Trade nếu bật AutoStart = true (mặc định bật)
 if userCfg.AutoStart ~= false then
     SyncManager.startAutoLoop()
 end
