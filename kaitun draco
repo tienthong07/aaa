@@ -1440,47 +1440,52 @@ local GuiService = game:GetService("GuiService")
 local function ClickGuiButton(btn)
     if not btn or not btn:IsA("GuiObject") then return end
 
-    -- Nếu truyền vào TextLabel/ImageLabel (như dấu '+' hoặc '$420,000'), tự tìm GuiButton cha hoặc con thật sự
-    if not btn:IsA("GuiButton") then
-        btn = btn:FindFirstAncestorWhichIsA("GuiButton") or btn:FindFirstChildWhichIsA("GuiButton", true) or btn
-    end
+    local targetBtn = btn:IsA("GuiButton") and btn
+        or btn:FindFirstAncestorWhichIsA("GuiButton")
+        or (btn.Parent and btn.Parent:FindFirstChildWhichIsA("GuiButton", true))
+        or btn
 
-    if btn:IsA("GuiButton") then
-        -- Ưu tiên 1: Bắn ĐÚNG 1 sự kiện duy nhất qua firesignal (hoạt động cả khi cửa sổ LDPlayer không có chuột trỏ vào)
+    local firedBySignal = false
+    if targetBtn:IsA("GuiButton") then
         if type(firesignal) == "function" then
-            local okAct = pcall(firesignal, btn.Activated)
-            if okAct then return end
-            local okClk = pcall(firesignal, btn.MouseButton1Click)
-            if okClk then return end
+            pcall(function()
+                firesignal(targetBtn.Activated)
+                firedBySignal = true
+            end)
+            if not firedBySignal then
+                pcall(function()
+                    firesignal(targetBtn.MouseButton1Click)
+                    firedBySignal = true
+                end)
+            end
         end
-
-        -- Ưu tiên 2: Bắn ĐÚNG 1 connection Lua đầu tiên có Function (tránh lặp 5 sự kiện gây lỗi Item not found)
-        if type(getconnections) == "function" then
-            for _, sig in ipairs({ btn.Activated, btn.MouseButton1Click, btn.MouseButton1Up }) do
+        if not firedBySignal and type(getconnections) == "function" then
+            for _, sig in ipairs({ targetBtn.Activated, targetBtn.MouseButton1Click }) do
                 local okC, list = pcall(getconnections, sig)
                 if okC and type(list) == "table" then
-                    local fired = false
                     for _, conn in ipairs(list) do
                         if conn and conn.Function then
                             pcall(function() conn:Fire() end)
-                            fired = true
+                            firedBySignal = true
                         end
                     end
-                    if fired then return end
+                    if firedBySignal then break end
                 end
             end
         end
     end
 
-    -- Ưu tiên 3: Chỉ dùng chuột ảo khi không có cả firesignal lẫn getconnections
-    local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
-    local insetY = (screenGui and screenGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
-    local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
-    local x = math.floor(pos.X + size.X * 0.5)
-    local y = math.floor(pos.Y + size.Y * 0.5 + insetY)
-    VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-    task.wait(0.05)
-    VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    -- Click bổ sung bằng VIM ngay tâm nút phòng trường hợp UI Blox Fruits bắt InputBegan trên Frame
+    if not firedBySignal then
+        local screenGui = targetBtn:FindFirstAncestorOfClass("ScreenGui")
+        local insetY = (screenGui and screenGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+        local pos, size = targetBtn.AbsolutePosition, targetBtn.AbsoluteSize
+        local x = math.floor(pos.X + size.X * 0.5)
+        local y = math.floor(pos.Y + size.Y * 0.5 + insetY)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end
 end
 
 local function IsAtSubmergedIsland()
@@ -2580,9 +2585,8 @@ do
     end
 
     local function pickFruitViaUI(normName)
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
         local tradeFrame = getTradeFrame()
-        if not pg or not tradeFrame then return false end
+        if not tradeFrame then return false end
 
         local short = string.lower(NORM_TO_SHORT[normName] or normName:match("^([^-]+)") or normName)
         local gameNameLow = string.lower(toGameFruitName(normName))
@@ -2591,7 +2595,7 @@ do
         local leftHalfMaxX = tfPos.X + tfSize.X * 0.52
         local maxSlotY = tfPos.Y + tfSize.Y * 0.75
 
-        -- 1. Mở bảng '+' và chờ tối đa 4.5s (chống trễ mạng khi bật REDSHIELD VPN)
+        -- 1. Nếu chưa mở bảng chọn trái (chưa có nút '<' hoặc danh sách '$'), bấm mở nút '+'
         if not isTradePickerOpen(tradeFrame) then
             local plusBtn = nil
             for _, d in ipairs(tradeFrame:GetDescendants()) do
@@ -2606,134 +2610,117 @@ do
                     end
                 end
             end
-
             if plusBtn then
                 ClickGuiButton(plusBtn)
-                local waitOpen = tick() + 4.5
+                local waitOpen = tick() + 3.5
                 while tick() < waitOpen and not isTradePickerOpen(tradeFrame) do
                     if not getTradeFrame() then return false end
                     task.wait(0.08)
                 end
-                task.wait(0.2)
-            end
-        end
-
-        if not isTradePickerOpen(tradeFrame) then
-            return false
-        end
-
-        -- 2. Tách riêng từng ô trái con trong UIGridLayout (tuyệt đối không gộp chung cả ScrollingFrame)
-        local scroller = getTradePickerScroller(tradeFrame)
-        local cards = {}
-        if scroller then
-            local grid = scroller:FindFirstChildWhichIsA("UIGridLayout", true)
-            local container = (grid and grid.Parent) or scroller
-            for _, child in ipairs(container:GetChildren()) do
-                if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 10 and child.AbsoluteSize.Y > 10 then
-                    table.insert(cards, child)
-                end
-            end
-        end
-        if #cards == 0 then
-            for _, d in ipairs(tradeFrame:GetDescendants()) do
-                if (d:IsA("TextLabel") or d:IsA("TextButton")) and guiShown(d)
-                    and d.AbsolutePosition.X < leftHalfMaxX and d.AbsolutePosition.Y < maxSlotY
-                    and tostring(d.Text):find("$", 1, true)
-                    and not tostring(d.Text):find("Value", 1, true)
-                then
-                    local card = d:FindFirstAncestorWhichIsA("GuiButton") or d.Parent
-                    if card and card ~= tradeFrame and not card:IsA("ScrollingFrame") then
-                        table.insert(cards, card)
-                    end
-                end
-            end
-        end
-
-        local function scoreCard(card)
-            local priceDigits = nil
-            local nameMatched = false
-
-            local function checkNameStr(raw)
-                local n = normalizeText(raw)
-                if n == short or n == normName or n == gameNameLow or n == short .. " fruit" or n == short .. "-" .. short then
-                    nameMatched = true
-                end
-            end
-
-            checkNameStr(card.Name)
-            if card:IsA("TextLabel") or card:IsA("TextButton") then
-                local raw = tostring(card.Text or "")
-                local nt = normalizeText(raw)
-                if nt == "<" or nt == "+" then return 0 end
-                checkNameStr(raw)
-                if raw:find("$", 1, true) and not raw:find("Value", 1, true) then
-                    priceDigits = tonumber((raw:gsub("[^%d]", "")))
-                end
-            end
-
-            for _, sub in ipairs(card:GetDescendants()) do
-                checkNameStr(sub.Name)
-                if sub:IsA("TextLabel") or sub:IsA("TextButton") then
-                    local raw = tostring(sub.Text or "")
-                    local nt = normalizeText(raw)
-                    if nt == "<" or nt == "+" then return 0 end
-                    checkNameStr(raw)
-                    if raw:find("$", 1, true) and not raw:find("Value", 1, true) then
-                        priceDigits = tonumber((raw:gsub("[^%d]", "")))
-                    end
-                end
-            end
-
-            if not priceDigits and not nameMatched then
-                return 0
-            end
-            if nameMatched and (not priceDigits or expectedVal <= 0 or priceDigits == expectedVal) then
-                return 100
-            end
-            if nameMatched then
-                return 95
-            end
-            if expectedVal > 0 and priceDigits == expectedVal then
-                return 85
-            end
-            if expectedVal > 0 and priceDigits and math.abs(priceDigits - expectedVal) <= math.max(1000, expectedVal * 0.02) then
-                return 75
-            end
-            return 0
-        end
-
-        local bestCard, bestScore = nil, 0
-        for _, card in ipairs(cards) do
-            local s = scoreCard(card)
-            if s > bestScore then
-                bestScore = s
-                bestCard = card
-            end
-        end
-
-        if not bestCard or bestScore < 75 then
-            return false
-        end
-
-        -- Tự động cuộn tới đúng dòng của ô trái nếu nằm khuất bên dưới
-        if scroller then
-            local scTop = scroller.AbsolutePosition.Y
-            local scBot = scTop + scroller.AbsoluteWindowSize.Y
-            local cTop = bestCard.AbsolutePosition.Y
-            local cBot = cTop + bestCard.AbsoluteSize.Y
-            if cTop < scTop + 2 or cBot > scBot - 2 then
-                local deltaY = (cTop - scTop) - (scroller.AbsoluteWindowSize.Y * 0.3)
-                scroller.CanvasPosition = Vector2.new(0, math.max(0, scroller.CanvasPosition.Y + deltaY))
                 task.wait(0.15)
             end
         end
 
-        local clickTarget = bestCard:IsA("GuiButton") and bestCard
-            or bestCard:FindFirstChildWhichIsA("GuiButton", true)
-            or bestCard
-        ClickGuiButton(clickTarget)
-        task.wait(0.25)
-        return true
+        local scroller = getTradePickerScroller(tradeFrame)
+
+        -- Hàm quét trực tiếp mọi TextLabel có dấu '$' hoặc tên trái bên nửa trái bảng Trade
+        local function findTargetFruitButton()
+            local bestClickable, bestScore = nil, 0
+
+            for _, d in ipairs(tradeFrame:GetDescendants()) do
+                if d:IsA("GuiObject") and d.Visible
+                    and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4
+                    and d.AbsolutePosition.X < leftHalfMaxX
+                then
+                    local score = 0
+                    local nm = normalizeText(d.Name)
+                    if nm == short or nm == normName or nm == gameNameLow or nm == short .. " fruit" or nm == short .. "-" .. short then
+                        score = 100
+                    elseif d:IsA("TextLabel") or d:IsA("TextButton") then
+                        local raw = tostring(d.Text or "")
+                        local nt = normalizeText(raw)
+                        if nt ~= "<" and nt ~= "+" and not raw:find("Value", 1, true) and not raw:find("Difference", 1, true) then
+                            if nt == short or nt == short .. " fruit" or nt == normName or nt == gameNameLow then
+                                score = 95
+                            elseif expectedVal > 0 and raw:find("$", 1, true) then
+                                local digits = tonumber((raw:gsub("[^%d]", "")))
+                                if digits == expectedVal then
+                                    score = 90
+                                elseif digits and math.abs(digits - expectedVal) <= math.max(500, expectedVal * 0.02) then
+                                    score = 80
+                                end
+                            end
+                        end
+                    end
+
+                    if score > bestScore then
+                        -- Leo lên tìm đúng GuiButton của ô trái đó (không leo lố ra ngoài ScrollingFrame)
+                        local clickable = nil
+                        local cur = d
+                        while cur and cur ~= tradeFrame and cur ~= scroller do
+                            if cur:IsA("GuiButton") then
+                                clickable = cur
+                                break
+                            end
+                            -- Nếu ô cha là Frame chứa một GuiButton con vô hình đè lên icon trái
+                            local siblingBtn = cur:FindFirstChildWhichIsA("GuiButton")
+                            if siblingBtn and cur.AbsoluteSize.X <= 180 and cur.AbsoluteSize.Y <= 180 then
+                                clickable = siblingBtn
+                                break
+                            end
+                            cur = cur.Parent
+                        end
+                        bestClickable = clickable or d
+                        bestScore = score
+                    end
+                end
+            end
+
+            return bestClickable, bestScore
+        end
+
+        -- Thử tìm và click ngay trên màn hình hiện tại
+        if scroller then
+            scroller.CanvasPosition = Vector2.new(0, 0)
+            task.wait(0.08)
+        end
+
+        local btn, score = findTargetFruitButton()
+        if btn and score >= 80 then
+            -- Nếu ô nằm khuất dưới đáy ScrollingFrame thì cuộn tới đúng tầm nhìn rồi click
+            if scroller then
+                local scTop = scroller.AbsolutePosition.Y
+                local scBot = scTop + scroller.AbsoluteWindowSize.Y
+                if btn.AbsolutePosition.Y < scTop or (btn.AbsolutePosition.Y + btn.AbsoluteSize.Y) > scBot then
+                    local offset = (btn.AbsolutePosition.Y - scTop) - scroller.AbsoluteWindowSize.Y * 0.25
+                    scroller.CanvasPosition = Vector2.new(0, math.max(0, scroller.CanvasPosition.Y + offset))
+                    task.wait(0.15)
+                end
+            end
+            ClickGuiButton(btn)
+            task.wait(0.25)
+            return true
+        end
+
+        -- Nếu chưa thấy (bị ẩn do UI виртуал hóa khi cuộn), cuộn từng nấc xuống dưới
+        if scroller and scroller.AbsoluteCanvasSize.Y > scroller.AbsoluteWindowSize.Y then
+            local step = math.max(60, math.floor(scroller.AbsoluteWindowSize.Y * 0.6))
+            local maxY = math.min(scroller.AbsoluteCanvasSize.Y, 3000)
+            for y = step, maxY, step do
+                if not getTradeFrame() then return false end
+                scroller.CanvasPosition = Vector2.new(0, y)
+                task.wait(0.1)
+                btn, score = findTargetFruitButton()
+                if btn and score >= 80 then
+                    ClickGuiButton(btn)
+                    task.wait(0.25)
+                    return true
+                end
+            end
+            scroller.CanvasPosition = Vector2.new(0, 0)
+        end
+
+        return false
     end
 
     local lastTradeErrKind = nil
@@ -3600,90 +3587,153 @@ do
         return unstoredAny
     end
 
-    -- Tính kế hoạch Reset đúng trái trùng có thể khớp <= 40% giữa Acc 1 và Acc 2
-    local function computeSmartPlanForPair(acc1Map, acc2Map)
-        local dupResettable = {}
-        local acc2NonDup = {}
-        local acc1NonDup = {}
+    -- ========================================================================
+    -- ĐỒNG BỘ KHO TRÁI 2 CHIỀU CÙNG LÚC (FULL-DUPLEX) & TỰ SUY RA CẶP TRADE
+    -- ========================================================================
+    local syncedReadyGive = nil
+    local lastJointSyncHash = nil
+
+    -- Thuật toán chung chạy giống hệt nhau trên cả Acc 1 (UserId nhỏ) và Acc 2 (UserId lớn)
+    local function computeDeterministicJointPlan(acc1Map, acc2Map)
+        local acc1Only, acc2Only, dupResettable = {}, {}, {}
 
         for _, entry in ipairs(FRUIT_CATALOG) do
             local f = entry.name
             local v = FRUIT_VALUES[f] or entry.value
-            local c1 = acc1Map[f] or 0
-            local c2 = acc2Map[f] or 0
-            if c1 > 0 and c2 > 0 and canResetFruit(f) then
+            local c1 = (acc1Map[f] or 0) > 0
+            local c2 = (acc2Map[f] or 0) > 0
+
+            if c1 and not c2 then
+                table.insert(acc1Only, { name = f, short = entry.short, value = v })
+            elseif c2 and not c1 then
+                table.insert(acc2Only, { name = f, short = entry.short, value = v })
+            elseif c1 and c2 and canResetFruit(f) then
                 table.insert(dupResettable, { name = f, short = entry.short, value = v })
-            elseif c2 > 0 and c1 == 0 then
-                table.insert(acc2NonDup, { name = f, short = entry.short, value = v })
-            elseif c1 > 0 and c2 == 0 then
-                table.insert(acc1NonDup, { name = f, short = entry.short, value = v })
             end
         end
 
-        local subs2 = (#acc2NonDup > 0) and generateSubsets(acc2NonDup, CONFIG.MaxTradeSlots) or {}
+        -- TẦNG 1: KHÔNG CẦN RESET — Tìm cặp / combo trái KHÔNG TRÙNG có độ chênh lệch % ít nhất (sát giá nhất)
+        if #acc1Only > 0 and #acc2Only > 0 then
+            local subs1 = generateSubsets(acc1Only, CONFIG.MaxTradeSlots)
+            local subs2 = generateSubsets(acc2Only, CONFIG.MaxTradeSlots)
+            local bestZero = nil
 
-        -- Ưu tiên 1: Acc 2 chỉ cần Reset 1 trái trùng (rẻ nhất) mà Acc 2 đã có sẵn trái khác khớp <= 40%
-        if #subs2 > 0 then
-            for _, d in ipairs(dupResettable) do
-                local pool1 = { { name = d.name, value = d.value } }
-                for _, nd1 in ipairs(acc1NonDup) do
-                    table.insert(pool1, { name = nd1.name, value = nd1.value })
-                end
-                local subs1 = generateSubsets(pool1, CONFIG.MaxTradeSlots)
-                for _, s1 in ipairs(subs1) do
-                    if s1.nameSet[d.name] then
-                        for _, s2 in ipairs(subs2) do
-                            if isWithin40Percent(s1.totalValue, s2.totalValue) then
-                                return {
-                                    mode = "SINGLE_EXACT_DUP",
-                                    acc2Resets = { d.name },
-                                    acc1Resets = {},
-                                    acc1Give = s1.fruits,
-                                    acc2Give = s2.fruits,
-                                }
-                            end
-                        end
-                    end
-                end
-            end
-
-            -- Ưu tiên 2: Acc 2 Reset 2 trái trùng rẻ để Acc 1 đặt combo 2 trái khớp <= 40% với trái không trùng của Acc 2
-            for i = 1, #dupResettable do
-                for j = i + 1, #dupResettable do
-                    local sum1 = dupResettable[i].value + dupResettable[j].value
-                    for _, s2 in ipairs(subs2) do
-                        if isWithin40Percent(sum1, s2.totalValue) then
-                            return {
-                                mode = "DOUBLE_EXACT_DUP",
-                                acc2Resets = { dupResettable[i].name, dupResettable[j].name },
+            for _, s1 in ipairs(subs1) do
+                for _, s2 in ipairs(subs2) do
+                    if not hasOverlap(s1.nameSet, s2.nameSet) and isWithin40Percent(s1.totalValue, s2.totalValue) then
+                        local diff = calcDiffRatio(s1.totalValue, s2.totalValue)
+                        local total = s1.totalValue + s2.totalValue
+                        if not bestZero
+                            or (diff < bestZero.diff - 0.015)
+                            or (math.abs(diff - bestZero.diff) <= 0.015 and total < bestZero.total)
+                        then
+                            bestZero = {
+                                mode = "DIRECT_MATCH",
+                                diff = diff,
+                                total = total,
                                 acc1Resets = {},
-                                acc1Give = { dupResettable[i].name, dupResettable[j].name },
+                                acc2Resets = {},
+                                acc1Give = s1.fruits,
                                 acc2Give = s2.fruits,
                             }
                         end
                     end
                 end
             end
+
+            if bestZero then
+                return bestZero
+            end
         end
 
-        -- Ưu tiên 3a: Hai kho trùng hệt nhau -> Mutual Reset 1v1 (mỗi acc reset 1 trái trùng khớp giá <= 40%)
-        for i = 1, #dupResettable do
-            for j = i + 1, #dupResettable do
-                local dA, dB = dupResettable[i], dupResettable[j]
-                if isWithin40Percent(dA.value, dB.value) then
-                    return {
-                        mode = "MUTUAL_1V1_DUP",
-                        acc2Resets = { dA.name },
-                        acc1Resets = { dB.name },
-                        acc1Give = { dA.name },
-                        acc2Give = { dB.name },
-                    }
+        -- TẦNG 2: MỘT BÊN RESET 1 TRÁI TRÙNG — Ưu tiên cặp sau khi Reset có chênh lệch giá % ít nhất
+        local bestSingle = nil
+        local function considerSingle(whoReset, dupItem, give1, give2, val1, val2)
+            if not isWithin40Percent(val1, val2) then return end
+            local diff = calcDiffRatio(val1, val2)
+            if not bestSingle
+                or (dupItem.value < bestSingle.resetCost)
+                or (dupItem.value == bestSingle.resetCost and diff < bestSingle.diff)
+            then
+                bestSingle = {
+                    mode = (whoReset == 2) and "ACC2_RESET_DUP" or "ACC1_RESET_DUP",
+                    resetCost = dupItem.value,
+                    diff = diff,
+                    acc1Resets = (whoReset == 1) and { dupItem.name } or {},
+                    acc2Resets = (whoReset == 2) and { dupItem.name } or {},
+                    acc1Give = give1,
+                    acc2Give = give2,
+                }
+            end
+        end
+
+        if #acc2Only > 0 then
+            local subs2 = generateSubsets(acc2Only, CONFIG.MaxTradeSlots)
+            for _, d in ipairs(dupResettable) do
+                local pool1 = { { name = d.name, value = d.value } }
+                for _, nd1 in ipairs(acc1Only) do
+                    table.insert(pool1, { name = nd1.name, value = nd1.value })
+                end
+                local subs1 = generateSubsets(pool1, CONFIG.MaxTradeSlots)
+                for _, s1 in ipairs(subs1) do
+                    if s1.nameSet[d.name] then
+                        for _, s2 in ipairs(subs2) do
+                            considerSingle(2, d, s1.fruits, s2.fruits, s1.totalValue, s2.totalValue)
+                        end
+                    end
                 end
             end
         end
 
-        -- Ưu tiên 3b: Hai kho trùng hệt nhau nhưng không có cặp 1v1 <= 40% (VD: Rocket, Flame $250k, Sand $420k, Rubber $750k)
-        -- => Ghép Combo Mutual Reset 2v1 (Acc 2 reset Flame + Sand = $670k, Acc 1 reset Rubber = $750k)
+        if #acc1Only > 0 then
+            local subs1 = generateSubsets(acc1Only, CONFIG.MaxTradeSlots)
+            for _, d in ipairs(dupResettable) do
+                local pool2 = { { name = d.name, value = d.value } }
+                for _, nd2 in ipairs(acc2Only) do
+                    table.insert(pool2, { name = nd2.name, value = nd2.value })
+                end
+                local subs2 = generateSubsets(pool2, CONFIG.MaxTradeSlots)
+                for _, s2 in ipairs(subs2) do
+                    if s2.nameSet[d.name] then
+                        for _, s1 in ipairs(subs1) do
+                            considerSingle(1, d, s1.fruits, s2.fruits, s1.totalValue, s2.totalValue)
+                        end
+                    end
+                end
+            end
+        end
+
+        if bestSingle then
+            return bestSingle
+        end
+
+        -- TẦNG 3: HAI KHO TRÙNG HỆT NHAU — Mỗi bên Reset 1 trái trùng sao cho 2 trái đó sát giá nhau nhất (<= 40%)
+        local bestMutual = nil
+        for i = 1, #dupResettable do
+            for j = i + 1, #dupResettable do
+                local dA, dB = dupResettable[i], dupResettable[j]
+                if isWithin40Percent(dA.value, dB.value) then
+                    local diff = calcDiffRatio(dA.value, dB.value)
+                    local cost = dA.value + dB.value
+                    if not bestMutual or diff < bestMutual.diff - 0.02 or (math.abs(diff - bestMutual.diff) <= 0.02 and cost < bestMutual.cost) then
+                        bestMutual = {
+                            mode = "MUTUAL_1V1_DUP",
+                            diff = diff,
+                            cost = cost,
+                            acc1Resets = { dB.name },
+                            acc2Resets = { dA.name },
+                            acc1Give = { dA.name },
+                            acc2Give = { dB.name },
+                        }
+                    end
+                end
+            end
+        end
+        if bestMutual then
+            return bestMutual
+        end
+
+        -- TẦNG 3B: Combo Mutual Reset 2v1 (VD: Flame + Sand = $670k đấu với Rubber = $750k -> lệch chỉ 10%)
         for i = 1, #dupResettable do
             for j = i + 1, #dupResettable do
                 local dA, dB = dupResettable[i], dupResettable[j]
@@ -3694,8 +3744,8 @@ do
                         if isWithin40Percent(sumAB, dC.value) then
                             return {
                                 mode = "MUTUAL_COMBO_DUP",
-                                acc2Resets = { dA.name, dB.name },
                                 acc1Resets = { dC.name },
+                                acc2Resets = { dA.name, dB.name },
                                 acc1Give = { dA.name, dB.name },
                                 acc2Give = { dC.name },
                             }
@@ -3703,17 +3753,6 @@ do
                     end
                 end
             end
-        end
-
-        -- Ưu tiên 4: Reset đúng trái trùng rẻ nhất mà Acc 1 thực sự đang có (không bao giờ reset nhầm trái Acc 1 không có)
-        if #dupResettable > 0 then
-            return {
-                mode = "FALLBACK_EXACT_DUP",
-                acc2Resets = { dupResettable[1].name },
-                acc1Resets = {},
-                acc1Give = { dupResettable[1].name },
-                acc2Give = nil,
-            }
         end
 
         return nil
@@ -3766,166 +3805,201 @@ do
         return best, bestDiff
     end
 
-    -- Acc 1 phát danh sách trái của mình cho Acc 2 qua Beacon 3D ngay trên ghế
-    local function syncInventoryToAcc2AndAwaitReply(myChair, oppChair, partner)
-        if partner and isMyAccount(partner) then
+    -- HÀM ĐỒNG BỘ SONG SONG 2 CHIỀU: Vừa phát danh sách trái của mình, vừa thu danh sách trái của đối phương CÙNG LÚC!
+    local function exchangeInventoriesSimultaneously(myChair, oppChair, partner)
+        local mySeatCF = TRADE_SEATS[myChair]
+        local oppSeatCF = TRADE_SEATS[oppChair]
+        if not mySeatCF or not oppSeatCF or not partner then return nil end
+
+        if isMyAccount(partner) then
             lockedPartnerUserId = partner.UserId
             lockedPartnerName = partner.Name
         end
-        local allOwned = getSortedAvailableFruits(true)
-        if #allOwned == 0 then return false end
 
-        local packet = { CODE_START_INV }
-        for _, f in ipairs(allOwned) do
+        local myOwned = getSortedAvailableFruits(true)
+        local myPacket = { CODE_START_INV }
+        for _, f in ipairs(myOwned) do
             local idx = CATALOG_INDEX_BY_NORM[f.name]
-            if idx then
-                table.insert(packet, idx)
+            if idx then table.insert(myPacket, idx) end
+        end
+        table.insert(myPacket, CODE_END)
+
+        local remote = getTradeRemote()
+        if remote then pcall(function() remote:InvokeServer("cancel") end) end
+        K4CancelMoveTween()
+
+        local hum = Humanoid()
+        local root = HumanoidRootPart()
+        if not hum or not root then return nil end
+
+        SetDojoStatus(string.format("Đang gửi & nhận dữ liệu %d trái cùng lúc với %s...", #myOwned, partner.Name))
+        hum.Sit = false
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+
+        local hoverBV = Instance.new("BodyVelocity")
+        hoverBV.Name = "DojoDualBeaconHover"
+        hoverBV.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+        hoverBV.Velocity = Vector3.zero
+        hoverBV.Parent = root
+
+        -- Lịch phát lặp 3 vòng để 2 máy dù vào lệch nhau 1-2s vẫn thu trọn gói của nhau 100%
+        local schedule = {}
+        for round = 1, 3 do
+            for i, code in ipairs(myPacket) do
+                local dur = (i == 1 and 1.25) or (code == CODE_END and 0.65) or 0.35
+                table.insert(schedule, { code = code, dur = dur, isEndRound = (code == CODE_END and round >= 2) })
             end
         end
-        table.insert(packet, CODE_END)
 
-        SetDojoStatus(string.format("Acc 1 đang gửi danh sách %d trái cho Acc 2...", #allOwned))
-        broadcastBeaconCodes(myChair, packet, 1.65)
+        local stepIdx = 1
+        local stepStarted = tick()
 
-        blockedFruits = {}
-        unmatchableFruits = {}
-        triedCombos = {}
-        placedNorms = {}
-        mismatchSince = nil
+        local recvStarted = false
+        local recvComplete = false
+        local recvCodes = {}
+        local lastAccepted = nil
+        local prevSample = nil
+        local completedAt = nil
+        local hardDeadline = tick() + 18
 
-        -- Chờ tối đa 6.5s xem Acc 2 tự đi Reset luôn hay gửi yêu cầu Mutual Reset / Combo ngược lại
-        local watchDeadline = tick() + 6.5
-        while tick() < watchDeadline do
-            local pChar = partner and partner.Character
-            local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
-            if not pHum or pHum.Health <= 0 then
-                SetDojoStatus("Acc 2 đang tự Reset đúng trái trùng -> Chờ Acc 2 quay lại ghế...")
-                return true
-            end
+        pcall(function()
+            while tick() < hardDeadline do
+                local curRoot = HumanoidRootPart()
+                local curHum = Humanoid()
+                if not curRoot or not curHum or curHum.Health <= 0 then break end
 
-            if oppChair and TRADE_SEATS[oppChair] and isPlayerInBeaconZone(partner, TRADE_SEATS[oppChair].Position) then
-                SetDojoStatus("Đang nhận kế hoạch phối hợp từ Acc 2...")
-                local reply = receiveBeaconCodes(partner, oppChair, 10)
-                if reply and reply[1] == CODE_REQ_RESET then
-                    local myResets, myPlannedGive = {}, {}
-                    local section = "reset"
-                    for i = 2, #reply do
-                        local c = reply[i]
-                        if c == CODE_END then
-                            break
-                        elseif c == CODE_PLAN_GIVE then
-                            section = "give"
-                        elseif c >= 1 and c <= #FRUIT_CATALOG then
-                            local fName = FRUIT_CATALOG[c].name
-                            if section == "reset" then
-                                table.insert(myResets, fName)
-                            else
-                                table.insert(myPlannedGive, fName)
+                -- 1. PHÁT MÃ CỦA MÌNH LÊN LƯỚI BEACON TRÊN GHẾ MÌNH
+                local curStep = schedule[stepIdx]
+                if curStep then
+                    if tick() - stepStarted >= curStep.dur then
+                        stepIdx = stepIdx + 1
+                        stepStarted = tick()
+                        curStep = schedule[stepIdx]
+                    end
+                end
+                if curStep then
+                    local targetPos = codeToBeaconPos(mySeatCF.Position, curStep.code)
+                    K4SetCharacterNoclip(LocalPlayer.Character)
+                    curHum.Sit = false
+                    curRoot.AssemblyLinearVelocity = Vector3.zero
+                    curRoot.CFrame = CFrame.new(targetPos)
+                end
+
+                -- 2. ĐỒNG THỜI ĐỌC MÃ CỦA ACC ĐỐI DIỆN TRÊN GHẾ ĐỐI DIỆN
+                if not recvComplete then
+                    local pChar = partner.Character
+                    local pHrp = pChar and pChar:FindFirstChild("HumanoidRootPart")
+                    local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
+                    if pHrp and pHum and pHum.Health > 0 and isPlayerInBeaconZone(partner, oppSeatCF.Position) then
+                        local pCode = beaconPosToCode(oppSeatCF.Position, pHrp.Position)
+                        if pCode and pCode == prevSample then
+                            if not recvStarted then
+                                if pCode == CODE_START_INV then
+                                    recvStarted = true
+                                    lastAccepted = CODE_START_INV
+                                    recvCodes = { CODE_START_INV }
+                                end
+                            elseif pCode ~= lastAccepted then
+                                if pCode == CODE_START_INV then
+                                    if #recvCodes < 2 then
+                                        recvCodes = { CODE_START_INV }
+                                        lastAccepted = CODE_START_INV
+                                    end
+                                elseif pCode == CODE_END then
+                                    if #recvCodes >= 2 then
+                                        table.insert(recvCodes, CODE_END)
+                                        recvComplete = true
+                                        completedAt = tick()
+                                    end
+                                elseif pCode >= 1 and pCode <= #FRUIT_CATALOG then
+                                    lastAccepted = pCode
+                                    table.insert(recvCodes, pCode)
+                                end
                             end
                         end
+                        prevSample = pCode
+                    else
+                        prevSample = nil
                     end
-
-                    if #myPlannedGive > 0 then
-                        pendingAgreedGive = myPlannedGive
-                    end
-                    if #myResets > 0 then
-                        SetDojoStatus("Phối hợp Mutual Reset cùng Acc 2: hủy " .. toGameFruitName(myResets[1]))
-                        executeResetFruitsList(myResets)
-                    end
-                    return true
                 end
+
+                -- Khi đã nhận xong kho đối phương VÀ mình cũng đã phát xong ít nhất hết vòng hiện tại -> giữ thêm 1.2s cho bên kia thu nốt rồi hạ cánh
+                if recvComplete and (not curStep or (curStep.code == CODE_END and (tick() - completedAt >= 1.0)) or stepIdx > (#myPacket * 2)) then
+                    break
+                end
+                if not curStep and recvComplete then
+                    break
+                end
+                if not curStep and not recvStarted and (tick() - stepStarted > 2.0) then
+                    break
+                end
+
+                task.wait(0.05)
             end
-            task.wait(0.1)
-        end
-        return true
-    end
+        end)
 
-    -- Acc 2 giải mã danh sách trái từ Acc 1 và Reset chính xác trái trùng
-    local function handleAcc1BeaconOnAcc2(partner, myChair, oppChair)
-        SetDojoStatus("Acc 2 đang đọc danh sách trái thật của Acc 1...")
-        local codes = receiveBeaconCodes(partner, oppChair, 12)
-        if not codes or codes[1] ~= CODE_START_INV then
-            return false
+        pcall(function() hoverBV:Destroy() end)
+
+        if not recvComplete then
+            sitOnChairIndex(myChair)
+            return nil
         end
 
-        local acc1Map = {}
-        local countRecv = 0
-        for i = 2, #codes do
-            local c = codes[i]
+        local partnerMap = {}
+        local countPartner = 0
+        for i = 2, #recvCodes do
+            local c = recvCodes[i]
             if c == CODE_END then break end
             if c >= 1 and c <= #FRUIT_CATALOG then
-                acc1Map[FRUIT_CATALOG[c].name] = 1
-                countRecv = countRecv + 1
+                partnerMap[FRUIT_CATALOG[c].name] = 1
+                countPartner = countPartner + 1
             end
         end
-        if countRecv == 0 then return false end
-        if partner then
-            lockedPartnerUserId = partner.UserId
-            lockedPartnerName = partner.Name
+
+        if countPartner == 0 then
+            sitOnChairIndex(myChair)
+            return nil
         end
 
-        local acc2Map = GameBridge.getRealInventory()
-        local plan = computeSmartPlanForPair(acc1Map, acc2Map)
-        if not plan or #plan.acc2Resets == 0 then
-            SetDojoStatus("Không tìm thấy trái trùng nào <= giới hạn an toàn để Reset!")
-            return false
+        local myMap = GameBridge.getRealInventory()
+        local isAcc1 = LocalPlayer.UserId < partner.UserId
+        local acc1Map = isAcc1 and myMap or partnerMap
+        local acc2Map = isAcc1 and partnerMap or myMap
+
+        local plan = computeDeterministicJointPlan(acc1Map, acc2Map)
+        if not plan then
+            SetDojoStatus("Đã đối chiếu 2 kho: chưa có cặp trái khả dụng!")
+            sitOnChairIndex(myChair)
+            return nil
         end
 
-        pendingAgreedMatch = plan.acc2Give
+        local myResets = isAcc1 and plan.acc1Resets or plan.acc2Resets
+        local myGive   = isAcc1 and plan.acc1Give   or plan.acc2Give
 
-        -- Nếu cần Acc 1 phối hợp Reset (hai kho trùng hệt nhau) hoặc cần Acc 1 đặt Combo >= 2 trái -> báo ngược lại cho Acc 1
-        if (#plan.acc1Resets > 0 or (plan.acc1Give and #plan.acc1Give > 1)) and myChair then
-            local reply = { CODE_REQ_RESET }
-            for _, r in ipairs(plan.acc1Resets) do
-                local idx = CATALOG_INDEX_BY_NORM[r]
-                if idx then table.insert(reply, idx) end
-            end
-            if plan.acc1Give and #plan.acc1Give > 0 then
-                table.insert(reply, CODE_PLAN_GIVE)
-                for _, g in ipairs(plan.acc1Give) do
-                    local idx = CATALOG_INDEX_BY_NORM[g]
-                    if idx then table.insert(reply, idx) end
-                end
-            end
-            table.insert(reply, CODE_END)
-
-            SetDojoStatus("Báo kế hoạch phối hợp sang Acc 1...")
-            broadcastBeaconCodes(myChair, reply, 1.45)
+        -- Hash kho hiện tại để không cần bay lên đồng bộ lại khi đã có cặp đặt trực tiếp
+        local hashParts = {}
+        for _, entry in ipairs(FRUIT_CATALOG) do
+            if (myMap[entry.name] or 0) > 0 then table.insert(hashParts, "M:" .. entry.short) end
+            if (partnerMap[entry.name] or 0) > 0 then table.insert(hashParts, "P:" .. entry.short) end
         end
+        lastJointSyncHash = table.concat(hashParts, "|")
 
-        local namesText = {}
-        for _, r in ipairs(plan.acc2Resets) do
-            table.insert(namesText, toGameFruitName(r))
+        if myResets and #myResets > 0 then
+            local names = {}
+            for _, r in ipairs(myResets) do table.insert(names, toGameFruitName(r)) end
+            SetDojoStatus(string.format("[%s] Tự Reset trái trùng: %s", plan.mode, table.concat(names, ", ")))
+            syncedReadyGive = myGive
+            lastJointSyncHash = nil -- Sau khi Reset kho đã đổi -> có thể đồng bộ lại hoặc đặt thẳng syncedReadyGive
+            executeResetFruitsList(myResets)
+            return "did_reset"
+        else
+            local giveNames = {}
+            for _, g in ipairs(myGive or {}) do table.insert(giveNames, toGameFruitName(g)) end
+            SetDojoStatus(string.format("[%s] Chốt đặt trái sát giá: %s", plan.mode, table.concat(giveNames, " + ")))
+            syncedReadyGive = myGive
+            sitOnChairIndex(myChair)
+            return "ready_to_place"
         end
-        SetDojoStatus(string.format("[%s] Acc 2 Reset đúng trái trùng: %s", plan.mode, table.concat(namesText, ", ")))
-        executeResetFruitsList(plan.acc2Resets)
-        return true
-    end
-
-    local triedSignals = {}
-    local signalPlacedAt = 0
-    local isSignalOnTable = false
-    local narrowGraceSince = nil
-    local narrowedForTarget = nil
-
-    local function orderFruitsForInitiator(avail)
-        local ordered = {}
-        for _, f in ipairs(avail) do
-            table.insert(ordered, f)
-        end
-        local function tierRank(val)
-            -- Ưu tiên dải trái $180k - $2M trước vì các trái nằm sát giá nhau (chênh lệch chỉ 2% - 16%)
-            if val >= 180000 and val <= 2000000 then return 1 end
-            if val >= 60000 and val < 180000 then return 2 end
-            if val < 60000 then return 3 end
-            return 4
-        end
-        table.sort(ordered, function(a, b)
-            local ta, tb = tierRank(a.value), tierRank(b.value)
-            if ta ~= tb then return ta < tb end
-            return a.value < b.value
-        end)
-        return ordered
     end
 
     local function AutonomousTableStep()
@@ -3935,11 +4009,8 @@ do
         else
             if lastSeatedChairIdx then
                 local partner0, opp0 = partnerAcross(lastSeatedChairIdx)
-                if partner0 and opp0 and TRADE_SEATS[opp0]
-                    and LocalPlayer.UserId > partner0.UserId
-                    and isPlayerInBeaconZone(partner0, TRADE_SEATS[opp0].Position)
-                then
-                    handleAcc1BeaconOnAcc2(partner0, lastSeatedChairIdx, opp0)
+                if partner0 and opp0 and TRADE_SEATS[opp0] and isPlayerInBeaconZone(partner0, TRADE_SEATS[opp0].Position) then
+                    exchangeInventoriesSimultaneously(lastSeatedChairIdx, opp0, partner0)
                     return
                 end
             end
@@ -3959,318 +4030,109 @@ do
             blockedFruits = {}
             unmatchableFruits = {}
             triedCombos = {}
-            triedSignals = {}
             placedNorms = {}
-            mismatchSince = nil
-            acc2WaitSince = nil
-            narrowGraceSince = nil
-            narrowedForTarget = nil
-            isSignalOnTable = false
+            syncedReadyGive = nil
+            lastJointSyncHash = nil
             return
         end
 
-        -- Nếu đã khóa cặp với Acc phụ mà có người lạ (như LOSER) nhảy vào ghế đối diện -> đứng dậy đổi sang bàn của Acc phụ ngay!
+        -- Nếu người lạ nhảy vào ghế khi đã khóa cặp với Acc phụ -> đổi bàn
         if lockedPartnerUserId and Players:GetPlayerByUserId(lockedPartnerUserId) and partner.UserId ~= lockedPartnerUserId then
             strangerBlacklist[partner.UserId] = tick() + 300
-            SetDojoStatus("Người lạ (" .. partner.Name .. ") ngồi nhầm ghế -> Đổi bàn sang " .. tostring(lockedPartnerName))
+            SetDojoStatus("Người lạ (" .. partner.Name .. ") ngồi nhầm -> Đổi bàn sang " .. tostring(lockedPartnerName))
             GameBridge.standUp()
             GoToAnyTradeSeat()
             return
         end
 
+        -- Nếu thấy đối phương bay lên vùng Beacon -> lập tức bay lên trao đổi kho trái cùng lúc!
+        if oppIdx and TRADE_SEATS[oppIdx] and isPlayerInBeaconZone(partner, TRADE_SEATS[oppIdx].Position) then
+            exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
+            return
+        end
+
         if not getTradeFrame() then
-            acc2WaitSince = nil
-            narrowGraceSince = nil
-            narrowedForTarget = nil
-            isSignalOnTable = false
             if acceptedMatchOnTable then
                 return "trade_closed_after_accept"
-            end
-            if LocalPlayer.UserId > partner.UserId
-                and oppIdx and TRADE_SEATS[oppIdx]
-                and isPlayerInBeaconZone(partner, TRADE_SEATS[oppIdx].Position)
-            then
-                handleAcc1BeaconOnAcc2(partner, myIdx, oppIdx)
-                return
             end
             SetDojoStatus("Đã ngồi đối diện " .. partner.Name .. " | Chờ bảng Trade mở...")
             return
         end
 
-        if tick() - lastAssistAt < 0.7 then return end
-        lastAssistAt = tick()
-
-        local capErrNorm = detectCapacityError()
-        if capErrNorm and capErrNorm ~= "" then
-            blockedFruits[capErrNorm] = true
-            removeFruitsFromTable(placedNorms)
-            placedNorms = {}
-            isSignalOnTable = false
+        -- BƯỚC QUAN TRỌNG NHẤT: Ngay khi vừa mở bảng Trade mà chưa có cặp trái đã chốt (syncedReadyGive),
+        -- cả 2 Acc cùng bay lên trao đổi toàn bộ danh sách kho trái để suy ra ngay trái trùng & trái sát giá nhất!
+        if not syncedReadyGive and not lastJointSyncHash and oppIdx then
+            exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
+            return
         end
 
-        local avail = getSortedAvailableFruits(false)
+        if tick() - lastAssistAt < 0.65 then return end
+        lastAssistAt = tick()
+
         local myVal, theirVal = readTradeValues()
-
-        -- Khi đã khớp <= 40%: kiểm tra xem có thể bù thêm trái nhỏ hoặc đổi trái sát giá hơn không (chống 1 cao 1 thấp)
         if myVal > 0 and theirVal > 0 and isWithin40Percent(myVal, theirVal) then
-            mismatchSince = nil
-            acc2WaitSince = nil
-            isSignalOnTable = false
-            local curDiff = calcDiffRatio(myVal, theirVal)
-
-            if curDiff > 0.18 and myVal < theirVal and narrowedForTarget ~= theirVal then
-                narrowedForTarget = theirVal
-                local betterSub, betterDiff = findBestSubsetForTarget(avail, theirVal)
-                if betterSub and betterDiff and (betterDiff <= curDiff - 0.08) then
-                    SetDojoStatus(string.format("Đang cân lại trái cho sát giá (%d%% -> %d%%)...",
-                        math.floor(curDiff * 100), math.floor(betterDiff * 100)))
-                    removeFruitsFromTable(placedNorms)
-                    placedNorms = {}
-                    task.wait(0.2)
-                    for _, fNorm in ipairs(betterSub) do
-                        if placeFruitOnTable(fNorm) then
-                            table.insert(placedNorms, fNorm)
-                        else
-                            blockedFruits[fNorm] = true
-                        end
-                        task.wait(0.15)
-                    end
-                    return
-                end
-            elseif curDiff > 0.18 and myVal > theirVal then
-                -- Bên giá cao chờ 1.8s cho bên giá thấp bù thêm trái sát giá rồi mới bấm Accept
-                if not narrowGraceSince then
-                    narrowGraceSince = tick()
-                    SetDojoStatus("Chờ bên kia cân thêm trái cho sát giá...")
-                    return
-                end
-                if tick() - narrowGraceSince < 1.8 then
-                    return
-                end
-            end
-
-            narrowGraceSince = nil
-            pendingAgreedGive = nil
-            pendingAgreedMatch = nil
             acceptedMatchOnTable = true
-            local diffPct = math.floor(curDiff * 100)
-            SetDojoStatus(string.format("Giá sát nhau (lệch %d%%) -> Đang bấm Accept!", diffPct))
+            local diffPct = math.floor(calcDiffRatio(myVal, theirVal) * 100)
+            SetDojoStatus(string.format("Khớp chuẩn 2 kho (lệch %d%%) -> Bấm Accept!", diffPct))
             triggerAcceptTrade()
             return
         end
 
-        narrowGraceSince = nil
-        local isInitiator = LocalPlayer.UserId < partner.UserId
-
-        if isInitiator then
-            acc2WaitSince = nil
-            -- Nếu Acc 2 đã đặt trái báo giá lên bàn, Acc 1 lập tức tìm trái/combo có độ lệch % ít nhất với Acc 2!
-            if theirVal > 0 and (myVal == 0 or not isWithin40Percent(myVal, theirVal)) then
-                local matchSub, matchDiff = findBestSubsetForTarget(avail, theirVal)
-                if matchSub then
-                    if myVal > 0 then
-                        removeFruitsFromTable(placedNorms)
-                        placedNorms = {}
-                        task.wait(0.2)
-                    end
-                    for _, fNorm in ipairs(matchSub) do
-                        local okP = placeFruitOnTable(fNorm)
-                        if okP then
-                            table.insert(placedNorms, fNorm)
-                        else
-                            blockedFruits[fNorm] = true
-                        end
-                        task.wait(0.15)
-                    end
-                    if #placedNorms > 0 then
-                        initiatorPlacedAt = tick()
-                        mismatchSince = nil
-                        SetDojoStatus(string.format("Acc 1 khớp sát giá theo Acc 2 (lệch %d%%)", math.floor((matchDiff or 0) * 100)))
-                        return
-                    end
-                end
-            end
-
-            if myVal == 0 then
-                if pendingAgreedGive and #pendingAgreedGive > 0 then
-                    local planGive = pendingAgreedGive
-                    pendingAgreedGive = nil
-                    local placedList = {}
-                    for _, fNorm in ipairs(planGive) do
-                        if placeFruitOnTable(fNorm) then
-                            table.insert(placedList, fNorm)
-                        end
-                        task.wait(0.15)
-                    end
-                    if #placedList > 0 then
-                        placedNorms = placedList
-                        initiatorPlacedAt = tick()
-                        return
-                    end
-                end
-
-                local orderedAvail = orderFruitsForInitiator(avail)
-                for _, f in ipairs(orderedAvail) do
-                    if not unmatchableFruits[f.name] then
-                        SetDojoStatus(string.format("Acc 1 đặt: %s ($%d)", f.short, f.value))
-                        local okPlace, reason = placeFruitOnTable(f.name)
-                        if okPlace then
-                            placedNorms = { f.name }
-                            initiatorPlacedAt = tick()
-                        elseif reason == "partner_full" then
-                            blockedFruits[f.name] = true
-                        elseif reason == "not_found" then
-                            ghostFruits[f.name] = true
-                            blockedFruits[f.name] = true
-                        end
-                        -- Nếu reason == "ui_retry" hoặc "closed" thì KHÔNG đưa vào blockedFruits để nhịp kế tiếp bấm lại ngay!
-                        return
-                    end
-                end
-
-                local refreshedAvail = getSortedAvailableFruits(false)
-                if #refreshedAvail >= 2 then
-                    local cands = {}
-                    for _, item in ipairs(refreshedAvail) do
-                        table.insert(cands, { name = item.name, value = item.value })
-                    end
-                    local combos = generateSubsets(cands, CONFIG.MaxTradeSlots)
-                    for _, sub in ipairs(combos) do
-                        if #sub.fruits >= 2 then
-                            local key = table.concat(sub.fruits, "+")
-                            if not triedCombos[key] then
-                                triedCombos[key] = true
-                                local placedList = {}
-                                for _, fNorm in ipairs(sub.fruits) do
-                                    if placeFruitOnTable(fNorm) then
-                                        table.insert(placedList, fNorm)
-                                    end
-                                    task.wait(0.15)
-                                end
-                                if #placedList > 0 then
-                                    placedNorms = placedList
-                                    initiatorPlacedAt = tick()
-                                    return
-                                end
-                            end
-                        end
-                    end
-                end
-
-                if #getSortedAvailableFruits(true) > 0 then
-                    syncInventoryToAcc2AndAwaitReply(myIdx, oppIdx, partner)
+        -- Đặt thẳng đúng bộ trái đã được hai bên suy ra từ bước đồng bộ song song!
+        if myVal == 0 and syncedReadyGive and #syncedReadyGive > 0 then
+            local placedList = {}
+            for _, fNorm in ipairs(syncedReadyGive) do
+                SetDojoStatus("Đang đặt trái đã chốt: " .. toGameFruitName(fNorm))
+                local okP, reason = placeFruitOnTable(fNorm)
+                if okP then
+                    table.insert(placedList, fNorm)
+                elseif reason == "partner_full" or reason == "not_found" then
+                    -- Nếu kho vừa thay đổi dẫn tới lệch dự tính -> xóa cache để đồng bộ lại
+                    syncedReadyGive = nil
+                    lastJointSyncHash = nil
+                    return
                 else
-                    SetDojoStatus("Kho Acc 1 không có trái ác quỷ nào để Trade!")
-                end
-            elseif theirVal == 0 and (tick() - initiatorPlacedAt) > 6 then
-                if #placedNorms == 1 then
-                    unmatchableFruits[placedNorms[1]] = true
-                end
-                removeFruitsFromTable(placedNorms)
-                placedNorms = {}
-            elseif theirVal > 0 and not isWithin40Percent(myVal, theirVal) then
-                if not mismatchSince then mismatchSince = tick() end
-                if tick() - mismatchSince > 5 then
-                    if #placedNorms == 1 then
-                        unmatchableFruits[placedNorms[1]] = true
-                    end
-                    mismatchSince = nil
-                    removeFruitsFromTable(placedNorms)
-                    placedNorms = {}
-                end
-            end
-        else
-            -- NHÁNH ACC 2: Tìm trái/combo lệch giá ít nhất; nếu chưa khớp được thì đặt trái gần giá nhất để báo mức giá cho Acc 1!
-            if theirVal <= 0 then
-                if myVal > 0 and (not isSignalOnTable or tick() - signalPlacedAt > 5) then
-                    removeFruitsFromTable(placedNorms)
-                    placedNorms = {}
-                    isSignalOnTable = false
-                end
-                if oppIdx and TRADE_SEATS[oppIdx] and isPlayerInBeaconZone(partner, TRADE_SEATS[oppIdx].Position) then
-                    handleAcc1BeaconOnAcc2(partner, myIdx, oppIdx)
+                    -- Nếu UI chưa kịp bấm ('ui_retry') -> giữ nguyên syncedReadyGive để nhịp sau bấm lại ngay!
                     return
                 end
-                if not acc2WaitSince then
-                    acc2WaitSince = tick()
-                end
-                local waited = math.floor(tick() - acc2WaitSince)
-                SetDojoStatus(string.format("Acc 2 đang chờ Acc 1 đặt trái / đồng bộ (%ds)...", waited))
-                return
+                task.wait(0.2)
             end
+            if #placedList > 0 then
+                placedNorms = placedList
+                initiatorPlacedAt = tick()
+            end
+            return
+        end
 
-            acc2WaitSince = nil
-
-            if myVal == 0 or not isWithin40Percent(myVal, theirVal) then
-                if isSignalOnTable and (tick() - signalPlacedAt < 4.5) then
-                    return -- Giữ trái báo giá 4.5s để Acc 1 kịp khớp sát giá
-                end
-
+        -- Dự phòng nếu đối phương đặt trái khác ngoài kế hoạch -> tự khớp bộ trái có độ lệch % ít nhất
+        if theirVal > 0 and (myVal == 0 or not isWithin40Percent(myVal, theirVal)) then
+            local avail = getSortedAvailableFruits(false)
+            local bestSub, bestDiff = findBestSubsetForTarget(avail, theirVal)
+            if bestSub then
                 if myVal > 0 then
                     removeFruitsFromTable(placedNorms)
                     placedNorms = {}
-                    isSignalOnTable = false
                     task.wait(0.2)
                 end
-
-                local subset, bestDiff = nil, 0
-                if pendingAgreedMatch and #pendingAgreedMatch > 0 then
-                    local sumPlan = 0
-                    for _, fNorm in ipairs(pendingAgreedMatch) do
-                        sumPlan = sumPlan + getFruitValue(fNorm)
+                for _, fNorm in ipairs(bestSub) do
+                    if placeFruitOnTable(fNorm) then
+                        table.insert(placedNorms, fNorm)
                     end
-                    if isWithin40Percent(sumPlan, theirVal) then
-                        subset = pendingAgreedMatch
-                        bestDiff = calcDiffRatio(sumPlan, theirVal)
-                    end
-                    pendingAgreedMatch = nil
+                    task.wait(0.15)
                 end
-
-                if not subset then
-                    subset, bestDiff = findBestSubsetForTarget(avail, theirVal)
+                if #placedNorms > 0 then
+                    SetDojoStatus(string.format("Khớp sát giá dự phòng (lệch %d%%)", math.floor((bestDiff or 0) * 100)))
                 end
-
-                if subset then
-                    for _, norm in ipairs(subset) do
-                        local okP, reason = placeFruitOnTable(norm)
-                        if okP then
-                            table.insert(placedNorms, norm)
-                        elseif reason == "partner_full" or reason == "not_found" then
-                            blockedFruits[norm] = true
-                        end
-                        task.wait(0.15)
-                    end
-                    if #placedNorms > 0 then
-                        isSignalOnTable = false
-                        SetDojoStatus(string.format("Acc 2 khớp sát giá %d trái (lệch %d%%)", #placedNorms, math.floor((bestDiff or 0) * 100)))
-                    end
-                else
-                    -- Không có trái khớp 40% với mức giá hiện tại -> Đặt trái có giá gần nhất lên bàn để báo mức giá cho Acc 1!
-                    local bestSignal, minGap = nil, math.huge
-                    for _, f in ipairs(orderFruitsForInitiator(avail)) do
-                        if not triedSignals[f.name] then
-                            local gap = math.abs(f.value - theirVal)
-                            if gap < minGap then
-                                minGap = gap
-                                bestSignal = f
-                            end
-                        end
-                    end
-                    if bestSignal then
-                        triedSignals[bestSignal.name] = true
-                        if placeFruitOnTable(bestSignal.name) then
-                            placedNorms = { bestSignal.name }
-                            isSignalOnTable = true
-                            signalPlacedAt = tick()
-                            SetDojoStatus(string.format("Acc 2 báo mức giá %s ($%d) cho Acc 1 khớp...", bestSignal.short, bestSignal.value))
-                        else
-                            blockedFruits[bestSignal.name] = true
-                        end
-                    else
-                        SetDojoStatus("Chờ Acc 1 đổi mức giá trái tiếp theo...")
-                    end
-                end
+            elseif (tick() - initiatorPlacedAt) > 8 and oppIdx then
+                syncedReadyGive = nil
+                lastJointSyncHash = nil
             end
+        elseif myVal > 0 and theirVal == 0 and (tick() - initiatorPlacedAt) > 12 then
+            -- Quá 12s bên kia chưa đặt -> đồng bộ lại 2 kho
+            removeFruitsFromTable(placedNorms)
+            placedNorms = {}
+            syncedReadyGive = nil
+            lastJointSyncHash = nil
         end
     end
 
