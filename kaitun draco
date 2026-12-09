@@ -4078,51 +4078,37 @@ local RunOrangeBeltTradeV7 = nil;
         if myIdx then
             lastSeatedChairIdx = myIdx
         else
-            if lastSeatedChairIdx then
-                local partner0, opp0 = partnerAcross(lastSeatedChairIdx)
-                if partner0 and opp0 and TRADE_SEATS[opp0] and isPlayerInBeaconZone(partner0, TRADE_SEATS[opp0].Position) then
-                    exchangeInventoriesSimultaneously(lastSeatedChairIdx, opp0, partner0)
-                    return
-                end
-            end
             GoToAnyTradeSeat()
             return
         end
 
-        local partner, oppIdx = partnerAcross(myIdx)
+        local partner = partnerAcross(myIdx)
         if not partner then
             local better = pickBestSeatAuto()
             local betterOpp = oppositeOf(better)
-            if better ~= myIdx and betterOpp and seatOccupant(betterOpp) then
-                GameBridge.standUp()
-                sitOnChairIndex(better)
-                return
+            if better ~= myIdx and betterOpp then
+                local occOpp, whoOpp = seatOccupant(betterOpp)
+                if occOpp and isMyAccount(whoOpp) then
+                    GameBridge.standUp()
+                    sitOnChairIndex(better)
+                    return
+                end
             end
             blockedFruits = {}
             unmatchableFruits = {}
             triedCombos = {}
             placedNorms = {}
-            syncedReadyGive = nil
-            lastJointSyncHash = nil
+            mismatchSince = nil
+            initiatorPlacedAt = 0
+            SetDojoStatus("Đã ngồi yên tại Ghế " .. tostring(myIdx) .. " | Chờ Acc phụ ngồi đối diện...")
             return
         end
 
-        -- Nếu người lạ nhảy vào ghế khi đã khóa cặp với Acc phụ -> đổi bàn
-        if lockedPartnerUserId and Players:GetPlayerByUserId(lockedPartnerUserId) and partner.UserId ~= lockedPartnerUserId then
+        if not isMyAccount(partner) then
             strangerBlacklist[partner.UserId] = tick() + 300
-            SetDojoStatus("Người lạ (" .. partner.Name .. ") ngồi nhầm -> Đổi bàn sang " .. tostring(lockedPartnerName))
+            SetDojoStatus("Người lạ (" .. partner.Name .. ") ngồi đối diện -> Đổi sang bàn khác...")
             GameBridge.standUp()
             GoToAnyTradeSeat()
-            return
-        end
-
-        -- Nếu mình ĐÃ chốt xong trái cần đặt (syncedReadyGive) và đối phương đang phát nốt vòng cuối -> ngồi yên trên ghế đợi đối phương đáp xuống!
-        if oppIdx and TRADE_SEATS[oppIdx] and isPlayerInBeaconZone(partner, TRADE_SEATS[oppIdx].Position) then
-            if syncedReadyGive and tick() < syncCooldownUntil then
-                SetDojoStatus("Đã chốt trái -> Ngồi yên chờ " .. partner.Name .. " đáp xuống ghế...")
-                return
-            end
-            exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
             return
         end
 
@@ -4130,112 +4116,163 @@ local RunOrangeBeltTradeV7 = nil;
             if acceptedMatchOnTable then
                 return "trade_closed_after_accept"
             end
-            SetDojoStatus("Đã ngồi đối diện " .. partner.Name .. " | Chờ bảng Trade mở...")
+            SetDojoStatus("Đang ngồi đối diện " .. partner.Name .. " | Chờ mở bảng Trade...")
             return
         end
 
-        -- BƯỚC QUAN TRỌNG NHẤT: Ngay khi vừa mở bảng Trade mà chưa có cặp trái đã chốt (syncedReadyGive),
-        -- cả 2 Acc cùng bay lên trao đổi toàn bộ danh sách kho trái để suy ra ngay trái trùng & trái sát giá nhất!
-        if not syncedReadyGive and not lastJointSyncHash and oppIdx then
-            exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
-            return
-        end
-
-        if tick() - lastAssistAt < 0.65 then return end
+        if tick() - lastAssistAt < 0.7 then return end
         lastAssistAt = tick()
+
+        local capErrNorm = detectCapacityError()
+        if capErrNorm and capErrNorm ~= "" then
+            blockedFruits[capErrNorm] = true
+        end
 
         local myVal, theirVal = readTradeValues()
         if myVal > 0 and theirVal > 0 and isWithin40Percent(myVal, theirVal) then
+            mismatchSince = nil
             acceptedMatchOnTable = true
             local diffPct = math.floor(calcDiffRatio(myVal, theirVal) * 100)
-            SetDojoStatus(string.format("Khớp chuẩn 2 kho (lệch %d%%) -> Bấm Accept!", diffPct))
+            SetDojoStatus(string.format("Khớp giá (lệch %d%%) -> Bấm Accept!", diffPct))
             triggerAcceptTrade()
             return
         end
 
-        -- Đặt thẳng đúng bộ trái đã được hai bên suy ra từ bước đồng bộ song song!
-        if myVal == 0 and syncedReadyGive and #syncedReadyGive > 0 then
-            local placedList = {}
-            for _, fNorm in ipairs(syncedReadyGive) do
-                SetDojoStatus("Đang đặt trái đã chốt: " .. toGameFruitName(fNorm))
-                local okP, reason = placeFruitOnTable(fNorm)
-                if okP then
-                    table.insert(placedList, fNorm)
-                elseif reason == "partner_full" or reason == "not_found" then
-                    -- Nếu kho vừa thay đổi dẫn tới lệch dự tính -> xóa cache để đồng bộ lại
-                    syncedReadyGive = nil
-                    lastJointSyncHash = nil
-                    return
-                else
-                    -- Nếu UI chưa kịp bấm ('ui_retry') -> giữ nguyên syncedReadyGive để nhịp sau bấm lại ngay!
-                    return
-                end
-                task.wait(0.2)
-            end
-            if #placedList > 0 then
-                placedNorms = placedList
-                initiatorPlacedAt = tick()
-            end
-            return
-        end
+        local isInitiator = LocalPlayer.UserId < partner.UserId
+        local avail = getSortedAvailableFruits(false)
 
-        -- Nếu trên bàn cả 2 bên đã đặt trái mà vẫn CHÊNH LỆCH > 40% -> Gỡ trái ra và ép chuyển sang RESET TRÁI TRÙNG ngay!
-        if myVal > 0 and theirVal > 0 and not isWithin40Percent(myVal, theirVal) then
-            if not mismatchSince then
-                mismatchSince = tick()
-            end
-            -- Thử tìm nhanh xem trong kho hiện tại có bộ trái nào khớp <= 40% với số tiền của đối phương không
-            local avail = getSortedAvailableFruits(false)
-            local bestSub, bestDiff = findBestSubsetForTarget(avail, theirVal)
-            if bestSub and (LocalPlayer.UserId > partner.UserId or (tick() - mismatchSince > 2.0)) then
-                SetDojoStatus(string.format("Lệch > 40%% -> Đang đổi sang bộ trái sát giá (lệch %d%%)...", math.floor((bestDiff or 0) * 100)))
-                removeFruitsFromTable(placedNorms)
-                placedNorms = {}
-                task.wait(0.25)
-                for _, fNorm in ipairs(bestSub) do
-                    if placeFruitOnTable(fNorm) then
-                        table.insert(placedNorms, fNorm)
+        if isInitiator then
+            if myVal == 0 then
+                for _, f in ipairs(avail) do
+                    if not unmatchableFruits[f.name] then
+                        SetDojoStatus(string.format("Đặt thử tại bàn: %s ($%d)", f.short, f.value))
+                        local okP, reason = placeFruitOnTable(f.name)
+                        if okP then
+                            placedNorms = { f.name }
+                            initiatorPlacedAt = tick()
+                            mismatchSince = nil
+                            return
+                        elseif reason == "ui_retry" or reason == "closed" then
+                            return
+                        elseif reason == "not_found" then
+                            ghostFruits[f.name] = true
+                            blockedFruits[f.name] = true
+                            return
+                        else
+                            blockedFruits[f.name] = true
+                            return
+                        end
                     end
-                    task.wait(0.2)
                 end
-                mismatchSince = tick()
-                return
-            end
 
-            -- Nếu quá 4.5s vẫn lệch > 40% và không có trái bù -> Hủy cặp DIRECT_MATCH, ép cả 2 bên bay lên chọn TRÁI TRÙNG ĐỂ RESET!
-            if tick() - mismatchSince >= 4.5 then
-                SetDojoStatus("Chênh lệch > 40% không khớp được -> Chuyển sang Reset trái trùng!")
-                mismatchSince = nil
-                directMatchFailCount = directMatchFailCount + 1
-                syncCooldownUntil = 0
+                if #avail >= 2 then
+                    local cands = {}
+                    for _, item in ipairs(avail) do
+                        table.insert(cands, { name = item.name, value = item.value })
+                    end
+                    local combos = generateSubsets(cands, CONFIG.MaxTradeSlots)
+                    for _, sub in ipairs(combos) do
+                        if #sub.fruits >= 2 then
+                            local key = table.concat(sub.fruits, "+")
+                            if not triedCombos[key] then
+                                triedCombos[key] = true
+                                local placedList = {}
+                                for _, fNorm in ipairs(sub.fruits) do
+                                    if placeFruitOnTable(fNorm) then
+                                        table.insert(placedList, fNorm)
+                                    end
+                                    task.wait(0.2)
+                                end
+                                if #placedList > 0 then
+                                    placedNorms = placedList
+                                    initiatorPlacedAt = tick()
+                                    mismatchSince = nil
+                                    return
+                                end
+                            end
+                        end
+                    end
+                end
+
+                local allOwned = getSortedAvailableFruits(true)
+                for _, f in ipairs(allOwned) do
+                    if canResetFruit(f.name) then
+                        SetDojoStatus("Kho trùng hoàn toàn -> Rút " .. f.short .. " đi Reset mở chỗ trống...")
+                        executeResetFruitsList({ f.name })
+                        return
+                    end
+                end
+                SetDojoStatus("Không còn trái nào <= 2M$ để Reset hoặc Trade!")
+
+            elseif theirVal == 0 and (tick() - initiatorPlacedAt) > 6.5 then
+                if #placedNorms == 1 then
+                    unmatchableFruits[placedNorms[1]] = true
+                end
                 removeFruitsFromTable(placedNorms)
                 placedNorms = {}
-                syncedReadyGive = nil
-                lastJointSyncHash = nil
-                if oppIdx then
-                    exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
+            elseif theirVal > 0 and not isWithin40Percent(myVal, theirVal) then
+                local matchSub, matchDiff = findBestSubsetForTarget(avail, theirVal)
+                if matchSub then
+                    removeFruitsFromTable(placedNorms)
+                    placedNorms = {}
+                    task.wait(0.25)
+                    for _, fNorm in ipairs(matchSub) do
+                        if placeFruitOnTable(fNorm) then
+                            table.insert(placedNorms, fNorm)
+                        end
+                        task.wait(0.2)
+                    end
+                    initiatorPlacedAt = tick()
+                    mismatchSince = nil
+                    SetDojoStatus(string.format("Khớp lại sát giá (lệch %d%%)", math.floor((matchDiff or 0) * 100)))
+                    return
                 end
-                return
+
+                if not mismatchSince then mismatchSince = tick() end
+                if tick() - mismatchSince > 5 then
+                    if #placedNorms == 1 then
+                        unmatchableFruits[placedNorms[1]] = true
+                    end
+                    mismatchSince = nil
+                    removeFruitsFromTable(placedNorms)
+                    placedNorms = {}
+                end
             end
-        elseif (myVal > 0 and theirVal == 0) or (myVal == 0 and theirVal > 0) then
-            if initiatorPlacedAt == 0 then initiatorPlacedAt = tick() end
-            if (tick() - initiatorPlacedAt) > 8 then
-                SetDojoStatus("Bên kia không đặt được trái khớp -> Chuyển sang Reset trái trùng!")
-                initiatorPlacedAt = tick()
-                directMatchFailCount = directMatchFailCount + 1
-                syncCooldownUntil = 0
+        else
+            if theirVal <= 0 then
                 if myVal > 0 then
                     removeFruitsFromTable(placedNorms)
                     placedNorms = {}
                 end
-                syncedReadyGive = nil
-                lastJointSyncHash = nil
-                if oppIdx then
-                    exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
+                SetDojoStatus("Đang ngồi yên tại bàn | Chờ " .. partner.Name .. " đặt trái...")
+                return
+            end
+
+            if myVal == 0 or not isWithin40Percent(myVal, theirVal) then
+                if myVal > 0 then
+                    removeFruitsFromTable(placedNorms)
+                    placedNorms = {}
+                    task.wait(0.25)
+                end
+
+                local subset, bestDiff = findBestSubsetForTarget(avail, theirVal)
+                if subset then
+                    for _, fNorm in ipairs(subset) do
+                        local okP, reason = placeFruitOnTable(fNorm)
+                        if okP then
+                            table.insert(placedNorms, fNorm)
+                        elseif reason == "partner_full" or reason == "not_found" then
+                            blockedFruits[fNorm] = true
+                        end
+                        task.wait(0.2)
+                    end
+                    if #placedNorms > 0 then
+                        SetDojoStatus(string.format("Đã đặt %d trái sát giá (lệch %d%%)", #placedNorms, math.floor((bestDiff or 0) * 100)))
+                    end
+                else
+                    SetDojoStatus("Chưa có trái khớp mức $" .. tostring(theirVal) .. " -> Chờ bên kia đổi trái...")
                 end
             end
-        else
-            mismatchSince = nil
         end
     end
 
