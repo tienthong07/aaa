@@ -2069,6 +2069,9 @@ do
     local TradeCoordinator = {}
     local SyncManager = {}
 
+    local lastValidFruitsCache = nil
+    local lastValidMaxStorage = 1
+
     function GameBridge.getRealInventory()
         local fruits = {}
         local maxCountSeen = 1
@@ -2159,6 +2162,15 @@ do
         end
 
         local maxStorage = tonumber(userCfg.MaxStorage) or maxCountSeen
+        if next(fruits) ~= nil then
+            lastValidFruitsCache = fruits
+            lastValidMaxStorage = maxStorage
+        elseif lastValidFruitsCache ~= nil then
+            -- Nếu mạng VPN nghẽn 1 nhịp làm getInventory trả rỗng -> lấy lại cache kho thật gần nhất (chống lỗi 0 trái)
+            local copy = {}
+            for k, v in pairs(lastValidFruitsCache) do copy[k] = v end
+            return copy, lastValidMaxStorage
+        end
         return fruits, maxStorage
     end
 
@@ -3625,6 +3637,7 @@ do
     local syncedReadyGive = nil
     local lastJointSyncHash = nil
     local directMatchFailCount = 0
+    local syncCooldownUntil = 0
 
     -- Thuật toán chung chạy giống hệt nhau trên cả Acc 1 (UserId nhỏ) và Acc 2 (UserId lớn)
     local function computeDeterministicJointPlan(acc1Map, acc2Map, skipDirectMatch)
@@ -3850,6 +3863,14 @@ do
         end
 
         local myOwned = getSortedAvailableFruits(true)
+        if #myOwned == 0 then
+            task.wait(0.6)
+            myOwned = getSortedAvailableFruits(true)
+        end
+        if #myOwned == 0 then
+            SetDojoStatus("Đang chờ tải kho trái thật từ Server...")
+            return nil
+        end
         local myPacket = { CODE_START_INV }
         for _, f in ipairs(myOwned) do
             local idx = CATALOG_INDEX_BY_NORM[f.name]
@@ -4031,12 +4052,22 @@ do
         else
             local giveNames = {}
             for _, g in ipairs(myGive or {}) do table.insert(giveNames, toGameFruitName(g)) end
-            SetDojoStatus(string.format("[%s] Chốt đặt trái sát giá: %s", plan.mode, table.concat(giveNames, " + ")))
+            local summary = table.concat(giveNames, " + ")
+            SetDojoStatus(string.format("[%s] Chốt đặt: %s -> Chờ mở bảng...", plan.mode, summary))
             syncedReadyGive = myGive
+            syncCooldownUntil = tick() + 25 -- Khóa không cho bay ngược lên Beacon trong 25s để chờ bên kia đáp xuống ghế!
             sitOnChairIndex(myChair)
+
+            -- Đợi tối đa 8s cho đối phương phát nốt vòng Beacon cuối và đáp xuống ghế mở bảng Trade
+            local waitLand = tick() + 8
+            while tick() < waitLand and not getTradeFrame() do
+                if oppSeatCF and not isPlayerInBeaconZone(partner, oppSeatCF.Position) then
+                    break
+                end
+                task.wait(0.25)
+            end
             return "ready_to_place"
         end
-    end
 
     local function AutonomousTableStep()
         local myIdx = mySeatIndex()
@@ -4081,8 +4112,12 @@ do
             return
         end
 
-        -- Nếu thấy đối phương bay lên vùng Beacon -> lập tức bay lên trao đổi kho trái cùng lúc!
+        -- Nếu mình ĐÃ chốt xong trái cần đặt (syncedReadyGive) và đối phương đang phát nốt vòng cuối -> ngồi yên trên ghế đợi đối phương đáp xuống!
         if oppIdx and TRADE_SEATS[oppIdx] and isPlayerInBeaconZone(partner, TRADE_SEATS[oppIdx].Position) then
+            if syncedReadyGive and tick() < syncCooldownUntil then
+                SetDojoStatus("Đã chốt trái -> Ngồi yên chờ " .. partner.Name .. " đáp xuống ghế...")
+                return
+            end
             exchangeInventoriesSimultaneously(myIdx, oppIdx, partner)
             return
         end
