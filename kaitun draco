@@ -1440,18 +1440,44 @@ local GuiService = game:GetService("GuiService")
 local function ClickGuiButton(btn)
     if not btn or not btn:IsA("GuiObject") then return end
 
-    -- Kiểm tra ScreenGui chứa nút này có bật IgnoreGuiInset hay không để không bị lệch 36px
-    local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
-    local insetY = 0
-    if not (screenGui and screenGui.IgnoreGuiInset) then
-        insetY = GuiService:GetGuiInset().Y
+    -- Nếu truyền vào TextLabel/ImageLabel (như dấu '+' hoặc '$420,000'), tự tìm GuiButton cha hoặc con thật sự
+    if not btn:IsA("GuiButton") then
+        btn = btn:FindFirstAncestorWhichIsA("GuiButton") or btn:FindFirstChildWhichIsA("GuiButton", true) or btn
     end
 
+    if btn:IsA("GuiButton") then
+        -- Ưu tiên 1: Bắn ĐÚNG 1 sự kiện duy nhất qua firesignal (hoạt động cả khi cửa sổ LDPlayer không có chuột trỏ vào)
+        if type(firesignal) == "function" then
+            local okAct = pcall(firesignal, btn.Activated)
+            if okAct then return end
+            local okClk = pcall(firesignal, btn.MouseButton1Click)
+            if okClk then return end
+        end
+
+        -- Ưu tiên 2: Bắn ĐÚNG 1 connection Lua đầu tiên có Function (tránh lặp 5 sự kiện gây lỗi Item not found)
+        if type(getconnections) == "function" then
+            for _, sig in ipairs({ btn.Activated, btn.MouseButton1Click, btn.MouseButton1Up }) do
+                local okC, list = pcall(getconnections, sig)
+                if okC and type(list) == "table" then
+                    local fired = false
+                    for _, conn in ipairs(list) do
+                        if conn and conn.Function then
+                            pcall(function() conn:Fire() end)
+                            fired = true
+                        end
+                    end
+                    if fired then return end
+                end
+            end
+        end
+    end
+
+    -- Ưu tiên 3: Chỉ dùng chuột ảo khi không có cả firesignal lẫn getconnections
+    local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
+    local insetY = (screenGui and screenGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
     local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
     local x = math.floor(pos.X + size.X * 0.5)
     local y = math.floor(pos.Y + size.Y * 0.5 + insetY)
-
-    -- Chỉ dùng 1 cú click chuột thật duy nhất tại đúng tâm nút (KHÔNG gọi chồng firesignal + VIM gây double-click lỗi Item not found)
     VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
     task.wait(0.05)
     VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
@@ -2777,23 +2803,25 @@ do
 
         lastTradeErrKind = nil
         local uiStart = tick()
-        if pickFruitViaUI(norm) then
-            -- Chờ tối đa 3.5s cho mạng VPN phản hồi (thoát ngay lập tức trong 0.2s nếu lên bàn hoặc báo trùng)
-            local waitUi = tick() + 3.5
-            while tick() < waitUi do
-                if not getTradeFrame() then return false, "closed" end
-                if select(1, readTradeValues()) > beforeVal then
-                    return true, "placed"
-                end
-                if detectCapacityError() or (lastTradeErrKind == "partner_full" and lastTradeErrAt >= uiStart) then
-                    -- Giữ nguyên bảng '+' đang mở để click luôn trái kế tiếp mà không cần mở lại
-                    return false, "partner_full"
-                end
-                if lastTradeErrKind == "not_found" and lastTradeErrAt >= uiStart then
-                    return false, "not_found"
-                end
-                task.wait(0.08)
+        local clickedFruitTile = pickFruitViaUI(norm)
+        if not clickedFruitTile then
+            -- Bảng '+' chưa kịp mở hoặc lag VPN -> trả về "ui_retry" để vòng sau bấm mở lại chính trái này, KHÔNG khóa trái!
+            return false, "ui_retry"
+        end
+
+        local waitUi = tick() + 2.5
+        while tick() < waitUi do
+            if not getTradeFrame() then return false, "closed" end
+            if select(1, readTradeValues()) > beforeVal then
+                return true, "placed"
             end
+            if detectCapacityError() or (lastTradeErrKind == "partner_full" and lastTradeErrAt >= uiStart) then
+                return false, "partner_full"
+            end
+            if lastTradeErrKind == "not_found" and lastTradeErrAt >= uiStart then
+                return false, "not_found"
+            end
+            task.wait(0.08)
         end
 
         if select(1, readTradeValues()) > beforeVal then
@@ -3487,10 +3515,18 @@ do
                             table.insert(codes, code)
                         end
                     elseif code ~= lastAccepted then
-                        lastAccepted = code
-                        table.insert(codes, code)
-                        if code == CODE_END then
-                            break
+                        if code == CODE_START_INV then
+                            -- Nếu vòng 1 bắt giữa chừng bị thiếu -> reset thu trọn gói mới từ đầu vòng 2
+                            codes = { CODE_START_INV }
+                            lastAccepted = CODE_START_INV
+                        elseif code == CODE_END then
+                            if #codes >= 2 then
+                                table.insert(codes, CODE_END)
+                                break
+                            end
+                        else
+                            lastAccepted = code
+                            table.insert(codes, code)
                         end
                     end
                 end
@@ -4077,13 +4113,17 @@ do
                 for _, f in ipairs(orderedAvail) do
                     if not unmatchableFruits[f.name] then
                         SetDojoStatus(string.format("Acc 1 đặt: %s ($%d)", f.short, f.value))
-                        local okPlace = placeFruitOnTable(f.name)
+                        local okPlace, reason = placeFruitOnTable(f.name)
                         if okPlace then
                             placedNorms = { f.name }
                             initiatorPlacedAt = tick()
-                        else
+                        elseif reason == "partner_full" then
+                            blockedFruits[f.name] = true
+                        elseif reason == "not_found" then
+                            ghostFruits[f.name] = true
                             blockedFruits[f.name] = true
                         end
+                        -- Nếu reason == "ui_retry" hoặc "closed" thì KHÔNG đưa vào blockedFruits để nhịp kế tiếp bấm lại ngay!
                         return
                     end
                 end
@@ -4192,10 +4232,10 @@ do
 
                 if subset then
                     for _, norm in ipairs(subset) do
-                        local okP = placeFruitOnTable(norm)
+                        local okP, reason = placeFruitOnTable(norm)
                         if okP then
                             table.insert(placedNorms, norm)
-                        else
+                        elseif reason == "partner_full" or reason == "not_found" then
                             blockedFruits[norm] = true
                         end
                         task.wait(0.15)
