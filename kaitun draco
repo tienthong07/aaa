@@ -28,16 +28,17 @@ local TeamPlayer = game:GetService("Players").LocalPlayer
 local TeamRemote = game:GetService("ReplicatedStorage"):WaitForChild("Remotes"):WaitForChild("CommF_")
 if TeamPlayer.Team == nil then
     local SelectedTeam = TeamConfig.TEAM == "Marines" and "Marines" or "Pirates"
-    local tries = 0
     repeat
-        tries += 1
         pcall(function()
-            TeamRemote:InvokeServer("SetTeam", SelectedTeam)
+            TeamRemote:InvokeServer("SetTeam2", SelectedTeam)
         end)
         if TeamPlayer.Team == nil then
             task.wait(0.75)
         end
-    until (TeamPlayer.Team ~= nil and game:IsLoaded()) or tries >= 6
+    until TeamPlayer.Team ~= nil and game:IsLoaded()
+    repeat task.wait()
+    until TeamPlayer.Character and TeamPlayer.Character:IsDescendantOf(workspace:WaitForChild("Characters"))
+    task.wait(1)
 end
 
 local Players = game:GetService("Players")
@@ -1153,8 +1154,13 @@ end
 local InventoryController, ItemConfig, ItemService
 local InventoryReady = false
 
+local InventoryInitTried = false
+
 local function InitInventoryModules(timeout)
     if InventoryReady then return true end
+    if InventoryInitTried then return false end
+    InventoryInitTried = true
+
     local ok = pcall(function()
         InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
         ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
@@ -1162,7 +1168,7 @@ local function InitInventoryModules(timeout)
     end)
     if not ok then return false end
 
-    local deadline = tick() + (tonumber(timeout) or 5)
+    local deadline = tick() + (tonumber(timeout) or 1.5)
     repeat
         local ready = false
         pcall(function()
@@ -1172,7 +1178,7 @@ local function InitInventoryModules(timeout)
             InventoryReady = true
             return true
         end
-        task.wait(0.2)
+        task.wait(0.15)
     until tick() >= deadline
     return false
 end
@@ -1240,8 +1246,10 @@ local function NameHasAny(name, list)
 end
 
 -- ====== REMOTE DOJO TRAINER ======
-local NetFolder = ReplicatedStorage:WaitForChild("Modules", 10) and ReplicatedStorage.Modules:WaitForChild("Net", 10)
-local DragonQuestRF = NetFolder and NetFolder:WaitForChild("RF/InteractDragonQuest", 10)
+local DragonQuestRF = ReplicatedStorage
+    :WaitForChild("Modules")
+    :WaitForChild("Net")
+    :WaitForChild("RF/InteractDragonQuest")
 
 local function GoToDojoTrainer()
     local root = HumanoidRootPart()
@@ -1938,29 +1946,23 @@ do
             end
         end
 
-        -- Ưu tiên 1: Đọc kho thời gian thực từ InventoryController (không bị dính bảng cũ chưa dọn của getgc)
-        if InitInventoryModules(3) then
-            local okTiles, tiles = pcall(function()
-                return InventoryController:GetTiles() or {}
+        -- Ưu tiên 0: Hỏi trực tiếp danh sách kho từ Server qua CommF_ (chính xác nhất, không dính rác RAM)
+        local commf = CommF()
+        if commf then
+            local okInv, inv = pcall(function()
+                return commf:InvokeServer("getInventory")
             end)
-            if okTiles and type(tiles) == "table" then
-                for _, tile in pairs(tiles) do
-                    local id = tile and tile.ItemId
-                    if id then
-                        local okCfg, cfg = pcall(function()
-                            return ItemConfig.match(id):unwrap()
-                        end)
-                        if okCfg and type(cfg) == "table" then
-                            local display = cfg.Display or {}
-                            local index = cfg.Index or {}
-                            local key = tostring(index.StorageKey or display.Name or "")
-                            local qty = tile.Count or tile.Quantity or tile.Amount or 1
-                            recordFruit(key, qty, cfg.Value or display.Value)
-                        end
+            if okInv and type(inv) == "table" then
+                for _, item in ipairs(inv) do
+                    if type(item) == "table" and item.Type == "Blox Fruit" and (tonumber(item.Count) or 0) > 0 then
+                        recordFruit(item.Name, item.Count, item.Value)
                     end
                 end
             end
         end
+
+        -- Ưu tiên 1: Đọc kho thời gian thực từ InventoryController (chỉ chạy khi Ưu tiên 0 trả rỗng)
+        if next(fruits) == nil and InitInventoryModules(1.5) then
 
         -- Ưu tiên 2: Fallback quét getgc(true) nếu InventoryController chưa trả dữ liệu
         if next(fruits) == nil and type(getgc) == "function" then
@@ -2137,12 +2139,40 @@ do
 
     function GameBridge.standUp()
         K4CancelMoveTween()
+        local rem = ReplicatedStorage:FindFirstChild("Remotes")
+        local tradeRem = rem and rem:FindFirstChild("TradeFunction")
+        if tradeRem then
+            pcall(function() tradeRem:InvokeServer("cancel") end)
+        end
+
         local hum = Humanoid()
+        local root = HumanoidRootPart()
         if hum and (hum.Sit or hum.SeatPart) then
             hum.Sit = false
             pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
-            task.wait(0.35)
+            task.wait(0.15)
         end
+
+        -- Dịch chuyển nhân vật ra sảnh chờ TRADE_LOBBY_POS để ghế không hút ngồi lại
+        if root and (root.Position - TRADE_LOBBY_POS.Position).Magnitude < 120 then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = TRADE_LOBBY_POS
+        end
+
+        -- Chờ bảng TREASURE TRADE đóng hẳn mới cho phép rút trái (LoadFruit)
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local tradeGui = main and main:FindFirstChild("Trade")
+        local waitClose = tick() + 3.0
+        while tradeGui and tradeGui.Visible and tick() < waitClose do
+            if tradeRem then
+                pcall(function() tradeRem:InvokeServer("cancel") end)
+            end
+            if hum then hum.Sit = false end
+            if root then root.CFrame = TRADE_LOBBY_POS end
+            task.wait(0.15)
+        end
+        task.wait(0.35)
     end
 
     local function sitOnChairIndex(chairIdx)
@@ -2480,44 +2510,51 @@ do
 
         local norm = normalizeFruitKey(normName)
         local exactKey = toGameFruitName(norm)
+        local shortName = NORM_TO_SHORT[norm] or exactKey
         local beforeVal = select(1, readTradeValues())
-        local callStart = tick()
-        lastTradeErrKind = nil
 
         local remote = getTradeRemote()
         if remote then
-            -- Chỉ gửi duy nhất 1 key chuẩn "Name-Name" (VD: "Rocket-Rocket", "Flame-Flame")
-            pcall(function()
-                remote:InvokeServer("addItem", exactKey)
-            end)
+            local keysToTry = (exactKey ~= shortName) and { exactKey, shortName } or { exactKey }
+            for _, keyTry in ipairs(keysToTry) do
+                lastTradeErrKind = nil
+                local callStart = tick()
+                pcall(function()
+                    remote:InvokeServer("addItem", keyTry)
+                end)
 
-            local waitUntil = tick() + 0.45
-            while tick() < waitUntil do
+                local waitUntil = tick() + 0.45
+                while tick() < waitUntil do
+                    if select(1, readTradeValues()) > beforeVal then
+                        return true, "placed"
+                    end
+                    if lastTradeErrKind and lastTradeErrAt >= callStart - 0.05 then
+                        break
+                    end
+                    if detectCapacityError() then
+                        return false, "partner_full"
+                    end
+                    task.wait(0.08)
+                end
+
                 if select(1, readTradeValues()) > beforeVal then
                     return true, "placed"
                 end
-                if lastTradeErrKind and lastTradeErrAt >= callStart - 0.05 then
-                    return false, lastTradeErrKind
-                end
-                if detectCapacityError() then
+                if lastTradeErrKind == "partner_full" or detectCapacityError() then
                     return false, "partner_full"
                 end
-                task.wait(0.08)
             end
-
-            if select(1, readTradeValues()) > beforeVal then
-                return true, "placed"
-            end
-            return false, lastTradeErrKind or "partner_full"
         end
 
+        -- Nếu Remote báo "Item not found" hoặc không lên bàn -> tự bấm nút '+' chọn trái trực tiếp trên UI
         if pickFruitViaUI(norm) then
-            task.wait(0.35)
+            task.wait(0.4)
             if select(1, readTradeValues()) > beforeVal then
                 return true, "placed"
             end
         end
-        return false, "ui_failed"
+
+        return false, lastTradeErrKind or "ui_failed"
     end
 
     local function removeFruitsFromTable(placedNormList)
@@ -3718,20 +3755,8 @@ do
                     acc2WaitSince = tick()
                 end
                 local waited = math.floor(tick() - acc2WaitSince)
-                if waited >= 22 then
-                    acc2WaitSince = nil
-                    local allOwned = getSortedAvailableFruits(true)
-                    for _, f in ipairs(allOwned) do
-                        if canResetFruit(f.name) then
-                            SetDojoStatus("Dự phòng quá 22s -> Acc 2 tự Reset " .. f.short)
-                            executeResetFruitsList({ f.name })
-                            return
-                        end
-                    end
-                end
                 SetDojoStatus(string.format("Acc 2 đang chờ Acc 1 đặt trái / đồng bộ (%ds)...", waited))
                 return
-            end
 
             acc2WaitSince = nil
             if myVal == 0 or not isWithin40Percent(myVal, theirVal) then
