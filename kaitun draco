@@ -1439,18 +1439,21 @@ local GuiService = game:GetService("GuiService")
 
 local function ClickGuiButton(btn)
     if not btn or not btn:IsA("GuiObject") then return end
-    if firesignal and btn:IsA("GuiButton") then
-        pcall(function() firesignal(btn.Activated) end)
-        pcall(function() firesignal(btn.MouseButton1Click) end)
-        pcall(function() firesignal(btn.MouseButton1Down) end)
-        pcall(function() firesignal(btn.MouseButton1Up) end)
+
+    -- Kiểm tra ScreenGui chứa nút này có bật IgnoreGuiInset hay không để không bị lệch 36px
+    local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
+    local insetY = 0
+    if not (screenGui and screenGui.IgnoreGuiInset) then
+        insetY = GuiService:GetGuiInset().Y
     end
-    local inset = GuiService:GetGuiInset()
+
     local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
-    local x = pos.X + size.X * 0.5
-    local y = pos.Y + size.Y * 0.5 + inset.Y
+    local x = math.floor(pos.X + size.X * 0.5)
+    local y = math.floor(pos.Y + size.Y * 0.5 + insetY)
+
+    -- Chỉ dùng 1 cú click chuột thật duy nhất tại đúng tâm nút (KHÔNG gọi chồng firesignal + VIM gây double-click lỗi Item not found)
     VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-    task.wait(0.04)
+    task.wait(0.05)
     VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
 end
 
@@ -2705,7 +2708,7 @@ do
         end)
     end
 
-    local RemoteAddDisabled = false
+    local RemoteAddDisabled = true -- Tắt hẳn gọi Remote addItem cũ để không bị dính lỗi đỏ "Item not found."
 
     local function placeFruitOnTable(normName)
         local tradeFrame = getTradeFrame()
@@ -2713,37 +2716,33 @@ do
         ensureTradeNotifHook()
 
         local norm = normalizeFruitKey(normName)
-        local exactKey = ORIGINAL_FRUIT_NAMES[norm] or toGameFruitName(norm)
         local beforeVal = select(1, readTradeValues())
 
-        local remote = getTradeRemote()
-        if remote and not RemoteAddDisabled then
-            lastTradeErrKind = nil
-            local callStart = tick()
-            pcall(function()
-                remote:InvokeServer("addItem", exactKey)
-            end)
-
-            local waitUntil = tick() + 0.35
-            while tick() < waitUntil do
+        lastTradeErrKind = nil
+        local uiStart = tick()
+        if pickFruitViaUI(norm) then
+            -- Chờ tối đa 1.2s cho hiệu ứng khung vàng của Blox Fruits đưa trái lên bàn và cập nhật Value
+            local waitUi = tick() + 1.2
+            while tick() < waitUi do
                 if select(1, readTradeValues()) > beforeVal then
                     return true, "placed"
                 end
-                if lastTradeErrKind and lastTradeErrAt >= callStart - 0.05 then
-                    break
-                end
-                if detectCapacityError() then
+                if detectCapacityError() or (lastTradeErrKind == "partner_full" and lastTradeErrAt >= uiStart) then
                     return false, "partner_full"
+                end
+                if lastTradeErrKind == "not_found" and lastTradeErrAt >= uiStart then
+                    return false, "not_found"
                 end
                 task.wait(0.08)
             end
+        end
 
-            if select(1, readTradeValues()) > beforeVal then
-                return true, "placed"
-            end
-            if lastTradeErrKind == "partner_full" or detectCapacityError() then
-                return false, "partner_full"
-            end
+        if select(1, readTradeValues()) > beforeVal then
+            return true, "placed"
+        end
+        return false, lastTradeErrKind or "partner_full"
+    end
+
             if lastTradeErrKind == "not_found" then
                 RemoteAddDisabled = true
             end
@@ -3381,11 +3380,15 @@ do
         local remote = getTradeRemote()
         if remote then pcall(function() remote:InvokeServer("cancel") end) end
         K4CancelMoveTween()
-        GameBridge.standUp()
-        task.wait(0.35)
 
+        -- Nhảy trực tiếp lên lưới Beacon ngay phía trên ghế (KHÔNG bay ra TRADE_LOBBY_POS để tránh Acc 2 rời ghế)
+        local hum = Humanoid()
         local root = HumanoidRootPart()
-        if not root then return false end
+        if not root or not hum then return false end
+        hum.Sit = false
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+        root.CFrame = CFrame.new(codeToBeaconPos(cf.Position, codes[1]))
+        task.wait(0.2)
 
         local hoverBV = Instance.new("BodyVelocity")
         hoverBV.Name = "DojoBeaconHover"
@@ -3394,20 +3397,24 @@ do
         hoverBV.Parent = root
 
         pcall(function()
-            for i, code in ipairs(codes) do
-                local dur = (i == 1 and (holdStartSec or 1.6)) or (code == CODE_END and 0.55) or 0.30
-                local targetPos = codeToBeaconPos(cf.Position, code)
-                local stepEnd = tick() + dur
-                while tick() < stepEnd do
-                    local curRoot = HumanoidRootPart()
-                    local curHum = Humanoid()
-                    if not curRoot or not curHum or curHum.Health <= 0 then return end
-                    K4SetCharacterNoclip(LocalPlayer.Character)
-                    curHum.Sit = false
-                    curRoot.AssemblyLinearVelocity = Vector3.zero
-                    curRoot.CFrame = CFrame.new(targetPos)
-                    task.wait(0.05)
+            -- Phát lặp 2 vòng liên tiếp để dù Acc 2 bật VPN hoặc bắt đầu đọc trễ vẫn nhận đủ 100%
+            for round = 1, 2 do
+                for i, code in ipairs(codes) do
+                    local dur = (i == 1 and (holdStartSec or 1.8)) or (code == CODE_END and 0.65) or 0.38
+                    local targetPos = codeToBeaconPos(cf.Position, code)
+                    local stepEnd = tick() + dur
+                    while tick() < stepEnd do
+                        local curRoot = HumanoidRootPart()
+                        local curHum = Humanoid()
+                        if not curRoot or not curHum or curHum.Health <= 0 then return end
+                        K4SetCharacterNoclip(LocalPlayer.Character)
+                        curHum.Sit = false
+                        curRoot.AssemblyLinearVelocity = Vector3.zero
+                        curRoot.CFrame = CFrame.new(targetPos)
+                        task.wait(0.05)
+                    end
                 end
+                task.wait(0.15)
             end
         end)
 
@@ -3425,7 +3432,7 @@ do
         local lastAccepted = nil
         local prevSample = nil
         local lastSeenInZone = tick()
-        local deadline = tick() + (tonumber(maxWaitSec) or 12)
+        local deadline = tick() + (tonumber(maxWaitSec) or 16)
 
         while tick() < deadline do
             local char = partner.Character
@@ -3456,7 +3463,7 @@ do
                 prevSample = code
             else
                 prevSample = nil
-                if started and (tick() - lastSeenInZone > 1.5) then
+                if started and (tick() - lastSeenInZone > 2.0) then
                     break
                 end
             end
