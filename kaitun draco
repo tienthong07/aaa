@@ -10,7 +10,9 @@ getgenv().TradeConfig = getgenv().TradeConfig or {
     ServerUrl = "",          -- Để trống "" để tự ghép trực tiếp tại bàn (khuyên dùng khi bật VPN LDPlayer), hoặc điền link HTTP Server nếu dùng trade_sync_server.py
     MaxTradeSlots = 4,
     MaxComboCandidates = 12,
-    MaxResetValue = 2000000, -- Chỉ cho phép Unstore + Reset trái <= 2,000,000$ khi trùng kho / lệch > 40%
+    MaxResetValue = 0,       -- TẮT hoàn toàn Unstore + Reset trái ác quỷ
+    AllowResetFruit = false,
+    MinOrangeFruitValue = 500000, -- Nếu kho chưa có trái nào > 500,000$ thì tự động Random Fruit
     MaxStorage = 1,
     PollInterval = 3,
 }
@@ -1727,7 +1729,9 @@ local RunOrangeBeltTradeV7 = nil;
     local CONFIG = {
         MaxTradeSlots = tonumber(userCfg.MaxTradeSlots) or 4,
         MaxComboCandidates = tonumber(userCfg.MaxComboCandidates) or 12,
-        MaxResetValue = tonumber(userCfg.MaxResetValue) or tonumber(env.TradeMaxDropValue) or 2000000,
+        MaxResetValue = 0,
+        AllowResetFruit = false,
+        MinOrangeFruitValue = tonumber(userCfg.MinOrangeFruitValue) or 500000,
         ResetBlacklist = userCfg.ResetBlacklist or {
             ["buddha-buddha"] = true,
             ["portal-portal"] = true,
@@ -1874,18 +1878,8 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     local function canResetFruit(fruitName)
-        local norm = normalizeFruitKey(fruitName)
-        if CONFIG.ResetBlacklist[norm] then return false end
-        local customList = env.TradeDropBlacklist
-        if type(customList) == "table" then
-            for _, b in ipairs(customList) do
-                if normalizeFruitKey(b) == norm then
-                    return false
-                end
-            end
-        end
-        local val = getFruitValue(norm)
-        return val > 0 and val <= CONFIG.MaxResetValue
+        -- Đã tắt hoàn toàn tính năng Unstore + Reset trái theo yêu cầu
+        return false
     end
 
     -- Tọa độ 6 ghế bàn Trade tại Mansion (Sea 3) & Cổng dịch chuyển
@@ -3105,54 +3099,44 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     removeFruitsFromTable = function(placedNormList)
-        local tradeFrame = getTradeFrame()
-        if tradeFrame then
-            closeTradePickerIfOpen(tradeFrame)
-        end
-
-        local remote = getTradeRemote()
-        if remote then
-            for _, norm in ipairs(placedNormList) do
-                local gameName = ORIGINAL_FRUIT_NAMES[norm] or toGameFruitName(norm)
-                local short = NORM_TO_SHORT[norm] or gameName
-                pcall(function() remote:InvokeServer("removeItem", gameName) end)
-                pcall(function() remote:InvokeServer("removeItem", short .. "-" .. short) end)
-                task.wait(0.1)
-            end
-        end
-
-        -- Click trực tiếp vào các ô trái đang đặt bên khung trái để gỡ xuống nếu Remote không gỡ
-        for _ = 1, 4 do
-            tradeFrame = getTradeFrame()
+        -- Gỡ trái trực tiếp qua ô UI trên bàn Trade (KHÔNG gọi Remote removeItem cũ để tránh lỗi đỏ "Item not found.")
+        for _ = 1, 5 do
+            local tradeFrame = getTradeFrame()
             local myVal = select(1, readTradeValues())
             if myVal <= 0 or not tradeFrame then break end
             closeTradePickerIfOpen(tradeFrame)
 
             local leftHalfMaxX = tradeFrame.AbsolutePosition.X + tradeFrame.AbsoluteSize.X * 0.5
-            local maxSlotY = tradeFrame.AbsolutePosition.Y + tradeFrame.AbsoluteSize.Y * 0.68
+            local maxSlotY = tradeFrame.AbsolutePosition.Y + tradeFrame.AbsoluteSize.Y * 0.70
             local clickedSlot = false
 
-            for _, btn in ipairs(tradeFrame:GetDescendants()) do
-                if btn:IsA("GuiButton") and guiShown(btn)
-                    and btn.AbsolutePosition.X < leftHalfMaxX
-                    and btn.AbsolutePosition.Y < maxSlotY
-                    and btn.AbsoluteSize.X >= 30 and btn.AbsoluteSize.X <= 170
+            for _, d in ipairs(tradeFrame:GetDescendants()) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and guiShown(d)
+                    and d.AbsolutePosition.X < leftHalfMaxX
+                    and d.AbsolutePosition.Y < maxSlotY
+                    and tostring(d.Text):find("$", 1, true)
+                    and not tostring(d.Text):find("Value", 1, true)
+                    and not tostring(d.Text):find("Giá trị", 1, true)
                 then
-                    local isPlus = (btn:IsA("TextButton") and normalizeText(btn.Text) == "+")
-                    local hasPriceText = false
-                    for _, sub in ipairs(btn:GetDescendants()) do
-                        if (sub:IsA("TextLabel") or sub:IsA("TextButton")) then
-                            local st = normalizeText(sub.Text)
-                            if st == "+" or st == "<" then isPlus = true end
-                            if tostring(sub.Text):find("$", 1, true) then hasPriceText = true end
+                    local clickable = nil
+                    local cur = d
+                    while cur and cur ~= tradeFrame do
+                        if cur:IsA("GuiButton") then
+                            clickable = cur
+                            break
                         end
+                        local sib = cur:FindFirstChildWhichIsA("GuiButton")
+                        if sib and cur.AbsoluteSize.X <= 180 and cur.AbsoluteSize.Y <= 180 then
+                            clickable = sib
+                            break
+                        end
+                        cur = cur.Parent
                     end
-                    if not isPlus and hasPriceText then
-                        ClickGuiButton(btn)
-                        clickedSlot = true
-                        task.wait(0.25)
-                        break
-                    end
+                    local targetBtn = clickable or d
+                    ClickGuiButton(targetBtn)
+                    clickedSlot = true
+                    task.wait(0.28)
+                    break
                 end
             end
             if not clickedSlot then break end
@@ -3560,16 +3544,7 @@ local RunOrangeBeltTradeV7 = nil;
 
             SetDojoStatus(string.format("[%s] Ghép với %s (Bàn #%d)...", tostring(myJob.mode), tostring(partner), myJob.tableIndex or 1))
 
-            local resetOk = true
-            local localAcc = GameBridge.buildLocalAccount()
-            for _, r in ipairs(myJob.resets or {}) do
-                if r.accountId == LocalPlayer.Name then
-                    if not GameBridge.unstoreFruit(localAcc, r.fruit) or not GameBridge.resetCharacter(localAcc) then
-                        resetOk = false
-                        break
-                    end
-                end
-            end
+            local resetOk = (#(myJob.resets or {}) == 0) -- Không thực hiện Unstore + Reset trái
 
             if resetOk then
                 task.wait(1.2)
@@ -3601,8 +3576,6 @@ local RunOrangeBeltTradeV7 = nil;
             for i = 1, #active do
                 for j = i + 1, #active do
                     local plan = findZeroResetPlan(active[i], active[j])
-                        or findSingleResetPlan(active[i], active[j])
-                        or findMutualResetPlan(active[i], active[j])
                     if plan then table.insert(plans, plan) end
                 end
             end
@@ -3819,6 +3792,11 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     local function executeResetFruitsList(fruitNorms)
+        -- Tắt hoàn toàn tính năng rút trái ra Balo + Reset nhân vật
+        return false
+    end
+
+    local function _disabledExecuteResetFruitsList(fruitNorms)
         if type(fruitNorms) ~= "table" or #fruitNorms == 0 then return false end
 
         local remote = getTradeRemote()
@@ -4462,9 +4440,22 @@ local RunOrangeBeltTradeV7 = nil;
         local isInitiator = LocalPlayer.UserId < partner.UserId
         local avail = getSortedAvailableFruits(false)
 
+        -- Ưu tiên đặt các trái > 500,000$ lên bàn trước (theo thứ tự giá từ thấp tới cao trên mức 500k), sau đó mới tới trái <= 500k
+        local orderedAvail = {}
+        for _, f in ipairs(avail) do
+            if f.value > CONFIG.MinOrangeFruitValue then
+                table.insert(orderedAvail, f)
+            end
+        end
+        for _, f in ipairs(avail) do
+            if f.value <= CONFIG.MinOrangeFruitValue then
+                table.insert(orderedAvail, f)
+            end
+        end
+
         if isInitiator then
             if myVal == 0 then
-                for _, f in ipairs(avail) do
+                for _, f in ipairs(orderedAvail) do
                     if not unmatchableFruits[f.name] then
                         SetDojoStatus(string.format("Đặt thử tại bàn: %s ($%d)", f.short, f.value))
                         local okP, reason = placeFruitOnTable(f.name)
@@ -4515,16 +4506,13 @@ local RunOrangeBeltTradeV7 = nil;
                     end
                 end
 
-                local allOwned = getSortedAvailableFruits(true)
-                for _, f in ipairs(allOwned) do
-                    if canResetFruit(f.name) then
-                        SetDojoStatus("Kho trùng hoàn toàn -> Rút " .. f.short .. " đi Reset mở chỗ trống...")
-                        executeResetFruitsList({ f.name })
-                        return
-                    end
-                end
-                SetDojoStatus("Không khớp được trái với " .. partner.Name .. " (toàn trái > 2M$) -> Tách bàn ghép cặp khác...")
+                -- Không Reset trái: nếu 2 acc trùng kho hoặc không có cặp trái nào khớp <= 40% thì tách bàn để ghép cặp với acc khác
+                SetDojoStatus("Kho trùng / lệch giá với " .. partner.Name .. " (KHÔNG Reset trái) -> Tách bàn đổi đối tác...")
                 deadlockedPartners[partner.UserId] = tick() + 75
+                blockedFruits = {}
+                unmatchableFruits = {}
+                triedCombos = {}
+                placedNorms = {}
                 GameBridge.standUp()
                 GoToAnyTradeSeat()
                 return
@@ -4569,9 +4557,20 @@ local RunOrangeBeltTradeV7 = nil;
                     removeFruitsFromTable(placedNorms)
                     placedNorms = {}
                 end
+                if not acc2WaitSince then acc2WaitSince = tick() end
+                if (tick() - acc2WaitSince) > 22 then
+                    acc2WaitSince = nil
+                    deadlockedPartners[partner.UserId] = tick() + 75
+                    SetDojoStatus("Quá 22s không ghép được trái với " .. partner.Name .. " -> Tách bàn đổi đối tác...")
+                    GameBridge.standUp()
+                    GoToAnyTradeSeat()
+                    return
+                end
                 SetDojoStatus("Đang ngồi yên tại bàn | Chờ " .. partner.Name .. " đặt trái...")
                 return
             end
+
+            acc2WaitSince = tick()
 
             if myVal == 0 or not isWithin40Percent(myVal, theirVal) then
                 if myVal > 0 then
@@ -5007,57 +5006,103 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     GameBridge.lastGachaAttemptAt = 0
+    GameBridge.gachaRetryInterval = 25
 
-    function GameBridge.ensureHasAtLeastOneFruit()
+    function GameBridge.hasFruitAboveThreshold(fruitsMap, minVal)
+        local threshold = tonumber(minVal) or CONFIG.MinOrangeFruitValue or 500000
+        local map = fruitsMap or GameBridge.getRealInventory()
+        local highestVal = 0
+        for fNorm, qty in pairs(map) do
+            if (tonumber(qty) or 0) > 0 then
+                local v = getFruitValue(fNorm)
+                if v > highestVal then
+                    highestVal = v
+                end
+                if v > threshold then
+                    return true, highestVal
+                end
+            end
+        end
+        return false, highestVal
+    end
+
+    function GameBridge.ensureOrangeBeltFruitReady()
         -- 1. Cất hết trái đang cầm sẵn trong Balo/Tay vào kho trước khi kiểm tra
         GameBridge.storeAnyBackpackFruits()
 
+        local threshold = CONFIG.MinOrangeFruitValue or 500000
         local fruits = GameBridge.getRealInventory()
-        if next(fruits) ~= nil then
+        local hasHighFruit, maxVal = GameBridge.hasFruitAboveThreshold(fruits, threshold)
+        if hasHighFruit then
             return true
         end
 
+        local isEmptyInv = (next(fruits) == nil)
         local now = tick()
-        if (now - GameBridge.lastGachaAttemptAt) < 20 then
-            local waitRemain = math.ceil(20 - (now - GameBridge.lastGachaAttemptAt))
-            SetDojoStatus("Kho 0 trái (Gacha đang hồi / chờ Server) -> Thử lại sau " .. tostring(waitRemain) .. "s...")
-            return false
+        local cooldownSec = isEmptyInv and 20 or (GameBridge.gachaRetryInterval or 45)
+
+        if (now - GameBridge.lastGachaAttemptAt) < cooldownSec then
+            if isEmptyInv then
+                local waitRemain = math.ceil(cooldownSec - (now - GameBridge.lastGachaAttemptAt))
+                SetDojoStatus("Kho 0 trái (Gacha đang hồi / chờ Server) -> Thử lại sau " .. tostring(waitRemain) .. "s...")
+                return false
+            end
+            -- Kho vẫn có trái <= 500k nhưng Gacha vừa quay/đang hồi -> vẫn cho phép ngồi bàn Trade tạm bằng trái hiện có
+            return true
         end
+
+        -- Nếu đang mở dở bảng Trade có đặt trái khớp với đối tác thì không ngắt giữa chừng
+        if not isEmptyInv and getTradeFrame() then
+            local myV, theirV = readTradeValues()
+            if myV > 0 or theirV > 0 then
+                return true
+            end
+        end
+
         GameBridge.lastGachaAttemptAt = now
 
-        -- 2. Nếu đang ngồi ghế Trade hoặc mở bảng Trade thì đứng dậy để không bị khóa giao dịch (KHÔNG cần bay tới NPC Zioles)
+        -- 2. Nếu đang ngồi ghế Trade hoặc mở bảng Trade thì đứng dậy để quay Random Fruit từ xa không bị khóa
         if mySeatIndex() or getTradeFrame() then
             GameBridge.standUp()
             task.wait(0.25)
         end
 
-        SetDojoStatus("Kho đang có 0 trái -> Đang Random trái từ xa (BFNEW)...")
-        local okRoll, rollMsg = GameBridge.randomFruitRemote()
+        if isEmptyInv then
+            SetDojoStatus("Kho 0 trái -> Đang Random Fruit từ xa (BFNEW)...")
+        else
+            SetDojoStatus(string.format("Kho chưa có trái > %d$ (cao nhất %d$) -> Đang Random Fruit từ xa...", threshold, maxVal))
+        end
+
+        local okRoll, rollMsg, rolledTool = GameBridge.randomFruitRemote()
 
         if okRoll then
+            GameBridge.gachaRetryInterval = 25
             SetDojoStatus("Random từ xa OK: " .. tostring(rollMsg) .. " -> Đang cất vào kho...")
         else
+            -- Nếu Gacha đang hồi 2 tiếng thì giãn thời gian kiểm tra lại lên 60s để không làm gián đoạn việc ngồi ghế Trade
+            GameBridge.gachaRetryInterval = 60
             warn("[V7 Remote Gacha] Roll failed:", rollMsg)
         end
 
-        -- 3. Cất trái vừa Random được từ Balo vào Kho (dùng OriginalName chuẩn)
-        if okRoll or findAnyFruitToolInBag() then
+        -- 3. Cất trái vừa Random được từ Balo vào Kho (KHÔNG Reset nhân vật kể cả khi trái vừa quay bị trùng kho)
+        if okRoll or rolledTool or findAnyFruitToolInBag() then
             GameBridge.storeAnyBackpackFruits()
             lastValidFruitsCache = nil
             task.wait(0.4)
         end
 
         local afterFruits = GameBridge.getRealInventory()
+        local hasHighAfter, maxValAfter = GameBridge.hasFruitAboveThreshold(afterFruits, threshold)
         if next(afterFruits) ~= nil then
-            for fNorm, qty in pairs(afterFruits) do
-                if qty > 0 then
-                    SetDojoStatus("Đã Random từ xa & cất thành công trái: " .. toGameFruitName(fNorm) .. "!")
-                    break
-                end
+            if okRoll then
+                SetDojoStatus(string.format("Đã Random & cất kho: %s (cao nhất kho: %d$)!", tostring(rollMsg), maxValAfter))
+                blockedFruits = {}
+                unmatchableFruits = {}
+                triedCombos = {}
+            elseif not hasHighAfter then
+                local reasonShort = (type(rollMsg) == "string" and rollMsg ~= "") and (" [" .. rollMsg .. "]") or ""
+                SetDojoStatus(string.format("Chưa Random thêm được trái > %d$%s -> Tạm Trade trái hiện có...", threshold, reasonShort))
             end
-            blockedFruits = {}
-            unmatchableFruits = {}
-            triedCombos = {}
             return true
         end
 
@@ -5067,6 +5112,8 @@ local RunOrangeBeltTradeV7 = nil;
         SetDojoStatus("Kho vẫn 0 trái -> Random từ xa thất bại" .. reasonText)
         return false
     end
+
+    GameBridge.ensureHasAtLeastOneFruit = GameBridge.ensureOrangeBeltFruitReady
 
     env.GameBridge = GameBridge
     env.TradeCoordinator = TradeCoordinator
@@ -5078,12 +5125,12 @@ local RunOrangeBeltTradeV7 = nil;
         local completedJobIds = {}
         local lastQuestCheck = 0
 
-        -- Kiểm tra ngay từ đầu: nếu kho trống 0 trái -> tự cất từ Balo hoặc tự Random Gacha ngay!
-        GameBridge.ensureHasAtLeastOneFruit()
+        -- Kiểm tra ngay khi vào Nhiệm vụ Đai Cam: nếu không có trái nào > 500,000$ -> tự Random Fruit ngay!
+        GameBridge.ensureOrangeBeltFruitReady()
 
         -- In báo cáo kho trái thật khi bắt đầu làm Đai Cam
         local initAcc = GameBridge.buildLocalAccount()
-        print("=== [V7 ORANGE BELT] KHO TRÁI THẬT CỦA " .. tostring(initAcc.id) .. " ===")
+        print("=== [V7 ORANGE BELT - NO RESET] KHO TRÁI THẬT CỦA " .. tostring(initAcc.id) .. " ===")
         for _, entry in ipairs(FRUIT_CATALOG) do
             local c = initAcc.fruits[entry.name]
             if c and c > 0 then
@@ -5094,10 +5141,10 @@ local RunOrangeBeltTradeV7 = nil;
         GameBridge.travelToTradeHub()
 
         while not HasDojoItem(belt.itemName) do
-            -- Bọc thêm ngoặc đơn ((...)) để chỉ lấy đúng bảng fruits thứ 1, không truyền nhầm maxStorage vào next()
             local curFruits = GameBridge.getRealInventory()
-            if next(curFruits) == nil then
-                if not GameBridge.ensureHasAtLeastOneFruit() then
+            local hasHighFruit = GameBridge.hasFruitAboveThreshold(curFruits, CONFIG.MinOrangeFruitValue)
+            if not hasHighFruit then
+                if not GameBridge.ensureOrangeBeltFruitReady() then
                     task.wait(3)
                 end
             end
