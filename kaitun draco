@@ -4276,6 +4276,122 @@ local RunOrangeBeltTradeV7 = nil;
         end
     end
 
+    -- Tự động cất mọi trái đang nằm lẻ trong Balo/Tay vào Kho + Tự Random Gacha nếu kho rỗng 0 trái
+    function GameBridge.storeAnyBackpackFruits()
+        local commf = CommF()
+        if not commf then return false end
+        local storedAny = false
+
+        for _, container in ipairs({ Backpack(), LocalPlayer.Character }) do
+            if container then
+                for _, item in ipairs(container:GetChildren()) do
+                    if item:IsA("Tool") then
+                        local rawToolName = tostring(item.Name)
+                        local lowerName = string.lower(rawToolName)
+                        local matchedNorm = nil
+
+                        if lowerName:find("fruit", 1, true) then
+                            matchedNorm = normalizeFruitKey(lowerName:gsub("%s*fruit.*$", ""))
+                        else
+                            local tryNorm = normalizeFruitKey(rawToolName)
+                            if FRUIT_VALUES[tryNorm] then
+                                matchedNorm = tryNorm
+                            end
+                        end
+
+                        if matchedNorm and FRUIT_VALUES[matchedNorm] then
+                            local storeKey = toGameFruitName(matchedNorm)
+                            SetDojoStatus("Phát hiện trái trong Balo (" .. rawToolName .. ") -> Đang cất vào kho...")
+                            pcall(function()
+                                commf:InvokeServer("StoreFruit", storeKey, item)
+                            end)
+                            task.wait(0.35)
+                            -- Nếu StoreKey mặc định chưa khớp tên nội bộ (VD tên cũ/mới), thử thêm dạng Short-Short
+                            if item.Parent == Backpack() or item.Parent == LocalPlayer.Character then
+                                local short = NORM_TO_SHORT[matchedNorm]
+                                if short then
+                                    pcall(function()
+                                        commf:InvokeServer("StoreFruit", short .. "-" .. short, item)
+                                    end)
+                                    task.wait(0.35)
+                                end
+                            end
+                            storedAny = true
+                        end
+                    end
+                end
+            end
+        end
+
+        if storedAny then
+            lastValidFruitsCache = nil -- Xóa cache cũ để cập nhật kho mới ngay lập tức
+        end
+        return storedAny
+    end
+
+    GameBridge.lastGachaAttemptAt = 0
+
+    function GameBridge.ensureHasAtLeastOneFruit()
+        -- 1. Cất hết trái đang cầm sẵn trong Balo (nếu có) vào kho trước khi kiểm tra
+        GameBridge.storeAnyBackpackFruits()
+
+        local fruits = GameBridge.getRealInventory()
+        if next(fruits) ~= nil then
+            return true
+        end
+
+        -- Tránh spam gọi Gacha liên tục nếu nhân vật đang dính cooldown 2 tiếng hoặc thiếu Beli
+        local now = tick()
+        if (now - GameBridge.lastGachaAttemptAt) < 20 then
+            local waitRemain = math.ceil(20 - (now - GameBridge.lastGachaAttemptAt))
+            SetDojoStatus("Kho 0 trái (Gacha đang hồi / thiếu Beli) -> Thử Random lại sau " .. tostring(waitRemain) .. "s...")
+            return false
+        end
+        GameBridge.lastGachaAttemptAt = now
+
+        -- 2. Đứng dậy khỏi ghế (nếu đang ngồi) và dịch chuyển về sảnh Mansion (NPC Zioles / Cousin đứng ngay trong Mansion)
+        if mySeatIndex() then
+            GameBridge.standUp()
+        end
+        GameBridge.travelToTradeHub()
+        task.wait(0.4)
+
+        SetDojoStatus("Kho đang có 0 trái -> Tự động Random trái ác quỷ (Cousin Gacha)...")
+        local commf = CommF()
+        if commf then
+            -- Thử gọi mua Random Gacha qua Remote chuẩn của Blox Fruits
+            pcall(function()
+                commf:InvokeServer("Cousin", "Check")
+            end)
+            task.wait(0.25)
+            pcall(function()
+                commf:InvokeServer("Cousin", "Buy")
+            end)
+            task.wait(1.0)
+        end
+
+        -- 3. Cất trái vừa Random được từ Balo vào Kho để sẵn sàng đặt lên bàn Trade
+        GameBridge.storeAnyBackpackFruits()
+        lastValidFruitsCache = nil
+
+        local afterFruits = GameBridge.getRealInventory()
+        if next(afterFruits) ~= nil then
+            for fNorm, qty in pairs(afterFruits) do
+                if qty > 0 then
+                    SetDojoStatus("Đã Random & cất thành công trái: " .. toGameFruitName(fNorm) .. "!")
+                    break
+                end
+            end
+            blockedFruits = {}
+            unmatchableFruits = {}
+            triedCombos = {}
+            return true
+        end
+
+        SetDojoStatus("Kho vẫn 0 trái (chưa đủ Beli hoặc Gacha chưa hồi xong 2h)!")
+        return false
+    end
+
     env.GameBridge = GameBridge
     env.TradeCoordinator = TradeCoordinator
     env.SyncManager = SyncManager
@@ -4286,7 +4402,10 @@ local RunOrangeBeltTradeV7 = nil;
         local completedJobIds = {}
         local lastQuestCheck = 0
 
-        -- In báo cáo kho trái thật qua getgc(true) khi bắt đầu làm Đai Cam
+        -- Kiểm tra ngay từ đầu: nếu kho trống 0 trái -> tự cất từ Balo hoặc tự Random Gacha ngay!
+        GameBridge.ensureHasAtLeastOneFruit()
+
+        -- In báo cáo kho trái thật khi bắt đầu làm Đai Cam
         local initAcc = GameBridge.buildLocalAccount()
         print("=== [V7 ORANGE BELT] KHO TRÁI THẬT CỦA " .. tostring(initAcc.id) .. " ===")
         for _, entry in ipairs(FRUIT_CATALOG) do
@@ -4299,6 +4418,12 @@ local RunOrangeBeltTradeV7 = nil;
         GameBridge.travelToTradeHub()
 
         while not HasDojoItem(belt.itemName) do
+            -- Liên tục bảo vệ trong vòng lặp: nếu vừa Reset mất trái cuối cùng làm kho về 0 -> tự Random trái mới trước khi ngồi ghế!
+            if next(GameBridge.getRealInventory()) == nil then
+                if not GameBridge.ensureHasAtLeastOneFruit() then
+                    task.wait(3)
+                end
+            end
             local tradeDone = ScreenHasTradeText()
 
             if not tradeDone then
