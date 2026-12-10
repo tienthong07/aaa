@@ -4277,6 +4277,58 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     -- Tự động cất mọi trái đang nằm lẻ trong Balo/Tay vào Kho + Tự Random Gacha nếu kho rỗng 0 trái
+    -- Tự động cất mọi trái đang nằm lẻ trong Balo/Tay vào Kho + Tự Random Gacha nếu kho rỗng 0 trái
+    local LEGACY_STORE_KEYS = {
+        ["blade-blade"]         = "Chop-Chop",
+        ["eagle-eagle"]         = "Falcon-Falcon",
+        ["creation-creation"]   = "Barrier-Barrier",
+        ["lightning-lightning"] = "Rumble-Rumble",
+        ["tiger-tiger"]         = "Leopard-Leopard",
+    }
+
+    local function matchFruitToolInfo(item)
+        if not item or not item:IsA("Tool") then return nil, nil end
+        local origAttr = item:GetAttribute("OriginalName")
+        local rawToolName = tostring(item.Name or "")
+        local lowerName = string.lower(rawToolName)
+
+        if type(origAttr) == "string" and origAttr ~= "" then
+            local normFromOrig = normalizeFruitKey(origAttr)
+            if FRUIT_VALUES[normFromOrig] then
+                return normFromOrig, origAttr
+            end
+        end
+
+        if lowerName:find("fruit", 1, true) then
+            local stripped = lowerName:gsub("%s*fruit.*$", "")
+            local norm = normalizeFruitKey(stripped)
+            if FRUIT_VALUES[norm] then
+                return norm, origAttr
+            end
+        end
+
+        local directNorm = normalizeFruitKey(rawToolName)
+        if FRUIT_VALUES[directNorm] then
+            return directNorm, origAttr
+        end
+
+        return nil, nil
+    end
+
+    local function findAnyFruitToolInBag()
+        for _, container in ipairs({ Backpack(), LocalPlayer.Character }) do
+            if container then
+                for _, item in ipairs(container:GetChildren()) do
+                    local matchedNorm = matchFruitToolInfo(item)
+                    if matchedNorm then
+                        return item, matchedNorm
+                    end
+                end
+            end
+        end
+        return nil, nil
+    end
+
     function GameBridge.storeAnyBackpackFruits()
         local commf = CommF()
         if not commf then return false end
@@ -4285,37 +4337,41 @@ local RunOrangeBeltTradeV7 = nil;
         for _, container in ipairs({ Backpack(), LocalPlayer.Character }) do
             if container then
                 for _, item in ipairs(container:GetChildren()) do
-                    if item:IsA("Tool") then
-                        local rawToolName = tostring(item.Name)
-                        local lowerName = string.lower(rawToolName)
-                        local matchedNorm = nil
-
-                        if lowerName:find("fruit", 1, true) then
-                            matchedNorm = normalizeFruitKey(lowerName:gsub("%s*fruit.*$", ""))
-                        else
-                            local tryNorm = normalizeFruitKey(rawToolName)
-                            if FRUIT_VALUES[tryNorm] then
-                                matchedNorm = tryNorm
+                    local matchedNorm, origAttr = matchFruitToolInfo(item)
+                    if matchedNorm then
+                        local candidateKeys = {}
+                        local seenKeys = {}
+                        local function addKey(k)
+                            if type(k) == "string" and k ~= "" and not seenKeys[k] then
+                                seenKeys[k] = true
+                                table.insert(candidateKeys, k)
                             end
                         end
 
-                        if matchedNorm and FRUIT_VALUES[matchedNorm] then
-                            local storeKey = toGameFruitName(matchedNorm)
-                            SetDojoStatus("Phát hiện trái trong Balo (" .. rawToolName .. ") -> Đang cất vào kho...")
-                            pcall(function()
-                                commf:InvokeServer("StoreFruit", storeKey, item)
+                        -- Ưu tiên số 1: OriginalName gốc trên Tool (bắt buộc cho các trái rework)
+                        addKey(origAttr)
+                        addKey(toGameFruitName(matchedNorm))
+                        addKey(LEGACY_STORE_KEYS[matchedNorm])
+                        local short = NORM_TO_SHORT[matchedNorm]
+                        if short then
+                            addKey(short .. "-" .. short)
+                        end
+
+                        SetDojoStatus("Phát hiện trái trong Balo (" .. tostring(item.Name) .. ") -> Đang cất vào kho...")
+                        for _, key in ipairs(candidateKeys) do
+                            if item.Parent ~= Backpack() and item.Parent ~= LocalPlayer.Character then
+                                break
+                            end
+                            local okStore, resStore = pcall(function()
+                                return commf:InvokeServer("StoreFruit", key, item)
                             end)
                             task.wait(0.35)
-                            -- Nếu StoreKey mặc định chưa khớp tên nội bộ (VD tên cũ/mới), thử thêm dạng Short-Short
-                            if item.Parent == Backpack() or item.Parent == LocalPlayer.Character then
-                                local short = NORM_TO_SHORT[matchedNorm]
-                                if short then
-                                    pcall(function()
-                                        commf:InvokeServer("StoreFruit", short .. "-" .. short, item)
-                                    end)
-                                    task.wait(0.35)
-                                end
+                            if okStore and resStore == true then
+                                break
                             end
+                        end
+
+                        if item.Parent ~= Backpack() and item.Parent ~= LocalPlayer.Character then
                             storedAny = true
                         end
                     end
@@ -4324,15 +4380,150 @@ local RunOrangeBeltTradeV7 = nil;
         end
 
         if storedAny then
-            lastValidFruitsCache = nil -- Xóa cache cũ để cập nhật kho mới ngay lập tức
+            lastValidFruitsCache = nil
+            task.wait(0.5)
         end
         return storedAny
+    end
+
+    local MANSION_GACHA_FALLBACK_CF = CFrame.new(-12555.5, 337.2, -7476.5)
+
+    local function findGachaNPC()
+        local keywords = { "blox fruit gacha", "zioles", "blox fruit dealer cousin", "dealer cousin" }
+        local folders = {
+            Workspace:FindFirstChild("NPCs"),
+            ReplicatedStorage:FindFirstChild("NPCs"),
+        }
+
+        for _, folder in ipairs(folders) do
+            if folder then
+                for _, npc in ipairs(folder:GetChildren()) do
+                    if npc:IsA("Model") then
+                        local low = string.lower(npc.Name)
+                        for _, kw in ipairs(keywords) do
+                            if low:find(kw, 1, true) then
+                                local hrp = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChild("Head")
+                                local cf = (hrp and hrp.CFrame) or (pcall(npc.GetPivot, npc) and npc:GetPivot()) or nil
+                                if cf then
+                                    return npc, cf
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("Model") then
+                local low = string.lower(obj.Name)
+                for _, kw in ipairs(keywords) do
+                    if low:find(kw, 1, true) then
+                        local hrp = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Head")
+                        if hrp then
+                            return obj, hrp.CFrame
+                        end
+                    end
+                end
+            end
+        end
+
+        return nil, MANSION_GACHA_FALLBACK_CF
+    end
+
+    local function fireGachaWindowActivity()
+        local reportRemote = ReplicatedStorage:FindFirstChild("ReportActivity", true)
+        if reportRemote and reportRemote:IsA("RemoteEvent") then
+            pcall(function()
+                reportRemote:FireServer("GachaWindow")
+            end)
+        end
+    end
+
+    local function tryGachaViaNPCAndUI(npc)
+        if npc and npc:IsDescendantOf(Workspace) then
+            for _, d in ipairs(npc:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and type(fireproximityprompt) == "function" then
+                    pcall(function()
+                        d.HoldDuration = 0
+                        fireproximityprompt(d)
+                    end)
+                elseif d:IsA("ClickDetector") and type(fireclickdetector) == "function" then
+                    pcall(fireclickdetector, d)
+                end
+            end
+        end
+
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.wait(0.15)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        task.wait(0.45)
+
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return end
+
+        -- 1. Hộp thoại Dialogue truyền thống của Zioles
+        local main = pg:FindFirstChild("Main")
+        local dialogue = main and main:FindFirstChild("Dialogue")
+        if dialogue and dialogue.Visible then
+            local opt1 = dialogue:FindFirstChild("Option1", true)
+            if opt1 and opt1:IsA("GuiButton") and opt1.Visible then
+                ClickGuiButton(opt1)
+                task.wait(0.4)
+            end
+            if dialogue.Visible then
+                local opt1Again = dialogue:FindFirstChild("Option1", true)
+                if opt1Again and opt1Again:IsA("GuiButton") and opt1Again.Visible then
+                    ClickGuiButton(opt1Again)
+                    task.wait(0.4)
+                end
+            end
+        end
+
+        -- 2. Giao diện GachaWindow mới (nếu mở bằng UI riêng)
+        for _, gui in ipairs(pg:GetChildren()) do
+            if gui ~= StatusGui and (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) then
+                local gName = string.lower(gui.Name)
+                if gName:find("gacha", 1, true) or gName:find("cousin", 1, true) or gName:find("zioles", 1, true) then
+                    for _, btn in ipairs(gui:GetDescendants()) do
+                        if btn:IsA("GuiButton") and btn.Visible and btn.AbsoluteSize.X > 20 and btn.AbsoluteSize.Y > 16 then
+                            local txt = string.lower(tostring((btn:IsA("TextButton") and btn.Text) or btn.Name or ""))
+                            for _, sub in ipairs(btn:GetDescendants()) do
+                                if sub:IsA("TextLabel") and sub.Text ~= "" then
+                                    txt = txt .. " " .. string.lower(sub.Text)
+                                end
+                            end
+                            local isCloseOrRobux = txt:find("close", 1, true)
+                                or txt:find("cancel", 1, true)
+                                or txt:find("exit", 1, true)
+                                or txt:find("robux", 1, true)
+                                or txt:find("token", 1, true)
+                                or txt == "x"
+                            if not isCloseOrRobux and (
+                                txt:find("buy", 1, true)
+                                or txt:find("roll", 1, true)
+                                or txt:find("random", 1, true)
+                                or txt:find("spin", 1, true)
+                                or txt:find("beli", 1, true)
+                                or txt:find("$", 1, true)
+                                or txt:find("mua", 1, true)
+                                or txt:find("quay", 1, true)
+                            ) then
+                                ClickGuiButton(btn)
+                                task.wait(0.4)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
 
     GameBridge.lastGachaAttemptAt = 0
 
     function GameBridge.ensureHasAtLeastOneFruit()
-        -- 1. Cất hết trái đang cầm sẵn trong Balo (nếu có) vào kho trước khi kiểm tra
+        -- 1. Cất hết trái đang cầm sẵn trong Balo/Tay vào kho trước khi kiểm tra
         GameBridge.storeAnyBackpackFruits()
 
         local fruits = GameBridge.getRealInventory()
@@ -4340,39 +4531,76 @@ local RunOrangeBeltTradeV7 = nil;
             return true
         end
 
-        -- Tránh spam gọi Gacha liên tục nếu nhân vật đang dính cooldown 2 tiếng hoặc thiếu Beli
         local now = tick()
         if (now - GameBridge.lastGachaAttemptAt) < 20 then
             local waitRemain = math.ceil(20 - (now - GameBridge.lastGachaAttemptAt))
-            SetDojoStatus("Kho 0 trái (Gacha đang hồi / thiếu Beli) -> Thử Random lại sau " .. tostring(waitRemain) .. "s...")
+            SetDojoStatus("Kho 0 trái (Gacha đang hồi / chờ Server) -> Thử lại sau " .. tostring(waitRemain) .. "s...")
             return false
         end
         GameBridge.lastGachaAttemptAt = now
 
-        -- 2. Đứng dậy khỏi ghế (nếu đang ngồi) và dịch chuyển về sảnh Mansion (NPC Zioles / Cousin đứng ngay trong Mansion)
+        -- 2. Đứng dậy khỏi ghế Trade và bay sát tới NPC Blox Fruit Gacha (Zioles) trong Mansion
         if mySeatIndex() then
             GameBridge.standUp()
         end
         GameBridge.travelToTradeHub()
-        task.wait(0.4)
+        task.wait(0.3)
 
-        SetDojoStatus("Kho đang có 0 trái -> Tự động Random trái ác quỷ (Cousin Gacha)...")
-        local commf = CommF()
-        if commf then
-            -- Thử gọi mua Random Gacha qua Remote chuẩn của Blox Fruits
-            pcall(function()
-                commf:InvokeServer("Cousin", "Check")
-            end)
-            task.wait(0.25)
-            pcall(function()
-                commf:InvokeServer("Cousin", "Buy")
-            end)
-            task.wait(1.0)
+        local npc, npcCF = findGachaNPC()
+        if npcCF then
+            SetDojoStatus("Đang bay lại gần NPC Blox Fruit Gacha (Zioles)...")
+            TweenTo(npcCF * CFrame.new(0, 0, 3.5), 210)
+            K4CancelMoveTween()
+            task.wait(0.35)
+            npc = select(1, findGachaNPC()) or npc
         end
 
-        -- 3. Cất trái vừa Random được từ Balo vào Kho để sẵn sàng đặt lên bàn Trade
+        SetDojoStatus("Kho đang có 0 trái -> Đang Random trái ác quỷ (Zioles Gacha)...")
+        local commf = CommF()
+        local buyResult = nil
+
+        if commf then
+            fireGachaWindowActivity()
+            task.wait(0.15)
+            pcall(function() commf:InvokeServer("Cousin", "CheckTime") end)
+            pcall(function() commf:InvokeServer("Cousin", "Check") end)
+            task.wait(0.2)
+            fireGachaWindowActivity()
+            task.wait(0.1)
+            local okBuy, res = pcall(function()
+                return commf:InvokeServer("Cousin", "Buy")
+            end)
+            if okBuy then
+                buyResult = res
+            end
+        end
+
+        -- Chờ tối đa 2s xem Tool trái đã rơi vào Balo/Tay chưa
+        local waitBag1 = tick() + 2.0
+        while tick() < waitBag1 and not findAnyFruitToolInBag() do
+            task.wait(0.2)
+        end
+
+        -- Nếu Remote trực tiếp chưa ra trái, thử tương tác trực tiếp NPC/UI Gacha + gọi lại Buy
+        if not findAnyFruitToolInBag() then
+            tryGachaViaNPCAndUI(npc)
+            if commf and not findAnyFruitToolInBag() then
+                fireGachaWindowActivity()
+                task.wait(0.15)
+                pcall(function()
+                    buyResult = commf:InvokeServer("Cousin", "Buy") or buyResult
+                end)
+            end
+            local waitBag2 = tick() + 4.5
+            while tick() < waitBag2 and not findAnyFruitToolInBag() do
+                task.wait(0.25)
+            end
+        end
+
+        -- 3. Cất trái vừa Random được từ Balo vào Kho (dùng OriginalName chuẩn)
         GameBridge.storeAnyBackpackFruits()
         lastValidFruitsCache = nil
+        task.wait(0.4)
 
         local afterFruits = GameBridge.getRealInventory()
         if next(afterFruits) ~= nil then
@@ -4388,7 +4616,8 @@ local RunOrangeBeltTradeV7 = nil;
             return true
         end
 
-        SetDojoStatus("Kho vẫn 0 trái (chưa đủ Beli hoặc Gacha chưa hồi xong 2h)!")
+        local extraInfo = (type(buyResult) == "string" or type(buyResult) == "number") and (" [" .. tostring(buyResult) .. "]") or ""
+        SetDojoStatus("Kho vẫn 0 trái (Gacha đang hồi 2h hoặc thiếu Beli)" .. extraInfo)
         return false
     end
 
