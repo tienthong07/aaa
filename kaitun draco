@@ -1712,6 +1712,36 @@ local function SailForSeaEvents()
     activeSailBoat = nil
 end
 
+local function ResetCharacterAndWait()
+    K4CancelMoveTween()
+    activeSailBoat = nil
+    SetDojoStatus("Đang reset nhân vật...")
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local respawned = false
+    local conn
+    conn = LocalPlayer.CharacterAdded:Connect(function()
+        respawned = true
+        if conn then conn:Disconnect() end
+    end)
+
+    if hum and hum.Health > 0 then
+        hum.Health = 0
+    end
+
+    local deadline = tick() + 15
+    while not respawned and tick() < deadline do
+        task.wait(0.2)
+    end
+    if conn then conn:Disconnect() end
+
+    local newChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    newChar:WaitForChild("HumanoidRootPart", 15)
+    newChar:WaitForChild("Humanoid", 15)
+    task.wait(1.5)
+end
+
 -- ====== ĐAI XANH LÁ (DOJO BELT GREEN): LÁI THUYỀN QUANH BIỂN 6 (DANGER LEVEL 6) 10 PHÚT ======
 getgenv().DojoGreenSailSeconds = tonumber(getgenv().DojoGreenSailSeconds) or 600 -- 10 phút (600 giây)
 getgenv().DojoGreenBoatSpeed = tonumber(getgenv().DojoGreenBoatSpeed) or 260
@@ -1937,9 +1967,11 @@ getgenv().DojoRandomRetryDelay = tonumber(getgenv().DojoRandomRetryDelay) or 15
 getgenv().TradeMaxDropValue = getgenv().TradeMaxDropValue or 2000000
 getgenv().TradeDropBlacklist = getgenv().TradeDropBlacklist or {}
 
-getgenv().DojoBlueRelayCenter = getgenv().DojoBlueRelayCenter or CFrame.new(5801.733887, 1208.568481, 877.088684) -- Sân khu vực Dojo Hydra (EXTRA_POS)
-getgenv().DojoBlueRelayRadius = tonumber(getgenv().DojoBlueRelayRadius) or 28
-getgenv().DojoBlueHoldDelay = tonumber(getgenv().DojoBlueHoldDelay) or 1.4
+-- Tọa độ sân trống ngoài trời trước cửa Dojo (không bị vướng vách gỗ trong nhà làm kẹt hướng bay / hút ngược trái)
+getgenv().DojoBlueRelayCenter = getgenv().DojoBlueRelayCenter or CFrame.new(5832.5, 1208.5, 875.0)
+getgenv().DojoBlueRelayRadius = tonumber(getgenv().DojoBlueRelayRadius) or 18
+getgenv().DojoBlueHoldDelay = tonumber(getgenv().DojoBlueHoldDelay) or 1.5
+getgenv().DojoBlueExpectedAccs = tonumber(getgenv().DojoBlueExpectedAccs) or 0 -- Để 0 = tự nhận diện các acc tại sân, hoặc đặt = 3 nếu muốn đợi đủ 3 acc mới bắt đầu
 
 local RunOrangeBeltTradeV7 = nil
 local RunBlueBeltRelay = nil;
@@ -4979,7 +5011,7 @@ local RunBlueBeltRelay = nil;
         pcall(function()
             hum:EquipTool(tool)
         end)
-        local deadline = tick() + 2.0
+        local deadline = tick() + 2.5
         repeat
             if tool.Parent == char then
                 return tool
@@ -4989,47 +5021,64 @@ local RunBlueBeltRelay = nil;
         return (tool.Parent == char) and tool or nil
     end
 
-    function GameBridge.dropPhysicalFruitTool(tool)
+    function GameBridge.dropPhysicalFruitTool(tool, retreatCF)
         if not isPhysicalFruitTool(tool) then
             return false, "Not a physical fruit"
         end
         K4CancelMoveTween()
-        local equipped = equipPhysicalFruitTool(tool)
-        if not equipped then
-            return false, "Cannot equip fruit"
-        end
-        closeFruitWindows()
-        local eatRemote = equipped:FindFirstChild("EatRemote", true)
-        if not eatRemote then
-            return false, "EatRemote not found"
-        end
-        local ok, result = pcall(function()
-            if eatRemote:IsA("RemoteFunction") then
-                return eatRemote:InvokeServer("Drop")
-            elseif eatRemote:IsA("RemoteEvent") then
-                eatRemote:FireServer("Drop")
-                return true
+
+        for attempt = 1, 3 do
+            local equipped = equipPhysicalFruitTool(tool)
+            if not equipped then
+                return false, "Cannot equip fruit"
             end
-            error("EatRemote invalid")
-        end)
-        closeFruitWindows()
-        if not ok then
-            return false, result
-        end
-        local waitDrop = tick() + 2.0
-        while tick() < waitDrop do
-            if equipped.Parent == Workspace or (equipped.Parent ~= LocalPlayer.Character and equipped.Parent ~= Backpack()) then
-                return true, true
+            closeFruitWindows()
+            task.wait(0.15)
+
+            local eatRemote = equipped:FindFirstChild("EatRemote", true)
+            if not eatRemote then
+                return false, "EatRemote not found"
             end
-            task.wait(0.08)
+
+            pcall(function()
+                if eatRemote:IsA("RemoteFunction") then
+                    task.spawn(function()
+                        pcall(function() eatRemote:InvokeServer("Drop") end)
+                    end)
+                elseif eatRemote:IsA("RemoteEvent") then
+                    eatRemote:FireServer("Drop")
+                end
+            end)
+
+            -- Nhấc nhân vật nhích nhẹ lên cao + lùi ra ngay lập tức sau 0.12s để hitbox tay/chân KHÔNG chạm hút ngược trái vừa rời tay!
+            task.wait(0.12)
+            closeFruitWindows()
+            local root = HumanoidRootPart()
+            if root and typeof(retreatCF) == "CFrame" then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = root.CFrame + Vector3.new(0, 6, 0)
+            end
+
+            local waitDrop = tick() + 1.8
+            while tick() < waitDrop do
+                if equipped.Parent == Workspace or (equipped.Parent ~= LocalPlayer.Character and equipped.Parent ~= Backpack()) then
+                    if typeof(retreatCF) == "CFrame" then
+                        TweenTo(retreatCF, 240)
+                        K4CancelMoveTween()
+                    end
+                    return true, true
+                end
+                task.wait(0.08)
+            end
         end
-        return result == true, result
+
+        return false, "Drop timeout"
     end
 
-    function GameBridge.dropAllPhysicalFruits()
+    function GameBridge.dropAllPhysicalFruits(retreatCF)
         local dropped, failed = 0, 0
         for _, tool in ipairs(getPhysicalFruitTools()) do
-            local okDrop = select(1, GameBridge.dropPhysicalFruitTool(tool))
+            local okDrop = select(1, GameBridge.dropPhysicalFruitTool(tool, retreatCF))
             if okDrop then
                 dropped = dropped + 1
             else
@@ -5041,15 +5090,18 @@ local RunBlueBeltRelay = nil;
     end
 
     local function findDroppedFruitsNear(centerPos, maxRadius)
-        local radius = tonumber(maxRadius) or 90
+        local radius = tonumber(maxRadius) or 95
         local list = {}
+        -- Quét cả Workspace trực tiếp và thư mục con (nếu server gom Tool rơi vào Folder)
         for _, inst in ipairs(Workspace:GetChildren()) do
-            local handle = inst:FindFirstChild("Handle")
-            local looksLikeFruit = isPhysicalFruitTool(inst) or (string.find(inst.Name, "Fruit", 1, true) ~= nil)
-            if looksLikeFruit and handle and handle:IsA("BasePart") then
-                local d = (handle.Position - centerPos).Magnitude
-                if d <= radius then
-                    table.insert(list, { tool = inst, handle = handle, dist = d })
+            if inst ~= LocalPlayer.Character and not Players:GetPlayerFromCharacter(inst) then
+                local handle = inst:FindFirstChild("Handle")
+                local looksLikeFruit = isPhysicalFruitTool(inst) or (inst:IsA("Tool") and string.find(inst.Name, "Fruit", 1, true) ~= nil)
+                if looksLikeFruit and handle and handle:IsA("BasePart") then
+                    local d = (handle.Position - centerPos).Magnitude
+                    if d <= radius then
+                        table.insert(list, { tool = inst, handle = handle, dist = d })
+                    end
                 end
             end
         end
@@ -5066,20 +5118,20 @@ local RunBlueBeltRelay = nil;
 
         local target = candidates[1]
         local fruit, handle = target.tool, target.handle
-        if not fruit or fruit.Parent ~= Workspace or not handle or not handle.Parent then
+        if not fruit or not fruit.Parent or not handle or not handle.Parent then
             return nil
         end
 
-        TweenTo(handle.CFrame * CFrame.new(0, 2.0, 0), 220)
+        TweenTo(CFrame.new(handle.Position + Vector3.new(0, 2.0, 0)), 220)
         K4CancelMoveTween()
 
-        local deadline = tick() + 2.2
+        local deadline = tick() + 2.5
         repeat
             local root = HumanoidRootPart()
             if root and fruit.Parent == Workspace and handle.Parent then
                 pcall(function()
                     root.AssemblyLinearVelocity = Vector3.zero
-                    root.CFrame = handle.CFrame * CFrame.new(0, 1.2, 0)
+                    root.CFrame = handle.CFrame * CFrame.new(0, 1.0, 0)
                     if type(firetouchinterest) == "function" then
                         firetouchinterest(root, handle, 0)
                         task.wait()
@@ -5100,14 +5152,14 @@ local RunBlueBeltRelay = nil;
 
     local function goToBlueRelayArea()
         local centerCF = (typeof(env.DojoBlueRelayCenter) == "CFrame" and env.DojoBlueRelayCenter)
-            or CFrame.new(5801.733887, 1208.568481, 877.088684)
+            or CFrame.new(5832.5, 1208.5, 875.0)
         local root = HumanoidRootPart()
         local dist = root and (root.Position - centerCF.Position).Magnitude or math.huge
-        if dist <= 45 then
+        if dist <= 35 then
             return centerCF
         end
 
-        SetDojoStatus("Đang di chuyển tới điểm tập kết Đai Xanh Dương (Hydra)...")
+        SetDojoStatus("Đang di chuyển tới sân tập kết Đai Xanh Dương (Hydra)...")
         if dist > 1500 then
             local commf = CommF()
             if commf then
@@ -5124,13 +5176,13 @@ local RunBlueBeltRelay = nil;
             end
         end
 
-        SafeFlyTo(centerCF * CFrame.new(0, 3, 0), 1320)
+        SafeFlyTo(centerCF * CFrame.new(0, 2, 0), 1320)
         K4CancelMoveTween()
         return centerCF
     end
 
     local function getBlueRelayParticipants(centerPos)
-        local radius = math.max(tonumber(env.DojoBlueRelayRadius) or 28, 18) + 45
+        local radius = math.max(tonumber(env.DojoBlueRelayRadius) or 18, 14) + 65
         local list = {}
         for _, p in ipairs(Players:GetPlayers()) do
             if p == LocalPlayer or isMyAccount(p) then
@@ -5142,23 +5194,29 @@ local RunBlueBeltRelay = nil;
                 end
             end
         end
-        -- Sắp xếp cố định theo UserId tăng dần:
-        -- Rank 1 = Acc đầu tiên (chịu trách nhiệm Random Fruit & nhận lại trái từ Acc cuối)
-        -- Rank 2..N-1 = Các Acc giữa (nhặt xong vứt chuyển tiếp)
-        -- Rank N = Acc cuối cùng (nhặt xong vứt trả lại đúng chỗ Acc 1)
         table.sort(list, function(a, b)
             return a.UserId < b.UserId
         end)
         return list
     end
 
+    -- Xếp đội hình theo hàng ngang / vòng tròn nhỏ gọn trên mặt sân phẳng trước Dojo (không đâm xuyên vách tường!)
     local function calcRelayStationCF(centerCF, rank, totalCount)
-        local radius = math.max(tonumber(env.DojoBlueRelayRadius) or 26, 18)
+        local radius = math.max(tonumber(env.DojoBlueRelayRadius) or 18, 14)
         local count = math.max(totalCount, 2)
         local angle = ((rank - 1) / count) * (math.pi * 2)
         local offset = Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
         local pos = centerCF.Position + offset
         return CFrame.new(pos, centerCF.Position)
+    end
+
+    -- Vị trí đặt trái cho người nhận `targetRank`: đặt cách trạm người nhận 4.5 studs về phía tâm sân
+    -- -> Người vứt KHÔNG chạm vào người nhận (không bị đẩy kẹt nhau), và người nhận chỉ nhích 4.5 studs là nhặt gọn!
+    local function calcDropZoneForStation(centerCF, stationCF)
+        local toCenter = (centerCF.Position - stationCF.Position)
+        local dir = (toCenter.Magnitude > 0.1) and toCenter.Unit or Vector3.new(0, 0, 1)
+        local dropPos = stationCF.Position + dir * 4.5
+        return CFrame.new(dropPos, stationCF.Position)
     end
 
     local function unstoreCheapestFruitForRelay()
@@ -5188,12 +5246,14 @@ local RunBlueBeltRelay = nil;
         local centerCF = goToBlueRelayArea()
 
         local pickedOnceThisRound = false
+        local passedFruitOnward = false
         local rollerDroppedThisRound = false
         local rollerReclaimedThisRound = false
         local lastRollTryAt = 0
         local roundStartedAt = tick()
         local lastQuestCheck = 0
         local waitPeersStart = tick()
+        local justDroppedCooldownUntil = 0
 
         while not HasDojoItem(belt.itemName) do
             local root = HumanoidRootPart()
@@ -5201,12 +5261,13 @@ local RunBlueBeltRelay = nil;
             if not root or not hum or hum.Health <= 0 then
                 task.wait(1)
             else
-                if (root.Position - centerCF.Position).Magnitude > 110 then
+                if (root.Position - centerCF.Position).Magnitude > 100 then
                     centerCF = goToBlueRelayArea()
                 end
 
                 local participants = getBlueRelayParticipants(centerCF.Position)
                 local totalAccs = #participants
+                local minRequiredAccs = math.max(2, tonumber(env.DojoBlueExpectedAccs) or 2)
                 local myRank = 1
                 for idx, p in ipairs(participants) do
                     if p == LocalPlayer then
@@ -5215,24 +5276,28 @@ local RunBlueBeltRelay = nil;
                     end
                 end
 
-                if totalAccs < 2 then
-                    -- Chờ các Acc phụ cùng bay lên điểm tập kết
+                if totalAccs < minRequiredAccs then
                     K4CancelMoveTween()
-                    if (root.Position - centerCF.Position).Magnitude > 12 then
+                    if (root.Position - centerCF.Position).Magnitude > 10 then
                         TweenTo(centerCF, 200)
                         K4CancelMoveTween()
                     end
                     local waited = math.floor(tick() - waitPeersStart)
-                    SetDojoStatus(string.format("Đang tại điểm tập kết Đai Lam | Chờ Acc khác tới (%ds)...", waited))
-                    -- Nếu có trái rơi sẵn dưới đất của ai vứt cho mình thì nhặt luôn
-                    local stray = findDroppedFruitsNear(centerCF.Position, 75)
-                    if #stray > 0 and not pickedOnceThisRound then
-                        local got = GameBridge.collectSingleDroppedFruit(centerCF.Position, 75)
-                        if got then
-                            pickedOnceThisRound = true
-                            SetDojoStatus("Đã nhặt trái rơi -> Vứt trả lại ra sân...")
-                            task.wait(1.0)
-                            GameBridge.dropPhysicalFruitTool(got)
+                    SetDojoStatus(string.format("Tại sân Đai Lam (%d/%d Acc) | Chờ đủ Acc tới (%ds)...",
+                        totalAccs, minRequiredAccs, waited))
+
+                    -- Nếu có trái rơi sẵn dưới đất và chưa nhặt thì nhặt rồi vứt trả lại ra sân
+                    if tick() >= justDroppedCooldownUntil then
+                        local stray = findDroppedFruitsNear(centerCF.Position, 65)
+                        if #stray > 0 and not pickedOnceThisRound then
+                            local got = GameBridge.collectSingleDroppedFruit(centerCF.Position, 65)
+                            if got then
+                                pickedOnceThisRound = true
+                                task.wait(1.2)
+                                GameBridge.dropPhysicalFruitTool(got, centerCF * CFrame.new(8, 0, 0))
+                                justDroppedCooldownUntil = tick() + 4.0
+                                passedFruitOnward = true
+                            end
                         end
                     end
                 else
@@ -5242,147 +5307,145 @@ local RunBlueBeltRelay = nil;
                     local nextRank = isLastAcc and 1 or (myRank + 1)
                     local nextPartner = participants[nextRank]
                     local nextStationCF = calcRelayStationCF(centerCF, nextRank, totalAccs)
+                    local nextDropCF = calcDropZoneForStation(centerCF, nextStationCF)
 
-                    -- Đứng đúng vị trí trạm của mình trên vòng tròn (cách nhau ~26-50 studs để không nhặt nhầm của nhau!)
-                    if (root.Position - myStationCF.Position).Magnitude > 7 then
+                    -- Giữ đúng vị trí trạm của mình trên sân
+                    if (root.Position - myStationCF.Position).Magnitude > 5.5 then
                         TweenTo(myStationCF, 220)
                         K4CancelMoveTween()
                     end
 
                     if isRoller then
-                        -- ================== VAI TRÒ ACC 1 (ACC RANDOM FRUIT & NHẬN TRẢ CUỐI CÙNG) ==================
+                        -- ================== VAI TRÒ ACC 1 (RANDOM FRUIT -> VỨT CHO ACC 2 -> CHỜ ACC CUỐI TRẢ LẠI) ==================
                         if not rollerDroppedThisRound then
                             local myTools = getPhysicalFruitTools()
                             local fruitToDrop = myTools[1]
 
-                            if not fruitToDrop and (tick() - lastRollTryAt >= 12) then
+                            if not fruitToDrop and (tick() - lastRollTryAt >= 10) then
                                 lastRollTryAt = tick()
-                                SetDojoStatus(string.format("[Acc 1/%d] Đang Random Fruit khởi tạo dây chuyền Đai Lam...", totalAccs))
+                                SetDojoStatus(string.format("[Acc 1/%d] Đang Random Fruit khởi tạo Đai Lam...", totalAccs))
                                 local okRand, randMsg, newTool = randomFruitBFNew()
                                 if okRand and newTool then
                                     fruitToDrop = newTool
-                                    SetDojoStatus(string.format("[Acc 1/%d] Random được %s -> Chuẩn bị mang qua Acc 2!", totalAccs, tostring(randMsg)))
+                                    SetDojoStatus(string.format("[Acc 1/%d] Random được %s -> Mang qua vứt cho Acc 2!", totalAccs, tostring(randMsg)))
                                 else
-                                    -- Nếu Acc 1 đang bị Cooldown Gacha 2 tiếng -> tự rút tạm 1 trái rẻ có sẵn trong kho để vứt cho dây chuyền không bị đứng!
-                                    SetDojoStatus(string.format("[Acc 1/%d] Gacha cooldown (%s) -> Rút trái rẻ từ kho thay thế...", totalAccs, tostring(randMsg)))
+                                    SetDojoStatus(string.format("[Acc 1/%d] Gacha cooldown -> Rút trái rẻ từ kho làm mồi...", totalAccs))
                                     fruitToDrop = unstoreCheapestFruitForRelay()
                                 end
                             end
 
                             if fruitToDrop then
-                                -- Bay tới sát vị trí của Acc 2 (cách 2.5 studs) rồi vứt trái ra để Acc 2 nhặt
-                                local dropTargetCF = nextStationCF * CFrame.new(0, 0, -2.5)
-                                SetDojoStatus(string.format("[Acc 1/%d] Mang trái qua vứt cho Acc 2 (%s)...",
-                                    totalAccs, tostring(nextPartner and nextPartner.Name or "Acc 2")))
-                                TweenTo(dropTargetCF, 220)
+                                SetDojoStatus(string.format("[Acc 1/%d] Đang mang %s tới điểm nhận của Acc 2 (%s)...",
+                                    totalAccs, tostring(fruitToDrop.Name), tostring(nextPartner and nextPartner.Name or "Acc 2")))
+                                TweenTo(nextDropCF, 220)
                                 K4CancelMoveTween()
-                                task.wait(0.25)
+                                task.wait(0.2)
 
-                                local okDrop = select(1, GameBridge.dropPhysicalFruitTool(fruitToDrop))
+                                local okDrop = select(1, GameBridge.dropPhysicalFruitTool(fruitToDrop, myStationCF))
                                 if okDrop then
                                     rollerDroppedThisRound = true
+                                    justDroppedCooldownUntil = tick() + 4.5
                                     roundStartedAt = tick()
-                                    -- Lùi ngay về trạm Acc 1 để nhường Acc 2 nhặt (không chạm vào trái vừa vứt)
-                                    TweenTo(myStationCF, 240)
-                                    K4CancelMoveTween()
-                                    SetDojoStatus(string.format("[Acc 1/%d] Đã vứt trái cho Acc 2 -> Đợi Acc cuối (%s) vứt trả lại...",
+                                    SetDojoStatus(string.format("[Acc 1/%d] Đã vứt trái cho Acc 2! Đợi Acc cuối (%s) vứt trả về trạm 1...",
                                         totalAccs, tostring(participants[totalAccs].Name)))
+                                else
+                                    SetDojoStatus("[Acc 1] Vứt trái chưa rời tay -> Thử vứt lại...")
                                 end
                             end
-                        elseif not rollerReclaimedThisRound then
-                            -- Đứng tại trạm Acc 1 chờ Acc cuối cùng mang trái tới vứt trả lại trong bán kính 15 studs quanh trạm Acc 1
-                            local returnedFruits = findDroppedFruitsNear(myStationCF.Position, 15)
+                        elseif not rollerReclaimedThisRound and tick() >= justDroppedCooldownUntil then
+                            -- Kiểm tra trái được Acc cuối mang về vứt tại vùng nhận của trạm Acc 1 (bán kính 11 studs quanh trạm 1)
+                            local returnedFruits = findDroppedFruitsNear(myStationCF.Position, 11)
                             if #returnedFruits > 0 then
-                                SetDojoStatus(string.format("[Acc 1/%d] Thấy Acc cuối vứt trả trái -> Đang nhặt lại!", totalAccs))
-                                local reclaimedTool = GameBridge.collectSingleDroppedFruit(myStationCF.Position, 16)
+                                SetDojoStatus(string.format("[Acc 1/%d] Acc cuối đã vứt trả trái -> Đang nhặt thu hồi!", totalAccs))
+                                local reclaimedTool = GameBridge.collectSingleDroppedFruit(myStationCF.Position, 13)
                                 if reclaimedTool then
                                     rollerReclaimedThisRound = true
                                     pickedOnceThisRound = true
+                                    passedFruitOnward = true
                                     SetDojoProgress(displayBelt, 1, 1)
-                                    SetDojoStatus("[Acc 1] Đã nhặt lại trái được trả -> Store cất vào kho & đi trả Quest!")
-                                    task.wait(0.6)
+                                    SetDojoStatus("[Acc 1] Đã nhặt lại trái được trả -> Store cất vào kho & đi nhận Đai Lam!")
+                                    task.wait(0.8)
                                     GameBridge.storePhysicalFruitTool(reclaimedTool)
                                 end
                             else
-                                -- Nếu quá 75 giây mà dây chuyền bị kẹt/mất trái thì reset vòng để Acc 1 vứt/random lại
-                                if tick() - roundStartedAt > 75 then
-                                    local anyOnGround = findDroppedFruitsNear(centerCF.Position, 80)
-                                    if #anyOnGround == 0 then
+                                if tick() - roundStartedAt > 65 then
+                                    local anyOnGround = findDroppedFruitsNear(centerCF.Position, 75)
+                                    local myHolding = getPhysicalFruitTools()
+                                    if #anyOnGround == 0 or #myHolding > 0 then
                                         rollerDroppedThisRound = false
                                     else
                                         roundStartedAt = tick()
                                     end
                                 else
-                                    SetDojoStatus(string.format("[Acc 1/%d] Chờ dây chuyền nhặt & Acc cuối (%s) vứt trả về trạm 1...",
+                                    SetDojoStatus(string.format("[Acc 1/%d] Đứng trạm 1 chờ dây chuyền & Acc cuối (%s) vứt trả...",
                                         totalAccs, tostring(participants[totalAccs].Name)))
                                 end
                             end
                         end
 
                     else
-                        -- ================== VAI TRÒ CÁC ACC NHẶT TIẾP THEO (ACC 2 .. ACC CUỐI) ==================
-                        -- Kiểm tra xem trái đã được Acc trước mang tới vứt gần trạm của mình (bán kính 15 studs) chưa
-                        local myIncoming = findDroppedFruitsNear(myStationCF.Position, 15)
-                        -- Hoặc nếu chỉ có 2 Acc và trái nằm giữa sân không sát Acc kia thì cũng cho phép nhặt
-                        if #myIncoming == 0 and not pickedOnceThisRound then
-                            local allNear = findDroppedFruitsNear(centerCF.Position, 65)
-                            for _, cand in ipairs(allNear) do
-                                local nearOther = false
-                                for rIdx, otherP in ipairs(participants) do
-                                    if rIdx ~= myRank then
-                                        local oCF = calcRelayStationCF(centerCF, rIdx, totalAccs)
-                                        if (cand.handle.Position - oCF.Position).Magnitude < 13 then
-                                            nearOther = true
-                                            break
-                                        end
-                                    end
-                                end
-                                if not nearOther then
-                                    table.insert(myIncoming, cand)
-                                end
-                            end
-                        end
+                        -- ================== VAI TRÒ ACC 2 .. ACC CUỐI (NHẶT -> GIỮ 1.5S -> VỨT TIẾP / VỨT TRẢ ACC 1) ==================
+                        local holdingTools = getPhysicalFruitTools()
 
-                        if #myIncoming > 0 then
-                            SetDojoStatus(string.format("[Acc %d/%d] Đến lượt! Đang nhặt trái...", myRank, totalAccs))
-                            local pickedTool = GameBridge.collectSingleDroppedFruit(myIncoming[1].handle.Position, 18)
-                            if pickedTool then
+                        if #holdingTools > 0 then
+                            -- Đang cầm trái trên người (vừa nhặt được hoặc vô tình nhặt trùng lúc Acc trước tới vứt) -> chuyển tiếp / trả Acc 1 ngay!
+                            local heldTool = holdingTools[1]
+                            if not pickedOnceThisRound then
                                 pickedOnceThisRound = true
                                 SetDojoProgress(displayBelt, 1, 1)
-                                local holdSec = math.max(tonumber(env.DojoBlueHoldDelay) or 1.4, 0.8)
-                                SetDojoStatus(string.format("[Acc %d/%d] Đã nhặt %s! Giữ %.1fs ghi nhận Quest...",
-                                    myRank, totalAccs, tostring(pickedTool.Name), holdSec))
+                                local holdSec = math.max(tonumber(env.DojoBlueHoldDelay) or 1.5, 0.8)
+                                SetDojoStatus(string.format("[Acc %d/%d] Đã nhận %s! Giữ %.1fs ghi nhận Quest...",
+                                    myRank, totalAccs, tostring(heldTool.Name), holdSec))
                                 task.wait(holdSec)
-
-                                -- Bay sang trạm tiếp theo (nếu là Acc cuối cùng thì nextStationCF chính là trạm của Acc 1 đã Random!)
-                                local targetLabel = isLastAcc
-                                    and ("TRẢ VỀ ACC RANDOM (" .. tostring(nextPartner and nextPartner.Name or "Acc 1") .. ")")
-                                    or ("chuyển tiếp cho Acc " .. tostring(nextRank) .. " (" .. tostring(nextPartner and nextPartner.Name or "") .. ")")
-
-                                SetDojoStatus(string.format("[Acc %d/%d] Đang mang trái %s...", myRank, totalAccs, targetLabel))
-                                local dropCF = nextStationCF * CFrame.new(0, 0, -2.5)
-                                TweenTo(dropCF, 220)
-                                K4CancelMoveTween()
-                                task.wait(0.25)
-
-                                GameBridge.dropPhysicalFruitTool(pickedTool)
-                                -- Lùi ngay về trạm của mình để Acc nhận không bị tranh nhặt lại
-                                TweenTo(myStationCF, 240)
-                                K4CancelMoveTween()
-                                SetDojoStatus(string.format("[Acc %d/%d] Đã vứt %s thành công!", myRank, totalAccs, targetLabel))
-                                task.wait(1.0)
                             end
-                        else
-                            -- Nếu vô tình đang cầm trái sẵn trong Balo khi đứng ở vị trí không phải Acc 1 thì cũng chuyển tiếp luôn
-                            local holding = getPhysicalFruitTools()
-                            if #holding > 0 and pickedOnceThisRound then
-                                local dropCF = nextStationCF * CFrame.new(0, 0, -2.5)
-                                TweenTo(dropCF, 220)
-                                K4CancelMoveTween()
-                                task.wait(0.2)
-                                GameBridge.dropAllPhysicalFruits()
-                                TweenTo(myStationCF, 240)
-                                K4CancelMoveTween()
+
+                            local targetLabel = isLastAcc
+                                and ("TRẢ VỀ ACC RANDOM (" .. tostring(nextPartner and nextPartner.Name or "Acc 1") .. ")")
+                                or ("chuyển cho Acc " .. tostring(nextRank) .. " (" .. tostring(nextPartner and nextPartner.Name or "") .. ")")
+
+                            SetDojoStatus(string.format("[Acc %d/%d] Mang trái %s...", myRank, totalAccs, targetLabel))
+                            TweenTo(nextDropCF, 220)
+                            K4CancelMoveTween()
+                            task.wait(0.2)
+
+                            local okPass = select(1, GameBridge.dropPhysicalFruitTool(heldTool, myStationCF))
+                            if okPass then
+                                justDroppedCooldownUntil = tick() + 4.5
+                                passedFruitOnward = true
+                                SetDojoStatus(string.format("[Acc %d/%d] Đã vứt %s thành công!", myRank, totalAccs, targetLabel))
+                                task.wait(0.8)
+                            end
+
+                        elseif tick() >= justDroppedCooldownUntil and not passedFruitOnward then
+                            -- Tìm trái được vứt tại vùng trạm của mình (bán kính 11 studs)
+                            local myIncoming = findDroppedFruitsNear(myStationCF.Position, 11)
+                            if #myIncoming > 0 then
+                                SetDojoStatus(string.format("[Acc %d/%d] Thấy trái tại trạm -> Đang nhặt...", myRank, totalAccs))
+                                local pickedTool = GameBridge.collectSingleDroppedFruit(myIncoming[1].handle.Position, 13)
+                                if pickedTool then
+                                    pickedOnceThisRound = true
+                                    SetDojoProgress(displayBelt, 1, 1)
+                                    local holdSec = math.max(tonumber(env.DojoBlueHoldDelay) or 1.5, 0.8)
+                                    SetDojoStatus(string.format("[Acc %d/%d] Đã nhặt %s! Giữ %.1fs rồi chuyển tiếp...",
+                                        myRank, totalAccs, tostring(pickedTool.Name), holdSec))
+                                    task.wait(holdSec)
+
+                                    local targetLabel = isLastAcc
+                                        and ("TRẢ VỀ ACC RANDOM (" .. tostring(nextPartner and nextPartner.Name or "Acc 1") .. ")")
+                                        or ("chuyển cho Acc " .. tostring(nextRank) .. " (" .. tostring(nextPartner and nextPartner.Name or "") .. ")")
+
+                                    TweenTo(nextDropCF, 220)
+                                    K4CancelMoveTween()
+                                    task.wait(0.2)
+
+                                    local okPass = select(1, GameBridge.dropPhysicalFruitTool(pickedTool, myStationCF))
+                                    if okPass then
+                                        justDroppedCooldownUntil = tick() + 4.5
+                                        passedFruitOnward = true
+                                        SetDojoStatus(string.format("[Acc %d/%d] Đã vứt %s!", myRank, totalAccs, targetLabel))
+                                        task.wait(0.8)
+                                    end
+                                end
                             else
                                 local roleNote = isLastAcc and "Acc cuối - chờ nhặt để vứt trả Acc 1" or "Chờ Acc trước vứt trái qua"
                                 SetDojoStatus(string.format("[Acc %d/%d] Đang đứng trạm (%s)...", myRank, totalAccs, roleNote))
@@ -5391,14 +5454,14 @@ local RunBlueBeltRelay = nil;
                     end
                 end
 
-                -- Kiểm tra tiến độ Quest Đai Xanh Dương định kỳ (chỉ đi trả Quest sau khi đã hoàn thành nghĩa vụ vứt chuyển tiếp / nhận lại trái!)
+                -- Kiểm tra hoàn thành nghĩa vụ & bay vào Dojo Trainer nhận Đai Xanh Dương
                 local dutyDone = false
-                if totalAccs < 2 then
-                    dutyDone = pickedOnceThisRound and (#getPhysicalFruitTools() == 0)
+                if totalAccs < minRequiredAccs then
+                    dutyDone = pickedOnceThisRound and passedFruitOnward and (#getPhysicalFruitTools() == 0)
                 elseif myRank == 1 then
                     dutyDone = rollerReclaimedThisRound
                 else
-                    dutyDone = pickedOnceThisRound and (#getPhysicalFruitTools() == 0)
+                    dutyDone = pickedOnceThisRound and passedFruitOnward and (#getPhysicalFruitTools() == 0)
                 end
 
                 if dutyDone or (tick() - lastQuestCheck >= 4) then
@@ -5408,20 +5471,16 @@ local RunBlueBeltRelay = nil;
                         SetDojoProgress(displayBelt, progress, goal)
                     end
 
-                    -- Chỉ rời đội hình đi ClaimQuest khi:
-                    -- (1) Acc phụ đã vứt trái xong cho người kế tiếp / trả cho Acc 1 (không cầm giữ trái của dây chuyền), HOẶC
-                    -- (2) Acc 1 đã nhận lại được trái từ Acc cuối (hoặc các Acc phụ đã rời đi sau khi hoàn thành)
                     local canLeaveToClaim = dutyDone
-                        or ((reason == "ready_to_claim" or reason == "completed") and myRank > 1 and #getPhysicalFruitTools() == 0 and pickedOnceThisRound)
-                        or ((reason == "ready_to_claim" or reason == "completed") and myRank == 1 and (rollerReclaimedThisRound or totalAccs == 1))
+                        or ((reason == "ready_to_claim" or reason == "completed") and myRank > 1 and passedFruitOnward and #getPhysicalFruitTools() == 0)
+                        or ((reason == "ready_to_claim" or reason == "completed") and myRank == 1 and rollerReclaimedThisRound)
 
                     if canLeaveToClaim and (reason == "ready_to_claim" or reason == "completed" or dutyDone) then
-                        -- Nếu là Acc 1 đang giữ trái vừa thu hồi mà chưa Store hết thì thử Store lần nữa trước khi trả Quest
                         if myRank == 1 and #getPhysicalFruitTools() > 0 then
                             GameBridge.storeAllPhysicalFruitsInBackpack()
                         end
 
-                        SetDojoStatus("Đã hoàn thành dây chuyền nhặt Fruit -> Bay về Dojo Trainer nhận Đai Xanh Dương...")
+                        SetDojoStatus("Hoàn tất dây chuyền Đai Lam -> Bay về Dojo Trainer nhận đai...")
                         GoToDojoTrainer()
                         InvokeDojo("ClaimQuest")
                         task.wait(0.8)
@@ -5437,9 +5496,9 @@ local RunBlueBeltRelay = nil;
                                 SetDojoStatus("Đã nhận thành công " .. displayBelt .. "!")
                                 break
                             end
-                            -- Nếu server chưa tính đủ -> reset cờ lượt này và quay lại trạm chạy thêm 1 vòng dây chuyền nữa
-                            SetDojoStatus("Server chưa tính đủ Đai Xanh Dương -> Quay lại sân chạy thêm 1 lượt nhặt...")
+                            SetDojoStatus("Server chưa tính đủ Đai Xanh Dương -> Quay lại sân chạy thêm 1 lượt...")
                             pickedOnceThisRound = false
+                            passedFruitOnward = false
                             rollerDroppedThisRound = false
                             rollerReclaimedThisRound = false
                             centerCF = goToBlueRelayArea()
@@ -5448,7 +5507,7 @@ local RunBlueBeltRelay = nil;
                 end
             end
 
-            task.wait(0.35)
+            task.wait(0.3)
         end
     end
 
@@ -5599,22 +5658,7 @@ Belts = {
     },
 }
 
-local function ResetCharacterAndWait()
-    K4CancelMoveTween()
-    activeSailBoat = nil
-    SetDojoStatus("Đang reset nhân vật...")
-
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if hum and hum.Health > 0 then
-        hum.Health = 0
-    end
-
-    local newChar = LocalPlayer.CharacterAdded:Wait()
-    newChar:WaitForChild("HumanoidRootPart", 15)
-    newChar:WaitForChild("Humanoid", 15)
-    task.wait(1.5)
-end
+-- (ResetCharacterAndWait đã được khai báo phía trên cho cả Đai Vàng & Đai Xanh Lá)
 
 local function DoDojoTrainer()
     UpdateBeltSummary(
