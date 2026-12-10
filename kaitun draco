@@ -4311,6 +4311,52 @@ local RunOrangeBeltTradeV7 = nil;
         end
     end
 
+    local function countTradeRoomAccounts()
+        local cnt = 0
+        for _, p in ipairs(Players:GetPlayers()) do
+            if (p == LocalPlayer or isMyAccount(p)) and p.Character then
+                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+                local hum = p.Character:FindFirstChildOfClass("Humanoid")
+                if hrp and hum and hum.Health > 0 then
+                    if (hrp.Position - TRADE_ROOM_CENTER).Magnitude <= 75 and math.abs(hrp.Position.Y - 337.4) <= 20 then
+                        cnt = cnt + 1
+                    end
+                end
+            end
+        end
+        return cnt
+    end
+
+    local function tryForceRollForDeadlock(reasonPrefix)
+        local now = tick()
+        local retrySec = GameBridge.gachaRetryInterval or 300
+        if (now - (GameBridge.lastGachaAttemptAt or 0)) >= retrySec then
+            GameBridge.lastGachaAttemptAt = now
+            SetDojoStatus(reasonPrefix .. " -> Thử Random Fruit thêm để phá trùng kho...")
+            GameBridge.standUp()
+            task.wait(0.25)
+            local okRoll, rollMsg, rolledTool = GameBridge.randomFruitRemote()
+            if okRoll then
+                GameBridge.gachaRetryInterval = 25
+                SetDojoStatus("Random thêm thành công: " .. tostring(rollMsg) .. " -> Cất vào kho...")
+            else
+                GameBridge.gachaRetryInterval = 300
+            end
+            if okRoll or rolledTool or findAnyFruitToolInBag() then
+                GameBridge.storeAnyBackpackFruits()
+                lastValidFruitsCache = nil
+                task.wait(0.4)
+            end
+            blockedFruits = {}
+            unmatchableFruits = {}
+            triedCombos = {}
+            placedNorms = {}
+            GoToAnyTradeSeat()
+            return true
+        end
+        return false
+    end
+
     local function AutonomousTableStep()
         local myIdx = mySeatIndex()
         if myIdx then
@@ -4506,15 +4552,23 @@ local RunOrangeBeltTradeV7 = nil;
                     end
                 end
 
-                -- Không Reset trái: nếu 2 acc trùng kho hoặc không có cặp trái nào khớp <= 40% thì tách bàn để ghép cặp với acc khác
-                SetDojoStatus("Kho trùng / lệch giá với " .. partner.Name .. " (KHÔNG Reset trái) -> Tách bàn đổi đối tác...")
-                deadlockedPartners[partner.UserId] = tick() + 75
+                -- Không Reset trái: nếu trong phòng có >= 3 acc thì tách bàn ghép sang acc khác; nếu chỉ có đúng 2 acc thì thử Random Fruit thêm (nếu Gacha hồi) thay vì nhảy bàn qua lại
                 blockedFruits = {}
                 unmatchableFruits = {}
                 triedCombos = {}
                 placedNorms = {}
-                GameBridge.standUp()
-                GoToAnyTradeSeat()
+                if countTradeRoomAccounts() >= 3 then
+                    SetDojoStatus("Kho trùng / lệch giá với " .. partner.Name .. " -> Tách bàn ghép với acc khác...")
+                    deadlockedPartners[partner.UserId] = tick() + 75
+                    GameBridge.standUp()
+                    GoToAnyTradeSeat()
+                else
+                    if not tryForceRollForDeadlock("Chỉ có 2 acc nhưng kho trùng / lệch giá") then
+                        local remain = math.max(1, math.ceil((GameBridge.gachaRetryInterval or 300) - (tick() - (GameBridge.lastGachaAttemptAt or 0))))
+                        SetDojoStatus(string.format("Kho trùng với %s (chỉ có 2 acc) -> Chờ acc thứ 3 hoặc hồi Gacha (%ds)...", partner.Name, remain))
+                        task.wait(3)
+                    end
+                end
                 return
 
             elseif theirVal == 0 and (tick() - initiatorPlacedAt) > 6.5 then
@@ -4560,10 +4614,14 @@ local RunOrangeBeltTradeV7 = nil;
                 if not acc2WaitSince then acc2WaitSince = tick() end
                 if (tick() - acc2WaitSince) > 22 then
                     acc2WaitSince = nil
-                    deadlockedPartners[partner.UserId] = tick() + 75
-                    SetDojoStatus("Quá 22s không ghép được trái với " .. partner.Name .. " -> Tách bàn đổi đối tác...")
-                    GameBridge.standUp()
-                    GoToAnyTradeSeat()
+                    if countTradeRoomAccounts() >= 3 then
+                        deadlockedPartners[partner.UserId] = tick() + 75
+                        SetDojoStatus("Quá 22s không ghép được trái với " .. partner.Name .. " -> Tách bàn đổi đối tác...")
+                        GameBridge.standUp()
+                        GoToAnyTradeSeat()
+                    else
+                        tryForceRollForDeadlock("Quá 22s trùng kho (chỉ có 2 acc)")
+                    end
                     return
                 end
                 SetDojoStatus("Đang ngồi yên tại bàn | Chờ " .. partner.Name .. " đặt trái...")
@@ -5051,17 +5109,20 @@ local RunOrangeBeltTradeV7 = nil;
             return true
         end
 
-        -- Nếu đang mở dở bảng Trade có đặt trái khớp với đối tác thì không ngắt giữa chừng
-        if not isEmptyInv and getTradeFrame() then
-            local myV, theirV = readTradeValues()
-            if myV > 0 or theirV > 0 then
+        -- Nếu kho đã có ít nhất 1 trái và đang mở bảng Trade (hoặc đang ngồi đối diện đối tác) thì KHÔNG đứng dậy ngắt bảng Trade!
+        if not isEmptyInv then
+            if getTradeFrame() then
+                return true
+            end
+            local curSeat = mySeatIndex()
+            if curSeat and partnerAcross(curSeat) then
                 return true
             end
         end
 
         GameBridge.lastGachaAttemptAt = now
 
-        -- 2. Nếu đang ngồi ghế Trade hoặc mở bảng Trade thì đứng dậy để quay Random Fruit từ xa không bị khóa
+        -- 2. Nếu đang ngồi ghế Trade hoặc mở bảng Trade (khi kho 0 trái hoặc ngồi 1 mình) thì đứng dậy để quay Random Fruit từ xa
         if mySeatIndex() or getTradeFrame() then
             GameBridge.standUp()
             task.wait(0.25)
@@ -5079,8 +5140,8 @@ local RunOrangeBeltTradeV7 = nil;
             GameBridge.gachaRetryInterval = 25
             SetDojoStatus("Random từ xa OK: " .. tostring(rollMsg) .. " -> Đang cất vào kho...")
         else
-            -- Nếu Gacha đang hồi 2 tiếng thì giãn thời gian kiểm tra lại lên 60s để không làm gián đoạn việc ngồi ghế Trade
-            GameBridge.gachaRetryInterval = 60
+            -- Gacha đang hồi 2 tiếng hoặc thiếu Beli -> đợi 300s (5 phút) mới kiểm tra lại để không phá phiên ngồi ghế Trade
+            GameBridge.gachaRetryInterval = 300
             warn("[V7 Remote Gacha] Roll failed:", rollMsg)
         end
 
@@ -5151,11 +5212,13 @@ local RunOrangeBeltTradeV7 = nil;
             local tradeDone = ScreenHasTradeText()
 
             if not tradeDone then
-                -- Thử chạy đồng bộ v7 (HTTP / Workspace File) trước; nếu không có Server tự chạy Autonomous Table Mode
+                -- Chỉ chạy đồng bộ v7 qua HTTP khi chủ động điền ServerUrl; mặc định ServerUrl == "" dùng thẳng AutonomousTableStep ổn định không bị giật ghế
                 local usedSync = false
-                pcall(function()
-                    usedSync = SyncManager.tryCoordinatedStep(completedJobIds)
-                end)
+                if tostring((env.TradeConfig and env.TradeConfig.ServerUrl) or "") ~= "" then
+                    pcall(function()
+                        usedSync = SyncManager.tryCoordinatedStep(completedJobIds)
+                    end)
+                end
 
                 if not usedSync then
                     local okStep, stepRes = pcall(AutonomousTableStep)
