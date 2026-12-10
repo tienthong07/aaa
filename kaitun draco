@@ -10,9 +10,7 @@ getgenv().TradeConfig = getgenv().TradeConfig or {
     ServerUrl = "",          -- Để trống "" để tự ghép trực tiếp tại bàn (khuyên dùng khi bật VPN LDPlayer), hoặc điền link HTTP Server nếu dùng trade_sync_server.py
     MaxTradeSlots = 4,
     MaxComboCandidates = 12,
-    MaxResetValue = 0,       -- TẮT hoàn toàn Unstore + Reset trái ác quỷ
-    AllowResetFruit = false,
-    MinOrangeFruitValue = 500000, -- Nếu kho chưa có trái nào > 500,000$ thì tự động Random Fruit
+    MaxResetValue = 2000000, -- Chỉ cho phép Unstore + Reset trái <= 2,000,000$ khi trùng kho / lệch > 40%
     MaxStorage = 1,
     PollInterval = 3,
 }
@@ -1157,24 +1155,24 @@ do
 end
 
 -- ====== KIỂM TRA ĐAI TRONG INVENTORY (BFNEW + GETGC FALLBACK) ======
-local InventoryController, ItemConfig, ItemService, KEYS
+local InventoryController, ItemConfig, ItemService
 local InventoryReady = false
-local LastInventoryInitTry = 0
+
+local InventoryInitTried = false
 
 local function InitInventoryModules(timeout)
     if InventoryReady then return true end
-    if (tick() - LastInventoryInitTry) < 2.0 then return false end
-    LastInventoryInitTry = tick()
+    if InventoryInitTried then return false end
+    InventoryInitTried = true
 
     local ok = pcall(function()
         InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
         ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
         ItemService = ItemService or require(ReplicatedStorage.ItemReplicationService)
-        KEYS = KEYS or require(ReplicatedStorage.ItemReplicationService.KEYS)
     end)
     if not ok then return false end
 
-    local deadline = tick() + (tonumber(timeout) or 3.0)
+    local deadline = tick() + (tonumber(timeout) or 1.5)
     repeat
         local ready = false
         pcall(function()
@@ -1718,6 +1716,9 @@ end
 getgenv().DojoTradeSeatIndex = getgenv().DojoTradeSeatIndex or nil
 getgenv().DojoTradeAccounts = getgenv().DojoTradeAccounts or {} -- Để trống = tự ghép mọi acc phụ trong server
 getgenv().DojoAutoTradeFruit = true
+getgenv().DojoAutoRandomFruit = (getgenv().DojoAutoRandomFruit == nil) and true or getgenv().DojoAutoRandomFruit
+getgenv().DojoMinFruitValue = tonumber(getgenv().DojoMinFruitValue) or 500000
+getgenv().DojoRandomRetryDelay = tonumber(getgenv().DojoRandomRetryDelay) or 15
 getgenv().TradeMaxDropValue = getgenv().TradeMaxDropValue or 2000000
 getgenv().TradeDropBlacklist = getgenv().TradeDropBlacklist or {}
 
@@ -1729,9 +1730,7 @@ local RunOrangeBeltTradeV7 = nil;
     local CONFIG = {
         MaxTradeSlots = tonumber(userCfg.MaxTradeSlots) or 4,
         MaxComboCandidates = tonumber(userCfg.MaxComboCandidates) or 12,
-        MaxResetValue = 0,
-        AllowResetFruit = false,
-        MinOrangeFruitValue = tonumber(userCfg.MinOrangeFruitValue) or 500000,
+        MaxResetValue = tonumber(userCfg.MaxResetValue) or tonumber(env.TradeMaxDropValue) or 2000000,
         ResetBlacklist = userCfg.ResetBlacklist or {
             ["buddha-buddha"] = true,
             ["portal-portal"] = true,
@@ -1878,8 +1877,18 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     local function canResetFruit(fruitName)
-        -- Đã tắt hoàn toàn tính năng Unstore + Reset trái theo yêu cầu
-        return false
+        local norm = normalizeFruitKey(fruitName)
+        if CONFIG.ResetBlacklist[norm] then return false end
+        local customList = env.TradeDropBlacklist
+        if type(customList) == "table" then
+            for _, b in ipairs(customList) do
+                if normalizeFruitKey(b) == norm then
+                    return false
+                end
+            end
+        end
+        local val = getFruitValue(norm)
+        return val > 0 and val <= CONFIG.MaxResetValue
     end
 
     -- Tọa độ 6 ghế bàn Trade tại Mansion (Sea 3) & Cổng dịch chuyển
@@ -1899,48 +1908,25 @@ local RunOrangeBeltTradeV7 = nil;
         { 5, 6 },
     }
 
-    local TRADE_ROOM_CENTER = Vector3.new(-12596.68, 337.44, -7556.75)
-    local MAX_SEAT_MATCH_DIST = 4.8 -- Nhỏ hơn nửa khoảng cách ghế gần nhất (11.25 / 2 = 5.62) để không bắt chéo bàn
     local seatCache = {}
-
-    local function isClosestTradeChair(index, worldPos)
-        local myCF = TRADE_SEATS[index]
-        if not myCF then return false end
-        local myDist = (worldPos - myCF.Position).Magnitude
-        if myDist > MAX_SEAT_MATCH_DIST then
-            return false
-        end
-        for otherIdx, otherCF in ipairs(TRADE_SEATS) do
-            if otherIdx ~= index and (worldPos - otherCF.Position).Magnitude < myDist - 0.05 then
-                return false
-            end
-        end
-        return true
-    end
+    local SEAT_FALLBACK_RADIUS = 8.5
 
     local function getSeatPart(index)
         local cached = seatCache[index]
-        if cached and cached.Parent and isClosestTradeChair(index, cached.Position) then
+        if cached and cached.Parent then
             return cached
         end
         seatCache[index] = nil
         local cf = TRADE_SEATS[index]
         if not cf then return nil end
 
-        local usedByOther = {}
-        for otherIdx, s in pairs(seatCache) do
-            if otherIdx ~= index and s and s.Parent then
-                usedByOther[s] = true
-            end
-        end
-
-        local best, bestDist = nil, MAX_SEAT_MATCH_DIST
+        local best, bestDist = nil, 15
         local ok, parts = pcall(function()
-            return Workspace:GetPartBoundsInRadius(cf.Position, MAX_SEAT_MATCH_DIST)
+            return Workspace:GetPartBoundsInRadius(cf.Position, 12)
         end)
         if ok and type(parts) == "table" then
             for _, part in ipairs(parts) do
-                if (part:IsA("Seat") or part:IsA("VehicleSeat")) and not usedByOther[part] and isClosestTradeChair(index, part.Position) then
+                if part:IsA("Seat") or part:IsA("VehicleSeat") then
                     local d = (part.Position - cf.Position).Magnitude
                     if d < bestDist then
                         best, bestDist = part, d
@@ -1951,7 +1937,7 @@ local RunOrangeBeltTradeV7 = nil;
 
         if not best then
             for _, obj in ipairs(Workspace:GetDescendants()) do
-                if (obj:IsA("Seat") or obj:IsA("VehicleSeat")) and not usedByOther[obj] and isClosestTradeChair(index, obj.Position) then
+                if obj:IsA("Seat") or obj:IsA("VehicleSeat") then
                     local d = (obj.Position - cf.Position).Magnitude
                     if d < bestDist then
                         best, bestDist = obj, d
@@ -1967,53 +1953,29 @@ local RunOrangeBeltTradeV7 = nil;
     local lockedPartnerUserId = nil
     local lockedPartnerName = nil
     local strangerBlacklist = {}
-    local deadlockedPartners = {}
-    local seatFailCooldown = {}
-    local waiterActiveSince = {}
-    local soloSeatedSince = nil
-    local noTradeUiSince = nil
-    local reseatedForUiOnce = {}
 
-    local function getPersonalLobbyCFrame()
-        local slotX = (LocalPlayer.UserId % 7) - 3
-        local slotZ = (math.floor(LocalPlayer.UserId / 7) % 5) - 2
-        return TRADE_LOBBY_POS * CFrame.new(slotX * 3.2, 0, slotZ * 3.2)
-    end
-
-    local function refreshLockedPartnerValidity()
-        if not lockedPartnerUserId then return end
-        local lp = Players:GetPlayerByUserId(lockedPartnerUserId)
-        local char = lp and lp.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not lp or not hrp or not hum or hum.Health <= 0 or (hrp.Position - TRADE_ROOM_CENTER).Magnitude > 38 then
-            lockedPartnerUserId = nil
-            lockedPartnerName = nil
-        end
-    end
-
-    -- Trả về người đang thực sự chiếm ghế (BAO GỒM cả LocalPlayer để mọi máy tính chung bản đồ 6 ghế giống hệt nhau)
-    local function rawSeatOccupant(index)
+    local function seatOccupant(index)
         local seat = getSeatPart(index)
         if seat and seat.Occupant then
             local model = seat.Occupant.Parent
             local p = model and Players:GetPlayerFromCharacter(model) or nil
-            if p then
+            if p ~= LocalPlayer then
                 return true, p
             end
+            return false, nil
         end
 
-        local cf = (seat and seat.CFrame) or TRADE_SEATS[index]
+        local cf = seat and seat.CFrame or TRADE_SEATS[index]
         if not cf then return false, nil end
         for _, p in ipairs(Players:GetPlayers()) do
-            if p.Character then
+            if p ~= LocalPlayer and p.Character then
                 local hrp = p.Character:FindFirstChild("HumanoidRootPart")
                 local hum = p.Character:FindFirstChildOfClass("Humanoid")
                 if hrp and hum and hum.Health > 0 then
                     local rel = hrp.Position - cf.Position
                     local flatDist = math.sqrt(rel.X * rel.X + rel.Z * rel.Z)
-                    local inBeacon = (rel.Y >= 4.0 and rel.Y <= 15.0 and math.abs(rel.X) <= 5.0 and math.abs(rel.Z) <= 5.0)
-                    if (hum.Sit and flatDist <= 3.8 and math.abs(rel.Y) <= 4.5)
+                    local inBeacon = (rel.Y >= 4.0 and rel.Y <= 15.0 and math.abs(rel.X) <= 5.5 and math.abs(rel.Z) <= 5.5)
+                    if (hum.Sit and flatDist <= 4.5 and math.abs(rel.Y) <= 4.5)
                         or (lockedPartnerUserId ~= nil and p.UserId == lockedPartnerUserId and inBeacon)
                     then
                         return true, p
@@ -2024,22 +1986,13 @@ local RunOrangeBeltTradeV7 = nil;
         return false, nil
     end
 
-    local function seatOccupant(index)
-        local occ, p = rawSeatOccupant(index)
-        if occ and p and p ~= LocalPlayer then
-            return true, p
-        end
-        return false, nil
-    end
-
     local function isMyAccount(player)
         if not player or player == LocalPlayer then return false end
         local exp = strangerBlacklist[player.UserId]
         if exp and tick() < exp then
             return false
         end
-        refreshLockedPartnerValidity()
-        if lockedPartnerUserId then
+        if lockedPartnerUserId and Players:GetPlayerByUserId(lockedPartnerUserId) then
             return player.UserId == lockedPartnerUserId
         end
         local list = env.DojoTradeAccounts
@@ -2049,32 +2002,6 @@ local RunOrangeBeltTradeV7 = nil;
             local ln = string.lower(tostring(name))
             if ln == n1 or ln == n2 then
                 return true
-            end
-        end
-        return false
-    end
-
-    local function isDeadlockedWith(player)
-        if not player then return false end
-        local exp = deadlockedPartners[player.UserId]
-        return exp ~= nil and tick() < exp
-    end
-
-    -- Nếu có acc khác cùng lao tới sát mặt ghế, acc có UserId nhỏ hơn được quyền ưu tiên ngồi
-    local function isChairClaimedByHigherPriority(index)
-        local cf = TRADE_SEATS[index]
-        if not cf then return false end
-        for _, p in ipairs(Players:GetPlayers()) do
-            if p ~= LocalPlayer and isMyAccount(p) and p.UserId < LocalPlayer.UserId and p.Character then
-                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
-                local hum = p.Character:FindFirstChildOfClass("Humanoid")
-                if hrp and hum and hum.Health > 0 and not hum.Sit then
-                    local rel = hrp.Position - cf.Position
-                    local flatDist = math.sqrt(rel.X * rel.X + rel.Z * rel.Z)
-                    if flatDist <= 3.2 and math.abs(rel.Y) <= 5.5 then
-                        return true
-                    end
-                end
             end
         end
         return false
@@ -2097,14 +2024,7 @@ local RunOrangeBeltTradeV7 = nil;
                 return i
             end
         end
-        local bestIdx, bestDist = nil, MAX_SEAT_MATCH_DIST
-        for i, cf in ipairs(TRADE_SEATS) do
-            local d = (part.Position - cf.Position).Magnitude
-            if d < bestDist then
-                bestIdx, bestDist = i, d
-            end
-        end
-        return bestIdx
+        return nil
     end
 
     local function ScreenHasTradeText()
@@ -2179,42 +2099,25 @@ local RunOrangeBeltTradeV7 = nil;
             end
         end
 
-        -- Ưu tiên 1: Đọc kho thời gian thực từ InventoryController BFNEW (chỉ chạy khi Ưu tiên 0 trả rỗng)
-        if next(fruits) == nil and InitInventoryModules(3.0) then
-            local amounts = {}
-            if KEYS and ItemService then
-                local okQty, items = pcall(function()
-                    return ItemService:GetItems(KEYS.QUANTITY) or {}
-                end)
-                if okQty and type(items) == "table" then
-                    for _, item in pairs(items) do
-                        if type(item) == "table" and item.ItemId then
-                            amounts[item.ItemId] = (amounts[item.ItemId] or 0) + (tonumber(item.Value) or 0)
-                        end
-                    end
-                end
-            end
-
-            local checkedIds = {}
+        -- Ưu tiên 1: Đọc kho thời gian thực từ InventoryController (chỉ chạy khi Ưu tiên 0 trả rỗng)
+        -- Ưu tiên 1: Đọc kho thời gian thực từ InventoryController (chỉ chạy khi Ưu tiên 0 trả rỗng)
+        if next(fruits) == nil and InitInventoryModules(1.5) then
             local okTiles, tiles = pcall(function()
                 return InventoryController:GetTiles() or {}
             end)
             if okTiles and type(tiles) == "table" then
                 for _, tile in pairs(tiles) do
                     local id = tile and tile.ItemId
-                    if id and not checkedIds[id] then
-                        checkedIds[id] = true
+                    if id then
                         local okCfg, cfg = pcall(function()
                             return ItemConfig.match(id):unwrap()
                         end)
                         if okCfg and type(cfg) == "table" then
                             local display = cfg.Display or {}
                             local index = cfg.Index or {}
-                            if index.IdType == "PhysicalMoveset" or index.IdType == nil then
-                                local key = tostring(index.StorageKey or display.Name or "")
-                                local qty = tonumber(amounts[id]) or tile.Count or tile.Quantity or tile.Amount or 1
-                                recordFruit(key, math.max(qty, 1), cfg.Value or display.Value)
-                            end
+                            local key = tostring(index.StorageKey or display.Name or "")
+                            local qty = tile.Count or tile.Quantity or tile.Amount or 1
+                            recordFruit(key, qty, cfg.Value or display.Value)
                         end
                     end
                 end
@@ -2317,7 +2220,6 @@ local RunOrangeBeltTradeV7 = nil;
             return false
         end
 
-        lastValidFruitsCache = nil
         if account and account.fruits then
             local cur = account.fruits[norm] or 0
             account.fruits[norm] = (cur > 1) and (cur - 1) or nil
@@ -2420,11 +2322,10 @@ local RunOrangeBeltTradeV7 = nil;
             task.wait(0.15)
         end
 
-        -- Dịch chuyển nhân vật ra vị trí sảnh chờ riêng theo UserId để không đứng chồng đống hoặc bị ghế hút lại
-        local waitCF = getPersonalLobbyCFrame()
+        -- Dịch chuyển nhân vật ra sảnh chờ TRADE_LOBBY_POS để ghế không hút ngồi lại
         if root and (root.Position - TRADE_LOBBY_POS.Position).Magnitude < 120 then
             root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = waitCF
+            root.CFrame = TRADE_LOBBY_POS
         end
 
         -- Chờ bảng TREASURE TRADE đóng hẳn mới cho phép rút trái (LoadFruit)
@@ -2437,7 +2338,7 @@ local RunOrangeBeltTradeV7 = nil;
                 pcall(function() tradeRem:InvokeServer("cancel") end)
             end
             if hum then hum.Sit = false end
-            if root then root.CFrame = waitCF end
+            if root then root.CFrame = TRADE_LOBBY_POS end
             task.wait(0.15)
         end
         task.wait(0.35)
@@ -2445,255 +2346,102 @@ local RunOrangeBeltTradeV7 = nil;
 
     local function sitOnChairIndex(chairIdx)
         GameBridge.travelToTradeHub()
-
-        -- Kiểm tra ngay trước khi bay: nếu ghế đã bị người khác ngồi hoặc acc UserId nhỏ hơn đang đáp xuống thì nhường luôn
-        local preOcc, preWho = rawSeatOccupant(chairIdx)
-        if (preOcc and preWho ~= LocalPlayer) or isChairClaimedByHigherPriority(chairIdx) then
-            seatFailCooldown[chairIdx] = tick() + 2.5
-            return "taken"
-        end
-
         local seat0 = getSeatPart(chairIdx)
-        local target = (seat0 and (seat0.CFrame * CFrame.new(0, 2.2, 0))) or (TRADE_SEATS[chairIdx] * CFrame.new(0, 2.2, 0))
+        local target = seat0 and (seat0.CFrame * CFrame.new(0, 3, 0)) or TRADE_SEATS[chairIdx]
         if target then
-            TweenTo(target, 210)
+            TweenTo(target, 200)
         end
         K4CancelMoveTween()
-        task.wait(0.12)
+        task.wait(0.2)
 
-        for _ = 1, 5 do
-            if mySeatIndex() == chairIdx then
-                return "seated"
-            end
-
-            local occNow, whoNow = rawSeatOccupant(chairIdx)
-            if occNow and whoNow ~= LocalPlayer then
-                seatFailCooldown[chairIdx] = tick() + 3.0
-                return "taken"
-            end
-            if isChairClaimedByHigherPriority(chairIdx) then
-                seatFailCooldown[chairIdx] = tick() + 2.5
-                return "taken"
-            end
-
+        for _ = 1, 6 do
             local seat = getSeatPart(chairIdx)
             local hum, root = Humanoid(), HumanoidRootPart()
             if not hum or not root or hum.Health <= 0 then return "failed" end
-            if not seat then
-                seatFailCooldown[chairIdx] = tick() + 2.0
-                return "noseat"
-            end
+            if not seat then return "noseat" end
             if hum.SeatPart == seat then return "seated" end
             if seat.Occupant and seat.Occupant ~= hum then
-                seatFailCooldown[chairIdx] = tick() + 3.0
                 return "taken"
             end
 
             K4CancelMoveTween()
-            if hum.SeatPart and hum.SeatPart ~= seat then
-                hum.Sit = false
-                task.wait(0.1)
-            end
-
-            -- Đặt sát tâm ghế + kích hoạt trực tiếp TouchTransmitter (chống kẹt nhấp nhô khi chạy 18 giả lập FPS thấp)
+            hum.Sit = false
             root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = seat.CFrame * CFrame.new(0, 0.35, 0)
-            if type(firetouchinterest) == "function" then
-                pcall(firetouchinterest, root, seat, 0)
-                task.wait(0.05)
-                pcall(firetouchinterest, root, seat, 1)
-            end
-            pcall(function() seat:Sit(hum) end)
-
-            local waitWeld = tick() + 0.85
-            while tick() < waitWeld do
-                if hum.SeatPart == seat or mySeatIndex() == chairIdx then
-                    return "seated"
-                end
-                if seat.Occupant and seat.Occupant ~= hum then
-                    seatFailCooldown[chairIdx] = tick() + 3.0
-                    return "taken"
-                end
-                task.wait(0.08)
+            root.CFrame = seat.CFrame * CFrame.new(0, 2, 0)
+            task.wait(0.25)
+            if hum.SeatPart ~= seat then
+                pcall(function() seat:Sit(hum) end)
+                task.wait(0.35)
             end
         end
 
-        if mySeatIndex() == chairIdx then
-            return "seated"
-        end
-        seatFailCooldown[chairIdx] = tick() + 2.5
-        return "failed"
+        local hum, seat = Humanoid(), getSeatPart(chairIdx)
+        return (hum and seat and hum.SeatPart == seat) and "seated" or "failed"
     end
 
     function GameBridge.sitAtTradeTable(tableIndex, seatSlot)
-        if tableIndex < 1 or tableIndex > #TRADE_TABLES then
-            return false
-        end
-        local pair = TRADE_TABLES[tableIndex]
+        local pair = TRADE_TABLES[((tableIndex - 1) % #TRADE_TABLES) + 1]
         local chairIdx = (seatSlot == 1) and pair[1] or pair[2]
         SetDojoStatus(string.format("Đang ngồi Bàn #%d (Ghế %d)...", tableIndex, chairIdx))
         return sitOnChairIndex(chairIdx) == "seated"
     end
 
-    -- Thuật toán chia ghế đa acc: xếp hạng tất cả acc đang chờ theo UserId -> chia đều 1..6 vào 3 bàn, acc thứ 7+ đứng chờ tại sảnh
     local function pickBestSeatAuto()
         local forced = tonumber(env.DojoTradeSeatIndex)
         if forced and TRADE_SEATS[forced] then
-            local occ, who = rawSeatOccupant(forced)
-            if not occ or who == LocalPlayer then return forced, 0 end
+            local occ = seatOccupant(forced)
+            if not occ then return forced end
             local opp = oppositeOf(forced)
-            if opp then
-                local occ2, who2 = rawSeatOccupant(opp)
-                if not occ2 or who2 == LocalPlayer then return opp, 0 end
-            end
+            if opp and not seatOccupant(opp) then return opp end
         end
 
-        local now = tick()
         local occupied, who = {}, {}
-        local seatedUserSet = {}
         for i = 1, #TRADE_SEATS do
-            occupied[i], who[i] = rawSeatOccupant(i)
-            if occupied[i] and who[i] then
-                seatedUserSet[who[i].UserId] = i
-                waiterActiveSince[who[i].UserId] = nil
-            end
+            occupied[i], who[i] = seatOccupant(i)
         end
-
-        local halfTableChairs = {}
-        local emptyTableChairs = {}
-        local fallbackStrangerChairs = {}
 
         for _, pair in ipairs(TRADE_TABLES) do
             local a, b = pair[1], pair[2]
-            local occA, pA = occupied[a], who[a]
-            local occB, pB = occupied[b], who[b]
+            if occupied[a] and not occupied[b] and isMyAccount(who[a]) then return b end
+            if occupied[b] and not occupied[a] and isMyAccount(who[b]) then return a end
+        end
 
-            if not occA and not occB then
-                table.insert(emptyTableChairs, a)
-                table.insert(emptyTableChairs, b)
-            elseif occA and not occB and pA ~= LocalPlayer then
-                if isMyAccount(pA) and not isDeadlockedWith(pA) then
-                    table.insert(halfTableChairs, b)
-                elseif not (strangerBlacklist[pA.UserId] and now < strangerBlacklist[pA.UserId]) and not isDeadlockedWith(pA) then
-                    table.insert(fallbackStrangerChairs, b)
-                end
-            elseif occB and not occA and pB ~= LocalPlayer then
-                if isMyAccount(pB) and not isDeadlockedWith(pB) then
-                    table.insert(halfTableChairs, a)
-                elseif not (strangerBlacklist[pB.UserId] and now < strangerBlacklist[pB.UserId]) and not isDeadlockedWith(pB) then
-                    table.insert(fallbackStrangerChairs, a)
-                end
+        for _, pair in ipairs(TRADE_TABLES) do
+            local a, b = pair[1], pair[2]
+            if occupied[a] and not occupied[b] then return b end
+            if occupied[b] and not occupied[a] then return a end
+        end
+
+        for _, pair in ipairs(TRADE_TABLES) do
+            if not occupied[pair[1]] and not occupied[pair[2]] then
+                return pair[1]
             end
         end
 
-        local allOpenChairs = {}
-        for _, idx in ipairs(halfTableChairs) do table.insert(allOpenChairs, idx) end
-        for _, idx in ipairs(emptyTableChairs) do table.insert(allOpenChairs, idx) end
-        for _, idx in ipairs(fallbackStrangerChairs) do table.insert(allOpenChairs, idx) end
-
-        if #allOpenChairs == 0 then
-            return nil, 1
-        end
-
-        -- Tập hợp tất cả acc chưa ngồi trong khu vực phòng Trade Mansion và sắp xếp cố định theo UserId tăng dần
-        local waiters = {}
-        for _, p in ipairs(Players:GetPlayers()) do
-            if (p == LocalPlayer or isMyAccount(p)) and not seatedUserSet[p.UserId] and p.Character then
-                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
-                local hum = p.Character:FindFirstChildOfClass("Humanoid")
-                if hrp and hum and hum.Health > 0 then
-                    local distRoom = (hrp.Position - TRADE_ROOM_CENTER).Magnitude
-                    if distRoom <= 72 and math.abs(hrp.Position.Y - 337.4) <= 18 then
-                        if p == LocalPlayer then
-                            table.insert(waiters, p)
-                        else
-                            if not waiterActiveSince[p.UserId] then
-                                waiterActiveSince[p.UserId] = now
-                            end
-                            -- Loại người đứng AFK quá 14s ở sảnh không chịu ngồi để không làm lệch thứ tự ghế của dàn acc
-                            if (now - waiterActiveSince[p.UserId]) <= 14 or distRoom <= 22 then
-                                table.insert(waiters, p)
-                            end
-                        end
-                    else
-                        waiterActiveSince[p.UserId] = nil
-                    end
-                end
-            end
-        end
-
-        table.sort(waiters, function(x, y)
-            return x.UserId < y.UserId
-        end)
-
-        local myRank = 1
-        for idx, p in ipairs(waiters) do
-            if p == LocalPlayer then
-                myRank = idx
-                break
-            end
-        end
-
-        -- Nếu số thứ tự của mình vượt quá số ghế trống hiện có (VD: acc thứ 7, 8 khi cả 6 ghế đã kín) -> trả về nil để đứng chờ ở sảnh
-        if myRank > #allOpenChairs then
-            return nil, (myRank - #allOpenChairs)
-        end
-
-        local preferred = allOpenChairs[myRank]
-        local function isUsableNow(cIdx)
-            local cd = seatFailCooldown[cIdx]
-            if cd and now < cd then return false end
-            if isChairClaimedByHigherPriority(cIdx) then return false end
-            return true
-        end
-
-        if preferred and isUsableNow(preferred) then
-            return preferred, 0
-        end
-
-        for i = myRank, #allOpenChairs do
-            if isUsableNow(allOpenChairs[i]) then
-                return allOpenChairs[i], 0
-            end
-        end
-        for i = 1, myRank - 1 do
-            if isUsableNow(allOpenChairs[i]) then
-                return allOpenChairs[i], 0
-            end
-        end
-
-        return nil, 1
+        return 1
     end
 
     local function GoToAnyTradeSeat()
         GameBridge.travelToTradeHub()
+        task.wait((LocalPlayer.UserId % 5) * 0.25)
 
-        for attempt = 1, 6 do
-            if mySeatIndex() then
-                return mySeatIndex()
-            end
-
-            local chairIdx, queuePos = pickBestSeatAuto()
-            if not chairIdx then
-                local waitCF = getPersonalLobbyCFrame()
-                local root = HumanoidRootPart()
-                if root and (root.Position - waitCF.Position).Magnitude > 6 then
-                    TweenTo(waitCF, 200)
-                    K4CancelMoveTween()
-                end
-                SetDojoStatus(string.format("6 ghế đang kín (hàng chờ #%d) -> Đợi bàn trống...", tonumber(queuePos) or 1))
-                return nil
-            end
-
-            SetDojoStatus(string.format("Chia ghế đa acc -> Vào Ghế %d (lần %d)...", chairIdx, attempt))
+        for attempt = 1, 8 do
+            local chairIdx = pickBestSeatAuto()
+            SetDojoStatus(string.format("Tự chọn Ghế %d để Trade (lần %d)...", chairIdx, attempt))
             local res = sitOnChairIndex(chairIdx)
             if res == "seated" then
-                soloSeatedSince = tick()
-                noTradeUiSince = nil
-                SetDojoStatus("Đã ngồi Ghế " .. chairIdx .. " | Chờ ghép bảng Trade...")
+                SetDojoStatus("Đã ngồi Ghế " .. chairIdx .. " | chờ bảng Trade...")
                 return chairIdx
+            elseif res == "taken" then
+                local opp = oppositeOf(chairIdx)
+                if opp and not seatOccupant(opp) then
+                    if sitOnChairIndex(opp) == "seated" then
+                        SetDojoStatus("Đã ngồi Ghế " .. opp .. " đối diện | chờ bảng Trade...")
+                        return opp
+                    end
+                end
             end
-            task.wait(0.25 + (LocalPlayer.UserId % 4) * 0.12)
+            task.wait(0.4)
         end
         return nil
     end
@@ -3099,44 +2847,54 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     removeFruitsFromTable = function(placedNormList)
-        -- Gỡ trái trực tiếp qua ô UI trên bàn Trade (KHÔNG gọi Remote removeItem cũ để tránh lỗi đỏ "Item not found.")
-        for _ = 1, 5 do
-            local tradeFrame = getTradeFrame()
+        local tradeFrame = getTradeFrame()
+        if tradeFrame then
+            closeTradePickerIfOpen(tradeFrame)
+        end
+
+        local remote = getTradeRemote()
+        if remote then
+            for _, norm in ipairs(placedNormList) do
+                local gameName = ORIGINAL_FRUIT_NAMES[norm] or toGameFruitName(norm)
+                local short = NORM_TO_SHORT[norm] or gameName
+                pcall(function() remote:InvokeServer("removeItem", gameName) end)
+                pcall(function() remote:InvokeServer("removeItem", short .. "-" .. short) end)
+                task.wait(0.1)
+            end
+        end
+
+        -- Click trực tiếp vào các ô trái đang đặt bên khung trái để gỡ xuống nếu Remote không gỡ
+        for _ = 1, 4 do
+            tradeFrame = getTradeFrame()
             local myVal = select(1, readTradeValues())
             if myVal <= 0 or not tradeFrame then break end
             closeTradePickerIfOpen(tradeFrame)
 
             local leftHalfMaxX = tradeFrame.AbsolutePosition.X + tradeFrame.AbsoluteSize.X * 0.5
-            local maxSlotY = tradeFrame.AbsolutePosition.Y + tradeFrame.AbsoluteSize.Y * 0.70
+            local maxSlotY = tradeFrame.AbsolutePosition.Y + tradeFrame.AbsoluteSize.Y * 0.68
             local clickedSlot = false
 
-            for _, d in ipairs(tradeFrame:GetDescendants()) do
-                if (d:IsA("TextLabel") or d:IsA("TextButton")) and guiShown(d)
-                    and d.AbsolutePosition.X < leftHalfMaxX
-                    and d.AbsolutePosition.Y < maxSlotY
-                    and tostring(d.Text):find("$", 1, true)
-                    and not tostring(d.Text):find("Value", 1, true)
-                    and not tostring(d.Text):find("Giá trị", 1, true)
+            for _, btn in ipairs(tradeFrame:GetDescendants()) do
+                if btn:IsA("GuiButton") and guiShown(btn)
+                    and btn.AbsolutePosition.X < leftHalfMaxX
+                    and btn.AbsolutePosition.Y < maxSlotY
+                    and btn.AbsoluteSize.X >= 30 and btn.AbsoluteSize.X <= 170
                 then
-                    local clickable = nil
-                    local cur = d
-                    while cur and cur ~= tradeFrame do
-                        if cur:IsA("GuiButton") then
-                            clickable = cur
-                            break
+                    local isPlus = (btn:IsA("TextButton") and normalizeText(btn.Text) == "+")
+                    local hasPriceText = false
+                    for _, sub in ipairs(btn:GetDescendants()) do
+                        if (sub:IsA("TextLabel") or sub:IsA("TextButton")) then
+                            local st = normalizeText(sub.Text)
+                            if st == "+" or st == "<" then isPlus = true end
+                            if tostring(sub.Text):find("$", 1, true) then hasPriceText = true end
                         end
-                        local sib = cur:FindFirstChildWhichIsA("GuiButton")
-                        if sib and cur.AbsoluteSize.X <= 180 and cur.AbsoluteSize.Y <= 180 then
-                            clickable = sib
-                            break
-                        end
-                        cur = cur.Parent
                     end
-                    local targetBtn = clickable or d
-                    ClickGuiButton(targetBtn)
-                    clickedSlot = true
-                    task.wait(0.28)
-                    break
+                    if not isPlus and hasPriceText then
+                        ClickGuiButton(btn)
+                        clickedSlot = true
+                        task.wait(0.25)
+                        break
+                    end
                 end
             end
             if not clickedSlot then break end
@@ -3544,7 +3302,16 @@ local RunOrangeBeltTradeV7 = nil;
 
             SetDojoStatus(string.format("[%s] Ghép với %s (Bàn #%d)...", tostring(myJob.mode), tostring(partner), myJob.tableIndex or 1))
 
-            local resetOk = (#(myJob.resets or {}) == 0) -- Không thực hiện Unstore + Reset trái
+            local resetOk = true
+            local localAcc = GameBridge.buildLocalAccount()
+            for _, r in ipairs(myJob.resets or {}) do
+                if r.accountId == LocalPlayer.Name then
+                    if not GameBridge.unstoreFruit(localAcc, r.fruit) or not GameBridge.resetCharacter(localAcc) then
+                        resetOk = false
+                        break
+                    end
+                end
+            end
 
             if resetOk then
                 task.wait(1.2)
@@ -3576,6 +3343,8 @@ local RunOrangeBeltTradeV7 = nil;
             for i = 1, #active do
                 for j = i + 1, #active do
                     local plan = findZeroResetPlan(active[i], active[j])
+                        or findSingleResetPlan(active[i], active[j])
+                        or findMutualResetPlan(active[i], active[j])
                     if plan then table.insert(plans, plan) end
                 end
             end
@@ -3587,7 +3356,6 @@ local RunOrangeBeltTradeV7 = nil;
 
             local locked, jobs, tblIdx = {}, {}, 1
             for _, plan in ipairs(plans) do
-                if tblIdx > #TRADE_TABLES then break end
                 if not locked[plan.accA.id] and not locked[plan.accB.id] then
                     locked[plan.accA.id] = true
                     locked[plan.accB.id] = true
@@ -3792,11 +3560,6 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     local function executeResetFruitsList(fruitNorms)
-        -- Tắt hoàn toàn tính năng rút trái ra Balo + Reset nhân vật
-        return false
-    end
-
-    local function _disabledExecuteResetFruitsList(fruitNorms)
         if type(fruitNorms) ~= "table" or #fruitNorms == 0 then return false end
 
         local remote = getTradeRemote()
@@ -3845,7 +3608,9 @@ local RunOrangeBeltTradeV7 = nil;
         acc2WaitSince = nil
         acceptedMatchOnTable = false
 
-        if not (lastSeatedChairIdx and not seatOccupant(lastSeatedChairIdx) and sitOnChairIndex(lastSeatedChairIdx) == "seated") then
+        if lastSeatedChairIdx and not seatOccupant(lastSeatedChairIdx) then
+            sitOnChairIndex(lastSeatedChairIdx)
+        else
             GoToAnyTradeSeat()
         end
         return unstoredAny
@@ -4311,107 +4076,27 @@ local RunOrangeBeltTradeV7 = nil;
         end
     end
 
-    local function countTradeRoomAccounts()
-        local cnt = 0
-        for _, p in ipairs(Players:GetPlayers()) do
-            if (p == LocalPlayer or isMyAccount(p)) and p.Character then
-                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
-                local hum = p.Character:FindFirstChildOfClass("Humanoid")
-                if hrp and hum and hum.Health > 0 then
-                    if (hrp.Position - TRADE_ROOM_CENTER).Magnitude <= 75 and math.abs(hrp.Position.Y - 337.4) <= 20 then
-                        cnt = cnt + 1
-                    end
-                end
-            end
-        end
-        return cnt
-    end
-
-    local function tryForceRollForDeadlock(reasonPrefix)
-        local now = tick()
-        local retrySec = GameBridge.gachaRetryInterval or 300
-        if (now - (GameBridge.lastGachaAttemptAt or 0)) >= retrySec then
-            GameBridge.lastGachaAttemptAt = now
-            SetDojoStatus(reasonPrefix .. " -> Thử Random Fruit thêm để phá trùng kho...")
-            GameBridge.standUp()
-            task.wait(0.25)
-            local okRoll, rollMsg, rolledTool = GameBridge.randomFruitRemote()
-            if okRoll then
-                GameBridge.gachaRetryInterval = 25
-                SetDojoStatus("Random thêm thành công: " .. tostring(rollMsg) .. " -> Cất vào kho...")
-            else
-                GameBridge.gachaRetryInterval = 300
-            end
-            if okRoll or rolledTool or findAnyFruitToolInBag() then
-                GameBridge.storeAnyBackpackFruits()
-                lastValidFruitsCache = nil
-                task.wait(0.4)
-            end
-            blockedFruits = {}
-            unmatchableFruits = {}
-            triedCombos = {}
-            placedNorms = {}
-            GoToAnyTradeSeat()
-            return true
-        end
-        return false
-    end
-
     local function AutonomousTableStep()
         local myIdx = mySeatIndex()
         if myIdx then
             lastSeatedChairIdx = myIdx
         else
-            soloSeatedSince = nil
-            noTradeUiSince = nil
             GoToAnyTradeSeat()
             return
         end
 
         local partner = partnerAcross(myIdx)
         if not partner then
-            noTradeUiSince = nil
-            if not soloSeatedSince then
-                soloSeatedSince = tick()
-            end
-
-            -- Gom cặp bất đối xứng khi có 2 acc ngồi lẻ ở 2 bàn khác nhau:
-            -- Chỉ acc có UserId LỚN HƠN mới đứng dậy sau 2.2s để bay sang ghép (tránh cả 2 cùng đứng dậy đổi ghế chéo nhau)
-            local myTablePair = nil
-            for _, pair in ipairs(TRADE_TABLES) do
-                if pair[1] == myIdx or pair[2] == myIdx then
-                    myTablePair = pair
-                    break
+            local better = pickBestSeatAuto()
+            local betterOpp = oppositeOf(better)
+            if better ~= myIdx and betterOpp then
+                local occOpp, whoOpp = seatOccupant(betterOpp)
+                if occOpp and isMyAccount(whoOpp) then
+                    GameBridge.standUp()
+                    sitOnChairIndex(better)
+                    return
                 end
             end
-
-            for _, pair in ipairs(TRADE_TABLES) do
-                if pair ~= myTablePair then
-                    local a, b = pair[1], pair[2]
-                    local occA, pA = rawSeatOccupant(a)
-                    local occB, pB = rawSeatOccupant(b)
-                    local soloOther, emptyChair = nil, nil
-                    if occA and not occB and pA and pA ~= LocalPlayer then
-                        soloOther, emptyChair = pA, b
-                    elseif occB and not occA and pB and pB ~= LocalPlayer then
-                        soloOther, emptyChair = pB, a
-                    end
-
-                    if soloOther and isMyAccount(soloOther) and not isDeadlockedWith(soloOther) and not isChairClaimedByHigherPriority(emptyChair) then
-                        local waitElapsed = tick() - soloSeatedSince
-                        if (LocalPlayer.UserId > soloOther.UserId and waitElapsed >= 2.2)
-                            or (LocalPlayer.UserId < soloOther.UserId and waitElapsed >= 8.0)
-                        then
-                            SetDojoStatus(string.format("Gom bàn lẻ -> Sang Ghế %d ghép với %s...", emptyChair, soloOther.Name))
-                            GameBridge.standUp()
-                            soloSeatedSince = nil
-                            sitOnChairIndex(emptyChair)
-                            return
-                        end
-                    end
-                end
-            end
-
             blockedFruits = {}
             unmatchableFruits = {}
             triedCombos = {}
@@ -4422,15 +4107,9 @@ local RunOrangeBeltTradeV7 = nil;
             return
         end
 
-        soloSeatedSince = nil
-
-        if not isMyAccount(partner) or isDeadlockedWith(partner) then
-            if not isMyAccount(partner) then
-                strangerBlacklist[partner.UserId] = tick() + 300
-                SetDojoStatus("Người lạ (" .. partner.Name .. ") ngồi đối diện -> Đổi sang bàn khác...")
-            else
-                SetDojoStatus("Cặp với " .. partner.Name .. " đang khóa tạm -> Đổi sang bàn khác...")
-            end
+        if not isMyAccount(partner) then
+            strangerBlacklist[partner.UserId] = tick() + 300
+            SetDojoStatus("Người lạ (" .. partner.Name .. ") ngồi đối diện -> Đổi sang bàn khác...")
             GameBridge.standUp()
             GoToAnyTradeSeat()
             return
@@ -4440,30 +4119,9 @@ local RunOrangeBeltTradeV7 = nil;
             if acceptedMatchOnTable then
                 return "trade_closed_after_accept"
             end
-            if not noTradeUiSince then
-                noTradeUiSince = tick()
-            elseif (tick() - noTradeUiSince) > 12 then
-                noTradeUiSince = nil
-                if not reseatedForUiOnce[partner.UserId] then
-                    reseatedForUiOnce[partner.UserId] = true
-                    SetDojoStatus("Quá 12s chưa hiện bảng Trade -> Đứng dậy ngồi lại kích hoạt ghế...")
-                    GameBridge.standUp()
-                    sitOnChairIndex(myIdx)
-                    return
-                else
-                    reseatedForUiOnce[partner.UserId] = nil
-                    deadlockedPartners[partner.UserId] = tick() + 75
-                    SetDojoStatus("Đối tác " .. partner.Name .. " không mở được Trade (hết lượt 5/5 hoặc kẹt) -> Đổi bàn...")
-                    GameBridge.standUp()
-                    GoToAnyTradeSeat()
-                    return
-                end
-            end
             SetDojoStatus("Đang ngồi đối diện " .. partner.Name .. " | Chờ mở bảng Trade...")
             return
         end
-
-        noTradeUiSince = nil
 
         if tick() - lastAssistAt < 0.7 then return end
         lastAssistAt = tick()
@@ -4486,22 +4144,9 @@ local RunOrangeBeltTradeV7 = nil;
         local isInitiator = LocalPlayer.UserId < partner.UserId
         local avail = getSortedAvailableFruits(false)
 
-        -- Ưu tiên đặt các trái > 500,000$ lên bàn trước (theo thứ tự giá từ thấp tới cao trên mức 500k), sau đó mới tới trái <= 500k
-        local orderedAvail = {}
-        for _, f in ipairs(avail) do
-            if f.value > CONFIG.MinOrangeFruitValue then
-                table.insert(orderedAvail, f)
-            end
-        end
-        for _, f in ipairs(avail) do
-            if f.value <= CONFIG.MinOrangeFruitValue then
-                table.insert(orderedAvail, f)
-            end
-        end
-
         if isInitiator then
             if myVal == 0 then
-                for _, f in ipairs(orderedAvail) do
+                for _, f in ipairs(avail) do
                     if not unmatchableFruits[f.name] then
                         SetDojoStatus(string.format("Đặt thử tại bàn: %s ($%d)", f.short, f.value))
                         local okP, reason = placeFruitOnTable(f.name)
@@ -4552,24 +4197,15 @@ local RunOrangeBeltTradeV7 = nil;
                     end
                 end
 
-                -- Không Reset trái: nếu trong phòng có >= 3 acc thì tách bàn ghép sang acc khác; nếu chỉ có đúng 2 acc thì thử Random Fruit thêm (nếu Gacha hồi) thay vì nhảy bàn qua lại
-                blockedFruits = {}
-                unmatchableFruits = {}
-                triedCombos = {}
-                placedNorms = {}
-                if countTradeRoomAccounts() >= 3 then
-                    SetDojoStatus("Kho trùng / lệch giá với " .. partner.Name .. " -> Tách bàn ghép với acc khác...")
-                    deadlockedPartners[partner.UserId] = tick() + 75
-                    GameBridge.standUp()
-                    GoToAnyTradeSeat()
-                else
-                    if not tryForceRollForDeadlock("Chỉ có 2 acc nhưng kho trùng / lệch giá") then
-                        local remain = math.max(1, math.ceil((GameBridge.gachaRetryInterval or 300) - (tick() - (GameBridge.lastGachaAttemptAt or 0))))
-                        SetDojoStatus(string.format("Kho trùng với %s (chỉ có 2 acc) -> Chờ acc thứ 3 hoặc hồi Gacha (%ds)...", partner.Name, remain))
-                        task.wait(3)
+                local allOwned = getSortedAvailableFruits(true)
+                for _, f in ipairs(allOwned) do
+                    if canResetFruit(f.name) then
+                        SetDojoStatus("Kho trùng hoàn toàn -> Rút " .. f.short .. " đi Reset mở chỗ trống...")
+                        executeResetFruitsList({ f.name })
+                        return
                     end
                 end
-                return
+                SetDojoStatus("Không còn trái nào <= 2M$ để Reset hoặc Trade!")
 
             elseif theirVal == 0 and (tick() - initiatorPlacedAt) > 6.5 then
                 if #placedNorms == 1 then
@@ -4611,24 +4247,9 @@ local RunOrangeBeltTradeV7 = nil;
                     removeFruitsFromTable(placedNorms)
                     placedNorms = {}
                 end
-                if not acc2WaitSince then acc2WaitSince = tick() end
-                if (tick() - acc2WaitSince) > 22 then
-                    acc2WaitSince = nil
-                    if countTradeRoomAccounts() >= 3 then
-                        deadlockedPartners[partner.UserId] = tick() + 75
-                        SetDojoStatus("Quá 22s không ghép được trái với " .. partner.Name .. " -> Tách bàn đổi đối tác...")
-                        GameBridge.standUp()
-                        GoToAnyTradeSeat()
-                    else
-                        tryForceRollForDeadlock("Quá 22s trùng kho (chỉ có 2 acc)")
-                    end
-                    return
-                end
                 SetDojoStatus("Đang ngồi yên tại bàn | Chờ " .. partner.Name .. " đặt trái...")
                 return
             end
-
-            acc2WaitSince = tick()
 
             if myVal == 0 or not isWithin40Percent(myVal, theirVal) then
                 if myVal > 0 then
@@ -4659,16 +4280,9 @@ local RunOrangeBeltTradeV7 = nil;
     end
 
     -- ========================================================================
-    -- CẤT TRÁI TRONG BALO & RANDOM FRUIT TỪ XA (BFNEW GACHA - KHÔNG CẦN TỚI NPC)
+    -- AUTO RANDOM & STORE FRUIT (TỪ AUTO DAI TRADE VA DROP - BFNEW GACHA)
+    -- Tự động Random & Store khi làm NV Đai Cam mà không có fruit > 500,000$
     -- ========================================================================
-    local LEGACY_STORE_KEYS = {
-        ["blade-blade"]         = "Chop-Chop",
-        ["eagle-eagle"]         = "Falcon-Falcon",
-        ["creation-creation"]   = "Barrier-Barrier",
-        ["lightning-lightning"] = "Rumble-Rumble",
-        ["tiger-tiger"]         = "Leopard-Leopard",
-    }
-
     local function isPhysicalFruitTool(instance)
         if not instance or not instance:IsA("Tool") then
             return false
@@ -4682,7 +4296,7 @@ local RunOrangeBeltTradeV7 = nil;
     local function getPhysicalFruitTools()
         local tools = {}
         local seen = {}
-        for _, container in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+        for _, container in ipairs({ Backpack(), LocalPlayer.Character }) do
             if container then
                 for _, child in ipairs(container:GetChildren()) do
                     if isPhysicalFruitTool(child) and not seen[child] then
@@ -4742,7 +4356,6 @@ local RunOrangeBeltTradeV7 = nil;
                 gachaWindow:Close(true)
             end
         end)
-
         pcall(function()
             local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
             local main = playerGui and playerGui:FindFirstChild("Main")
@@ -4755,24 +4368,19 @@ local RunOrangeBeltTradeV7 = nil;
 
     local function getRandomFruitBoxType()
         local boxType = "ZiolesGacha"
-
         pcall(function()
             local BannerClient = require(ReplicatedStorage.Controllers.BannerClient)
             local activeBanner = nil
-
             if type(BannerClient.TryGetBannerItemIfActive) == "function" then
                 activeBanner = BannerClient.TryGetBannerItemIfActive()
             end
-
             if not activeBanner and type(BannerClient.TryGetBannerItemIfActiveAsync) == "function" then
                 activeBanner = BannerClient.TryGetBannerItemIfActiveAsync()
             end
-
             if activeBanner and type(activeBanner.BoxName) == "string" and activeBanner.BoxName ~= "" then
                 boxType = activeBanner.BoxName
             end
         end)
-
         return boxType
     end
 
@@ -4788,11 +4396,9 @@ local RunOrangeBeltTradeV7 = nil;
                 return value.Reason
             end
         end
-
         if type(value) == "string" and value ~= "" then
             return value
         end
-
         return tostring(value or "Gacha purchase failed")
     end
 
@@ -4814,14 +4420,13 @@ local RunOrangeBeltTradeV7 = nil;
         if ok and remote then
             return remote
         end
-
-        local netFolder = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("Net")
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local netFolder = modules and modules:FindFirstChild("Net")
         return netFolder and (netFolder:FindFirstChild("RF/GachaNetworkRF") or netFolder:FindFirstChild("GachaNetworkRF")) or nil
     end
 
     local function checkZiolesGacha()
         local client = getGachaClient()
-
         if client and type(client.CheckGachaAsync) == "function" then
             local ok, result = pcall(function()
                 return client.CheckGachaAsync("ZiolesGacha", "Blox Fruit Gacha")
@@ -4843,21 +4448,17 @@ local RunOrangeBeltTradeV7 = nil;
                 SpokeNPC = "Blox Fruit Gacha"
             })
         end)
-
         if not ok then
             return false, result
         end
-
         if type(result) ~= "table" then
             return false, "Invalid Zioles gacha check response"
         end
-
         return true, result
     end
 
     local function purchaseZiolesGacha(boxType)
         local client = getGachaClient()
-
         if client and type(client.PurchaseGachaAsync) == "function" then
             local ok, purchased, errInfo = pcall(function()
                 return client.PurchaseGachaAsync(boxType)
@@ -4878,19 +4479,35 @@ local RunOrangeBeltTradeV7 = nil;
                 BoxName = boxType
             })
         end)
-
         if not ok then
             return false, purchased
         end
-
         return purchased == true, errInfo
     end
 
-    function GameBridge.randomFruitRemote()
+    local function randomFruitBFNew()
         local boxType = getRandomFruitBoxType()
         local checkOk, checkData = checkZiolesGacha()
 
         if not checkOk then
+            -- Fallback cuối nếu GachaClient / GachaNetworkRF không phản hồi: thử Cousin Buy truyền thống
+            local commf = CommF()
+            if commf then
+                local snapFallback = snapshotPhysicalFruitTools()
+                local okCousin, resCousin = pcall(function()
+                    return commf:InvokeServer("Cousin", "Buy")
+                end)
+                closeFruitWindows()
+                if okCousin then
+                    local fbTool = waitForNewPhysicalFruit(snapFallback, nil, 5)
+                    if fbTool then
+                        local orig = fbTool:GetAttribute("OriginalName")
+                        local disp = getDisplayNameFromStorageKey(orig or fbTool.Name)
+                        warn("[RandomFruit] Received (Cousin Fallback):", orig or fbTool.Name)
+                        return true, disp, fbTool
+                    end
+                end
+            end
             closeFruitWindows()
             warn("[RandomFruit] Check failed:", checkData)
             return false, getGachaErrorMessage(checkData)
@@ -4911,8 +4528,6 @@ local RunOrangeBeltTradeV7 = nil;
         local snapshot = snapshotPhysicalFruitTools()
         local purchased, purchaseInfo = purchaseZiolesGacha(boxType)
         closeFruitWindows()
-        task.delay(0.5, closeFruitWindows)
-        task.delay(1.5, closeFruitWindows)
 
         if not purchased then
             local message = getGachaErrorMessage(purchaseInfo)
@@ -4921,7 +4536,6 @@ local RunOrangeBeltTradeV7 = nil;
         end
 
         local tool = waitForNewPhysicalFruit(snapshot, nil, 10)
-        closeFruitWindows()
         if not tool then
             return false, "Random thành công nhưng chưa tìm thấy physical fruit mới"
         end
@@ -4932,249 +4546,202 @@ local RunOrangeBeltTradeV7 = nil;
         return true, displayName, tool
     end
 
-    local function matchFruitToolInfo(item)
-        if not item or not item:IsA("Tool") then return nil, nil end
-        local origAttr = item:GetAttribute("OriginalName")
-        local rawToolName = tostring(item.Name or "")
-        local lowerName = string.lower(rawToolName)
-
-        if type(origAttr) == "string" and origAttr ~= "" then
-            local normFromOrig = normalizeFruitKey(origAttr)
-            if FRUIT_VALUES[normFromOrig] or isPhysicalFruitTool(item) then
-                return normFromOrig, origAttr
-            end
+    function GameBridge.storePhysicalFruitTool(tool)
+        if not isPhysicalFruitTool(tool) then
+            return false, "Not a physical fruit"
         end
 
-        if lowerName:find("fruit", 1, true) then
-            local stripped = lowerName:gsub("%s*fruit.*$", "")
-            local norm = normalizeFruitKey(stripped)
-            if FRUIT_VALUES[norm] or isPhysicalFruitTool(item) then
-                return norm, origAttr
-            end
-        end
-
-        local directNorm = normalizeFruitKey(rawToolName)
-        if FRUIT_VALUES[directNorm] or isPhysicalFruitTool(item) then
-            return directNorm, origAttr
-        end
-
-        return nil, nil
-    end
-
-    local function findAnyFruitToolInBag()
-        local physTools = getPhysicalFruitTools()
-        if #physTools > 0 then
-            local norm = matchFruitToolInfo(physTools[1])
-            return physTools[1], norm
-        end
-        for _, container in ipairs({ Backpack(), LocalPlayer.Character }) do
-            if container then
-                for _, item in ipairs(container:GetChildren()) do
-                    local matchedNorm = matchFruitToolInfo(item)
-                    if matchedNorm then
-                        return item, matchedNorm
-                    end
-                end
-            end
-        end
-        return nil, nil
-    end
-
-    function GameBridge.storeAnyBackpackFruits()
         local commf = CommF()
-        if not commf then return false end
-        local storedAny = false
-
-        local itemsToProcess = {}
-        local seenItems = {}
-        for _, container in ipairs({ Backpack(), LocalPlayer.Character }) do
-            if container then
-                for _, item in ipairs(container:GetChildren()) do
-                    if item:IsA("Tool") and not seenItems[item] then
-                        local matchedNorm, origAttr = matchFruitToolInfo(item)
-                        if matchedNorm then
-                            seenItems[item] = true
-                            table.insert(itemsToProcess, { tool = item, norm = matchedNorm, orig = origAttr })
-                        end
-                    end
-                end
-            end
+        if not commf then
+            return false, "CommF_ not found"
         end
 
-        for _, info in ipairs(itemsToProcess) do
-            local item = info.tool
-            local matchedNorm = info.norm
-            local origAttr = info.orig
+        local rawOrig = tool:GetAttribute("OriginalName")
+        local norm = normalizeFruitKey((type(rawOrig) == "string" and rawOrig ~= "") and rawOrig or tool.Name)
+        local exactKey = (type(rawOrig) == "string" and rawOrig ~= "") and rawOrig or toGameFruitName(norm)
+        local altKey = toGameFruitName(norm)
 
-            local candidateKeys = {}
-            local seenKeys = {}
-            local function addKey(k)
-                if type(k) == "string" and k ~= "" and not seenKeys[k] then
-                    seenKeys[k] = true
-                    table.insert(candidateKeys, k)
-                end
-            end
+        -- Thử cất trực tiếp từ Balo trước, sau đó thử cầm lên tay rồi gọi StoreFruit
+        local candidateKeys = { exactKey }
+        if altKey ~= exactKey then
+            table.insert(candidateKeys, altKey)
+        end
 
-            -- Ưu tiên số 1: OriginalName gốc trên Tool (chuẩn BFNEW cho các trái rework)
-            addKey(origAttr)
-            addKey(toGameFruitName(matchedNorm))
-            addKey(LEGACY_STORE_KEYS[matchedNorm])
-            local short = NORM_TO_SHORT[matchedNorm]
-            if short then
-                addKey(short .. "-" .. short)
-            end
+        local function isToolGone()
+            return not tool.Parent or (tool.Parent ~= Backpack() and tool.Parent ~= LocalPlayer.Character)
+        end
 
-            SetDojoStatus("Phát hiện trái trong Balo (" .. tostring(item.Name) .. ") -> Đang cất vào kho...")
-            local function tryStoreWithKeys()
-                for _, key in ipairs(candidateKeys) do
-                    if item.Parent ~= Backpack() and item.Parent ~= LocalPlayer.Character then
-                        return true
-                    end
-                    local okStore, resStore = pcall(function()
-                        return commf:InvokeServer("StoreFruit", key, item)
-                    end)
-                    task.wait(0.35)
-                    if (okStore and resStore == true) or (item.Parent ~= Backpack() and item.Parent ~= LocalPlayer.Character) then
-                        return true
-                    end
-                end
-                return item.Parent ~= Backpack() and item.Parent ~= LocalPlayer.Character
-            end
-
-            local storedThis = tryStoreWithKeys()
-            if not storedThis and item.Parent == Backpack() then
+        for pass = 1, 2 do
+            if pass == 2 and not isToolGone() then
                 local hum = Humanoid()
                 if hum and hum.Health > 0 then
-                    pcall(function() hum:EquipTool(item) end)
+                    pcall(function() hum:EquipTool(tool) end)
                     task.wait(0.25)
-                    storedThis = tryStoreWithKeys()
                 end
             end
 
-            if storedThis then
-                storedAny = true
+            for _, key in ipairs(candidateKeys) do
+                if isToolGone() then break end
+                local ok, res = pcall(function()
+                    return commf:InvokeServer("StoreFruit", key, tool)
+                end)
+                closeFruitWindows()
+                if ok and (res == true or isToolGone()) then
+                    lastValidFruitsCache = nil
+                    blockedFruits[norm] = nil
+                    ghostFruits[norm] = nil
+                    unmatchableFruits[norm] = nil
+                    return true, norm, key
+                end
+                task.wait(0.15)
+            end
+
+            -- Đợi nhẹ kiểm tra xem Tool đã biến mất khỏi Balo/Character chưa
+            local waitCheck = tick() + 0.8
+            while tick() < waitCheck do
+                if isToolGone() then
+                    lastValidFruitsCache = nil
+                    blockedFruits[norm] = nil
+                    ghostFruits[norm] = nil
+                    unmatchableFruits[norm] = nil
+                    return true, norm, exactKey
+                end
+                task.wait(0.1)
             end
         end
 
-        if storedAny then
+        return false, "Kho đã đầy hoặc không thể Store " .. tostring(exactKey)
+    end
+
+    function GameBridge.storeAllPhysicalFruitsInBackpack()
+        local storedCount = 0
+        local storedHigh = false
+        local minThreshold = tonumber(env.DojoMinFruitValue) or 500000
+
+        for _, tool in ipairs(getPhysicalFruitTools()) do
+            local rawOrig = tool:GetAttribute("OriginalName")
+            local norm = normalizeFruitKey((type(rawOrig) == "string" and rawOrig ~= "") and rawOrig or tool.Name)
+            local val = getFruitValue(norm)
+            local disp = NORM_TO_SHORT[norm] or getDisplayNameFromStorageKey(rawOrig or tool.Name)
+
+            local okStore, storeInfo = GameBridge.storePhysicalFruitTool(tool)
+            if okStore then
+                storedCount = storedCount + 1
+                SetDojoStatus(string.format("Đã Store trái trong Balo: %s ($%d)", tostring(disp), val))
+                if val > minThreshold then
+                    storedHigh = true
+                end
+            else
+                warn("[AutoStore] Không cất được " .. tostring(disp) .. ": " .. tostring(storeInfo))
+            end
+            task.wait(0.2)
+        end
+
+        if storedCount > 0 then
             lastValidFruitsCache = nil
-            task.wait(0.5)
         end
-        return storedAny
+        return storedCount, storedHigh
     end
 
-    GameBridge.lastGachaAttemptAt = 0
-    GameBridge.gachaRetryInterval = 25
-
-    function GameBridge.hasFruitAboveThreshold(fruitsMap, minVal)
-        local threshold = tonumber(minVal) or CONFIG.MinOrangeFruitValue or 500000
-        local map = fruitsMap or GameBridge.getRealInventory()
-        local highestVal = 0
-        for fNorm, qty in pairs(map) do
-            if (tonumber(qty) or 0) > 0 then
-                local v = getFruitValue(fNorm)
-                if v > highestVal then
-                    highestVal = v
-                end
-                if v > threshold then
-                    return true, highestVal
+    function GameBridge.hasFruitStrictlyAbove(threshold)
+        local minVal = tonumber(threshold) or tonumber(env.DojoMinFruitValue) or 500000
+        local fruitsMap = GameBridge.getRealInventory()
+        local bestName, bestVal = nil, 0
+        for normName, count in pairs(fruitsMap) do
+            if (tonumber(count) or 0) > 0 and not ghostFruits[normName] then
+                local v = getFruitValue(normName)
+                if v > minVal and v > bestVal then
+                    bestName = normName
+                    bestVal = v
                 end
             end
         end
-        return false, highestVal
+        return bestName ~= nil, bestName, bestVal
     end
 
-    function GameBridge.ensureOrangeBeltFruitReady()
-        -- 1. Cất hết trái đang cầm sẵn trong Balo/Tay vào kho trước khi kiểm tra
-        GameBridge.storeAnyBackpackFruits()
+    local nextAutoRandomTryAt = 0
 
-        local threshold = CONFIG.MinOrangeFruitValue or 500000
-        local fruits = GameBridge.getRealInventory()
-        local hasHighFruit, maxVal = GameBridge.hasFruitAboveThreshold(fruits, threshold)
-        if hasHighFruit then
-            return true
+    function GameBridge.ensureFruitAboveThresholdForOrangeBelt()
+        if env.DojoAutoRandomFruit == false then
+            return true, "disabled"
         end
 
-        local isEmptyInv = (next(fruits) == nil)
+        local minVal = tonumber(env.DojoMinFruitValue) or 500000
+
+        -- 1. Nếu trong Balo/Tay đang cầm sẵn trái vật lý chưa cất -> tự động Store hết vào kho trước
+        if #getPhysicalFruitTools() > 0 then
+            GameBridge.storeAllPhysicalFruitsInBackpack()
+            task.wait(0.3)
+        end
+
+        -- 2. Kiểm tra kho hiện tại xem đã có trái nào > 500,000$ chưa (VD: Eagle 550k trở lên; Dark = 500k vẫn chưa trên 500k)
+        local hasValid, bestNorm, bestVal = GameBridge.hasFruitStrictlyAbove(minVal)
+        if hasValid then
+            return true, bestNorm, bestVal
+        end
+
+        -- 3. Nếu đang trong thời gian chờ thử lại (ví dụ Zioles đang Cooldown 2 tiếng hoặc thiếu Beli) thì không spam liên tục
         local now = tick()
-        local cooldownSec = isEmptyInv and 20 or (GameBridge.gachaRetryInterval or 45)
-
-        if (now - GameBridge.lastGachaAttemptAt) < cooldownSec then
-            if isEmptyInv then
-                local waitRemain = math.ceil(cooldownSec - (now - GameBridge.lastGachaAttemptAt))
-                SetDojoStatus("Kho 0 trái (Gacha đang hồi / chờ Server) -> Thử lại sau " .. tostring(waitRemain) .. "s...")
-                return false
-            end
-            -- Kho vẫn có trái <= 500k nhưng Gacha vừa quay/đang hồi -> vẫn cho phép ngồi bàn Trade tạm bằng trái hiện có
-            return true
+        if now < nextAutoRandomTryAt then
+            local waitLeft = math.max(1, math.ceil(nextAutoRandomTryAt - now))
+            SetDojoStatus(string.format("Không có fruit > %d$ | Chờ %ds để Auto Random lại...", minVal, waitLeft))
+            return false, "cooldown_wait"
         end
 
-        -- Nếu kho đã có ít nhất 1 trái và đang mở bảng Trade (hoặc đang ngồi đối diện đối tác) thì KHÔNG đứng dậy ngắt bảng Trade!
-        if not isEmptyInv then
-            if getTradeFrame() then
-                return true
-            end
-            local curSeat = mySeatIndex()
-            if curSeat and partnerAcross(curSeat) then
-                return true
-            end
-        end
-
-        GameBridge.lastGachaAttemptAt = now
-
-        -- 2. Nếu đang ngồi ghế Trade hoặc mở bảng Trade (khi kho 0 trái hoặc ngồi 1 mình) thì đứng dậy để quay Random Fruit từ xa
+        -- Rời ghế bàn Trade (nếu đang ngồi) để Random + Store an toàn không bị kẹt UI Trade
         if mySeatIndex() or getTradeFrame() then
             GameBridge.standUp()
-            task.wait(0.25)
+            task.wait(0.35)
         end
 
-        if isEmptyInv then
-            SetDojoStatus("Kho 0 trái -> Đang Random Fruit từ xa (BFNEW)...")
-        else
-            SetDojoStatus(string.format("Kho chưa có trái > %d$ (cao nhất %d$) -> Đang Random Fruit từ xa...", threshold, maxVal))
-        end
-
-        local okRoll, rollMsg, rolledTool = GameBridge.randomFruitRemote()
-
-        if okRoll then
-            GameBridge.gachaRetryInterval = 25
-            SetDojoStatus("Random từ xa OK: " .. tostring(rollMsg) .. " -> Đang cất vào kho...")
-        else
-            -- Gacha đang hồi 2 tiếng hoặc thiếu Beli -> đợi 300s (5 phút) mới kiểm tra lại để không phá phiên ngồi ghế Trade
-            GameBridge.gachaRetryInterval = 300
-            warn("[V7 Remote Gacha] Roll failed:", rollMsg)
-        end
-
-        -- 3. Cất trái vừa Random được từ Balo vào Kho (KHÔNG Reset nhân vật kể cả khi trái vừa quay bị trùng kho)
-        if okRoll or rolledTool or findAnyFruitToolInBag() then
-            GameBridge.storeAnyBackpackFruits()
-            lastValidFruitsCache = nil
-            task.wait(0.4)
-        end
-
-        local afterFruits = GameBridge.getRealInventory()
-        local hasHighAfter, maxValAfter = GameBridge.hasFruitAboveThreshold(afterFruits, threshold)
-        if next(afterFruits) ~= nil then
-            if okRoll then
-                SetDojoStatus(string.format("Đã Random & cất kho: %s (cao nhất kho: %d$)!", tostring(rollMsg), maxValAfter))
-                blockedFruits = {}
-                unmatchableFruits = {}
-                triedCombos = {}
-            elseif not hasHighAfter then
-                local reasonShort = (type(rollMsg) == "string" and rollMsg ~= "") and (" [" .. rollMsg .. "]") or ""
-                SetDojoStatus(string.format("Chưa Random thêm được trái > %d$%s -> Tạm Trade trái hiện có...", threshold, reasonShort))
+        SetDojoStatus(string.format("Kho chưa có fruit > %d$ -> Đang Auto Random Fruit (Zioles)...", minVal))
+        local okRand, randMsg, newTool = randomFruitBFNew()
+        if not okRand or not newTool then
+            local errStr = tostring(randMsg or "Không thể Random")
+            local retryDelay = tonumber(env.DojoRandomRetryDelay) or 15
+            local lowErr = string.lower(errStr)
+            if lowErr:find("cooldown", 1, true) or lowErr:find("wait", 1, true) or lowErr:find("time", 1, true) or lowErr:find("hour", 1, true) or lowErr:find("minute", 1, true) then
+                retryDelay = math.max(retryDelay, 30)
             end
-            return true
+            nextAutoRandomTryAt = tick() + retryDelay
+            SetDojoStatus(string.format("Auto Random thất bại (%s) -> Thử lại sau %ds", errStr, retryDelay))
+            return false, errStr
         end
 
-        local reasonText = (not okRoll and type(rollMsg) == "string" and rollMsg ~= "")
-            and (" [" .. rollMsg .. "]")
-            or " (Gacha đang hồi 2h hoặc thiếu Beli)"
-        SetDojoStatus("Kho vẫn 0 trái -> Random từ xa thất bại" .. reasonText)
-        return false
-    end
+        -- 4. Đã Random ra trái mới -> Kiểm tra giá trị & Tự động Store vào Inventory
+        local rawOrig = newTool:GetAttribute("OriginalName")
+        local rolledNorm = normalizeFruitKey((type(rawOrig) == "string" and rawOrig ~= "") and rawOrig or newTool.Name)
+        local rolledVal = getFruitValue(rolledNorm)
+        local rolledShort = NORM_TO_SHORT[rolledNorm] or tostring(randMsg)
 
-    GameBridge.ensureHasAtLeastOneFruit = GameBridge.ensureOrangeBeltFruitReady
+        SetDojoStatus(string.format("Random trúng %s ($%d) -> Đang Store vào kho...", rolledShort, rolledVal))
+        local okStore, storeErr = GameBridge.storePhysicalFruitTool(newTool)
+
+        if okStore then
+            SetDojoStatus(string.format("Đã Store thành công %s ($%d) vào kho!", rolledShort, rolledVal))
+        else
+            -- Trùng kho (Max Storage) nên không Store được:
+            -- Nếu trái vừa quay > 500,000$ nghĩa là trong kho VỐN ĐÃ CÓ SẴN trái > 500,000$ đó rồi! Làm mới cache kho.
+            lastValidFruitsCache = nil
+            SetDojoStatus(string.format("Không Store được %s (%s) -> Kiểm tra lại kho...", rolledShort, tostring(storeErr)))
+        end
+
+        task.wait(0.5)
+        local hasNow, nowBest, nowVal = GameBridge.hasFruitStrictlyAbove(minVal)
+        if hasNow then
+            nextAutoRandomTryAt = 0
+            SetDojoStatus(string.format("Đã sẵn sàng fruit > %d$: %s ($%d) -> Tiếp tục Trade Đai Cam!",
+                minVal, toGameFruitName(nowBest), nowVal))
+            return true, nowBest, nowVal
+        end
+
+        -- Nếu Random trúng trái <= 500,000$ (VD: Rocket..Dark) thì đã Store cất vào kho, đợi cooldown để Random tiếp
+        local retrySec = tonumber(env.DojoRandomRetryDelay) or 15
+        nextAutoRandomTryAt = tick() + retrySec
+        SetDojoStatus(string.format("Trái %s ($%d) <= %d$ -> Đã Store, chờ Gacha hồi để Random tiếp...",
+            rolledShort, rolledVal, minVal))
+        return false, "rolled_under_threshold"
+    end
 
     env.GameBridge = GameBridge
     env.TradeCoordinator = TradeCoordinator
@@ -5186,12 +4753,12 @@ local RunOrangeBeltTradeV7 = nil;
         local completedJobIds = {}
         local lastQuestCheck = 0
 
-        -- Kiểm tra ngay khi vào Nhiệm vụ Đai Cam: nếu không có trái nào > 500,000$ -> tự Random Fruit ngay!
-        GameBridge.ensureOrangeBeltFruitReady()
+        -- Tự động kiểm tra: Nếu không có fruit nào > 500,000$ thì tự động Random & Store trước khi vào bàn Trade
+        GameBridge.ensureFruitAboveThresholdForOrangeBelt()
 
         -- In báo cáo kho trái thật khi bắt đầu làm Đai Cam
         local initAcc = GameBridge.buildLocalAccount()
-        print("=== [V7 ORANGE BELT - NO RESET] KHO TRÁI THẬT CỦA " .. tostring(initAcc.id) .. " ===")
+        print("=== [V7 ORANGE BELT] KHO TRÁI THẬT CỦA " .. tostring(initAcc.id) .. " ===")
         for _, entry in ipairs(FRUIT_CATALOG) do
             local c = initAcc.fruits[entry.name]
             if c and c > 0 then
@@ -5202,29 +4769,31 @@ local RunOrangeBeltTradeV7 = nil;
         GameBridge.travelToTradeHub()
 
         while not HasDojoItem(belt.itemName) do
-            local curFruits = GameBridge.getRealInventory()
-            local hasHighFruit = GameBridge.hasFruitAboveThreshold(curFruits, CONFIG.MinOrangeFruitValue)
-            if not hasHighFruit then
-                if not GameBridge.ensureOrangeBeltFruitReady() then
-                    task.wait(3)
-                end
-            end
             local tradeDone = ScreenHasTradeText()
 
             if not tradeDone then
-                -- Chỉ chạy đồng bộ v7 qua HTTP khi chủ động điền ServerUrl; mặc định ServerUrl == "" dùng thẳng AutonomousTableStep ổn định không bị giật ghế
-                local usedSync = false
-                if tostring((env.TradeConfig and env.TradeConfig.ServerUrl) or "") ~= "" then
+                -- Liên tục đảm bảo có ít nhất 1 fruit > 500,000$ (kể cả khi đang làm nhiệm vụ hoặc vừa Reset mất trái)
+                -- Lưu ý: Nếu đang mở bảng Trade và đã đặt trái khớp giá chuẩn bị Accept thì không ngắt ngang
+                local activeTradeFrame = getTradeFrame()
+                local myTableVal = activeTradeFrame and select(1, readTradeValues()) or 0
+                local hasHighFruit = true
+                if myTableVal <= 0 then
+                    hasHighFruit = select(1, GameBridge.ensureFruitAboveThresholdForOrangeBelt())
+                end
+
+                if hasHighFruit then
+                    -- Thử chạy đồng bộ v7 (HTTP / Workspace File) trước; nếu không có Server tự chạy Autonomous Table Mode
+                    local usedSync = false
                     pcall(function()
                         usedSync = SyncManager.tryCoordinatedStep(completedJobIds)
                     end)
-                end
 
-                if not usedSync then
-                    local okStep, stepRes = pcall(AutonomousTableStep)
-                    if okStep and stepRes == "trade_closed_after_accept" then
-                        acceptedMatchOnTable = false
-                        tradeDone = true
+                    if not usedSync then
+                        local okStep, stepRes = pcall(AutonomousTableStep)
+                        if okStep and stepRes == "trade_closed_after_accept" then
+                            acceptedMatchOnTable = false
+                            tradeDone = true
+                        end
                     end
                 end
             end
