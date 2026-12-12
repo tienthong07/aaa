@@ -1453,8 +1453,6 @@ local InventoryInitTried = false
 
 local function InitInventoryModules(timeout)
     if InventoryReady then return true end
-    if InventoryInitTried then return false end
-    InventoryInitTried = true
 
     local ok = pcall(function()
         InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
@@ -1463,19 +1461,19 @@ local function InitInventoryModules(timeout)
     end)
     if not ok then return false end
 
-    local deadline = tick() + (tonumber(timeout) or 1.5)
+    local deadline = tick() + (tonumber(timeout) or 2.0)
     repeat
         local ready = false
         pcall(function()
             ready = InventoryController:GetIfInitialized() == true
         end)
-        if ready and ItemService.IsInitialized == true then
+        if ready and (not ItemService or ItemService.IsInitialized ~= false) then
             InventoryReady = true
             return true
         end
         task.wait(0.15)
     until tick() >= deadline
-    return false
+    return InventoryController ~= nil and ItemConfig ~= nil
 end
 
 local function HasDojoItem(itemName)
@@ -7427,70 +7425,110 @@ local function GetMobSpawnCFrames(keywords)
     return list
 end
 
-local function ExtractItemCount(tbl)
-    if type(tbl) ~= "table" then return 0 end
-    for _, key in ipairs({ "Count", "count", "Amount", "amount", "Quantity", "quantity", "Stack", "stack", "Qty", "qty", "Total", "total" }) do
-        local v = rawget(tbl, key)
-        if type(v) == "number" and v > 0 then
+local function ExtractItemCount(tbl, depth)
+    depth = (depth or 0) + 1
+    if type(tbl) ~= "table" or depth > 3 then return 0 end
+
+    for _, key in ipairs({ "Count", "count", "Amount", "amount", "Quantity", "quantity", "Stack", "stack", "Qty", "qty", "Total", "total", "Value", "value" }) do
+        local ok, v = pcall(function() return tbl[key] end)
+        if ok and type(v) == "number" and v > 0 then
             return v
+        end
+    end
+
+    -- Quét các bảng con (Data / Stack / ReplicationData của UI BFNew)
+    for _, subKey in ipairs({ "Data", "data", "ItemData", "StackData", "ReplicationData", "State", "Properties" }) do
+        local ok, sub = pcall(function() return tbl[subKey] end)
+        if ok and type(sub) == "table" then
+            local c = ExtractItemCount(sub, depth)
+            if c > 0 then return c end
         end
     end
     return 0
 end
+
 local MaterialCountCache = {}
 local function GetMaterialCount(itemName)
     local targetLow = string.lower(tostring(itemName or ""))
+    local targetCompact = targetLow:gsub("%s+", "")
     if targetLow == "" then return 0 end
+    local bestCount = 0
 
-    -- 1. Kiểm tra trực tiếp từ Server qua CommF_ getInventory (chính xác tuyệt đối, không dính bảng công thức trong RAM)
+    local function isNameMatch(s)
+        if type(s) ~= "string" or s == "" then return false end
+        local low = string.lower(s)
+        return low == targetLow or low:gsub("%s+", "") == targetCompact
+    end
+
+    -- 1. Kiểm tra qua CommF_ getInventory (KHÔNG return sớm nếu ra 0)
     local commf = CommF()
     if commf then
         local ok, inv = pcall(function()
             return commf:InvokeServer("getInventory")
         end)
         if ok and type(inv) == "table" then
-            local foundCount = 0
             for _, item in pairs(inv) do
                 if type(item) == "table" then
-                    local nm = string.lower(tostring(item.Name or item.DisplayName or ""))
-                    if nm == targetLow then
+                    if isNameMatch(item.Name) or isNameMatch(item.DisplayName) or isNameMatch(item.StorageKey) then
                         local c = ExtractItemCount(item)
                         if c == 0 then c = 1 end
-                        if c > foundCount then
-                            foundCount = c
-                        end
+                        if c > bestCount then bestCount = c end
                     end
                 end
             end
-            MaterialCountCache[targetLow] = foundCount
-            print(string.format("[MaterialCheck] %s = %d (getInventory)", itemName, foundCount))
-            return foundCount
         end
     end
 
-    -- 2. Fallback qua InventoryController chỉ khi mạng lag làm getInventory bị lỗi
-    local bestCount = 0
-    if InitInventoryModules(1.5) and InventoryController then
+    -- 2. Luôn kiểm tra thêm qua InventoryController & ItemReplicationService (nơi chứa 77 Scrap Metal & 17 Blaze Ember trong BFNew)
+    if InitInventoryModules(2.0) and InventoryController and ItemConfig then
         local okTiles, tiles = pcall(function()
             return InventoryController:GetTiles() or {}
         end)
         if okTiles and type(tiles) == "table" then
             for _, tile in pairs(tiles) do
-                local id = tile and tile.ItemId
+                local id = tile and (tile.ItemId or tile.Id or tile.itemId)
                 if id then
                     local okCfg, cfg = pcall(function()
-                        return ItemConfig.match(id):unwrap()
+                        local m = ItemConfig.match(id)
+                        return (type(m) == "table" and m.unwrap and m:unwrap()) or m
                     end)
                     if okCfg and type(cfg) == "table" then
-                        local dispName = string.lower(tostring((cfg.Display and cfg.Display.Name) or ""))
-                        local keyName = string.lower(tostring((cfg.Index and cfg.Index.StorageKey) or ""))
-                        if dispName == targetLow or keyName == targetLow then
+                        local dispName = cfg.Display and cfg.Display.Name
+                        local keyName  = cfg.Index and cfg.Index.StorageKey
+                        if isNameMatch(dispName) or isNameMatch(keyName) or isNameMatch(cfg.Name) then
                             local c = ExtractItemCount(tile)
-                            if c == 0 and type(tile.Data) == "table" then
-                                c = ExtractItemCount(tile.Data)
+                            if c == 0 and ItemService then
+                                pcall(function()
+                                    for _, fnName in ipairs({ "GetCount", "GetItemCount", "GetQuantity", "GetAmount" }) do
+                                        if type(ItemService[fnName]) == "function" then
+                                            local n = ItemService[fnName](ItemService, id)
+                                            if type(n) == "number" and n > c then c = n end
+                                        end
+                                    end
+                                end)
                             end
                             if c == 0 then c = 1 end
                             if c > bestCount then bestCount = c end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Dự phòng đọc trực tiếp số lượng hiển thị trên UI Items nếu người chơi/script mở túi đồ
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if bestCount <= 1 and pg then
+        for _, lbl in ipairs(pg:GetDescendants()) do
+            if lbl:IsA("GuiObject") and (isNameMatch(lbl.Name) or (lbl:IsA("TextLabel") and isNameMatch(lbl.Text))) then
+                local parentTile = lbl:FindFirstAncestorWhichIsA("GuiButton") or lbl.Parent
+                if parentTile then
+                    for _, sub in ipairs(parentTile:GetDescendants()) do
+                        if sub:IsA("TextLabel") and sub ~= lbl then
+                            local num = tonumber(tostring(sub.Text):match("^x?(%d+)$"))
+                            if num and num > bestCount then
+                                bestCount = num
+                            end
                         end
                     end
                 end
@@ -7504,83 +7542,8 @@ local function GetMaterialCount(itemName)
         MaterialCountCache[targetLow] = bestCount
     end
 
-    print(string.format("[MaterialCheck] %s = %d (Fallback)", itemName, bestCount))
+    print(string.format("[MaterialCheck] %s = %d", itemName, bestCount))
     return bestCount
-end
-
-local function CollectNearbyBlazeEmbers()
-    local root = HumanoidRootPart()
-    if not root then return false end
-    local pickedAny = false
-
-    local candidates = {}
-    for _, obj in ipairs(Workspace:GetDescendants()) do
-        if (obj:IsA("BasePart") or obj:IsA("Model"))
-            and not obj:IsDescendantOf(LocalPlayer.Character or Workspace)
-        then
-            local low = string.lower(obj.Name)
-            local mapFolder = Workspace:FindFirstChild("Map")
-            if (low == "blazeember" or low == "blaze ember" or low:find("blazeember", 1, true))
-                and not (mapFolder and obj:IsDescendantOf(mapFolder))
-            then
-                -- Loại trừ hiệu ứng chiêu thức trên người chơi / vũ khí
-                if not obj:FindFirstAncestorOfClass("Tool") and not (Workspace:FindFirstChild("Characters") and obj:IsDescendantOf(Workspace.Characters)) then
-                    local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
-                    if part and part.Parent and (part.Position - root.Position).Magnitude <= 1000 then
-                        table.insert(candidates, { obj = obj, part = part })
-                    end
-                end
-            end
-        end
-    end
-
-    for _, item in ipairs(candidates) do
-        local obj, part = item.obj, item.part
-        if obj.Parent and part.Parent then
-            local wasFarming = Farming
-            Farming = false
-            K4CancelMoveTween()
-            SetDojoStatus("Phát hiện Blaze Ember -> Đang bay tới nhặt...")
-
-            if (root.Position - part.Position).Magnitude > 20 then
-                TweenTo(part.CFrame, 280)
-                K4CancelMoveTween()
-            end
-
-            local deadline = tick() + 2.0
-            while obj.Parent and part.Parent and tick() < deadline do
-                root = HumanoidRootPart()
-                if not root then break end
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = part.CFrame
-
-                local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true) or part:FindFirstChildWhichIsA("ProximityPrompt", true)
-                if prompt and prompt.Enabled and type(fireproximityprompt) == "function" then
-                    pcall(function()
-                        prompt.HoldDuration = 0
-                        fireproximityprompt(prompt)
-                    end)
-                end
-
-                if type(firetouchinterest) == "function" then
-                    pcall(function()
-                        for _, d in ipairs(obj:IsA("Model") and obj:GetDescendants() or { part }) do
-                            if d:IsA("BasePart") then
-                                firetouchinterest(root, d, 0)
-                                firetouchinterest(root, d, 1)
-                            end
-                        end
-                    end)
-                end
-                task.wait(0.06)
-            end
-
-            pickedAny = true
-            Farming = wasFarming
-        end
-    end
-
-    return pickedAny
 end
 
 local function EnsureVolcanicMagnet()
@@ -7883,22 +7846,26 @@ local function EnsureVolcanicMagnet()
         and ReplicatedStorage.Modules.Net:FindFirstChild("RF/Craft")
 
     for attempt = 1, 6 do
+        MaterialCountCache["volcanic magnet"] = nil
         if GetMaterialCount("Volcanic Magnet") >= 1 then break end
         GoToDragonHunter()
+        task.wait(0.3)
 
-        -- Tương tác mở khóa NPC Dragon Hunter + Check Craft trước khi gọi Craft
         if rfHunter then
             pcall(function() rfHunter:InvokeServer({ Context = "Check" }) end)
+            pcall(function() rfHunter:InvokeServer({ Context = "Craft", Item = "Volcanic Magnet" }) end)
+        end
+        if craftRF then
+            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet", {}) end)
+            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet") end)
+            pcall(function() craftRF:InvokeServer({ Context = "Craft", Item = "Volcanic Magnet" }) end)
+            pcall(function() craftRF:InvokeServer({ Item = "Volcanic Magnet", Action = "Craft" }) end)
         end
         local commf = CommF()
         if commf then
             pcall(function() commf:InvokeServer("CraftItem", "Check", "Volcanic Magnet") end)
             task.wait(0.25)
             pcall(function() commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet") end)
-        end
-        if craftRF then
-            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet", {}) end)
-            pcall(function() craftRF:InvokeServer({ Context = "Craft", Item = "Volcanic Magnet" }) end)
         end
         task.wait(1.0)
     end
