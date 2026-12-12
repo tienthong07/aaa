@@ -7796,15 +7796,18 @@ end
 local function GoToDragonHunter()
     local npc = FindDragonHunterNPC()
     local npcHRP = npc and npc:FindFirstChild("HumanoidRootPart")
-    local targetCF = (npcHRP and npcHRP.CFrame * CFrame.new(0, 0, 4)) or DRAGON_HUNTER_POS
+    local targetCF = (npcHRP and npcHRP.CFrame * CFrame.new(0, 0, 2.8)) or DRAGON_HUNTER_POS
 
     local root = HumanoidRootPart()
     local dist = root and (root.Position - targetCF.Position).Magnitude or math.huge
-    if dist <= 12 then
+    if dist <= 4 then
+        if root and npcHRP then
+            root.CFrame = CFrame.new((npcHRP.CFrame * CFrame.new(0, 0, 2.8)).Position, npcHRP.Position)
+        end
         return true
     end
 
-    SetDojoStatus("Đang Teleport / bay tới Dragon Hunter...")
+    SetDojoStatus("Đang Teleport / bay sát tới Dragon Hunter...")
     if dist > 1500 then
         local commf = CommF()
         if commf then
@@ -7823,7 +7826,7 @@ local function GoToDragonHunter()
 
     npc = FindDragonHunterNPC()
     npcHRP = npc and npc:FindFirstChild("HumanoidRootPart")
-    targetCF = (npcHRP and npcHRP.CFrame * CFrame.new(0, 0, 4)) or DRAGON_HUNTER_POS
+    targetCF = (npcHRP and npcHRP.CFrame * CFrame.new(0, 0, 2.8)) or DRAGON_HUNTER_POS
 
     root = HumanoidRootPart()
     if root and (root.Position - targetCF.Position).Magnitude > 150 then
@@ -7833,7 +7836,21 @@ local function GoToDragonHunter()
     end
 
     TweenTo(targetCF, 220)
-    task.wait(0.6)
+    K4CancelMoveTween()
+
+    -- Ép đứng sát 2.8 studs và quay mặt thẳng vào Dragon Hunter để Server nhận 100% lệnh Craft
+    npc = FindDragonHunterNPC()
+    npcHRP = npc and npc:FindFirstChild("HumanoidRootPart")
+    root = HumanoidRootPart()
+    if root then
+        root.AssemblyLinearVelocity = Vector3.zero
+        if npcHRP then
+            root.CFrame = CFrame.new((npcHRP.CFrame * CFrame.new(0, 0, 2.8)).Position, npcHRP.Position)
+        else
+            root.CFrame = DRAGON_HUNTER_POS
+        end
+    end
+    task.wait(0.4)
     return true
 end
 
@@ -7867,38 +7884,40 @@ local STACKABLE_MATERIALS = {
     ["bones"] = true,
 }
 
+local CraftedMagnetSessionFlag = false
+
 local function ReadExactInventoryCount(itemName, forceFresh)
     local targetLow = string.lower(tostring(itemName or ""))
     local targetCompact = targetLow:gsub("%s+", "")
     if targetLow == "" then return 0 end
 
+    if targetLow == "volcanic magnet" and CraftedMagnetSessionFlag then
+        MaterialCountCache[targetLow] = 1
+        return 1
+    end
+
     if forceFresh then
         CachedServiceTables = nil
         LastGcMatScanAt = 0
+        InvalidateInventoryCache()
     end
 
     local isStackable = STACKABLE_MATERIALS[targetLow] == true
     local ctrlExists, ctrlCount, matchedId, tilesPopulated = ScanControllerItem(itemName)
 
-    -- Nếu GetTiles() đã nạp đủ kho đồ mà không có vật phẩm này -> chắc chắn 100% số lượng = 0 (giống hệt Check Đai Dojo)
-    if tilesPopulated and not ctrlExists then
-        MaterialCountCache[targetLow] = 0
-        return 0
-    end
-
-    -- Nếu là vật phẩm đơn (Đai Dojo / Volcanic Magnet) và có trong GetTiles() -> chắc chắn = 1
     if ctrlExists and not isStackable then
         local c = math.max(ctrlCount, 1)
         MaterialCountCache[targetLow] = c
         return c
     end
 
+    -- Vẫn luôn quét GC & Server khi forceFresh hoặc kiểm tra Volcanic Magnet (phòng trường hợp túi đồ đóng chưa kịp vẽ Tile mới)
     local gcCount = 0
-    if ctrlExists or not tilesPopulated then
+    if ctrlExists or not tilesPopulated or forceFresh or targetLow == "volcanic magnet" then
         gcCount = GetVerifiedGcCount(targetLow, targetCompact, matchedId)
     end
 
-    local invMap = FetchServerInventory(false)
+    local invMap = FetchServerInventory(forceFresh == true and not ServerInvEmptyInBFNew)
     local serverCount = invMap[targetLow] or invMap[targetCompact] or 0
 
     local bestCount = math.max(ctrlCount, gcCount, serverCount)
@@ -8314,42 +8333,191 @@ local function EnsureVolcanicMagnet()
  -- 3. Về Dragon Hunter chế tạo Volcanic Magnet
     SetDojoStatus("Đủ 15 Blaze Ember & 10 Scrap Metal -> Về Dragon Hunter chế tạo Volcanic Magnet...")
     GoToDragonHunter()
-    task.wait(0.6)
 
-    local craftRF = ReplicatedStorage:FindFirstChild("Modules")
-        and ReplicatedStorage.Modules:FindFirstChild("Net")
-        and ReplicatedStorage.Modules.Net:FindFirstChild("RF/Craft")
+    local beforeEmber = ReadExactInventoryCount("Blaze Ember", true)
+    local beforeScrap = ReadExactInventoryCount("Scrap Metal", true)
+
+    -- Lấy RF/Craft qua cả module Net mới (BFNew) lẫn đường dẫn trực tiếp
+    local craftRF = nil
+    pcall(function()
+        local NetMod = require(ReplicatedStorage.Modules.Net)
+        if type(NetMod) == "table" and type(NetMod.RemoteFunction) == "function" then
+            craftRF = NetMod:RemoteFunction("Craft")
+        end
+    end)
+    if not craftRF then
+        craftRF = ReplicatedStorage:FindFirstChild("Modules")
+            and ReplicatedStorage.Modules:FindFirstChild("Net")
+            and ReplicatedStorage.Modules.Net:FindFirstChild("RF/Craft")
+    end
+
+    local function TryClickDragonHunterCraftUI()
+        local npc = FindDragonHunterNPC()
+        if npc then
+            for _, d in ipairs(npc:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and type(fireproximityprompt) == "function" then
+                    pcall(function()
+                        d.HoldDuration = 0
+                        fireproximityprompt(d)
+                    end)
+                elseif d:IsA("ClickDetector") and type(fireclickdetector) == "function" then
+                    pcall(fireclickdetector, d)
+                end
+            end
+        end
+
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.wait(0.2)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        task.wait(0.45)
+
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return end
+
+        -- 1. Nếu hiện bảng Dialogue của Dragon Hunter -> Bấm nút "Craft" (thường là Option2)
+        local main = pg:FindFirstChild("Main")
+        local dialogue = main and main:FindFirstChild("Dialogue")
+        if dialogue and dialogue.Visible then
+            local clickedOpt = false
+            for _, g in ipairs(dialogue:GetDescendants()) do
+                if g:IsA("GuiButton") and g.Visible then
+                    local txt = string.lower(tostring((g:IsA("TextButton") and g.Text) or g.Name or ""))
+                    for _, sub in ipairs(g:GetDescendants()) do
+                        if sub:IsA("TextLabel") then
+                            txt = txt .. " " .. string.lower(tostring(sub.Text or ""))
+                        end
+                    end
+                    if txt:find("craft", 1, true) or txt:find("chế tạo", 1, true) then
+                        ClickGuiButton(g)
+                        clickedOpt = true
+                        break
+                    end
+                end
+            end
+            if not clickedOpt then
+                local opt2 = dialogue:FindFirstChild("Option2", true)
+                if opt2 and opt2:IsA("GuiButton") and opt2.Visible then
+                    ClickGuiButton(opt2)
+                end
+            end
+            task.wait(0.6)
+        end
+
+        -- 2. Nếu cửa sổ Crafting UI mở lên -> Chọn "Volcanic Magnet" rồi bấm nút "Craft"
+        local magnetBtn = nil
+        for _, obj in ipairs(pg:GetDescendants()) do
+            if not (StatusGui and obj:IsDescendantOf(StatusGui)) then
+                if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible then
+                    local t = string.lower(tostring(obj.Text or ""))
+                    if t == "volcanic magnet" or t:find("volcanic magnet", 1, true) then
+                        magnetBtn = obj:IsA("GuiButton") and obj or obj:FindFirstAncestorWhichIsA("GuiButton") or obj.Parent
+                        break
+                    end
+                elseif obj:IsA("GuiObject") and obj.Visible and string.lower(obj.Name):find("volcanic", 1, true) then
+                    magnetBtn = obj:IsA("GuiButton") and obj or obj:FindFirstChildWhichIsA("GuiButton", true) or obj
+                    break
+                end
+            end
+        end
+
+        if magnetBtn and magnetBtn:IsA("GuiObject") then
+            ClickGuiButton(magnetBtn)
+            task.wait(0.4)
+
+            -- Tìm nút bấm xác nhận "Craft" / "Chế tạo" đang hiển thị trên cửa sổ Craft
+            for _, obj in ipairs(pg:GetDescendants()) do
+                if not (StatusGui and obj:IsDescendantOf(StatusGui))
+                    and (obj:IsA("TextButton") or obj:IsA("TextLabel"))
+                    and obj.Visible and obj.AbsoluteSize.X > 35 and obj.AbsoluteSize.Y > 18
+                then
+                    local raw = string.lower(tostring(obj.Text or "")):gsub("^%s+", ""):gsub("%s+$", "")
+                    if raw == "craft" or raw == "craft item" or raw == "chế tạo" then
+                        local btn = obj:IsA("GuiButton") and obj or obj:FindFirstAncestorWhichIsA("GuiButton")
+                        if btn then
+                            ClickGuiButton(btn)
+                            task.wait(0.4)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local function CheckMagnetCraftSucceeded(craftRet1, craftRet2)
+        if craftRet1 == true or craftRet1 == 1 or craftRet2 == true or craftRet2 == 1 then
+            CraftedMagnetSessionFlag = true
+            return true
+        end
+        if GetMaterialCount("Volcanic Magnet", true) >= 1 then
+            CraftedMagnetSessionFlag = true
+            return true
+        end
+        -- Nếu nguyên liệu đã bị trừ (15 Blaze Ember & 10 Scrap Metal) nghĩa là Server đã Craft thành công 100%
+        local nowEmber = ReadExactInventoryCount("Blaze Ember", true)
+        local nowScrap = ReadExactInventoryCount("Scrap Metal", true)
+        if beforeEmber >= 15 and nowEmber <= (beforeEmber - 15) and beforeScrap >= 10 and nowScrap <= (beforeScrap - 10) then
+            CraftedMagnetSessionFlag = true
+            return true
+        end
+        return false
+    end
 
     for attempt = 1, 6 do
         MaterialCountCache["volcanic magnet"] = nil
-        if GetMaterialCount("Volcanic Magnet") >= 1 then break end
-        GoToDragonHunter()
-        task.wait(0.3)
+        if CheckMagnetCraftSucceeded() then break end
 
-        if rfHunter then
-            pcall(function() rfHunter:InvokeServer({ Context = "Check" }) end)
-            pcall(function() rfHunter:InvokeServer({ Context = "Craft", Item = "Volcanic Magnet" }) end)
-        end
-        if craftRF then
-            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet", {}) end)
-            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet") end)
-            pcall(function() craftRF:InvokeServer({ Context = "Craft", Item = "Volcanic Magnet" }) end)
-            pcall(function() craftRF:InvokeServer({ Item = "Volcanic Magnet", Action = "Craft" }) end)
-        end
+        SetDojoStatus(string.format("Đang chế tạo Volcanic Magnet tại Dragon Hunter (lần %d/6)...", attempt))
+        GoToDragonHunter()
+
+        local retCommF, retCraftRF = nil, nil
         local commf = CommF()
         if commf then
             pcall(function() commf:InvokeServer("CraftItem", "Check", "Volcanic Magnet") end)
             task.wait(0.25)
-            pcall(function() commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet") end)
+            pcall(function()
+                retCommF = commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet")
+            end)
+            print("[CraftDebug] CommF CraftItem ->", tostring(retCommF))
         end
-        task.wait(1.0)
+
+        task.wait(0.35)
+        if CheckMagnetCraftSucceeded(retCommF, nil) then break end
+
+        if craftRF then
+            pcall(function()
+                retCraftRF = craftRF:InvokeServer("Craft", "Volcanic Magnet")
+            end)
+            if retCraftRF ~= true and retCraftRF ~= 1 then
+                task.wait(0.25)
+                pcall(function()
+                    retCraftRF = craftRF:InvokeServer("Craft", "Volcanic Magnet", {})
+                end)
+            end
+            print("[CraftDebug] RF/Craft ->", tostring(retCraftRF))
+        end
+
+        task.wait(0.35)
+        if CheckMagnetCraftSucceeded(retCommF, retCraftRF) then break end
+
+        -- Từ lần 2 trở đi: Tự mở luôn bảng nói chuyện Dragon Hunter -> bấm Craft -> chọn Volcanic Magnet trên UI
+        if attempt >= 2 then
+            SetDojoStatus("Đang mở menu Craft của Dragon Hunter để bấm chế tạo...")
+            pcall(TryClickDragonHunterCraftUI)
+            task.wait(0.6)
+            if CheckMagnetCraftSucceeded() then break end
+        end
+
+        task.wait(0.6)
     end
 
-    if GetMaterialCount("Volcanic Magnet") >= 1 then
+    RefreshInventoryCardsUI(true)
+    if GetMaterialCount("Volcanic Magnet", true) >= 1 or CraftedMagnetSessionFlag then
         SetDojoStatus("Chế tạo thành công Volcanic Magnet! Bắt đầu đi tìm Đảo Núi Lửa...")
         return true
     end
-    SetDojoStatus("Chưa chế tạo được Volcanic Magnet -> Kiểm tra lại nguyên liệu...")
+
+    SetDojoStatus("Chưa chế tạo được Volcanic Magnet -> Kiểm tra lại nguyên liệu / Đai Dojo...")
     return false
 end
 
