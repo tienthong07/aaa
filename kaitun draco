@@ -833,6 +833,9 @@ local function GetHoverHeight(mob)
     return 15
 end
 
+local ShouldInterruptForBlazeEmber = nil
+local CollectBlazeEmbersNow = nil
+
 local function goo(mob)
     local mobHum = mob and mob:FindFirstChild("Humanoid")
     local mobHRP = mob and mob:FindFirstChild("HumanoidRootPart")
@@ -866,6 +869,13 @@ local function goo(mob)
         local root = HumanoidRootPart()
         local hum = Humanoid()
         if not root or not hum or hum.Health <= 0 then break end
+        if ShouldInterruptForBlazeEmber and ShouldInterruptForBlazeEmber() then
+            K4CancelMoveTween()
+            if CollectBlazeEmbersNow then
+                CollectBlazeEmbersNow()
+            end
+            break
+        end
         EquipDragonTalon()
         if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
             module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
@@ -7964,36 +7974,95 @@ local function GetMaterialCount(itemName, forceFresh)
     return bestCount
 end
 
-local function CollectNearbyBlazeEmbers()
+local IgnoreEmberUntil = {}
+local NON_EMBER_CONTAINERS = {
+    ["Characters"] = true,
+    ["Enemies"] = true,
+    ["NPCs"] = true,
+    ["Boats"] = true,
+    ["_WorldOrigin"] = true,
+}
+
+local function ExtractEmberPart(topObj)
+    if not topObj or not topObj.Parent then return nil end
+    if topObj:IsA("BasePart") then return topObj end
+    return topObj:FindFirstChild("Part")
+        or topObj:FindFirstChild("Handle")
+        or topObj:FindFirstChild("Part", true)
+        or topObj:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function IsBlazeEmberObjectName(lowName, isDirectWorkspaceChild)
+    if lowName == "embertemplate"
+        or lowName == "blazeember"
+        or lowName == "blaze ember"
+        or lowName == "attachedblazeember"
+        or lowName == "attachedazureember"
+        or lowName:find("embertemplate", 1, true) ~= nil
+        or lowName:find("blazeember", 1, true) ~= nil
+        or lowName:find("blaze ember", 1, true) ~= nil
+    then
+        return true
+    end
+    if isDirectWorkspaceChild and lowName:find("ember", 1, true) ~= nil then
+        return true
+    end
+    return false
+end
+
+local function FindAllBlazeEmberPickups(fullScan)
     local root = HumanoidRootPart()
-    if not root then return false end
-    local pickedAny = false
+    if not root then return {} end
 
-    local candidates = {}
-    local seenTargets = {}
+    local now = tick()
     local char = LocalPlayer.Character
-    local charsFolder = Workspace:FindFirstChild("Characters")
+    local candidates = {}
+    local seen = {}
 
-    for _, obj in ipairs(Workspace:GetDescendants()) do
-        if (obj:IsA("BasePart") or obj:IsA("Model"))
-            and (not char or not obj:IsDescendantOf(char))
-            and (not charsFolder or not obj:IsDescendantOf(charsFolder))
-            and not obj:FindFirstAncestorOfClass("Tool")
-        then
-            local low = string.lower(obj.Name)
-            if low == "blazeember" or low == "blaze ember" or low:find("blazeember", 1, true) or low:find("blaze ember", 1, true) then
-                -- Gom về Model cha nếu Part nằm bên trong Model BlazeEmber để không nhặt trùng nhiều Part của cùng 1 cục
-                local topObj = obj
-                if obj.Parent and obj.Parent:IsA("Model") and string.lower(obj.Parent.Name):find("ember", 1, true) then
-                    topObj = obj.Parent
-                end
-                if not seenTargets[topObj] then
-                    local part = topObj:IsA("BasePart") and topObj
-                        or topObj:FindFirstChild("Handle", true)
-                        or topObj:FindFirstChildWhichIsA("BasePart", true)
-                    if part and part.Parent and (part.Position - root.Position).Magnitude <= 1500 then
-                        seenTargets[topObj] = true
-                        table.insert(candidates, { obj = topObj, part = part })
+    local function tryAdd(obj, isDirect)
+        if not obj or seen[obj] then return end
+        if NON_EMBER_CONTAINERS[obj.Name] then return end
+        if char and (obj == char or obj:IsDescendantOf(char)) then return end
+        if Players:GetPlayerFromCharacter(obj) then return end
+        if obj:FindFirstAncestorOfClass("Tool") then return end
+
+        local topObj = obj
+        if obj.Parent and obj.Parent ~= Workspace and obj.Parent:IsA("Model") then
+            local pLow = string.lower(obj.Parent.Name)
+            if IsBlazeEmberObjectName(pLow, obj.Parent.Parent == Workspace) then
+                topObj = obj.Parent
+            end
+        end
+        if seen[topObj] then return end
+        if IgnoreEmberUntil[topObj] and now < IgnoreEmberUntil[topObj] then return end
+
+        local part = ExtractEmberPart(topObj)
+        if part and part.Parent and part.Position.Y > -50 and (part.Position - root.Position).Magnitude <= 1600 then
+            seen[topObj] = true
+            table.insert(candidates, { obj = topObj, part = part })
+        end
+    end
+
+    -- Quét trực tiếp con của Workspace (nơi EmberTemplate xuất hiện, tốc độ tức thì O(1))
+    for _, ch in ipairs(Workspace:GetChildren()) do
+        if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
+            local low = string.lower(ch.Name)
+            if IsBlazeEmberObjectName(low, true) then
+                tryAdd(ch, true)
+            end
+        end
+    end
+
+    -- Quét dự phòng trong các thư mục con (trừ Characters, Enemies, NPCs, Boats, _WorldOrigin)
+    if fullScan and #candidates == 0 then
+        for _, ch in ipairs(Workspace:GetChildren()) do
+            if not NON_EMBER_CONTAINERS[ch.Name] and ch ~= Workspace.Terrain and not ch:IsA("Camera") then
+                for _, desc in ipairs(ch:GetDescendants()) do
+                    if desc:IsA("Model") or desc:IsA("BasePart") then
+                        local low = string.lower(desc.Name)
+                        if IsBlazeEmberObjectName(low, false) then
+                            tryAdd(desc, false)
+                        end
                     end
                 end
             end
@@ -8003,69 +8072,103 @@ local function CollectNearbyBlazeEmbers()
     table.sort(candidates, function(a, b)
         return (a.part.Position - root.Position).Magnitude < (b.part.Position - root.Position).Magnitude
     end)
+    return candidates
+end
 
-    for _, item in ipairs(candidates) do
-        local obj, part = item.obj, item.part
-        if obj.Parent and part.Parent then
-            local wasFarming = Farming
-            Farming = false
-            K4CancelMoveTween()
-            SetDojoStatus("Phát hiện Blaze Ember -> Đang bay tới nhặt...")
+local function HasCollectibleBlazeEmber()
+    return #FindAllBlazeEmberPickups(false) > 0
+end
 
-            if (root.Position - part.Position).Magnitude > 18 then
-                TweenTo(part.CFrame, 280)
-                K4CancelMoveTween()
-            end
+local function CollectNearbyBlazeEmbers()
+    local root = HumanoidRootPart()
+    if not root then return false end
+    local pickedAny = false
 
-            local deadline = tick() + 2.2
-            while obj.Parent and part.Parent and tick() < deadline do
+    local wasFarming = Farming
+    for pass = 1, 4 do
+        local candidates = FindAllBlazeEmberPickups(pass == 1)
+        if #candidates == 0 then break end
+
+        Farming = false
+        K4CancelMoveTween()
+
+        for _, item in ipairs(candidates) do
+            local obj, part = item.obj, item.part
+            if obj and obj.Parent and part and part.Parent then
+                SetDojoStatus("Phát hiện Blaze Ember (EmberTemplate) -> Đang lao tới nhặt...")
+
                 root = HumanoidRootPart()
-                if not root then break end
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = part.CFrame
-
-                for _, holder in ipairs({ obj, part, obj.Parent }) do
-                    if holder then
-                        local prompt = holder:IsA("ProximityPrompt") and holder or holder:FindFirstChildWhichIsA("ProximityPrompt", true)
-                        if prompt and prompt.Enabled then
-                            pcall(function()
-                                prompt.HoldDuration = 0
-                                prompt.RequiresLineOfSight = false
-                                if type(fireproximityprompt) == "function" then
-                                    fireproximityprompt(prompt)
-                                end
-                            end)
-                            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-                            task.wait(0.04)
-                            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-                        end
+                if root then
+                    pcall(function() root.CanTouch = true end)
+                    if (root.Position - part.Position).Magnitude > 14 then
+                        TweenTo(part.CFrame, 300)
+                        K4CancelMoveTween()
                     end
                 end
 
-                if type(firetouchinterest) == "function" then
-                    pcall(function()
-                        local listParts = obj:IsA("Model") and obj:GetDescendants() or { part }
-                        for _, d in ipairs(listParts) do
-                            if d:IsA("BasePart") then
-                                firetouchinterest(root, d, 0)
-                                firetouchinterest(root, d, 1)
-                            end
-                        end
-                    end)
-                end
-                task.wait(0.06)
-            end
+                local step = 0
+                local deadline = tick() + 1.4
+                while obj.Parent and part.Parent and tick() < deadline do
+                    root = HumanoidRootPart()
+                    if not root then break end
+                    step = step + 1
+                    pcall(function() root.CanTouch = true end)
 
-            pickedAny = true
-            InvalidateInventoryCache()
-            CachedServiceTables = nil
-            LastGcMatScanAt = 0
-            Farming = wasFarming
+                    -- Bám theo tọa độ thực của Part mỗi frame (kể cả khi đốm lửa đang văng trên không) và nhích nhẹ trục Y để kích hoạt .Touched
+                    local liveCF = part.CFrame
+                    local dy = (step % 2 == 0) and 0.15 or -0.15
+                    root.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+                    root.CFrame = liveCF * CFrame.new(0, dy, 0)
+
+                    if type(firetouchinterest) == "function" then
+                        pcall(function()
+                            firetouchinterest(root, part, 0)
+                            firetouchinterest(root, part, 1)
+                            if obj:IsA("Model") then
+                                for _, d in ipairs(obj:GetDescendants()) do
+                                    if d:IsA("BasePart") then
+                                        firetouchinterest(root, d, 0)
+                                        firetouchinterest(root, d, 1)
+                                    end
+                                end
+                            end
+                        end)
+                    end
+
+                    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true) or part:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    if prompt and prompt.Enabled then
+                        pcall(function()
+                            prompt.HoldDuration = 0
+                            prompt.RequiresLineOfSight = false
+                            if type(fireproximityprompt) == "function" then
+                                fireproximityprompt(prompt)
+                            end
+                        end)
+                    end
+
+                    task.wait(0.05)
+                end
+
+                -- Nếu sau 1.4s hiệu ứng đốm lửa vẫn đang mờ dần chưa kịp xoá, tạm bỏ qua 3.5s để không bị kẹt lặp
+                if obj.Parent then
+                    IgnoreEmberUntil[obj] = tick() + 3.5
+                end
+                pickedAny = true
+            end
         end
+
+        InvalidateInventoryCache()
+        CachedServiceTables = nil
+        LastGcMatScanAt = 0
+        GetMaterialCount("Blaze Ember", true)
+        task.wait(0.15)
     end
 
+    Farming = wasFarming
     return pickedAny
 end
+
+CollectBlazeEmbersNow = CollectNearbyBlazeEmbers
 
 local function EnsureVolcanicMagnet()
     SetDojoStatus("Đang đồng bộ kho đồ & nguyên liệu Volcanic Magnet...")
@@ -8076,40 +8179,41 @@ local function EnsureVolcanicMagnet()
     end
 
     -- 1. Cày 10 Scrap Metal tại Port Town (Sea 3)
-     local scrapNeed = 10
-     if GetMaterialCount("Scrap Metal") < scrapNeed then
-         SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet...")
-         local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
-         local sIdx = 1
-         SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
-         FarmUntil(
-             function(mob)
-                 local n = string.lower(mob.Name)
-                 return n:find("pirate millionaire", 1, true) or n:find("pistol billionaire", 1, true)
-             end,
-             function()
-                 local cur = GetMaterialCount("Scrap Metal")
-                 SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
-                 return cur >= scrapNeed
-             end,
-             function()
-                 if #scrapSpawns > 0 then
-                     TweenTo(scrapSpawns[sIdx], 220)
-                     sIdx = (sIdx % #scrapSpawns) + 1
-                 else
-                     TweenTo(SCRAP_FARM_POS, 220)
-                 end
-                 task.wait(0.8)
-             end
-         )
-     end
+    local scrapNeed = 10
+    if GetMaterialCount("Scrap Metal") < scrapNeed then
+        SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet...")
+        local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
+        local sIdx = 1
+        SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
+        FarmUntil(
+            function(mob)
+                local n = string.lower(mob.Name)
+                return n:find("pirate millionaire", 1, true) or n:find("pistol billionaire", 1, true)
+            end,
+            function()
+                local cur = GetMaterialCount("Scrap Metal")
+                SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
+                return cur >= scrapNeed
+            end,
+            function()
+                if #scrapSpawns > 0 then
+                    TweenTo(scrapSpawns[sIdx], 220)
+                    sIdx = (sIdx % #scrapSpawns) + 1
+                else
+                    TweenTo(SCRAP_FARM_POS, 220)
+                end
+                task.wait(0.8)
+            end
+        )
+    end
 
     -- 2. Cày 15 Blaze Ember qua nhiệm vụ Dragon Hunter tại Hydra Island
     local emberNeed = 15
     local rfHunter = GetDragonHunterRF()
     local hydraSpawns = GetMobSpawnCFrames({ "hydra enforcer", "venomous assailant" })
-    local hIdx = 1
     local HYDRA_ARENA_POS = Vector3.new(5285, 1005, 395)
+
+    ShouldInterruptForBlazeEmber = HasCollectibleBlazeEmber
 
     local hunterTaskCompleted = false
     local notifConn
@@ -8122,7 +8226,6 @@ local function EnsureVolcanicMagnet()
                         local txt = string.lower(tostring(obj.Text or ""))
                         if txt:find("task completed", 1, true)
                             or txt:find("head back to the dojo", 1, true)
-                            or txt:find("blaze ember", 1, true) and txt:find("obtained", 1, true)
                         then
                             hunterTaskCompleted = true
                         end
@@ -8132,7 +8235,6 @@ local function EnsureVolcanicMagnet()
         end
     end)
 
-    -- Đọc toàn bộ chữ & tiến độ bên trong bảng trả về của RF/DragonHunter (chống lỗi t == "" tự ngắt nhiệm vụ sớm!)
     local function ExtractHunterResponseInfo(res, depth)
         depth = (depth or 0) + 1
         if res == nil or depth > 4 then return "", nil, nil, false end
@@ -8148,7 +8250,7 @@ local function EnsureVolcanicMagnet()
         local goal = tonumber(res.Goal or res.Target or res.Max or res.Required)
         local parts = {}
 
-        for k, v in pairs(res) do
+        for _, v in pairs(res) do
             if type(v) == "string" then
                 table.insert(parts, string.lower(v))
             elseif type(v) == "table" then
@@ -8163,7 +8265,6 @@ local function EnsureVolcanicMagnet()
         return table.concat(parts, " "), prog, goal, doneFlag
     end
 
-    -- Khi ĐANG LÀM nhiệm vụ (strictActiveCheck = true): CHỈ kết thúc khi chắc chắn báo hoàn thành / không còn quest, TUYỆT ĐỐI KHÔNG kết thúc khi chk rỗng!
     local function IsHunterQuestFinished(chk, strictActiveCheck)
         if hunterTaskCompleted then return true end
         if chk == false then return not strictActiveCheck end
@@ -8174,12 +8275,9 @@ local function EnsureVolcanicMagnet()
         if prog and goal and goal > 0 then
             return prog >= goal
         end
-
         if txt == "" then
-            -- Nếu đang đánh dở mà Check trả bảng không chữ -> nhiệm vụ VẪN ĐANG CHẠY, không được tự ngắt!
             return false
         end
-
         if txt:find("task completed", 1, true)
             or txt:find("head back", 1, true)
             or txt:find("don't have", 1, true)
@@ -8189,7 +8287,6 @@ local function EnsureVolcanicMagnet()
         then
             return true
         end
-
         if txt:find("venomous", 1, true)
             or txt:find("enforcer", 1, true)
             or txt:find("tree", 1, true)
@@ -8198,19 +8295,15 @@ local function EnsureVolcanicMagnet()
         then
             return false
         end
-
         return false
     end
 
-    -- Quét đúng CÂY THẬT ở Hydra (loại bỏ hoàn toàn Streetlight / cột đèn chứa chữ "tree" bên trong!)
     local BrokenTreeCooldown = {}
     local function IsRealTreeModel(obj)
         local low = string.lower(obj.Name)
-        -- Loại bỏ cột đèn đường "Streetlight", "StreetLamp", "Street"...
         if low:find("street", 1, true) or low:find("light", 1, true) or low:find("lamp", 1, true) or low:find("pole", 1, true) or low:find("lantern", 1, true) then
             return false
         end
-        -- Khớp từ "tree" độc lập (Tree, PineTree, PalmTree,TreeModel...) hoặc vật thể có Trunk + lá cây
         if low == "tree" or low == "trees" or low:match("^tree[%d_%s]*$") or low:find("pinetree", 1, true) or low:find("palmtree", 1, true) or low:match("%f[%a]tree%f[%A]") then
             return true
         end
@@ -8253,6 +8346,17 @@ local function EnsureVolcanicMagnet()
         return list
     end
 
+    -- Quét vét 1.4s sau khi xong nhiệm vụ để không bỏ quên cục EmberTemplate cuối vừa văng ra
+    local function SweepFinalEmbersAfterQuest()
+        for _ = 1, 4 do
+            task.wait(0.35)
+            CollectNearbyBlazeEmbers()
+            local c = GetMaterialCount("Blaze Ember", true)
+            SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", c, emberNeed)
+            if c >= emberNeed then break end
+        end
+    end
+
     while GetMaterialCount("Blaze Ember", true) < emberNeed do
         CollectNearbyBlazeEmbers()
         local curEmber = GetMaterialCount("Blaze Ember", true)
@@ -8290,7 +8394,6 @@ local function EnsureVolcanicMagnet()
                     local reqTxt = select(1, ExtractHunterResponseInfo(reqRes))
                     if reqTxt ~= "" then questText = reqTxt end
                 end
-                -- Đọc lại Check thêm 1 nhịp sau khi RequestQuest để lấy đúng mô tả nhiệm vụ vừa nhận
                 if questText == "" or (not questText:find("tree", 1, true) and not questText:find("enforcer", 1, true) and not questText:find("venomous", 1, true)) then
                     task.wait(0.25)
                     local okChk2, chk2 = pcall(function()
@@ -8312,21 +8415,18 @@ local function EnsureVolcanicMagnet()
 
         if wantTrees then
             SetDojoStatus("NV Phá Cây -> Bay xuống rừng cây Hydra Town...")
-            local startEmber = curEmber
             TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 18, 0)), 240)
             task.wait(0.4)
 
             local questStart = tick()
             local treesDestroyed = 0
+            local lastHunterPoll = 0
 
-            while not hunterTaskCompleted and (tick() - questStart < 85) do
-                if CollectNearbyBlazeEmbers() then
-                    local newC = GetMaterialCount("Blaze Ember", true)
-                    SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", newC, emberNeed)
-                    if newC >= emberNeed or newC > startEmber then
-                        break
-                    end
-                end
+            while not hunterTaskCompleted and (tick() - questStart < 90) do
+                CollectNearbyBlazeEmbers()
+                local newC = GetMaterialCount("Blaze Ember", true)
+                SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", newC, emberNeed)
+                if newC >= emberNeed then break end
 
                 local treeList = GetHydraDestroyableTrees()
                 if #treeList == 0 then
@@ -8335,7 +8435,7 @@ local function EnsureVolcanicMagnet()
                     task.wait(0.8)
                 else
                     for _, item in ipairs(treeList) do
-                        if hunterTaskCompleted or (tick() - questStart >= 85) then break end
+                        if hunterTaskCompleted or (tick() - questStart >= 90) then break end
                         local tModel, tPart = item.model, item.part
                         if tPart and tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide then
                             SetDojoStatus(string.format("Đang phá cây Hydra (đã phá %d cây)...", treesDestroyed))
@@ -8344,8 +8444,7 @@ local function EnsureVolcanicMagnet()
                             TweenTo(CFrame.new(standPos, tPart.Position), 250)
                             K4CancelMoveTween()
 
-                            -- Bám sát gốc cây xả Z -> X -> C tối đa 2 lượt cho tới khi thân cây thực sự vỡ (Transparency >= 0.5 hoặc CanCollide == false)
-                            for cycle = 1, 2 do
+                            for _ = 1, 2 do
                                 if hunterTaskCompleted or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
                                     break
                                 end
@@ -8375,21 +8474,19 @@ local function EnsureVolcanicMagnet()
                             if not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
                                 treesDestroyed = treesDestroyed + 1
                             end
-                            -- Đánh dấu cây này trong 18s để không quay lại kẹt vào vật cản không phá được
                             BrokenTreeCooldown[tModel] = tick() + 18
 
-                            -- Đợi 0.35s cho cục Blaze Ember văng ra đất rồi quét nhặt ngay
-                            task.wait(0.35)
+                            task.wait(0.6)
                             CollectNearbyBlazeEmbers()
                             local curC = GetMaterialCount("Blaze Ember", true)
                             SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", curC, emberNeed)
-                            if curC >= emberNeed or curC > startEmber then
+                            if curC >= emberNeed then
                                 hunterTaskCompleted = true
                                 break
                             end
 
-                            -- Chỉ hỏi Server sau khi đã phá >= 5 cây và dùng chế độ strictActiveCheck = true
-                            if rfHunter and treesDestroyed >= 5 then
+                            if rfHunter and (tick() - lastHunterPoll >= 2.5) then
+                                lastHunterPoll = tick()
                                 local okChk, chk = pcall(function()
                                     return rfHunter:InvokeServer({ Context = "Check" })
                                 end)
@@ -8403,11 +8500,8 @@ local function EnsureVolcanicMagnet()
                 end
             end
 
-            task.wait(0.5)
-            CollectNearbyBlazeEmbers()
+            SweepFinalEmbersAfterQuest()
         else
-            -- Nhiệm vụ đánh Hydra Enforcer hoặc Venomous Assailant
-            local startEmber = curEmber
             local targetSpawns = hydraSpawns
             local mobLabel = "Quái Hydra"
             if wantEnforcer and not wantVenomous then
@@ -8425,6 +8519,7 @@ local function EnsureVolcanicMagnet()
             local questStart = tick()
             local killCount = 0
             local localIdx = 1
+            local lastHunterPoll = 0
 
             FarmUntil(
                 function(mob)
@@ -8440,10 +8535,11 @@ local function EnsureVolcanicMagnet()
                     CollectNearbyBlazeEmbers()
                     local c = GetMaterialCount("Blaze Ember", true)
                     SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", c, emberNeed)
-                    if c >= emberNeed or c > startEmber or hunterTaskCompleted then
+                    if c >= emberNeed or hunterTaskCompleted then
                         return true
                     end
-                    if killCount >= 5 and rfHunter then
+                    if rfHunter and (tick() - lastHunterPoll >= 2.5) then
+                        lastHunterPoll = tick()
                         local okChk, chk = pcall(function()
                             return rfHunter:InvokeServer({ Context = "Check" })
                         end)
@@ -8465,14 +8561,24 @@ local function EnsureVolcanicMagnet()
                 end,
                 function()
                     killCount = killCount + 1
-                    SetDojoStatus(string.format("Đã hạ %d %s -> Kiểm tra Blaze Ember rơi...", killCount, mobLabel))
-                    task.wait(0.45)
-                    CollectNearbyBlazeEmbers()
+                    SetDojoStatus(string.format("Đã hạ nhóm %d %s -> Chờ nhặt Blaze Ember...", killCount, mobLabel))
+                    -- Đợi tới 0.9s vì đốm lửa EmberTemplate văng ra sau ~0.8s kể từ lúc quái chết
+                    for _ = 1, 3 do
+                        task.wait(0.3)
+                        if HasCollectibleBlazeEmber() then
+                            CollectNearbyBlazeEmbers()
+                        end
+                    end
                 end
             )
-            task.wait(0.5)
-            CollectNearbyBlazeEmbers()
+
+            SweepFinalEmbersAfterQuest()
         end
+    end
+
+    ShouldInterruptForBlazeEmber = nil
+    if notifConn then
+        pcall(function() notifConn:Disconnect() end)
     end
 
  -- 3. Về Dragon Hunter chế tạo Volcanic Magnet (Chuẩn cơ chế RF/Craft 4 tham số)
