@@ -8896,7 +8896,8 @@ end
 
 local RunBlackBeltVolcano = nil
 do
-    -- Tách riêng Model đảo thật trong Workspace.Map và điểm đánh dấu từ xa trong _WorldOrigin.Locations
+    local ProximityPromptService = game:GetService("ProximityPromptService")
+
     local function FindPrehistoricIslandModel()
         local map = Workspace:FindFirstChild("Map")
         if map then
@@ -8938,147 +8939,324 @@ do
         if obj:IsA("Attachment") then return CFrame.new(obj.WorldPosition) end
         if obj:IsA("BasePart") then return obj.CFrame end
         if obj:IsA("Model") then
-            local p = obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart", true)
-            if p then return p.CFrame end
+            if obj.PrimaryPart then return obj.PrimaryPart.CFrame end
             local ok, piv = pcall(function() return obj:GetPivot() end)
-            if ok then return piv end
+            if ok and piv then return piv end
+            local p = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart", true)
+            if p then return p.CFrame end
         end
         return nil
     end
 
-    -- Lấy đúng tâm kích hoạt sát mặt đất ngay miệng Skull (tránh cộng cao lên đỉnh sừng của đầu lâu)
+    -- Lấy chính xác tọa độ 3D mà Roblox đặt ProximityPrompt (Attachment -> BasePart -> Model:GetPivot)
+    local function GetExactPromptPosition(prompt)
+        if not prompt or not prompt.Parent then return nil end
+        local p = prompt.Parent
+        if p:IsA("Attachment") then
+            return p.WorldPosition
+        elseif p:IsA("BasePart") then
+            return p.Position
+        elseif p:IsA("Model") then
+            if p.PrimaryPart then
+                return p.PrimaryPart.Position
+            end
+            local ok, piv = pcall(function() return p:GetPivot() end)
+            if ok and piv then
+                return piv.Position
+            end
+            local okBox, boxCF = pcall(function() return p:GetBoundingBox() end)
+            if okBox and boxCF then
+                return boxCF.Position
+            end
+        end
+        local cf = GetObjCFrame(p)
+        return cf and cf.Position or nil
+    end
+
+    -- Tìm nút cảm ứng "[E] Ancient Relic / Touch" đang hiện thật trên PlayerGui.ProximityPrompts (LDPlayer)
+    local function FindVisibleRelicPromptGui()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return false, nil, nil end
+        local ppGui = pg:FindFirstChild("ProximityPrompts")
+        if not ppGui or (ppGui:IsA("ScreenGui") and not ppGui.Enabled) then
+            return false, nil, nil
+        end
+
+        for _, promptUI in ipairs(ppGui:GetChildren()) do
+            if promptUI:IsA("GuiObject") and promptUI.Visible and promptUI.AbsoluteSize.X > 10 and promptUI.AbsoluteSize.Y > 10 then
+                local combined = ""
+                local clickBtn = nil
+                for _, desc in ipairs(promptUI:GetDescendants()) do
+                    if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible then
+                        combined = combined .. " " .. string.lower(tostring(desc.Text or ""))
+                    end
+                    if not clickBtn and desc:IsA("GuiButton") and desc.Visible then
+                        clickBtn = desc
+                    end
+                end
+                if combined:find("ancient", 1, true)
+                    or combined:find("relic", 1, true)
+                    or combined:find("touch", 1, true)
+                    or combined:find("skull", 1, true)
+                    or combined:find("interact", 1, true)
+                then
+                    return true, (clickBtn or promptUI), promptUI
+                end
+            end
+        end
+        return false, nil, nil
+    end
+
+    -- Quét toàn bộ đảo để bắt đúng ProximityPrompt của "Ancient Relic" ("Touch") và danh sách các điểm sọ để dò
     local function FindVolcanoRelicData(islandModel)
-        if not islandModel then return nil, nil, nil, nil end
+        if not islandModel then return nil, nil, nil, nil, nil, {} end
         local core = islandModel:FindFirstChild("Core")
         local relic = (core and core:FindFirstChild("PrehistoricRelic")) or islandModel:FindFirstChild("PrehistoricRelic", true)
         local skull = (relic and relic:FindFirstChild("Skull")) or islandModel:FindFirstChild("Skull", true)
-        local searchRoot = relic or skull or core or islandModel
+        local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
+        local bonesFolder = (core and core:FindFirstChild("Bones")) or islandModel:FindFirstChild("Bones", true)
 
-        local prompt, clickDet = nil, nil
-        for _, d in ipairs(searchRoot:GetDescendants()) do
-            if not prompt and d:IsA("ProximityPrompt") then
-                local pName = string.lower(tostring(d.Parent and d.Parent.Name or ""))
-                if not pName:find("bone", 1, true) and not pName:find("rock", 1, true) and not pName:find("lava", 1, true) then
-                    prompt = d
+        local bestPrompt, bestScore = nil, -1
+        local clickDet = nil
+
+        local function considerDescendant(d)
+            if d:IsA("ProximityPrompt") then
+                local objTxt = string.lower(tostring(d.ObjectText or ""))
+                local actTxt = string.lower(tostring(d.ActionText or ""))
+                local fullLow = string.lower(d:GetFullName())
+
+                local isExplicitRelic = objTxt:find("relic", 1, true) ~= nil
+                    or objTxt:find("ancient", 1, true) ~= nil
+
+                if not isExplicitRelic then
+                    if (rocksFolder and d:IsDescendantOf(rocksFolder)) or (bonesFolder and d:IsDescendantOf(bonesFolder)) then
+                        return
+                    end
+                    if objTxt:find("bone", 1, true) or objTxt:find("fossil", 1, true) then
+                        return
+                    end
+                end
+
+                local score = 50
+                if isExplicitRelic then
+                    score = 100
+                elseif fullLow:find("prehistoricrelic", 1, true) or fullLow:find("ancientrelic", 1, true) then
+                    score = 95
+                elseif actTxt == "touch" or actTxt:find("touch", 1, true) then
+                    score = 90
+                elseif relic and d:IsDescendantOf(relic) then
+                    score = 85
+                elseif skull and d:IsDescendantOf(skull) then
+                    score = 80
+                end
+                if d.Enabled then
+                    score = score + 5
+                end
+
+                if score > bestScore then
+                    bestScore = score
+                    bestPrompt = d
                 end
             elseif not clickDet and d:IsA("ClickDetector") then
-                clickDet = d
-            end
-        end
-
-        local anchorCF = nil
-        if prompt and prompt.Parent then
-            anchorCF = GetObjCFrame(prompt.Parent)
-        end
-        if not anchorCF and clickDet and clickDet.Parent then
-            anchorCF = GetObjCFrame(clickDet.Parent)
-        end
-
-        local skullModel = skull or relic
-        if not anchorCF and skullModel then
-            if skullModel:IsA("Model") then
-                local okBox, boxCF, boxSize = pcall(function() return skullModel:GetBoundingBox() end)
-                if okBox and boxCF and boxSize then
-                    -- Hạ xuống sát mặt đất của hộp giới hạn Skull (+3 studs), không lấy đỉnh sừng
-                    local groundY = boxCF.Position.Y - (boxSize.Y * 0.5) + 3.0
-                    anchorCF = CFrame.new(boxCF.Position.X, groundY, boxCF.Position.Z)
-                end
-            end
-            anchorCF = anchorCF or GetObjCFrame(skullModel)
-        end
-
-        anchorCF = anchorCF or GetObjCFrame(islandModel)
-        local standCF = anchorCF
-        if anchorCF then
-            -- Đứng sát đất cách tâm đầu lâu 2.2 studs và hướng mặt thẳng vào đầu lâu
-            local standPos = anchorCF.Position + Vector3.new(0, 0.5, 2.2)
-            standCF = CFrame.new(standPos, anchorCF.Position)
-        end
-
-        return (skull or relic or searchRoot), prompt, clickDet, standCF, anchorCF
-    end
-
-    local function TriggerPrompt(prompt)
-        if not prompt or not prompt:IsA("ProximityPrompt") then return false end
-        pcall(function()
-            prompt.HoldDuration = 0
-            prompt.RequiresLineOfSight = false
-            if prompt.MaxActivationDistance < 35 then
-                prompt.MaxActivationDistance = 35
-            end
-        end)
-        if type(fireproximityprompt) == "function" then
-            pcall(fireproximityprompt, prompt)
-        end
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-        task.wait(0.18)
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        return true
-    end
-
-    -- Kích hoạt đa kênh dưới mặt đất: ProximityPrompt + ClickDetector + nút Interact cảm ứng + Dialogue
-    local function ActivateRelicOnGround(skullObj, prompt, clickDet, anchorCF)
-        if prompt and prompt.Parent and prompt.Enabled then
-            TriggerPrompt(prompt)
-        end
-
-        if clickDet and clickDet.Parent and type(fireclickdetector) == "function" then
-            pcall(function()
-                if clickDet.MaxActivationDistance < 40 then
-                    clickDet.MaxActivationDistance = 40
-                end
-                fireclickdetector(clickDet)
-            end)
-        end
-
-        if skullObj then
-            for _, d in ipairs(skullObj:GetDescendants()) do
-                if d:IsA("ProximityPrompt") and d.Enabled then
-                    TriggerPrompt(d)
-                elseif d:IsA("ClickDetector") and type(fireclickdetector) == "function" then
-                    pcall(fireclickdetector, d)
+                if not (rocksFolder and d:IsDescendantOf(rocksFolder)) and not (bonesFolder and d:IsDescendantOf(bonesFolder)) then
+                    clickDet = d
                 end
             end
         end
 
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        -- Bấm nút "Interact" nổi trên màn hình giả lập LDPlayer
-        for _, container in ipairs({ pg, skullObj, Workspace }) do
-            if container then
-                for _, obj in ipairs(container:GetDescendants()) do
-                    if (obj:IsA("TextLabel") or obj:IsA("TextButton"))
-                        and obj.Visible
-                        and string.lower(tostring(obj.Text or "")):gsub("%s+", "") == "interact"
-                    then
-                        ClickGuiButton(obj)
-                        break
+        -- Quét toàn bộ PrehistoricIsland (không giới hạn hẹp vào mỗi Skull hay lọc nhầm Part tên Bone/Rock)
+        for _, d in ipairs(islandModel:GetDescendants()) do
+            considerDescendant(d)
+        end
+
+        -- Dự phòng quét quanh Workspace trong bán kính 500 studs từ tâm đảo nếu Prompt nằm ngoài Model đảo
+        local islandCF = GetObjCFrame(relic or core or islandModel)
+        if not bestPrompt and islandCF then
+            for _, ch in ipairs(Workspace:GetChildren()) do
+                if ch ~= islandModel and ch.Name ~= "Characters" and ch.Name ~= "Enemies" and ch.Name ~= "Boats" and ch.Name ~= "NPCs" then
+                    if ch:IsA("Model") or ch:IsA("BasePart") or ch:IsA("Folder") then
+                        for _, d in ipairs(ch:GetDescendants()) do
+                            if d:IsA("ProximityPrompt") then
+                                local pPos = GetExactPromptPosition(d)
+                                if pPos and (pPos - islandCF.Position).Magnitude <= 500 then
+                                    considerDescendant(d)
+                                end
+                            end
+                        end
                     end
                 end
             end
         end
 
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-        task.wait(0.15)
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        local promptPos = GetExactPromptPosition(bestPrompt)
+        local anchorCF = promptPos and CFrame.new(promptPos) or nil
 
-        -- Chạm trực tiếp vào tọa độ đầu lâu trên màn hình nếu có ClickDetector / Highlight
-        local cam = Workspace.CurrentCamera
-        if cam and anchorCF then
-            local root = HumanoidRootPart()
-            if root then
-                cam.CFrame = CFrame.new(root.Position + Vector3.new(0, 4, 6), anchorCF.Position)
-                task.wait(0.08)
+        if not anchorCF and clickDet and clickDet.Parent then
+            anchorCF = GetObjCFrame(clickDet.Parent)
+        end
+        if not anchorCF and relic then
+            anchorCF = GetObjCFrame(relic)
+        end
+        if not anchorCF and skull then
+            anchorCF = GetObjCFrame(skull)
+        end
+        anchorCF = anchorCF or islandCF
+
+        -- Danh sách các điểm sọ ứng viên để dò quanh hộp sọ vàng nếu đứng góc đầu tiên chưa hiện bảng "[E] Ancient Relic"
+        local probePositions = {}
+        local function addProbe(pos)
+            if typeof(pos) ~= "Vector3" then return end
+            for _, existing in ipairs(probePositions) do
+                if (existing - pos).Magnitude < 3.0 then return end
             end
-            local vp, onScreen = cam:WorldToViewportPoint(anchorCF.Position)
-            if onScreen and vp.Z > 0 then
-                local insetY = GuiService:GetGuiInset().Y
-                VirtualInputManager:SendMouseButtonEvent(math.floor(vp.X), math.floor(vp.Y + insetY), 0, true, game, 1)
-                task.wait(0.06)
-                VirtualInputManager:SendMouseButtonEvent(math.floor(vp.X), math.floor(vp.Y + insetY), 0, false, game, 1)
+            table.insert(probePositions, pos)
+        end
+
+        if promptPos then
+            addProbe(promptPos + Vector3.new(0, 1.2, 2.6))
+            addProbe(promptPos + Vector3.new(2.6, 1.2, 0))
+            addProbe(promptPos + Vector3.new(0, 1.2, -2.6))
+            addProbe(promptPos + Vector3.new(-2.6, 1.2, 0))
+            addProbe(promptPos + Vector3.new(0, 2.0, 0))
+        end
+
+        for _, container in ipairs({ relic, skull, core }) do
+            if container then
+                local pivCF = GetObjCFrame(container)
+                if pivCF then addProbe(pivCF.Position + Vector3.new(0, 2.0, 2.5)) end
+                local parts = {}
+                for _, p in ipairs(container:GetDescendants()) do
+                    if p:IsA("BasePart") and p.Transparency < 0.9 then
+                        -- Ưu tiên các mảnh xương tầm thấp dưới mặt đất (hộp sọ vàng), bỏ qua chóp ngà cao vút
+                        table.insert(parts, p)
+                    end
+                end
+                table.sort(parts, function(a, b) return a.Position.Y < b.Position.Y end)
+                for i = 1, math.min(#parts, 8) do
+                    addProbe(parts[i].Position + Vector3.new(0, 2.0, 2.2))
+                end
             end
         end
 
-        task.wait(0.25)
+        local standCF = anchorCF
+        if anchorCF then
+            local sPos = probePositions[1] or (anchorCF.Position + Vector3.new(0, 1.2, 2.6))
+            local lookAt = Vector3.new(anchorCF.Position.X, sPos.Y, anchorCF.Position.Z)
+            if (lookAt - sPos).Magnitude < 0.2 then
+                lookAt = sPos + Vector3.new(0, 0, -1)
+            end
+            standCF = CFrame.new(sPos, lookAt)
+        end
+
+        return (relic or skull or core or islandModel), bestPrompt, clickDet, standCF, anchorCF, probePositions
+    end
+
+    -- Giữ nguyên nhân vật tại chỗ và nhấn giữ trọn thời gian HoldDuration cho "[E] Ancient Relic / Touch"
+    local OriginalPromptHoldCache = {}
+
+    local function TriggerPrompt(prompt, forceFire)
+        if not prompt or not prompt:IsA("ProximityPrompt") then return false end
+        if OriginalPromptHoldCache[prompt] == nil then
+            OriginalPromptHoldCache[prompt] = tonumber(prompt.HoldDuration) or 0
+        end
+        local origHold = OriginalPromptHoldCache[prompt]
+
+        pcall(function()
+            prompt.RequiresLineOfSight = false
+            if prompt.MaxActivationDistance < 45 then
+                prompt.MaxActivationDistance = 45
+            end
+        end)
+
+        local holdSec = math.clamp(origHold, 0.35, 2.5) + 0.30
+        local uiShown, uiBtn, uiFrame = FindVisibleRelicPromptGui()
+        local tapX, tapY = nil, nil
+        local targetGui = uiBtn or uiFrame
+        if uiShown and targetGui and targetGui:IsA("GuiObject") then
+            local screenGui = targetGui:FindFirstAncestorOfClass("ScreenGui")
+            local insetY = (screenGui and screenGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+            tapX = math.floor(targetGui.AbsolutePosition.X + targetGui.AbsoluteSize.X * 0.5)
+            tapY = math.floor(targetGui.AbsolutePosition.Y + targetGui.AbsoluteSize.Y * 0.5 + insetY)
+        end
+
+        -- Bắt đầu nhấn giữ đồng thời cả 3 kênh chuẩn Roblox (InputHoldBegin + Phím E + Chạm giữ nút Touch trên màn hình)
+        pcall(function() prompt:InputHoldBegin() end)
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        if tapX and tapY then
+            VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
+        end
+
+        local holdEnd = tick() + holdSec
+        while tick() < holdEnd do
+            local root = HumanoidRootPart()
+            if root then
+                root.AssemblyLinearVelocity = Vector3.zero
+            end
+            task.wait(0.05)
+        end
+
+        if tapX and tapY then
+            VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
+        end
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        pcall(function() prompt:InputHoldEnd() end)
+
+        -- Dự phòng gọi thêm fireproximityprompt ở các nhịp chẵn nếu Executor cần kích trực tiếp
+        if forceFire and type(fireproximityprompt) == "function" then
+            pcall(function()
+                prompt.HoldDuration = 0
+                fireproximityprompt(prompt)
+                task.wait(0.1)
+                prompt.HoldDuration = origHold
+            end)
+        end
+        return true
+    end
+
+    local function ActivateRelicOnGround(skullObj, prompt, clickDet, anchorCF, attemptNum)
+        -- Đặt góc nhìn camera từ trên cao nhìn thoáng xuống hộp sọ (không bị thân cây/vách sọ che khuất)
+        local cam = Workspace.CurrentCamera
+        local root = HumanoidRootPart()
+        if cam and root and anchorCF then
+            cam.CFrame = CFrame.new(root.Position + Vector3.new(0, 9, 7), anchorCF.Position)
+            task.wait(0.08)
+        end
+
+        if prompt and prompt.Parent and prompt.Enabled then
+            TriggerPrompt(prompt, (attemptNum or 1) % 2 == 0)
+        else
+            -- Nếu chưa bắt được biến prompt trong cây Model nhưng trên màn hình đã hiện nút "[E] Ancient Relic / Touch"
+            local uiShown, uiBtn, uiFrame = FindVisibleRelicPromptGui()
+            local targetGui = uiBtn or uiFrame
+            if uiShown and targetGui and targetGui:IsA("GuiObject") then
+                local screenGui = targetGui:FindFirstAncestorOfClass("ScreenGui")
+                local insetY = (screenGui and screenGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+                local tapX = math.floor(targetGui.AbsolutePosition.X + targetGui.AbsoluteSize.X * 0.5)
+                local tapY = math.floor(targetGui.AbsolutePosition.Y + targetGui.AbsoluteSize.Y * 0.5 + insetY)
+
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
+                task.wait(1.35)
+                VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            else
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                task.wait(1.1)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            end
+        end
+
+        if clickDet and clickDet.Parent and type(fireclickdetector) == "function" then
+            pcall(function()
+                if clickDet.MaxActivationDistance < 45 then
+                    clickDet.MaxActivationDistance = 45
+                end
+                fireclickdetector(clickDet)
+            end)
+        end
+
+        task.wait(0.2)
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
         local main = pg and pg:FindFirstChild("Main")
         local dialogue = main and main:FindFirstChild("Dialogue")
         if dialogue and dialogue.Visible then
@@ -9096,12 +9274,22 @@ do
         end
     end
 
-    local function IsLavaGolem(mob)
+    local function IsVolcanoMob(mob, centerPos)
         if not mob or not mob.Parent then return false end
         local hum = mob:FindFirstChildOfClass("Humanoid")
         local hrp = mob:FindFirstChild("HumanoidRootPart")
         if not hum or not hrp or hum.Health <= 0 then return false end
-        return string.find(string.lower(tostring(mob.Name)), "lava golem", 1, true) ~= nil
+        local low = string.lower(tostring(mob.Name))
+        if low:find("lava golem", 1, true) or low:find("magma", 1, true) or low:find("golem", 1, true) then
+            return true
+        end
+        -- Quái sự kiện spawn trực tiếp trên mặt Đảo Núi Lửa (loại trừ cá mập/quái biển dưới nước)
+        if centerPos and (hrp.Position - centerPos).Magnitude <= 320 and hrp.Position.Y >= (centerPos.Y - 22) then
+            if not low:find("shark", 1, true) and not low:find("piranha", 1, true) and not low:find("sea beast", 1, true) and not low:find("brigade", 1, true) then
+                return true
+            end
+        end
+        return false
     end
 
     local function FindNearestLavaGolem(centerPos)
@@ -9110,7 +9298,7 @@ do
         if not enemies or not root then return nil end
         local best, bestDist = nil, math.huge
         for _, mob in ipairs(enemies:GetChildren()) do
-            if IsLavaGolem(mob) then
+            if IsVolcanoMob(mob, centerPos) then
                 local hrp = mob:FindFirstChild("HumanoidRootPart")
                 if not centerPos or (hrp.Position - centerPos).Magnitude <= 1000 then
                     local d = (hrp.Position - root.Position).Magnitude
@@ -9123,78 +9311,95 @@ do
         return best
     end
 
+    local RockCooldownUntil = {}
+
     local function FindActiveLavaLeak(islandModel)
         if not islandModel then return nil end
         local core = islandModel:FindFirstChild("Core")
         local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
         if not rocksFolder then return nil end
 
+        local now = tick()
         local root = HumanoidRootPart()
-        local bestPart, bestDist = nil, math.huge
+        local bestPart, bestRock, bestDist = nil, nil, math.huge
 
         for _, rock in ipairs(rocksFolder:GetChildren()) do
-            local lava = rock:FindFirstChild("Lava", true) or rock:FindFirstChild("Crack", true)
-            local part = (lava and lava:IsA("BasePart") and lava)
-                or (rock:IsA("BasePart") and rock)
-                or rock:FindFirstChildWhichIsA("BasePart", true)
+            if not RockCooldownUntil[rock] or now >= RockCooldownUntil[rock] then
+                local attrActive = rock:GetAttribute("Active")
+                local attrHp = tonumber(rock:GetAttribute("Health"))
+                if attrActive ~= false and (not attrHp or attrHp > 0) then
+                    local lava = rock:FindFirstChild("Lava", true) or rock:FindFirstChild("Crack", true)
+                    local part = (lava and lava:IsA("BasePart") and lava)
+                        or (rock:IsA("BasePart") and rock)
+                        or rock:FindFirstChildWhichIsA("BasePart", true)
 
-            if part then
-                local isLeaking = false
-                if lava and lava:IsA("BasePart") and lava.Transparency < 0.9 then
-                    isLeaking = true
-                else
-                    for _, desc in ipairs(rock:GetDescendants()) do
-                        if (desc:IsA("ParticleEmitter") or desc:IsA("PointLight") or desc:IsA("Beam") or desc:IsA("Fire") or desc:IsA("Highlight")) and desc.Enabled then
+                    if part then
+                        local isLeaking = (attrActive == true) or (attrHp ~= nil and attrHp > 0)
+                        if not isLeaking and lava and lava:IsA("BasePart") and lava.Transparency < 0.85 then
                             isLeaking = true
-                            break
-                        elseif desc:IsA("ProximityPrompt") and desc.Enabled then
-                            isLeaking = true
-                            break
                         end
-                    end
-                end
+                        if not isLeaking then
+                            for _, desc in ipairs(rock:GetDescendants()) do
+                                if (desc:IsA("ParticleEmitter") or desc:IsA("PointLight") or desc:IsA("Beam") or desc:IsA("Fire") or desc:IsA("Highlight")) and desc.Enabled then
+                                    isLeaking = true
+                                    break
+                                elseif desc:IsA("ProximityPrompt") and desc.Enabled then
+                                    isLeaking = true
+                                    break
+                                elseif desc:IsA("BasePart") and desc.Transparency < 0.8 and (desc.Material == Enum.Material.Neon or desc.Material == Enum.Material.CrackedLava) then
+                                    isLeaking = true
+                                    break
+                                end
+                            end
+                        end
 
-                if isLeaking then
-                    local d = root and (part.Position - root.Position).Magnitude or 0
-                    if d < bestDist then
-                        bestPart, bestDist = part, d
+                        if isLeaking then
+                            local d = root and (part.Position - root.Position).Magnitude or 0
+                            if d < bestDist then
+                                bestPart, bestRock, bestDist = part, rock, d
+                            end
+                        end
                     end
                 end
             end
         end
 
-        return bestPart
+        return bestPart, bestRock
     end
 
-    local function FindDinosaurBones(islandModel)
+    local function FindDinosaurBones(islandModel, centerPos)
         local bones = {}
         local seen = {}
 
-        local function collectFrom(container)
+        local function collectFrom(container, maxDist)
             if not container then return end
-            for _, obj in ipairs(container:GetDescendants()) do
-                if not seen[obj] then
+            local list = (container == Workspace) and container:GetChildren() or container:GetDescendants()
+            for _, obj in ipairs(list) do
+                if not seen[obj] and obj ~= LocalPlayer.Character then
                     local low = string.lower(tostring(obj.Name))
                     if obj:IsA("ProximityPrompt") and obj.Enabled then
+                        local objLow = string.lower(tostring(obj.ObjectText or ""))
                         local parentLow = string.lower(tostring(obj.Parent and obj.Parent.Name or ""))
                         local grandLow  = string.lower(tostring(obj.Parent and obj.Parent.Parent and obj.Parent.Parent.Name or ""))
-                        if parentLow:find("bone", 1, true) or grandLow:find("bone", 1, true)
+                        if not objLow:find("relic", 1, true) and (
+                            objLow:find("bone", 1, true) or objLow:find("dino", 1, true) or objLow:find("fossil", 1, true)
+                            or parentLow:find("bone", 1, true) or grandLow:find("bone", 1, true)
                             or parentLow:find("fossil", 1, true) or grandLow:find("fossil", 1, true)
-                        then
+                        ) then
                             local part = obj.Parent:IsA("BasePart") and obj.Parent or obj.Parent:FindFirstChildWhichIsA("BasePart", true)
-                            if part then
+                            if part and (not maxDist or not centerPos or (part.Position - centerPos).Magnitude <= maxDist) then
                                 seen[obj] = true
                                 table.insert(bones, { obj = obj.Parent, part = part, prompt = obj })
                             end
                         end
                     elseif (obj:IsA("BasePart") or obj:IsA("Model"))
-                        and (low:find("dinobone", 1, true) or low:find("dinosaurbone", 1, true) or low == "bone" or low:find("dragonbone", 1, true))
+                        and (low:find("dinobone", 1, true) or low:find("dinosaurbone", 1, true) or low == "bone" or low == "bonetemplate" or low:find("dragonbone", 1, true))
                     then
                         local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
-                        if part and part.Transparency < 1 then
+                        if part and part.Transparency < 1 and (not maxDist or not centerPos or (part.Position - centerPos).Magnitude <= maxDist) then
                             local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
                             local touch = part:FindFirstChildOfClass("TouchTransmitter")
-                            if prompt or touch then
+                            if prompt or touch or container == Workspace then
                                 seen[obj] = true
                                 table.insert(bones, { obj = obj, part = part, prompt = prompt })
                             end
@@ -9211,25 +9416,26 @@ do
                 for _, item in ipairs(bonesFolder:GetChildren()) do
                     local part = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart", true)
                     local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
-                    local touch = part and part:FindFirstChildOfClass("TouchTransmitter")
-                    if part and part.Transparency < 1 and (prompt or touch) then
+                    if part and part.Transparency < 1 then
+                        seen[item] = true
                         table.insert(bones, { obj = item, part = part, prompt = prompt })
                     end
                 end
             end
             if #bones == 0 then
-                collectFrom(islandModel)
+                collectFrom(islandModel, nil)
             end
         end
+        collectFrom(Workspace, 650)
 
         return bones
     end
 
-    -- Kiểm tra sự kiện Núi Lửa đã thực sự bắt đầu hay chưa (tránh bay lên cao +35m khi chưa kích hoạt xong)
-    local function IsVolcanoEventActive(islandModel, relicPos, hadEnabledPrompt, currentPrompt)
+    local function IsVolcanoEventActive(islandModel, relicPos, hadEnabledPrompt, currentPrompt, promptTriggeredFlag)
+        if promptTriggeredFlag then return true end
         if FindActiveLavaLeak(islandModel) ~= nil then return true end
         if FindNearestLavaGolem(relicPos) ~= nil then return true end
-        if #FindDinosaurBones(islandModel) > 0 then return true end
+        if #FindDinosaurBones(islandModel, relicPos) > 0 then return true end
         if hadEnabledPrompt and (not currentPrompt or not currentPrompt.Parent or currentPrompt.Enabled == false) then
             return true
         end
@@ -9240,7 +9446,7 @@ do
                 if obj:IsA("TextLabel") and obj.Visible and not (StatusGui and obj:IsDescendantOf(StatusGui)) then
                     local t = string.lower(tostring(obj.Text or ""))
                     if t:find("volcano pressure", 1, true)
-                        or t:find("relic", 1, true)
+                        or t:find("relic health", 1, true)
                         or t:find("protect the", 1, true)
                         or t:find("eruption", 1, true)
                         or t:find("áp suất", 1, true)
@@ -9253,7 +9459,7 @@ do
         return false
     end
 
-    local function CollectAllBonesOnIsland(islandModel, displayBelt)
+    local function CollectAllBonesOnIsland(islandModel, relicPos, displayBelt)
         Farming = false
         CurrentTargetFilter = nil
         K4CancelMoveTween()
@@ -9262,7 +9468,7 @@ do
         local scanDeadline = tick() + 25
 
         while tick() < scanDeadline do
-            local bones = FindDinosaurBones(islandModel)
+            local bones = FindDinosaurBones(islandModel, relicPos)
             if #bones == 0 then
                 if collected > 0 then break end
                 task.wait(0.8)
@@ -9273,10 +9479,11 @@ do
                         TweenTo(b.part.CFrame * CFrame.new(0, 2, 0), 230)
                         K4CancelMoveTween()
 
-                        local grabEnd = tick() + 1.2
+                        local grabEnd = tick() + 1.4
                         while b.part and b.part.Parent and b.part.Transparency < 1 and tick() < grabEnd do
                             local root = HumanoidRootPart()
                             if root then
+                                pcall(function() root.CanTouch = true end)
                                 root.AssemblyLinearVelocity = Vector3.zero
                                 root.CFrame = b.part.CFrame
                                 if type(firetouchinterest) == "function" then
@@ -9287,7 +9494,7 @@ do
                                 end
                             end
                             if b.prompt and b.prompt.Parent and b.prompt.Enabled then
-                                TriggerPrompt(b.prompt)
+                                TriggerPrompt(b.prompt, true)
                             end
                             task.wait(0.08)
                         end
@@ -9340,6 +9547,7 @@ do
                         task.wait(1)
                         continue
                     end
+                    SetDojoProgress(displayBelt, 0, 1)
                 end
 
                 -- GIAI ĐOẠN 1: Lái thuyền tuần tra Biển 6 tìm Đảo Núi Lửa
@@ -9373,6 +9581,7 @@ do
                         { CFrame = targetCF }
                     )
                     tween:Play()
+                    SetDojoProgress(displayBelt, 0, 1)
                     SetDojoStatus("Đang lái thuyền Biển 6 tìm Đảo Núi Lửa (Prehistoric Island)...")
 
                     while tween.PlaybackState == Enum.PlaybackState.Playing do
@@ -9396,7 +9605,7 @@ do
                     end
                 end
             else
-                -- GIAI ĐOẠN 2: Đảo Núi Lửa đã xuất hiện (Nam châm đã tiêu thụ -> reset cờ)
+                -- GIAI ĐOẠN 2: Đảo Núi Lửa đã xuất hiện -> Bay áp sát hộp sọ vàng "Ancient Relic" và nhấn giữ kích hoạt
                 CraftedMagnetSessionFlag = false
                 activeSailBoat = nil
                 local hum = Humanoid()
@@ -9405,7 +9614,6 @@ do
                     task.wait(0.25)
                 end
 
-                -- Đợi & bay lại gần điểm đánh dấu để Roblox stream nạp đầy đủ Model Workspace.Map.PrehistoricIsland
                 local islandModel = FindPrehistoricIslandModel()
                 local marker = FindPrehistoricMarker()
                 if not islandModel and marker then
@@ -9427,47 +9635,101 @@ do
                     continue
                 end
 
-                -- Hạ thẳng xuống sát đất ngay miệng đầu lâu và bám trụ kích hoạt cho tới khi sự kiện bắt đầu!
-                local skullObj, skullPrompt, skullClick, standCF, anchorCF = FindVolcanoRelicData(islandModel)
+                -- Theo dõi tín hiệu Triggered trực tiếp từ ProximityPromptService để biết chắc chắn 100% đã kích hoạt xong
+                local relicTriggeredConfirmed = false
+                local promptTrigConn = ProximityPromptService.PromptTriggered:Connect(function(trigPrompt, playerWhoTriggered)
+                    if playerWhoTriggered == LocalPlayer then
+                        local ot = string.lower(tostring(trigPrompt and trigPrompt.ObjectText or ""))
+                        local at = string.lower(tostring(trigPrompt and trigPrompt.ActionText or ""))
+                        if ot:find("relic", 1, true) or ot:find("ancient", 1, true) or at:find("touch", 1, true) or (trigPrompt and trigPrompt:IsDescendantOf(islandModel)) then
+                            relicTriggeredConfirmed = true
+                        end
+                    end
+                end)
+
+                local skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
                 local hadEnabledPrompt = (skullPrompt ~= nil and skullPrompt.Enabled == true)
-                local eventActive = IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt)
+                local eventActive = IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt, relicTriggeredConfirmed)
+                local lockedWorkingStandCF = nil
+                local probeIdx = 1
+
+                local function StepToBestRelicStand(attempt)
+                    skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
+                    if skullPrompt and skullPrompt.Enabled then
+                        hadEnabledPrompt = true
+                        pcall(function()
+                            skullPrompt.RequiresLineOfSight = false
+                            if skullPrompt.MaxActivationDistance < 45 then
+                                skullPrompt.MaxActivationDistance = 45
+                            end
+                        end)
+                    end
+
+                    -- Nếu đứng ở vị trí hiện tại đã hiện nút "[E] Ancient Relic / Touch" trên màn hình -> khóa cứng vị trí đó!
+                    if FindVisibleRelicPromptGui() then
+                        local r = HumanoidRootPart()
+                        if r then
+                            lockedWorkingStandCF = r.CFrame
+                        end
+                    end
+
+                    local chosenCF = lockedWorkingStandCF or standCF
+                    if not lockedWorkingStandCF and type(probeList) == "table" and #probeList > 0 and attempt > 1 then
+                        probeIdx = ((probeIdx) % #probeList) + 1
+                        local pPos = probeList[probeIdx]
+                        local lookTarget = anchorCF and Vector3.new(anchorCF.Position.X, pPos.Y, anchorCF.Position.Z) or (pPos + Vector3.new(0, 0, -1))
+                        if (lookTarget - pPos).Magnitude < 0.2 then
+                            lookTarget = pPos + Vector3.new(0, 0, -1)
+                        end
+                        chosenCF = CFrame.new(pPos, lookTarget)
+                    end
+
+                    local root = HumanoidRootPart()
+                    if root and chosenCF then
+                        K4CancelMoveTween()
+                        if (root.Position - chosenCF.Position).Magnitude > 18 then
+                            TweenTo(chosenCF, 230)
+                            K4CancelMoveTween()
+                        end
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.CFrame = chosenCF
+                        task.wait(0.22)
+                        if FindVisibleRelicPromptGui() then
+                            lockedWorkingStandCF = chosenCF
+                        end
+                    end
+                    return chosenCF
+                end
 
                 if standCF and not eventActive then
-                    SetDojoStatus("Đã thấy Đảo Núi Lửa -> Hạ sát đất kích hoạt đầu lâu...")
+                    SetDojoStatus("Đã thấy Đảo Núi Lửa -> Bay tới hộp sọ Ancient Relic...")
                     SafeFlyTo(standCF, math.max(standCF.Position.Y + 110, 240))
                     K4CancelMoveTween()
 
-                    local activateDeadline = tick() + 25
+                    local activateDeadline = tick() + 30
                     local attempt = 0
                     while islandModel.Parent and not eventActive and tick() < activateDeadline do
                         attempt = attempt + 1
-                        skullObj, skullPrompt, skullClick, standCF, anchorCF = FindVolcanoRelicData(islandModel)
-                        if skullPrompt and skullPrompt.Enabled then
-                            hadEnabledPrompt = true
-                        end
+                        StepToBestRelicStand(attempt)
+                        local uiVis = FindVisibleRelicPromptGui()
+                        SetDojoStatus(string.format("Đang nhấn giữ Ancient Relic (lần %d | Nút Touch: %s)...", attempt, uiVis and "ĐÃ HIỆN" or "ĐANG DÒ"))
+                        ActivateRelicOnGround(skullObj, skullPrompt, skullClick, anchorCF, attempt)
+                        task.wait(0.25)
 
-                        local root = HumanoidRootPart()
-                        if root and standCF then
-                            K4CancelMoveTween()
-                            root.AssemblyLinearVelocity = Vector3.zero
-                            root.CFrame = standCF
-                        end
-
-                        SetDojoStatus(string.format("Đang đứng sát đất kích hoạt đầu lâu Núi Lửa (lần %d)...", attempt))
-                        ActivateRelicOnGround(skullObj, skullPrompt, skullClick, anchorCF)
-                        task.wait(0.35)
-
-                        eventActive = IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt)
+                        eventActive = IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt, relicTriggeredConfirmed)
                     end
                 end
 
-                -- GIAI ĐOẠN 3: Hoàn thành sự kiện Núi Lửa (vá vết nứt dung nham + diệt Lava Golem)
+                -- GIAI ĐOẠN 3: Hoàn thành sự kiện Núi Lửa (phá VolcanoRocks giảm áp suất + diệt Lava Golem bảo vệ Relic)
                 local evadeBelow = tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.35
                 local resumeAt   = tonumber(getgenv().DojoBlackResumeAtPct) or 0.75
                 local golemH     = tonumber(getgenv().DojoBlackGolemHoverY) or 28
                 local evading    = false
                 local eventStart = tick()
                 local lastIdleCheck = tick()
+                local currentRockTarget = nil
+                local rockHitStartedAt = 0
+                local retryAttempt = 0
 
                 while islandModel and islandModel.Parent and not HasDojoItem(belt.itemName) do
                     local root = HumanoidRootPart()
@@ -9477,34 +9739,26 @@ do
                         CurrentTargetFilter = nil
                         task.wait(1)
                     else
-                        skullObj, skullPrompt, skullClick, standCF, anchorCF = FindVolcanoRelicData(islandModel)
+                        skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
                         if skullPrompt and skullPrompt.Enabled then
                             hadEnabledPrompt = true
                         end
 
-                        local spawnedBones = FindDinosaurBones(islandModel)
+                        local spawnedBones = FindDinosaurBones(islandModel, anchorCF and anchorCF.Position)
                         if #spawnedBones > 0 then
                             SetDojoStatus("Hoàn thành Đảo Núi Lửa! Phát hiện xương -> Bắt đầu nhặt xương...")
                             break
                         end
 
-                        eventActive = eventActive or IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt)
+                        eventActive = eventActive or IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt, relicTriggeredConfirmed)
 
-                        -- Nếu sự kiện CHƯA kích hoạt (hoặc đầu lâu vẫn đang bật Prompt), TUYỆT ĐỐI KHÔNG bay lên +35m mà hạ xuống đất kích hoạt tiếp!
-                        if not eventActive or (skullPrompt and skullPrompt.Parent and skullPrompt.Enabled) then
+                        if not eventActive or (not relicTriggeredConfirmed and skullPrompt and skullPrompt.Parent and skullPrompt.Enabled) then
                             Farming = false
                             CurrentTargetFilter = nil
-                            K4CancelMoveTween()
-                            if standCF then
-                                if (root.Position - standCF.Position).Magnitude > 15 then
-                                    TweenTo(standCF, 230)
-                                    K4CancelMoveTween()
-                                end
-                                root.AssemblyLinearVelocity = Vector3.zero
-                                root.CFrame = standCF
-                            end
-                            SetDojoStatus("Đầu lâu chưa kích hoạt -> Hạ sát đất bấm kích hoạt lại...")
-                            ActivateRelicOnGround(skullObj, skullPrompt, skullClick, anchorCF)
+                            retryAttempt = retryAttempt + 1
+                            StepToBestRelicStand(retryAttempt)
+                            SetDojoStatus("Ancient Relic chưa kích hoạt -> Đang dò & nhấn giữ Touch/E...")
+                            ActivateRelicOnGround(skullObj, skullPrompt, skullClick, anchorCF, retryAttempt)
                         else
                             local hpPct = curHum.Health / math.max(curHum.MaxHealth, 1)
                             if not evading and hpPct < evadeBelow then
@@ -9520,19 +9774,35 @@ do
                                     math.floor(hpPct * 100), math.floor(resumeAt * 100)))
                                 module:topos(anchorCF * CFrame.new(0, 140, 0), { Speed = 250 })
                             else
-                                local leakPart = FindActiveLavaLeak(islandModel)
+                                local leakPart, leakRock = FindActiveLavaLeak(islandModel)
                                 if leakPart then
                                     lastIdleCheck = tick()
                                     Farming = false
                                     CurrentTargetFilter = nil
-                                    SetDojoStatus("Đang vá vết nứt dung nham (giảm áp suất núi lửa)...")
-                                    module:topos(CFrame.new(leakPart.Position + Vector3.new(0, 2.5, 0), leakPart.Position), { Speed = 240 })
+
+                                    if currentRockTarget ~= leakRock then
+                                        currentRockTarget = leakRock
+                                        rockHitStartedAt = tick()
+                                    elseif leakRock and (tick() - rockHitStartedAt > 4.5) then
+                                        -- Chống kẹt 1 cục đá quá 4.5s để kịp quay lại bảo vệ Relic hoặc phá cục khác
+                                        RockCooldownUntil[leakRock] = tick() + 5.0
+                                        currentRockTarget = nil
+                                    end
+
+                                    SetDojoStatus("Đang phá vết nứt dung nham (giảm áp suất núi lửa)...")
+                                    local standRockPos = leakPart.Position + Vector3.new(0, 2.0, 4.2)
+                                    local lookRockPos = Vector3.new(leakPart.Position.X, standRockPos.Y, leakPart.Position.Z)
+                                    module:topos(CFrame.new(standRockPos, lookRockPos), { Speed = 250 })
+
                                     if (root.Position - leakPart.Position).Magnitude <= 18 then
                                         local leakPrompt = leakPart:FindFirstChildWhichIsA("ProximityPrompt", true)
                                             or (leakPart.Parent and leakPart.Parent:FindFirstChildWhichIsA("ProximityPrompt", true))
                                         if leakPrompt and leakPrompt.Enabled then
-                                            TriggerPrompt(leakPrompt)
+                                            TriggerPrompt(leakPrompt, true)
                                         else
+                                            K4CancelMoveTween()
+                                            root.AssemblyLinearVelocity = Vector3.zero
+                                            root.CFrame = CFrame.new(standRockPos, lookRockPos)
                                             local tool = EquipDragonTalon()
                                             if tool then pcall(function() tool:Activate() end) end
                                             pcall(function()
@@ -9540,19 +9810,26 @@ do
                                                 net["RE/RegisterAttack"]:FireServer()
                                                 net["RE/RegisterHit"]:FireServer(leakPart, { { leakPart.Parent, leakPart } })
                                             end)
-                                            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Z, false, game)
-                                            task.wait(0.08)
-                                            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Z, false, game)
+                                            for _, key in ipairs({ Enum.KeyCode.Z, Enum.KeyCode.X }) do
+                                                VirtualInputManager:SendKeyEvent(true, key, false, game)
+                                                task.wait(0.1)
+                                                VirtualInputManager:SendKeyEvent(false, key, false, game)
+                                                task.wait(0.15)
+                                            end
                                         end
                                     end
                                 else
+                                    currentRockTarget = nil
                                     local golem = FindNearestLavaGolem(anchorCF and anchorCF.Position)
                                     if golem then
                                         lastIdleCheck = tick()
                                         local gHRP = golem:FindFirstChild("HumanoidRootPart")
                                         local gHum = golem:FindFirstChildOfClass("Humanoid")
                                         if gHRP and gHum and gHum.Health > 0 then
-                                            CurrentTargetFilter = IsLavaGolem
+                                            local relicCenter = anchorCF and anchorCF.Position
+                                            CurrentTargetFilter = function(m)
+                                                return IsVolcanoMob(m, relicCenter)
+                                            end
                                             Farming = true
                                             EquipDragonTalon()
                                             module:topos(gHRP.CFrame * CFrame.new(0, golemH, 0), {
@@ -9561,13 +9838,13 @@ do
                                                 FollowPart = gHRP,
                                                 FollowOffset = Vector3.new(0, golemH, 0),
                                             })
-                                            SetDojoStatus(string.format("Đang đánh Lava Golem | HP: %d", math.floor(gHum.Health)))
+                                            SetDojoStatus(string.format("Đang đánh %s bảo vệ Relic | HP: %d", tostring(golem.Name), math.floor(gHum.Health)))
                                         end
                                     else
                                         Farming = false
                                         CurrentTargetFilter = nil
-                                        -- Nếu quá 15s không có Golem, không có vết nứt, không có UI núi lửa -> hạ xuống kiểm tra kích hoạt lại đầu lâu
-                                        if tick() - lastIdleCheck >= 15 and not IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, false, skullPrompt) then
+                                        if tick() - lastIdleCheck >= 15 and not IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, false, skullPrompt, false) then
+                                            relicTriggeredConfirmed = false
                                             eventActive = false
                                             lastIdleCheck = tick()
                                         elseif anchorCF then
@@ -9586,6 +9863,10 @@ do
                     task.wait(0.15)
                 end
 
+                if promptTrigConn then
+                    pcall(function() promptTrigConn:Disconnect() end)
+                end
+
                 -- GIAI ĐOẠN 4: Nhặt xương khủng long sau khi hoàn thành Đảo Núi Lửa
                 Farming = false
                 CurrentTargetFilter = nil
@@ -9593,7 +9874,7 @@ do
 
                 islandModel = FindPrehistoricIslandModel() or islandModel
                 if islandModel and islandModel.Parent then
-                    local picked = CollectAllBonesOnIsland(islandModel, displayBelt)
+                    local picked = CollectAllBonesOnIsland(islandModel, anchorCF and anchorCF.Position, displayBelt)
                     SetDojoStatus(string.format("Đã nhặt %d xương khủng long -> Về Dojo kiểm tra & nhận Đai Đen...", picked))
                 end
 
