@@ -1523,66 +1523,97 @@ end
 -- ====== BỘ KIỂM TRA KHO ĐỒ ĐỒNG BỘ (DÙNG CHUNG CHO CẢ ĐAI DOJO & NGUYÊN LIỆU) ======
 local InventoryController, ItemConfig, ItemService
 local InventoryReady = false
+local InventoryInitAttempted = false
 
 local function InitInventoryModules(timeout)
     if InventoryReady then return true end
-    local ok = pcall(function()
+    pcall(function()
         InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
+    end)
+    pcall(function()
         ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
+    end)
+    pcall(function()
         ItemService = ItemService or require(ReplicatedStorage.ItemReplicationService)
     end)
-    if not ok then return false end
+    if not InventoryController or not ItemConfig then
+        return false
+    end
 
-    local deadline = tick() + (tonumber(timeout) or 1.5)
-    repeat
-        local ready = false
-        pcall(function()
-            ready = InventoryController:GetIfInitialized() == true
-        end)
-        if ready and (not ItemService or ItemService.IsInitialized ~= false) then
-            InventoryReady = true
-            return true
-        end
-        task.wait(0.15)
-    until tick() >= deadline
+    if not InventoryInitAttempted then
+        InventoryInitAttempted = true
+        local deadline = tick() + (tonumber(timeout) or 0.5)
+        repeat
+            local ready = false
+            pcall(function()
+                ready = InventoryController:GetIfInitialized() == true
+            end)
+            if ready then
+                InventoryReady = true
+                return true
+            end
+            task.wait(0.1)
+        until tick() >= deadline
+    end
     return InventoryController ~= nil and ItemConfig ~= nil
 end
 
 local function UnwrapNumericValue(val, depth)
     depth = (depth or 0) + 1
-    if depth > 3 or val == nil then return 0 end
-    if type(val) == "number" then return val end
+    if depth > 4 or val == nil or type(val) == "boolean" then return 0 end
+    if type(val) == "number" then
+        return val
+    end
     if type(val) == "string" then
-        return tonumber(val:match("^x?(%d+)$")) or 0
+        return tonumber(val:match("^%s*x?(%d+)%s*$")) or 0
     end
     if type(val) == "function" then
         local ok, res = pcall(val)
         return ok and UnwrapNumericValue(res, depth) or 0
     end
     if type(val) == "table" or type(val) == "userdata" then
-        for _, mName in ipairs({ "unwrap", "get", "Get", "GetValue" }) do
+        for _, mName in ipairs({ "unwrap", "get", "Get", "getValue", "GetValue", "peek" }) do
             local ok, res = pcall(function() return val[mName](val) end)
             if ok and res ~= nil and res ~= val then
                 local n = UnwrapNumericValue(res, depth)
                 if n > 0 then return n end
             end
         end
-        for _, fName in ipairs({ "_value", "Value", "value" }) do
+        for _, fName in ipairs({ "_value", "Value", "value", "_state" }) do
             local ok, res = pcall(function() return val[fName] end)
-            if ok and type(res) == "number" and res > 0 then
-                return res
+            if ok and res ~= nil and res ~= val then
+                local n = UnwrapNumericValue(res, depth)
+                if n > 0 then return n end
             end
         end
     end
     return 0
 end
 
--- Chỉ lấy các trường đúng nghĩa Số Lượng (TUYỆT ĐỐI KHÔNG lấy "Value" là giá tiền để tránh nhầm 0/1)
-local function ExtractExplicitCount(tbl, depth)
+local function IsCountKeyName(k)
+    if type(k) ~= "string" then return false end
+    local low = string.lower(k)
+    if low == "itemid" or low == "id" or low == "layoutorder" or low == "rarity" or low == "value" or low == "price" or low == "cost" or low == "sortorder" then
+        return false
+    end
+    return low == "count" or low == "amount" or low == "quantity" or low == "stack" or low == "stacks"
+        or low == "qty" or low == "owned" or low == "total"
+        or low:find("count", 1, true) ~= nil
+        or low:find("quant", 1, true) ~= nil
+        or low:find("stack", 1, true) ~= nil
+        or low:find("amount", 1, true) ~= nil
+end
+
+local function ExtractExplicitCount(tbl, depth, visited)
     depth = (depth or 0) + 1
     if type(tbl) ~= "table" or depth > 3 then return 0 end
+    if rawget(tbl, "Display") ~= nil and rawget(tbl, "Index") ~= nil then return 0 end
 
-    for _, key in ipairs({ "Count", "count", "Amount", "amount", "Quantity", "quantity", "Stack", "stack", "Stacks", "stacks", "StackSize", "Qty", "qty", "Total", "total", "Owned", "owned" }) do
+    visited = visited or {}
+    if visited[tbl] then return 0 end
+    visited[tbl] = true
+
+    for _, key in ipairs({ "Count", "count", "Quantity", "quantity", "Amount", "amount", "Stack", "stack", "Stacks", "stacks", "StackSize", "StackCount", "ItemCount", "Qty", "qty", "Owned", "owned", "Total", "total" }) do
         local ok, v = pcall(function() return tbl[key] end)
         if ok and v ~= nil then
             local n = UnwrapNumericValue(v, 0)
@@ -1590,10 +1621,23 @@ local function ExtractExplicitCount(tbl, depth)
         end
     end
 
-    for _, subKey in ipairs({ "Data", "data", "ItemData", "StackData", "ReplicationData", "State", "Properties", "Entry", "Item" }) do
-        local ok, sub = pcall(function() return tbl[subKey] end)
-        if ok and type(sub) == "table" then
-            local c = ExtractExplicitCount(sub, depth)
+    for k, v in pairs(tbl) do
+        if IsCountKeyName(k) then
+            local n = UnwrapNumericValue(v, 0)
+            if n > 0 then return n end
+        elseif typeof(v) == "Instance" and v:IsA("GuiObject") then
+            for _, sub in ipairs(v:GetDescendants()) do
+                if sub:IsA("TextLabel") then
+                    local num = tonumber(tostring(sub.Text):match("^%s*x?(%d+)%s*$"))
+                    if num and num > 0 then return num end
+                end
+            end
+        end
+    end
+
+    for k, sub in pairs(tbl) do
+        if type(sub) == "table" and k ~= "__index" and not visited[sub] then
+            local c = ExtractExplicitCount(sub, depth, visited)
             if c > 0 then return c end
         end
     end
@@ -1602,16 +1646,17 @@ end
 
 local CachedServerInv = {}
 local CachedServerInvReady = false
+local ServerInvEmptyInBFNew = false
 local LastServerInvFetchTick = 0
-local LastRemoteInvokeTick = 0
 
 local function InvalidateInventoryCache()
     CachedServerInvReady = false
 end
 
-local function FetchServerInventory(forceFresh, retryIfThrottled)
-    if not forceFresh and CachedServerInvReady and (tick() - LastServerInvFetchTick < 2.5) then
-        return CachedServerInv, true
+local function FetchServerInventory(forceFresh)
+    local cooldown = ServerInvEmptyInBFNew and 20 or 3
+    if not forceFresh and (CachedServerInvReady or ServerInvEmptyInBFNew) and (tick() - LastServerInvFetchTick < cooldown) then
+        return CachedServerInv, CachedServerInvReady
     end
 
     local commf = CommF()
@@ -1619,54 +1664,241 @@ local function FetchServerInventory(forceFresh, retryIfThrottled)
         return CachedServerInv, CachedServerInvReady
     end
 
-    local maxTries = retryIfThrottled and 4 or 1
-    for try = 1, maxTries do
-        -- Giữ khoảng cách tối thiểu 1.15s giữa 2 lần gọi getInventory để Server không bao giờ chặn spam
-        local gap = tick() - LastRemoteInvokeTick
-        if gap < 1.15 then
-            task.wait(1.15 - gap)
-        end
-        LastRemoteInvokeTick = tick()
+    LastServerInvFetchTick = tick()
+    local ok, inv = pcall(function()
+        return commf:InvokeServer("getInventory")
+    end)
 
-        local ok, inv = pcall(function()
-            return commf:InvokeServer("getInventory")
-        end)
-
-        if ok and type(inv) == "table" and next(inv) ~= nil then
-            local newMap = {}
-            for _, item in pairs(inv) do
-                if type(item) == "table" then
-                    local nm = item.Name or item.DisplayName or item.StorageKey
-                    if type(nm) == "string" and nm ~= "" then
-                        local c = ExtractExplicitCount(item)
-                        if c <= 0 then c = 1 end
-                        local k1 = string.lower(nm)
-                        local k2 = k1:gsub("%s+", "")
-                        newMap[k1] = math.max(newMap[k1] or 0, c)
-                        newMap[k2] = math.max(newMap[k2] or 0, c)
-                    end
+    if ok and type(inv) == "table" and next(inv) ~= nil then
+        local newMap = {}
+        for _, item in pairs(inv) do
+            if type(item) == "table" then
+                local nm = item.Name or item.DisplayName or item.StorageKey
+                if type(nm) == "string" and nm ~= "" then
+                    local c = ExtractExplicitCount(item)
+                    if c <= 0 then c = 1 end
+                    local k1 = string.lower(nm)
+                    local k2 = k1:gsub("%s+", "")
+                    newMap[k1] = math.max(newMap[k1] or 0, c)
+                    newMap[k2] = math.max(newMap[k2] or 0, c)
                 end
             end
-            if next(newMap) ~= nil then
-                CachedServerInv = newMap
-                CachedServerInvReady = true
-                LastServerInvFetchTick = tick()
-                return CachedServerInv, true
-            end
         end
-
-        if try < maxTries then
-            task.wait(1.3)
+        if next(newMap) ~= nil then
+            CachedServerInv = newMap
+            CachedServerInvReady = true
+            ServerInvEmptyInBFNew = false
+            return CachedServerInv, true
         end
     end
 
+    ServerInvEmptyInBFNew = true
     return CachedServerInv, CachedServerInvReady
+end
+
+local CachedServiceTables = nil
+local CachedServiceTablesAt = 0
+
+local function GetInternalServiceTables()
+    if CachedServiceTables and (tick() - CachedServiceTablesAt < 1.5) then
+        return CachedServiceTables
+    end
+
+    local list, seen = {}, {}
+    local getUpvals = (type(getupvalues) == "function" and getupvalues)
+        or (type(debug) == "table" and type(debug.getupvalues) == "function" and debug.getupvalues)
+        or nil
+
+    local function addTable(t, depth)
+        if type(t) ~= "table" or seen[t] or t == ItemConfig then return end
+        if rawget(t, "Display") ~= nil and rawget(t, "Index") ~= nil then return end
+        seen[t] = true
+        table.insert(list, t)
+        if (depth or 0) < 1 then
+            for _, v in pairs(t) do
+                if type(v) == "table" then
+                    addTable(v, (depth or 0) + 1)
+                elseif type(v) == "function" and getUpvals then
+                    local okU, ups = pcall(getUpvals, v)
+                    if okU and type(ups) == "table" then
+                        for _, uv in pairs(ups) do
+                            if type(uv) == "table" then
+                                addTable(uv, (depth or 0) + 1)
+                            elseif type(uv) == "function" then
+                                local okU2, ups2 = pcall(getUpvals, uv)
+                                if okU2 and type(ups2) == "table" then
+                                    for _, uv2 in pairs(ups2) do
+                                        if type(uv2) == "table" then
+                                            addTable(uv2, (depth or 0) + 1)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for _, svc in ipairs({ ItemService, InventoryController }) do
+        if type(svc) == "table" then
+            addTable(svc, 0)
+            local mt = getmetatable(svc)
+            if type(mt) == "table" and type(mt.__index) == "table" then
+                addTable(mt.__index, 0)
+            end
+        end
+    end
+
+    CachedServiceTables = list
+    CachedServiceTablesAt = tick()
+    return list
+end
+
+local function QueryServiceCountById(id)
+    if not id then return 0 end
+    local best = 0
+
+    -- 1. Gọi hàm getter trên ItemService / InventoryController (thử cả '.' không self và ':' có self)
+    for _, svc in ipairs({ ItemService, InventoryController }) do
+        if type(svc) == "table" then
+            local sources = { svc }
+            local mt = getmetatable(svc)
+            if type(mt) == "table" and type(mt.__index) == "table" then
+                table.insert(sources, mt.__index)
+            end
+            for _, src in ipairs(sources) do
+                for k, fn in pairs(src) do
+                    if type(k) == "string" and type(fn) == "function" then
+                        local low = string.lower(k)
+                        local isSafeGetter = (low:sub(1, 3) == "get" or low:sub(1, 4) == "read" or low:sub(1, 4) == "find" or low == "match")
+                            and (low:find("count", 1, true) or low:find("quant", 1, true) or low:find("stack", 1, true) or low:find("amount", 1, true) or low:find("item", 1, true) or low:find("owned", 1, true))
+                            and low ~= "gettiles" and low ~= "getifinitialized"
+                        if isSafeGetter then
+                            for _, callWithSelf in ipairs({ false, true }) do
+                                local ok, res = pcall(function()
+                                    if callWithSelf then return fn(svc, id) end
+                                    return fn(id)
+                                end)
+                                if ok and res ~= nil then
+                                    local unwrapped = res
+                                    if type(res) == "table" or type(res) == "userdata" then
+                                        pcall(function()
+                                            local u = res:unwrap()
+                                            if u ~= nil then unwrapped = u end
+                                        end)
+                                    end
+                                    local n = UnwrapNumericValue(unwrapped, 0)
+                                    if n == 0 and type(unwrapped) == "table" then
+                                        n = ExtractExplicitCount(unwrapped)
+                                    end
+                                    if n > best then best = n end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if best > 0 then return best end
+
+    -- 2. Quét các bảng dữ liệu & upvalue bên trong ItemReplicationService / InventoryController theo đúng ItemId
+    for _, tbl in ipairs(GetInternalServiceTables()) do
+        if tbl ~= ItemService and tbl ~= InventoryController then
+            local direct = rawget(tbl, id) or rawget(tbl, tostring(id))
+            if type(direct) == "table" then
+                local c = ExtractExplicitCount(direct)
+                if c > best then best = c end
+            elseif type(direct) == "number" and direct >= 1 and direct <= 99999 and math.floor(direct) == direct then
+                local keyCount, maxVal, hasDup = 0, 0, false
+                local seenVals = {}
+                local allValidInts = true
+                for _, v in pairs(tbl) do
+                    keyCount = keyCount + 1
+                    if keyCount > 160 or type(v) ~= "number" or v < 0 or v > 99999 or math.floor(v) ~= v then
+                        allValidInts = false
+                        break
+                    end
+                    if v > maxVal then maxVal = v end
+                    if seenVals[v] then hasDup = true else seenVals[v] = true end
+                end
+                if allValidInts and keyCount >= 1 and (hasDup or maxVal > keyCount) then
+                    if direct > best then best = direct end
+                end
+            end
+
+            local scanned = 0
+            for _, entry in pairs(tbl) do
+                scanned = scanned + 1
+                if scanned > 180 then break end
+                if type(entry) == "table" and rawget(entry, "Display") == nil then
+                    local eId = rawget(entry, "ItemId") or rawget(entry, "Id") or rawget(entry, "itemId")
+                    if eId == id or tostring(eId or "") == tostring(id) then
+                        local c = ExtractExplicitCount(entry)
+                        if c > best then best = c end
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+local CachedGcMatMap = {}
+local CachedGcMatById = {}
+local LastGcMatScanAt = 0
+
+local function GetVerifiedGcCount(targetLow, targetCompact, matchedId)
+    if type(getgc) ~= "function" then return 0 end
+    if tick() - LastGcMatScanAt >= 1.5 then
+        LastGcMatScanAt = tick()
+        local byName, byId = {}, {}
+        local ok, gcList = pcall(getgc, true)
+        if ok and type(gcList) == "table" then
+            for _, v in ipairs(gcList) do
+                if type(v) == "table" and rawget(v, "Display") == nil then
+                    -- Chỉ nhận bảng item kho thật (có Type / Rarity / UID / Category), loại bỏ 100% bảng công thức 2 khóa {Name, Count}
+                    local itemType = rawget(v, "Type")
+                    local hasInvMarker = (type(itemType) == "string" and itemType ~= "")
+                        or rawget(v, "Rarity") ~= nil
+                        or rawget(v, "UID") ~= nil
+                        or rawget(v, "Uid") ~= nil
+                        or rawget(v, "Category") ~= nil
+                    if hasInvMarker then
+                        local c = ExtractExplicitCount(v)
+                        if c > 0 then
+                            local nm = rawget(v, "Name") or rawget(v, "DisplayName") or rawget(v, "StorageKey")
+                            if type(nm) == "string" and nm ~= "" then
+                                local k1 = string.lower(nm)
+                                local k2 = k1:gsub("%s+", "")
+                                byName[k1] = math.max(byName[k1] or 0, c)
+                                byName[k2] = math.max(byName[k2] or 0, c)
+                            end
+                            local vId = rawget(v, "ItemId") or rawget(v, "Id")
+                            if vId ~= nil then
+                                byId[tostring(vId)] = math.max(byId[tostring(vId)] or 0, c)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        CachedGcMatMap = byName
+        CachedGcMatById = byId
+    end
+
+    local c1 = CachedGcMatMap[targetLow] or CachedGcMatMap[targetCompact] or 0
+    local c2 = matchedId and (CachedGcMatById[tostring(matchedId)] or 0) or 0
+    return math.max(c1, c2)
 end
 
 local function ScanControllerItem(itemName)
     local targetLow = string.lower(tostring(itemName or ""))
     local targetCompact = targetLow:gsub("%s+", "")
-    if targetLow == "" then return false, 0, nil end
+    if targetLow == "" then return false, 0, nil, false end
 
     local function isNameMatch(s)
         if type(s) ~= "string" or s == "" then return false end
@@ -1676,17 +1908,18 @@ local function ScanControllerItem(itemName)
 
     local exists = false
     local bestExplicit = 0
-    local iconAsset = nil
+    local matchedId = nil
+    local tilesPopulated = false
 
-    if InitInventoryModules(1.2) and InventoryController and ItemConfig then
+    if InitInventoryModules(0.5) and InventoryController and ItemConfig then
         local okTiles, tiles = pcall(function()
             return InventoryController:GetTiles() or {}
         end)
         if okTiles and type(tiles) == "table" then
             for _, tile in pairs(tiles) do
+                tilesPopulated = true
                 local id = tile and (tile.ItemId or tile.Id or tile.itemId)
                 if id then
-                    -- Gọi trực tiếp :unwrap() giống hệt check Đai Dojo để tương thích userdata Option
                     local okCfg, cfg = pcall(function()
                         return ItemConfig.match(id):unwrap()
                     end)
@@ -1695,30 +1928,10 @@ local function ScanControllerItem(itemName)
                         local keyName  = cfg.Index and cfg.Index.StorageKey
                         if isNameMatch(dispName) or isNameMatch(keyName) or isNameMatch(cfg.Name) then
                             exists = true
-                            iconAsset = iconAsset or (cfg.Display and (cfg.Display.Image or cfg.Display.Icon))
+                            matchedId = id
                             local c = ExtractExplicitCount(tile)
-                            if c == 0 and ItemService then
-                                pcall(function()
-                                    for _, fnName in ipairs({ "GetCount", "GetItemCount", "GetQuantity", "GetAmount", "GetStack" }) do
-                                        if type(ItemService[fnName]) == "function" then
-                                            local n = UnwrapNumericValue(ItemService[fnName](ItemService, id), 0)
-                                            if n > c then c = n end
-                                        end
-                                    end
-                                    if c == 0 then
-                                        for _, sub in pairs(ItemService) do
-                                            if type(sub) == "table" then
-                                                local entry = sub[id] or sub[tostring(id)]
-                                                if type(entry) == "number" and entry > c then
-                                                    c = entry
-                                                elseif type(entry) == "table" then
-                                                    local ec = ExtractExplicitCount(entry)
-                                                    if ec > c then c = ec end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end)
+                            if c == 0 then
+                                c = QueryServiceCountById(id)
                             end
                             if c > bestExplicit then
                                 bestExplicit = c
@@ -1730,19 +1943,18 @@ local function ScanControllerItem(itemName)
         end
     end
 
-    return exists, bestExplicit, iconAsset
+    return exists, bestExplicit, matchedId, tilesPopulated
 end
 
 local function HasDojoItem(itemName)
     if type(itemName) ~= "string" or itemName == "" then return false end
-    -- 1. Kiểm tra tức thì qua InventoryController (0ms, không tốn lượt gọi Remote)
-    local ctrlExists = ScanControllerItem(itemName)
+    local ctrlExists, _, _, tilesPopulated = ScanControllerItem(itemName)
     if ctrlExists then return true end
+    if tilesPopulated then return false end
 
-    -- 2. Kiểm tra qua bộ đệm getInventory dùng chung
     local targetLow = string.lower(itemName)
     local targetCompact = targetLow:gsub("%s+", "")
-    local invMap = FetchServerInventory(false, false)
+    local invMap = FetchServerInventory(false)
     return (invMap[targetLow] or invMap[targetCompact] or 0) >= 1
 end
 
@@ -7655,53 +7867,79 @@ local STACKABLE_MATERIALS = {
     ["bones"] = true,
 }
 
-local function RefreshInventoryCardsUI(forceFresh)
-    local invMap = FetchServerInventory(forceFresh == true, forceFresh == true)
-    local scrap  = invMap["scrap metal"] or invMap["scrapmetal"] or MaterialCountCache["scrap metal"] or 0
-    local ember  = invMap["blaze ember"] or invMap["blazeember"] or MaterialCountCache["blaze ember"] or 0
-    local magnet = invMap["volcanic magnet"] or invMap["volcanicmagnet"] or MaterialCountCache["volcanic magnet"] or 0
-    if magnet == 0 and ScanControllerItem("Volcanic Magnet") then
-        magnet = 1
+local function ReadExactInventoryCount(itemName, forceFresh)
+    local targetLow = string.lower(tostring(itemName or ""))
+    local targetCompact = targetLow:gsub("%s+", "")
+    if targetLow == "" then return 0 end
+
+    if forceFresh then
+        CachedServiceTables = nil
+        LastGcMatScanAt = 0
     end
-    MaterialCountCache["scrap metal"] = scrap
-    MaterialCountCache["blaze ember"] = ember
-    MaterialCountCache["volcanic magnet"] = magnet
+
+    local isStackable = STACKABLE_MATERIALS[targetLow] == true
+    local ctrlExists, ctrlCount, matchedId, tilesPopulated = ScanControllerItem(itemName)
+
+    -- Nếu GetTiles() đã nạp đủ kho đồ mà không có vật phẩm này -> chắc chắn 100% số lượng = 0 (giống hệt Check Đai Dojo)
+    if tilesPopulated and not ctrlExists then
+        MaterialCountCache[targetLow] = 0
+        return 0
+    end
+
+    -- Nếu là vật phẩm đơn (Đai Dojo / Volcanic Magnet) và có trong GetTiles() -> chắc chắn = 1
+    if ctrlExists and not isStackable then
+        local c = math.max(ctrlCount, 1)
+        MaterialCountCache[targetLow] = c
+        return c
+    end
+
+    local gcCount = 0
+    if ctrlExists or not tilesPopulated then
+        gcCount = GetVerifiedGcCount(targetLow, targetCompact, matchedId)
+    end
+
+    local invMap = FetchServerInventory(false)
+    local serverCount = invMap[targetLow] or invMap[targetCompact] or 0
+
+    local bestCount = math.max(ctrlCount, gcCount, serverCount)
+    if bestCount == 0 and ctrlExists then
+        bestCount = math.max(MaterialCountCache[targetLow] or 0, 1)
+    end
+
+    MaterialCountCache[targetLow] = bestCount
+    return bestCount
+end
+
+local function RefreshInventoryCardsUI(forceFresh)
+    local scrap  = ReadExactInventoryCount("Scrap Metal", forceFresh)
+    local ember  = ReadExactInventoryCount("Blaze Ember", forceFresh)
+    local magnet = ReadExactInventoryCount("Volcanic Magnet", forceFresh)
     if UpdateMaterialSummary then
         UpdateMaterialSummary(TalonMastery(), scrap, ember, magnet)
     end
 end
 
+local function RefreshAllBeltsUI(forceFresh)
+    if forceFresh then
+        InvalidateInventoryCache()
+        CachedServiceTables = nil
+        LastGcMatScanAt = 0
+    end
+    UpdateBeltSummary(
+        HasDojoItem("Dojo Belt (White)"),
+        HasDojoItem("Dojo Belt (Yellow)"),
+        HasDojoItem("Dojo Belt (Orange)"),
+        HasDojoItem("Dojo Belt (Green)"),
+        HasDojoItem("Dojo Belt (Blue)"),
+        HasDojoItem("Dojo Belt (Purple)"),
+        HasDojoItem("Dojo Belt (Red)"),
+        HasDojoItem("Dojo Belt (Black)")
+    )
+    RefreshInventoryCardsUI(forceFresh == true)
+end
+
 local function GetMaterialCount(itemName, forceFresh)
-    local targetLow = string.lower(tostring(itemName or ""))
-    local targetCompact = targetLow:gsub("%s+", "")
-    if targetLow == "" then return 0 end
-
-    local isStackable = STACKABLE_MATERIALS[targetLow] == true
-    local needForce = (forceFresh == true) or (MaterialCountCache[targetLow] == nil and targetLow == "volcanic magnet")
-
-    local invMap, serverOk = FetchServerInventory(needForce, true)
-    local serverCount = invMap[targetLow] or invMap[targetCompact] or 0
-    local ctrlExists, ctrlCount = ScanControllerItem(itemName)
-
-    local bestCount = math.max(serverCount, ctrlCount)
-
-    -- Chỉ cho phép gán = 1 khi vật phẩm KHÔNG phải nguyên liệu cộng dồn (như Volcanic Magnet / Đai Dojo)
-    if bestCount == 0 and ctrlExists then
-        if not isStackable then
-            bestCount = 1
-        else
-            -- Nếu Controller thấy có Scrap Metal/Blaze Ember trong túi nhưng cache Server chưa kịp nạp -> ép tải lại Server 1 lần chuẩn
-            invMap, serverOk = FetchServerInventory(true, true)
-            bestCount = math.max(invMap[targetLow] or invMap[targetCompact] or 0, ctrlCount)
-        end
-    end
-
-    if not serverOk and bestCount == 0 and (MaterialCountCache[targetLow] or 0) > 0 then
-        bestCount = MaterialCountCache[targetLow]
-    else
-        MaterialCountCache[targetLow] = bestCount
-    end
-
+    local bestCount = ReadExactInventoryCount(itemName, forceFresh == true)
     RefreshInventoryCardsUI(false)
     print(string.format("[MaterialCheck] %s = %d", itemName, bestCount))
     return bestCount
@@ -8674,26 +8912,8 @@ Belts = {
 
 -- (ResetCharacterAndWait đã được khai báo phía trên cho cả Đai Vàng & Đai Xanh Lá)
 
-local function RefreshAllBeltsUI(forceFresh)
-    if forceFresh then
-        InvalidateInventoryCache()
-    end
-    FetchServerInventory(forceFresh == true, true)
-    UpdateBeltSummary(
-        HasDojoItem("Dojo Belt (White)"),
-        HasDojoItem("Dojo Belt (Yellow)"),
-        HasDojoItem("Dojo Belt (Orange)"),
-        HasDojoItem("Dojo Belt (Green)"),
-        HasDojoItem("Dojo Belt (Blue)"),
-        HasDojoItem("Dojo Belt (Purple)"),
-        HasDojoItem("Dojo Belt (Red)"),
-        HasDojoItem("Dojo Belt (Black)")
-    )
-    RefreshInventoryCardsUI(false)
-end
-
 local function DoDojoTrainer()
-    RefreshAllBeltsUI()
+    RefreshAllBeltsUI(true)
 
     for _, belt in ipairs(Belts) do
         local displayBelt = belt.name == "White" and "Đai Trắng (Quái Lv 2725)"
