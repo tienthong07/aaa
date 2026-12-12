@@ -7441,29 +7441,35 @@ local MaterialCountCache = {}
 local function GetMaterialCount(itemName)
     local targetLow = string.lower(tostring(itemName or ""))
     if targetLow == "" then return 0 end
-    local bestCount = 0
 
-    -- 1. Kiểm tra qua CommF_ getInventory
+    -- 1. Kiểm tra trực tiếp từ Server qua CommF_ getInventory (chính xác tuyệt đối, không dính bảng công thức trong RAM)
     local commf = CommF()
     if commf then
         local ok, inv = pcall(function()
             return commf:InvokeServer("getInventory")
         end)
         if ok and type(inv) == "table" then
+            local foundCount = 0
             for _, item in pairs(inv) do
                 if type(item) == "table" then
                     local nm = string.lower(tostring(item.Name or item.DisplayName or ""))
-                    if nm == targetLow or nm:find(targetLow, 1, true) then
+                    if nm == targetLow then
                         local c = ExtractItemCount(item)
                         if c == 0 then c = 1 end
-                        if c > bestCount then bestCount = c end
+                        if c > foundCount then
+                            foundCount = c
+                        end
                     end
                 end
             end
+            MaterialCountCache[targetLow] = foundCount
+            print(string.format("[MaterialCheck] %s = %d (getInventory)", itemName, foundCount))
+            return foundCount
         end
     end
 
-    -- 2. Kiểm tra qua InventoryController (không return sớm để lấy số lượng chuẩn nhất)
+    -- 2. Fallback qua InventoryController chỉ khi mạng lag làm getInventory bị lỗi
+    local bestCount = 0
     if InitInventoryModules(1.5) and InventoryController then
         local okTiles, tiles = pcall(function()
             return InventoryController:GetTiles() or {}
@@ -7478,9 +7484,7 @@ local function GetMaterialCount(itemName)
                     if okCfg and type(cfg) == "table" then
                         local dispName = string.lower(tostring((cfg.Display and cfg.Display.Name) or ""))
                         local keyName = string.lower(tostring((cfg.Index and cfg.Index.StorageKey) or ""))
-                        if dispName == targetLow or keyName == targetLow
-                            or dispName:find(targetLow, 1, true) or keyName:find(targetLow, 1, true)
-                        then
+                        if dispName == targetLow or keyName == targetLow then
                             local c = ExtractItemCount(tile)
                             if c == 0 and type(tile.Data) == "table" then
                                 c = ExtractItemCount(tile.Data)
@@ -7494,27 +7498,13 @@ local function GetMaterialCount(itemName)
         end
     end
 
-    -- 3. Quét thêm bộ nhớ (getgc) để bắt chính xác số lượng Material (99 Scrap Metal, 31 Blaze Ember...)
-    if type(getgc) == "function" then
-        local ok, gcList = pcall(getgc, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" then
-                    local n = rawget(v, "Name") or rawget(v, "DisplayName")
-                    if type(n) == "string" and string.lower(n) == targetLow then
-                        local c = ExtractItemCount(v)
-                        if c > bestCount then bestCount = c end
-                    end
-                end
-            end
-        end
+    if bestCount == 0 and (MaterialCountCache[targetLow] or 0) > 0 then
+        bestCount = MaterialCountCache[targetLow]
+    elseif bestCount > 0 then
+        MaterialCountCache[targetLow] = bestCount
     end
-if bestCount <= 1 and (MaterialCountCache[targetLow] or 0) > 1 and targetLow == "blaze ember" then
-    bestCount = MaterialCountCache[targetLow]
-elseif bestCount > 1 then
-    MaterialCountCache[targetLow] = bestCount
-end
-    print(string.format("[MaterialCheck] %s = %d", itemName, bestCount))
+
+    print(string.format("[MaterialCheck] %s = %d (Fallback)", itemName, bestCount))
     return bestCount
 end
 
@@ -7884,31 +7874,40 @@ local function EnsureVolcanicMagnet()
     end
 
  -- 3. Về Dragon Hunter chế tạo Volcanic Magnet
- SetDojoStatus("Đủ nguyên liệu -> Đang về Dragon Hunter chế tạo Volcanic Magnet...")
- GoToDragonHunter()
-    task.wait(0.5)
+    SetDojoStatus("Đủ 15 Blaze Ember & 10 Scrap Metal -> Về Dragon Hunter chế tạo Volcanic Magnet...")
+    GoToDragonHunter()
+    task.wait(0.6)
 
     local craftRF = ReplicatedStorage:FindFirstChild("Modules")
         and ReplicatedStorage.Modules:FindFirstChild("Net")
         and ReplicatedStorage.Modules.Net:FindFirstChild("RF/Craft")
 
-    for _ = 1, 5 do
+    for attempt = 1, 6 do
         if GetMaterialCount("Volcanic Magnet") >= 1 then break end
-        if craftRF then
-            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet", {}) end)
+        GoToDragonHunter()
+
+        -- Tương tác mở khóa NPC Dragon Hunter + Check Craft trước khi gọi Craft
+        if rfHunter then
+            pcall(function() rfHunter:InvokeServer({ Context = "Check" }) end)
         end
         local commf = CommF()
         if commf then
+            pcall(function() commf:InvokeServer("CraftItem", "Check", "Volcanic Magnet") end)
+            task.wait(0.25)
             pcall(function() commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet") end)
         end
-        task.wait(0.8)
+        if craftRF then
+            pcall(function() craftRF:InvokeServer("Craft", "Volcanic Magnet", {}) end)
+            pcall(function() craftRF:InvokeServer({ Context = "Craft", Item = "Volcanic Magnet" }) end)
+        end
+        task.wait(1.0)
     end
 
     if GetMaterialCount("Volcanic Magnet") >= 1 then
         SetDojoStatus("Chế tạo thành công Volcanic Magnet! Bắt đầu đi tìm Đảo Núi Lửa...")
         return true
     end
-    SetDojoStatus("Chưa chế tạo được Volcanic Magnet, thử lại sau...")
+    SetDojoStatus("Chưa chế tạo được Volcanic Magnet -> Kiểm tra lại nguyên liệu...")
     return false
 end
 
@@ -8180,8 +8179,11 @@ do
             local island = FindPrehistoricIsland()
 
             if not island then
-            if GetMaterialCount("Volcanic Magnet") < 1 then
-                 EnsureVolcanicMagnet()
+             if GetMaterialCount("Volcanic Magnet") < 1 then
+                 if not EnsureVolcanicMagnet() then
+                     task.wait(1)
+                     continue
+                 end
              end
                 -- GIAI ĐOẠN 1: Lái thuyền tuần tra Biển 6 tìm Đảo Núi Lửa (Prehistoric Island)
                 local boat, seat = BuyAndSitBoat()
