@@ -1458,6 +1458,51 @@ end
 
 local function HasDojoItem(itemName)
     if type(itemName) ~= "string" or itemName == "" then return false end
+    local targetLow = string.lower(itemName)
+
+    -- 1. Kiểm tra qua CommF_ getInventory (chính xác nhất)
+    local commf = CommF()
+    if commf then
+        local ok, inv = pcall(function()
+            return commf:InvokeServer("getInventory")
+        end)
+        if ok and type(inv) == "table" then
+            for _, item in ipairs(inv) do
+                if type(item) == "table" and string.lower(tostring(item.Name or "")) == targetLow then
+                    return true
+                end
+            end
+        end
+    end
+
+    -- 2. Fallback kiểm tra InventoryController
+    if InitInventoryModules(1.0) and InventoryController then
+        local okTiles, tiles = pcall(function()
+            return InventoryController:GetTiles() or {}
+        end)
+        if okTiles and type(tiles) == "table" then
+            for _, tile in pairs(tiles) do
+                local id = tile and tile.ItemId
+                if id then
+                    local okCfg, cfg = pcall(function()
+                        return ItemConfig.match(id):unwrap()
+                    end)
+                    if okCfg and type(cfg) == "table" then
+                        local dispName = cfg.Display and cfg.Display.Name
+                        local keyName = cfg.Index and cfg.Index.StorageKey
+                        if string.lower(tostring(dispName or "")) == targetLow
+                            or string.lower(tostring(keyName or "")) == targetLow
+                        then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return false
+end
 
 local function GetMobLevel(mob)
     local hum = mob:FindFirstChild("Humanoid")
@@ -6913,6 +6958,755 @@ do
     end
 end
 
+-- ============================================================================
+-- NHIỆM VỤ ĐAI ĐỎ (DOJO BELT RED): ĐÁNH 1 CON TERRORSHARK
+-- Máu < 40% -> Bay lên cao né chiêu cho tới khi hồi >= 80% -> Bay xuống đánh tiếp
+-- ============================================================================
+getgenv().DojoRedEvadeBelowPct = tonumber(getgenv().DojoRedEvadeBelowPct) or 0.40
+getgenv().DojoRedResumeAtPct   = tonumber(getgenv().DojoRedResumeAtPct) or 0.80
+getgenv().DojoRedFightHeight   = tonumber(getgenv().DojoRedFightHeight) or 45
+getgenv().DojoRedEvadeHeight   = tonumber(getgenv().DojoRedEvadeHeight) or 220
+getgenv().DojoRedBoatSpeed     = tonumber(getgenv().DojoRedBoatSpeed) or 240
+getgenv().DojoRedSeaWaypoints  = getgenv().DojoRedSeaWaypoints or {
+    Vector3.new(-32000, 20, -1500),
+    Vector3.new(-38000, 20, -1500),
+    Vector3.new(-38000, 20,  2200),
+    Vector3.new(-32000, 20,  2200),
+}
+
+local RunRedBeltTerrorshark = nil
+do
+    local function IsTerrorshark(mob)
+        if not mob or not mob.Parent then return false end
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local hrp = mob:FindFirstChild("HumanoidRootPart")
+        if not hum or not hrp or hum.Health <= 0 then return false end
+        return string.find(string.lower(tostring(mob.Name)), "terrorshark", 1, true) ~= nil
+    end
+
+    local function FindNearestTerrorshark()
+        local enemies = Workspace:FindFirstChild("Enemies")
+        local root = HumanoidRootPart()
+        if not enemies or not root then return nil end
+        local best, bestDist = nil, math.huge
+        for _, mob in ipairs(enemies:GetChildren()) do
+            if IsTerrorshark(mob) then
+                local hrp = mob:FindFirstChild("HumanoidRootPart")
+                local d = (hrp.Position - root.Position).Magnitude
+                if d < bestDist then
+                    best, bestDist = mob, d
+                end
+            end
+        end
+        return best
+    end
+
+    local function FightTerrorsharkWithEvade(shark, displayBelt)
+        local sharkHum = shark and shark:FindFirstChildOfClass("Humanoid")
+        local sharkHRP = shark and shark:FindFirstChild("HumanoidRootPart")
+        if not shark or not sharkHum or not sharkHRP or sharkHum.Health <= 0 then
+            return false
+        end
+
+        LoadAttack()
+        local evadeBelow = math.clamp(tonumber(getgenv().DojoRedEvadeBelowPct) or 0.40, 0.10, 0.70)
+        local resumeAt   = math.clamp(tonumber(getgenv().DojoRedResumeAtPct) or 0.80, evadeBelow + 0.10, 0.98)
+        local fightH     = tonumber(getgenv().DojoRedFightHeight) or 45
+        local evadeH     = tonumber(getgenv().DojoRedEvadeHeight) or 220
+
+        local evading = false
+        CurrentTargetFilter = IsTerrorshark
+        Farming = true
+
+        local followOpts = {
+            Speed = 230,
+            Follow = true,
+            FollowPart = sharkHRP,
+            FollowOffset = Vector3.new(0, fightH, 0),
+            FollowDeadZone = 1.25,
+            FollowGain = 9.5,
+            PredictionTime = 0.08,
+            TargetVelocityCap = 140,
+            TargetResponsiveness = 30,
+            Acceleration = 950,
+            Deceleration = 1000,
+            ResetVelocity = true,
+        }
+
+        module:topos(sharkHRP.CFrame * CFrame.new(0, fightH, 0), followOpts)
+        followOpts.ResetVelocity = nil
+
+        while shark.Parent and sharkHum.Parent and sharkHum.Health > 0 do
+            local root = HumanoidRootPart()
+            local hum = Humanoid()
+            if not root or not hum or hum.Health <= 0 then
+                break
+            end
+
+            sharkHRP = shark:FindFirstChild("HumanoidRootPart")
+            if not sharkHRP then break end
+
+            local maxHp = math.max(hum.MaxHealth, 1)
+            local hpPct = hum.Health / maxHp
+
+            -- Cơ chế né chiêu: dưới 40% bay lên cao, hồi đạt 80% mới bay xuống đánh tiếp
+            if not evading and hpPct < evadeBelow then
+                evading = true
+                Farming = false
+                followOpts.Speed = 280
+                followOpts.FollowOffset = Vector3.new(0, evadeH, 0)
+                followOpts.ResetVelocity = true
+                module:topos(CFrame.new(sharkHRP.Position + Vector3.new(0, evadeH, 0)), followOpts)
+                followOpts.ResetVelocity = nil
+            elseif evading and hpPct >= resumeAt then
+                evading = false
+                Farming = true
+                followOpts.Speed = 230
+                followOpts.FollowOffset = Vector3.new(0, fightH, 0)
+                followOpts.ResetVelocity = true
+                module:topos(sharkHRP.CFrame * CFrame.new(0, fightH, 0), followOpts)
+                followOpts.ResetVelocity = nil
+            end
+
+            if evading then
+                local targetOffset = Vector3.new(0, evadeH, 0)
+                followOpts.FollowPart = sharkHRP
+                followOpts.FollowOffset = targetOffset
+                if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= sharkHRP then
+                    module:topos(CFrame.new(sharkHRP.Position + targetOffset), followOpts)
+                end
+                SetDojoStatus(string.format("Né Terrorshark trên cao | Máu: %d%% (chờ hồi %d%%)",
+                    math.floor(hpPct * 100), math.floor(resumeAt * 100)))
+            else
+                EquipDragonTalon()
+                followOpts.FollowPart = sharkHRP
+                followOpts.FollowOffset = Vector3.new(0, fightH, 0)
+                if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= sharkHRP then
+                    module:topos(sharkHRP.CFrame * CFrame.new(0, fightH, 0), followOpts)
+                end
+                SetDojoStatus(string.format("Đang đánh Terrorshark | Boss HP: %d | Máu mình: %d%%",
+                    math.max(0, math.floor(sharkHum.Health)), math.floor(hpPct * 100)))
+            end
+
+            task.wait(0.06)
+        end
+
+        local killed = (not shark.Parent) or (not sharkHum.Parent) or (sharkHum.Health <= 0)
+        Farming = false
+        CurrentTargetFilter = nil
+        K4CancelMoveTween()
+        return killed
+    end
+
+    RunRedBeltTerrorshark = function(belt, displayBelt)
+        SetDojoProgress(displayBelt, 0, 1)
+        local wpIndex = 1
+        local lastQuestPoll = 0
+
+        while not HasDojoItem(belt.itemName) do
+            -- Kiểm tra định kỳ xem nhiệm vụ đã hoàn thành chưa
+            if tick() - lastQuestPoll >= 6 then
+                lastQuestPoll = tick()
+                local _, qReason, qProg, qGoal = GetDojoQuestState(belt.key)
+                if qProg and qGoal and qGoal > 0 and qGoal < math.huge then
+                    SetDojoProgress(displayBelt, qProg, qGoal)
+                end
+                if qReason == "ready_to_claim" or qReason == "completed" then
+                    activeSailBoat = nil
+                    ResetCharacterAndWait()
+                    GoToDojoTrainer()
+                    InvokeDojo("ClaimQuest")
+                    task.wait(0.8)
+                    if HasDojoItem(belt.itemName) or qReason == "completed" then
+                        SetDojoProgress(displayBelt, 1, 1)
+                        SetDojoStatus("Đã nhận thành công " .. displayBelt .. "!")
+                        break
+                    end
+                end
+            end
+
+            local shark = FindNearestTerrorshark()
+            if shark then
+                activeSailBoat = nil
+                local hum = Humanoid()
+                if hum and hum.SeatPart then
+                    hum.Sit = false
+                    task.wait(0.2)
+                end
+
+                local killed = FightTerrorsharkWithEvade(shark, displayBelt)
+                if killed then
+                    SetDojoProgress(displayBelt, 1, 1)
+                    SetDojoStatus("Đã hạ Terrorshark -> Reset về Dojo Trainer nhận Đai Đỏ...")
+                    task.wait(1.0)
+                    ResetCharacterAndWait()
+                    GoToDojoTrainer()
+                    InvokeDojo("ClaimQuest")
+                    task.wait(0.8)
+
+                    if HasDojoItem(belt.itemName) then
+                        SetDojoStatus("Đã nhận thành công " .. displayBelt .. "!")
+                        break
+                    else
+                        local _, afterReason = GetDojoQuestState(belt.key)
+                        if afterReason == "completed" or HasDojoItem(belt.itemName) then
+                            SetDojoStatus("Đã nhận thành công " .. displayBelt .. "!")
+                            break
+                        end
+                        SetDojoStatus("Chưa tính xong Đai Đỏ -> Tiếp tục săn Terrorshark...")
+                    end
+                end
+            else
+                -- Lái thuyền ra vùng biển 3-5 tuần tra tìm Terrorshark
+                local boat, seat = BuyAndSitBoat()
+                if not boat or not seat then
+                    activeSailBoat = nil
+                    task.wait(1)
+                else
+                    activeSailBoat = boat
+                    SetBoatNoclip(boat)
+                    local speed = tonumber(getgenv().DojoRedBoatSpeed) or 240
+                    local waypoints = getgenv().DojoRedSeaWaypoints
+                    local wp = waypoints[((wpIndex - 1) % #waypoints) + 1]
+                    local flatTarget = Vector3.new(wp.X, 20, wp.Z)
+                    local flatSeat = Vector3.new(seat.Position.X, 20, seat.Position.Z)
+                    local dist = (flatTarget - flatSeat).Magnitude
+
+                    if dist < 250 then
+                        wpIndex = (wpIndex % #waypoints) + 1
+                        wp = waypoints[wpIndex]
+                        flatTarget = Vector3.new(wp.X, 20, wp.Z)
+                        dist = (flatTarget - flatSeat).Magnitude
+                    end
+
+                    local lookDir = flatTarget - flatSeat
+                    if lookDir.Magnitude < 1e-3 then lookDir = Vector3.new(-1, 0, 0) end
+                    local targetCF = CFrame.new(flatTarget, flatTarget + lookDir.Unit)
+                    local tween = TweenService:Create(
+                        seat,
+                        TweenInfo.new(math.max(dist / speed, 0.25), Enum.EasingStyle.Linear),
+                        { CFrame = targetCF }
+                    )
+                    tween:Play()
+                    SetDojoStatus("Đang lái thuyền tìm Terrorshark (Đai Đỏ)...")
+
+                    while tween.PlaybackState == Enum.PlaybackState.Playing do
+                        if HasDojoItem(belt.itemName) or FindNearestTerrorshark() then
+                            tween:Cancel()
+                            break
+                        end
+                        if not boat.Parent or not seat.Parent then
+                            tween:Cancel()
+                            break
+                        end
+                        local curHum = Humanoid()
+                        if not curHum or curHum.Health <= 0 or curHum.SeatPart ~= seat then
+                            tween:Cancel()
+                            break
+                        end
+                        SetBoatNoclip(boat)
+                        seat.AssemblyLinearVelocity = Vector3.zero
+                        seat.AssemblyAngularVelocity = Vector3.zero
+                        task.wait(0.15)
+                    end
+                end
+            end
+
+            task.wait(0.2)
+        end
+
+        activeSailBoat = nil
+        Farming = false
+        CurrentTargetFilter = nil
+        K4CancelMoveTween()
+    end
+end
+
+-- ============================================================================
+-- NHIỆM VỤ ĐAI ĐEN (DOJO BELT BLACK): HOÀN THÀNH ĐẢO NÚI LỬA XONG NHẶT XƯƠNG
+-- Tìm Prehistoric Island (Biển 6) -> Kích hoạt Skull -> Vá dung nham & đánh Lava Golem -> Nhặt Dinosaur Bones
+-- ============================================================================
+getgenv().DojoBlackBoatSpeed     = tonumber(getgenv().DojoBlackBoatSpeed) or 260
+getgenv().DojoBlackEvadeBelowPct = tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.35
+getgenv().DojoBlackResumeAtPct   = tonumber(getgenv().DojoBlackResumeAtPct) or 0.75
+getgenv().DojoBlackGolemHoverY   = tonumber(getgenv().DojoBlackGolemHoverY) or 28
+
+local RunBlackBeltVolcano = nil
+do
+    local function FindPrehistoricIsland()
+        local map = Workspace:FindFirstChild("Map")
+        if map then
+            local direct = map:FindFirstChild("PrehistoricIsland")
+            if direct then return direct end
+            for _, ch in ipairs(map:GetChildren()) do
+                if string.find(string.lower(ch.Name), "prehistoric", 1, true) then
+                    return ch
+                end
+            end
+        end
+        local wo = Workspace:FindFirstChild("_WorldOrigin")
+        local locs = wo and wo:FindFirstChild("Locations")
+        if locs then
+            for _, loc in ipairs(locs:GetChildren()) do
+                if string.find(string.lower(loc.Name), "prehistoric", 1, true) then
+                    return loc
+                end
+            end
+        end
+        return nil
+    end
+
+    local function GetObjCFrame(obj)
+        if not obj then return nil end
+        if obj:IsA("BasePart") then return obj.CFrame end
+        if obj:IsA("Model") then
+            local p = obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart", true)
+            if p then return p.CFrame end
+            local ok, piv = pcall(function() return obj:GetPivot() end)
+            if ok then return piv end
+        end
+        return nil
+    end
+
+    local function TriggerPrompt(prompt)
+        if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return false end
+        pcall(function() prompt.HoldDuration = 0 end)
+        if type(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, prompt)
+        end
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.wait(0.25)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        return true
+    end
+
+    local function FindVolcanoSkullAndPrompt(island)
+        if not island then return nil, nil end
+        local core = island:FindFirstChild("Core")
+        local relic = core and core:FindFirstChild("PrehistoricRelic")
+        local skull = (relic and relic:FindFirstChild("Skull")) or island:FindFirstChild("Skull", true)
+        local target = skull or relic or core or island
+        local prompt = target and target:FindFirstChildWhichIsA("ProximityPrompt", true)
+        return target, prompt
+    end
+
+    local function IsLavaGolem(mob)
+        if not mob or not mob.Parent then return false end
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local hrp = mob:FindFirstChild("HumanoidRootPart")
+        if not hum or not hrp or hum.Health <= 0 then return false end
+        return string.find(string.lower(tostring(mob.Name)), "lava golem", 1, true) ~= nil
+    end
+
+    local function FindNearestLavaGolem(centerPos)
+        local enemies = Workspace:FindFirstChild("Enemies")
+        local root = HumanoidRootPart()
+        if not enemies or not root then return nil end
+        local best, bestDist = nil, math.huge
+        for _, mob in ipairs(enemies:GetChildren()) do
+            if IsLavaGolem(mob) then
+                local hrp = mob:FindFirstChild("HumanoidRootPart")
+                if not centerPos or (hrp.Position - centerPos).Magnitude <= 900 then
+                    local d = (hrp.Position - root.Position).Magnitude
+                    if d < bestDist then
+                        best, bestDist = mob, d
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    -- Tìm các vết nứt dung nham (VolcanoRocks) đang rò rỉ áp suất cần đánh/vá
+    local function FindActiveLavaLeak(island)
+        if not island then return nil end
+        local core = island:FindFirstChild("Core")
+        local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or island:FindFirstChild("VolcanoRocks", true)
+        if not rocksFolder then return nil end
+
+        local root = HumanoidRootPart()
+        local bestPart, bestDist = nil, math.huge
+
+        for _, rock in ipairs(rocksFolder:GetChildren()) do
+            local lava = rock:FindFirstChild("Lava", true) or rock:FindFirstChild("Crack", true)
+            local part = (lava and lava:IsA("BasePart") and lava)
+                or (rock:IsA("BasePart") and rock)
+                or rock:FindFirstChildWhichIsA("BasePart", true)
+
+            if part then
+                local isLeaking = false
+                if lava and lava:IsA("BasePart") and lava.Transparency < 0.95 then
+                    isLeaking = true
+                else
+                    for _, desc in ipairs(rock:GetDescendants()) do
+                        if (desc:IsA("ParticleEmitter") or desc:IsA("PointLight") or desc:IsA("Beam") or desc:IsA("Fire")) and desc.Enabled then
+                            isLeaking = true
+                            break
+                        elseif desc:IsA("ProximityPrompt") and desc.Enabled then
+                            isLeaking = true
+                            break
+                        end
+                    end
+                end
+
+                if isLeaking then
+                    local d = root and (part.Position - root.Position).Magnitude or 0
+                    if d < bestDist then
+                        bestPart, bestDist = part, d
+                    end
+                end
+            end
+        end
+
+        return bestPart
+    end
+
+    -- Tìm toàn bộ Dinosaur Bones đã spawn sau khi hoàn thành Đảo Núi Lửa
+    local function FindDinosaurBones(island)
+        local bones = {}
+        local seen = {}
+
+        local function collectFrom(container)
+            if not container then return end
+            for _, obj in ipairs(container:GetDescendants()) do
+                if not seen[obj] then
+                    local low = string.lower(tostring(obj.Name))
+                    if obj:IsA("ProximityPrompt") and obj.Enabled then
+                        local parentLow = string.lower(tostring(obj.Parent and obj.Parent.Name or ""))
+                        local grandLow  = string.lower(tostring(obj.Parent and obj.Parent.Parent and obj.Parent.Parent.Name or ""))
+                        if parentLow:find("bone", 1, true) or grandLow:find("bone", 1, true)
+                            or parentLow:find("fossil", 1, true) or grandLow:find("fossil", 1, true)
+                        then
+                            local part = obj.Parent:IsA("BasePart") and obj.Parent or obj.Parent:FindFirstChildWhichIsA("BasePart", true)
+                            if part then
+                                seen[obj] = true
+                                table.insert(bones, { obj = obj.Parent, part = part, prompt = obj })
+                            end
+                        end
+                    elseif (obj:IsA("BasePart") or obj:IsA("Model"))
+                        and (low:find("dinobone", 1, true) or low:find("dinosaurbone", 1, true) or low == "bone" or low:find("dragonbone", 1, true))
+                    then
+                        local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+                        if part and part.Transparency < 1 then
+                            local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            local touch = part:FindFirstChildOfClass("TouchTransmitter")
+                            if prompt or touch then
+                                seen[obj] = true
+                                table.insert(bones, { obj = obj, part = part, prompt = prompt })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if island then
+            local core = island:FindFirstChild("Core")
+            local bonesFolder = (core and core:FindFirstChild("Bones")) or island:FindFirstChild("Bones", true)
+            if bonesFolder then
+                for _, item in ipairs(bonesFolder:GetChildren()) do
+                    local part = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart", true)
+                    if part and part.Transparency < 1 then
+                        local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        table.insert(bones, { obj = item, part = part, prompt = prompt })
+                    end
+                end
+            end
+            if #bones == 0 then
+                collectFrom(island)
+            end
+        end
+
+        return bones
+    end
+
+    local function CollectAllBonesOnIsland(island, displayBelt)
+        Farming = false
+        CurrentTargetFilter = nil
+        K4CancelMoveTween()
+
+        local collected = 0
+        local scanDeadline = tick() + 25
+
+        while tick() < scanDeadline do
+            local bones = FindDinosaurBones(island)
+            if #bones == 0 then
+                if collected > 0 then break end
+                task.wait(0.8)
+            else
+                for _, b in ipairs(bones) do
+                    if b.part and b.part.Parent and b.part.Transparency < 1 then
+                        SetDojoStatus(string.format("Đang bay nhặt xương khủng long (#%d)...", collected + 1))
+                        TweenTo(b.part.CFrame * CFrame.new(0, 3.5, 0), 220)
+                        K4CancelMoveTween()
+                        task.wait(0.2)
+
+                        if b.prompt and b.prompt.Parent and b.prompt.Enabled then
+                            TriggerPrompt(b.prompt)
+                        end
+
+                        local root = HumanoidRootPart()
+                        if root and b.part.Parent and type(firetouchinterest) == "function" then
+                            pcall(function()
+                                firetouchinterest(root, b.part, 0)
+                                task.wait(0.05)
+                                firetouchinterest(root, b.part, 1)
+                            end)
+                        end
+
+                        collected = collected + 1
+                        SetDojoProgress(displayBelt, collected, math.max(collected, 3))
+                        task.wait(0.4)
+                    end
+                end
+                task.wait(0.5)
+            end
+        end
+
+        return collected
+    end
+
+    RunBlackBeltVolcano = function(belt, displayBelt)
+        LoadAttack()
+        SetDojoProgress(displayBelt, 0, 1)
+        local wpIndex = 1
+        local lastQuestPoll = 0
+
+        while not HasDojoItem(belt.itemName) do
+            -- 1. Kiểm tra tiến độ Đai Đen
+            if tick() - lastQuestPoll >= 6 then
+                lastQuestPoll = tick()
+                local _, qReason, qProg, qGoal = GetDojoQuestState(belt.key)
+                if qProg and qGoal and qGoal > 0 and qGoal < math.huge then
+                    SetDojoProgress(displayBelt, qProg, qGoal)
+                end
+                if qReason == "ready_to_claim" or qReason == "completed" then
+                    activeSailBoat = nil
+                    Farming = false
+                    CurrentTargetFilter = nil
+                    ResetCharacterAndWait()
+                    GoToDojoTrainer()
+                    InvokeDojo("ClaimQuest")
+                    task.wait(0.8)
+                    if HasDojoItem(belt.itemName) or qReason == "completed" then
+                        SetDojoProgress(displayBelt, 1, 1)
+                        SetDojoStatus("Đã nhận thành công " .. displayBelt .. "!")
+                        break
+                    end
+                end
+            end
+
+            local island = FindPrehistoricIsland()
+
+            if not island then
+                -- GIAI ĐOẠN 1: Lái thuyền tuần tra Biển 6 tìm Đảo Núi Lửa (Prehistoric Island)
+                local boat, seat = BuyAndSitBoat()
+                if not boat or not seat then
+                    activeSailBoat = nil
+                    task.wait(1)
+                else
+                    activeSailBoat = boat
+                    SetBoatNoclip(boat)
+                    local speed = tonumber(getgenv().DojoBlackBoatSpeed) or 260
+                    local waypoints = getgenv().DojoSea6Waypoints
+                    local wp = waypoints[((wpIndex - 1) % #waypoints) + 1]
+                    local flatTarget = Vector3.new(wp.X, 20, wp.Z)
+                    local flatSeat = Vector3.new(seat.Position.X, 20, seat.Position.Z)
+                    local dist = (flatTarget - flatSeat).Magnitude
+
+                    if dist < 240 then
+                        wpIndex = (wpIndex % #waypoints) + 1
+                        wp = waypoints[wpIndex]
+                        flatTarget = Vector3.new(wp.X, 20, wp.Z)
+                        dist = (flatTarget - flatSeat).Magnitude
+                    end
+
+                    local lookDir = flatTarget - flatSeat
+                    if lookDir.Magnitude < 1e-3 then lookDir = Vector3.new(-1, 0, 0) end
+                    local targetCF = CFrame.new(flatTarget, flatTarget + lookDir.Unit)
+                    local tween = TweenService:Create(
+                        seat,
+                        TweenInfo.new(math.max(dist / speed, 0.25), Enum.EasingStyle.Linear),
+                        { CFrame = targetCF }
+                    )
+                    tween:Play()
+                    SetDojoStatus("Đang lái thuyền Biển 6 tìm Đảo Núi Lửa (Prehistoric Island)...")
+
+                    while tween.PlaybackState == Enum.PlaybackState.Playing do
+                        if HasDojoItem(belt.itemName) or FindPrehistoricIsland() then
+                            tween:Cancel()
+                            break
+                        end
+                        if not boat.Parent or not seat.Parent then
+                            tween:Cancel()
+                            break
+                        end
+                        local curHum = Humanoid()
+                        if not curHum or curHum.Health <= 0 or curHum.SeatPart ~= seat then
+                            tween:Cancel()
+                            break
+                        end
+                        SetBoatNoclip(boat)
+                        seat.AssemblyLinearVelocity = Vector3.zero
+                        seat.AssemblyAngularVelocity = Vector3.zero
+                        task.wait(0.2)
+                    end
+                end
+            else
+                -- GIAI ĐOẠN 2: Đã thấy Đảo Núi Lửa -> Rời thuyền, bay lên đảo kích hoạt Skull
+                activeSailBoat = nil
+                local hum = Humanoid()
+                if hum and hum.SeatPart then
+                    hum.Sit = false
+                    task.wait(0.25)
+                end
+
+                local skullObj, skullPrompt = FindVolcanoSkullAndPrompt(island)
+                local relicCF = GetObjCFrame(skullObj) or GetObjCFrame(island)
+                if relicCF then
+                    SetDojoStatus("Đã thấy Đảo Núi Lửa -> Bay tới kích hoạt sự kiện Volcano...")
+                    SafeFlyTo(relicCF * CFrame.new(0, 6, 0), math.max(relicCF.Position.Y + 120, 260))
+                    K4CancelMoveTween()
+                    task.wait(0.4)
+
+                    skullObj, skullPrompt = FindVolcanoSkullAndPrompt(island)
+                    if skullPrompt and skullPrompt.Enabled then
+                        TriggerPrompt(skullPrompt)
+                        task.wait(1.0)
+                    end
+                end
+
+                -- GIAI ĐOẠN 3: Hoàn thành sự kiện Núi Lửa (vá vết nứt dung nham + diệt Lava Golem)
+                local evadeBelow = tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.35
+                local resumeAt   = tonumber(getgenv().DojoBlackResumeAtPct) or 0.75
+                local golemH     = tonumber(getgenv().DojoBlackGolemHoverY) or 28
+                local evading    = false
+                local eventStart = tick()
+
+                while island and island.Parent and not HasDojoItem(belt.itemName) do
+                    local root = HumanoidRootPart()
+                    local curHum = Humanoid()
+                    if not root or not curHum or curHum.Health <= 0 then
+                        Farming = false
+                        CurrentTargetFilter = nil
+                        task.wait(1)
+                    else
+                        -- Nếu xương đã xuất hiện -> sự kiện núi lửa đã xong, chuyển ngay sang nhặt xương!
+                        local spawnedBones = FindDinosaurBones(island)
+                        if #spawnedBones > 0 then
+                            SetDojoStatus("Hoàn thành Đảo Núi Lửa! Phát hiện xương -> Bắt đầu nhặt xương...")
+                            break
+                        end
+
+                        -- Kiểm tra máu né dung nham
+                        local hpPct = curHum.Health / math.max(curHum.MaxHealth, 1)
+                        if not evading and hpPct < evadeBelow then
+                            evading = true
+                            Farming = false
+                            CurrentTargetFilter = nil
+                        elseif evading and hpPct >= resumeAt then
+                            evading = false
+                        end
+
+                        if evading and relicCF then
+                            SetDojoStatus(string.format("Máu thấp (%d%%) -> Bay cao né dung nham chờ hồi %d%%...",
+                                math.floor(hpPct * 100), math.floor(resumeAt * 100)))
+                            module:topos(relicCF * CFrame.new(0, 150, 0), { Speed = 250 })
+                        else
+                            -- Ưu tiên 1: Vá vết nứt dung nham để giữ áp suất núi lửa an toàn
+                            local leakPart = FindActiveLavaLeak(island)
+                            if leakPart then
+                                Farming = false
+                                CurrentTargetFilter = nil
+                                SetDojoStatus("Đang vá vết nứt dung nham (giảm áp suất núi lửa)...")
+                                module:topos(leakPart.CFrame * CFrame.new(0, 5, 0), { Speed = 230 })
+                                if (root.Position - leakPart.Position).Magnitude <= 22 then
+                                    local leakPrompt = leakPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+                                        or (leakPart.Parent and leakPart.Parent:FindFirstChildWhichIsA("ProximityPrompt", true))
+                                    if leakPrompt and leakPrompt.Enabled then
+                                        TriggerPrompt(leakPrompt)
+                                    else
+                                        local tool = EquipDragonTalon()
+                                        if tool then pcall(function() tool:Activate() end) end
+                                        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+                                        task.wait(0.05)
+                                        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+                                    end
+                                end
+                            else
+                                -- Ưu tiên 2: Tiêu diệt Lava Golem bảo vệ Relic
+                                local golem = FindNearestLavaGolem(relicCF and relicCF.Position)
+                                if golem then
+                                    local gHRP = golem:FindFirstChild("HumanoidRootPart")
+                                    local gHum = golem:FindFirstChildOfClass("Humanoid")
+                                    if gHRP and gHum and gHum.Health > 0 then
+                                        CurrentTargetFilter = IsLavaGolem
+                                        Farming = true
+                                        EquipDragonTalon()
+                                        module:topos(gHRP.CFrame * CFrame.new(0, golemH, 0), {
+                                            Speed = 230,
+                                            Follow = true,
+                                            FollowPart = gHRP,
+                                            FollowOffset = Vector3.new(0, golemH, 0),
+                                        })
+                                        SetDojoStatus(string.format("Đang đánh Lava Golem | HP: %d", math.floor(gHum.Health)))
+                                    end
+                                else
+                                    Farming = false
+                                    CurrentTargetFilter = nil
+                                    if relicCF then
+                                        module:topos(relicCF * CFrame.new(0, 35, 0), { Speed = 220 })
+                                    end
+                                    SetDojoStatus(string.format("Đang thủ Đảo Núi Lửa (%ds)...", math.floor(tick() - eventStart)))
+                                end
+                            end
+                        end
+
+                        -- Quá 7 phút mà đảo biến mất hoặc hết sự kiện thì thoát ra kiểm tra xương/quest
+                        if tick() - eventStart > 420 then
+                            break
+                        end
+                    end
+                    task.wait(0.15)
+                end
+
+                -- GIAI ĐOẠN 4: Nhặt xương khủng long sau khi hoàn thành Đảo Núi Lửa
+                Farming = false
+                CurrentTargetFilter = nil
+                K4CancelMoveTween()
+
+                if island and island.Parent then
+                    local picked = CollectAllBonesOnIsland(island, displayBelt)
+                    SetDojoStatus(string.format("Đã nhặt %d xương khủng long -> Về Dojo kiểm tra & nhận Đai Đen...", picked))
+                end
+
+                -- GIAI ĐOẠN 5: Reset về Dojo Trainer trả nhiệm vụ Đai Đen
+                ResetCharacterAndWait()
+                GoToDojoTrainer()
+                local _, postReason = GetDojoQuestState(belt.key)
+                InvokeDojo("ClaimQuest")
+                task.wait(0.8)
+
+                if HasDojoItem(belt.itemName) or postReason == "completed" then
+                    SetDojoProgress(displayBelt, 1, 1)
+                    SetDojoStatus("Đã nhận thành công " .. displayBelt .. "!")
+                    break
+                else
+                    SetDojoStatus("Chưa đủ điều kiện nhận Đai Đen -> Ra Biển 6 tìm Đảo Núi Lửa mới...")
+                    task.wait(1)
+                end
+            end
+
+            task.wait(0.25)
+        end
+
+        activeSailBoat = nil
+        Farming = false
+        CurrentTargetFilter = nil
+        K4CancelMoveTween()
+    end
+end
+
 Belts = {
     {
         name = "White",
@@ -6972,19 +7766,39 @@ Belts = {
         filter = function() return false end,
         roam = function() task.wait(1) end,
     },
+    {
+        name = "Red",
+        key = "red",
+        itemName = "Dojo Belt (Red)",
+        filter = function() return false end,
+        roam = function() task.wait(1) end,
+    },
+    {
+        name = "Black",
+        key = "black",
+        itemName = "Dojo Belt (Black)",
+        filter = function() return false end,
+        roam = function() task.wait(1) end,
+    },
 }
 
 -- (ResetCharacterAndWait đã được khai báo phía trên cho cả Đai Vàng & Đai Xanh Lá)
 
-local function DoDojoTrainer()
+local function RefreshAllBeltsUI()
     UpdateBeltSummary(
         HasDojoItem("Dojo Belt (White)"),
         HasDojoItem("Dojo Belt (Yellow)"),
         HasDojoItem("Dojo Belt (Orange)"),
         HasDojoItem("Dojo Belt (Green)"),
         HasDojoItem("Dojo Belt (Blue)"),
-        HasDojoItem("Dojo Belt (Purple)")
+        HasDojoItem("Dojo Belt (Purple)"),
+        HasDojoItem("Dojo Belt (Red)"),
+        HasDojoItem("Dojo Belt (Black)")
     )
+end
+
+local function DoDojoTrainer()
+    RefreshAllBeltsUI()
 
     for _, belt in ipairs(Belts) do
         local displayBelt = belt.name == "White" and "Đai Trắng (Quái Lv 2725)"
@@ -6992,7 +7806,9 @@ local function DoDojoTrainer()
             or (belt.name == "Orange" and "Đai Cam (Trade Fruit v7)")
             or (belt.name == "Green" and "Đai Xanh Lá (Biển 6 - 10 Phút)")
             or (belt.name == "Blue" and "Đai Xanh Dương (Drop & Nhặt Fruit)")
-            or "Đai Tím (3 Elite Hunter)" 
+            or (belt.name == "Purple" and "Đai Tím (3 Elite Hunter)")
+            or (belt.name == "Red" and "Đai Đỏ (Terrorshark)")
+            or "Đai Đen (Đảo Núi Lửa & Nhặt Xương)"
 
         if HasDojoItem(belt.itemName) then
             SetDojoProgress(displayBelt, 1, 1)
@@ -7090,22 +7906,21 @@ local function DoDojoTrainer()
 
                 elseif belt.name == "Purple" then
                     RunPurpleBeltElite(belt, displayBelt)
+
+                elseif belt.name == "Red" then
+                    RunRedBeltTerrorshark(belt, displayBelt)
+
+                elseif belt.name == "Black" then
+                    RunBlackBeltVolcano(belt, displayBelt)
                 end
             end
         end
 
-        UpdateBeltSummary(
-            HasDojoItem("Dojo Belt (White)"),
-            HasDojoItem("Dojo Belt (Yellow)"),
-            HasDojoItem("Dojo Belt (Orange)"),
-            HasDojoItem("Dojo Belt (Green)"),
-            HasDojoItem("Dojo Belt (Blue)"),
-            HasDojoItem("Dojo Belt (Purple)")
-        )
+        RefreshAllBeltsUI()
     end
 
-    SetDojoProgress("Dojo Belt (Purple) - DONE", 6, 6)
-    SetDojoStatus("Đã nhận đủ 6 Đai (Tím) -> Sẵn sàng Change Acc!")
+    SetDojoProgress("Dojo Belt (Black) - DONE", 8, 8)
+    SetDojoStatus("Đã nhận đủ 8 Đai (Đen) -> Sẵn sàng Change Acc!")
 end
 
 ---------------------------------------------------------------------
