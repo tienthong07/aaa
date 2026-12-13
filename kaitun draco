@@ -518,6 +518,8 @@ local function mas(tool)
     return 0
 end
 
+getgenv().DojoResetOnNoDamage = (getgenv().DojoResetOnNoDamage == nil) and true or getgenv().DojoResetOnNoDamage
+getgenv().DojoNoDamageResetSec = tonumber(getgenv().DojoNoDamageResetSec) or 4.0
 if not getgenv().DojoAttackDelay or tonumber(getgenv().DojoAttackDelay) < 0.025 then
     getgenv().DojoAttackDelay = 0.035
 end
@@ -533,9 +535,29 @@ local CombatState = {
     NoBring = setmetatable({}, { __mode = "k" }),
     IgnoreUntil = setmetatable({}, { __mode = "k" }),
     LastBringAt = 0,
+    LastResetAt = 0,
+    RefreshAttackFn = nil,
+    HydraPortal1 = Vector3.new(5661.5302734375, 1013.3587036132812, -334.9619140625),
+    HydraPortal2 = Vector3.new(5749.7861328125, 611.9736938476562, -276.2497863769531),
+    MansionPortal = Vector3.new(-12471.169921875, 374.94024658203125, -7551.677734375),
 }
 
 do
+    function CombatState.NotifyStatus(msg)
+        local text = tostring(msg or "")
+        print("[DojoCombat]", text)
+        pcall(function()
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local sGui = pg and pg:FindFirstChild("DojoKaitunStatus")
+            local panel = sGui and sGui:FindFirstChild("MainPanel")
+            local body = panel and panel:FindFirstChild("Body")
+            local lbl = body and body:FindFirstChildOfClass("TextLabel")
+            if lbl then
+                lbl.Text = text
+            end
+        end)
+    end
+
     function CombatState.TrackOrigin(mob)
         if not mob or not mob.Parent then return nil end
         local hrp = mob:FindFirstChild("HumanoidRootPart")
@@ -583,6 +605,118 @@ do
                 end
             end
         end
+    end
+
+    function CombatState.ResetAndReturn(returnPos, isSeaMob)
+        local prevFarming = Farming
+        Farming = false
+        CombatState.CurrentMob = nil
+        CombatState.ReleaseBrought(true)
+        K4CancelMoveTween()
+        CombatState.LastResetAt = tick()
+
+        CombatState.NotifyStatus("⚠️ Đánh quái không mất máu -> Đang Reset nhân vật...")
+
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local respawned = false
+        local conn
+        conn = LocalPlayer.CharacterAdded:Connect(function()
+            respawned = true
+            if conn then conn:Disconnect() end
+        end)
+
+        if hum and hum.Health > 0 then
+            pcall(function() hum:UnequipTools() end)
+            hum.Health = 0
+            task.wait(0.15)
+            if char and char.Parent and hum.Parent and hum.Health > 0 then
+                pcall(function() char:BreakJoints() end)
+            end
+        else
+            respawned = true
+        end
+
+        local deadline = tick() + 15
+        while not respawned and tick() < deadline do
+            task.wait(0.2)
+        end
+        if conn then conn:Disconnect() end
+
+        local newChar, newHum, newRoot
+        local readyDeadline = tick() + 15
+        while tick() < readyDeadline do
+            newChar = LocalPlayer.Character
+            newHum = newChar and newChar:FindFirstChildOfClass("Humanoid")
+            newRoot = newChar and newChar:FindFirstChild("HumanoidRootPart")
+            if newChar and newHum and newRoot and newHum.Health > 0 then
+                break
+            end
+            task.wait(0.2)
+        end
+        task.wait(1.0)
+
+        if newChar then
+            for _, p in ipairs(newChar:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    pcall(function() p.CanTouch = true end)
+                end
+            end
+            if not newChar:FindFirstChild("HasBuso") then
+                local commf = CommF()
+                if commf then
+                    pcall(function() commf:InvokeServer("Buso") end)
+                end
+            end
+        end
+
+        if type(CombatState.RefreshAttackFn) == "function" then
+            pcall(CombatState.RefreshAttackFn)
+        end
+        EquipDragonTalon()
+
+        if not isSeaMob and typeof(returnPos) == "Vector3" and returnPos.X > -17500 and returnPos.Y > -450 then
+            newRoot = HumanoidRootPart()
+            local curDist = newRoot and (newRoot.Position - returnPos).Magnitude or 0
+            local commf = CommF()
+
+            if commf and curDist > 2200 then
+                local dHydra = (CombatState.HydraPortal1 - returnPos).Magnitude
+                local dMansion = (CombatState.MansionPortal - returnPos).Magnitude
+                if dHydra <= dMansion and (dHydra + 1500 < curDist) then
+                    for _, pVec in ipairs({ CombatState.HydraPortal1, CombatState.HydraPortal2 }) do
+                        pcall(function() commf:InvokeServer("requestEntrance", pVec) end)
+                        task.wait(0.5)
+                        newRoot = HumanoidRootPart()
+                        if newRoot and (newRoot.Position - returnPos).Magnitude < curDist - 1000 then
+                            break
+                        end
+                    end
+                elseif dMansion + 1500 < curDist then
+                    pcall(function() commf:InvokeServer("requestEntrance", CombatState.MansionPortal) end)
+                    task.wait(0.6)
+                end
+            end
+
+            newRoot = HumanoidRootPart()
+            newHum = Humanoid()
+            if newRoot and newHum and newHum.Health > 0 then
+                local dNow = (newRoot.Position - returnPos).Magnitude
+                if dNow > 90 then
+                    local minCruiseY = (returnPos.X > 3000) and 1320 or 380
+                    local safeY = math.max(minCruiseY, newRoot.Position.Y + 80, returnPos.Y + 120)
+                    CombatState.NotifyStatus("Đang bay quay lại bãi quái sau khi Reset...")
+                    TweenTo(CFrame.new(newRoot.Position.X, safeY, newRoot.Position.Z), 250)
+                    TweenTo(CFrame.new(returnPos.X, safeY, returnPos.Z), 250)
+                end
+                TweenTo(CFrame.new(returnPos + Vector3.new(0, 18, 0)), 250)
+                K4CancelMoveTween()
+            end
+        end
+
+        EquipDragonTalon()
+        Farming = prevFarming
+        return true
     end
 end
 
@@ -639,6 +773,17 @@ local function LoadAttack()
         return false
     end
 
+    CombatState.RefreshAttackFn = function()
+        remoteAttack = nil
+        idremote = nil
+        getRemoteAttack()
+        if not seed then
+            pcall(function()
+                seed = Net:WaitForChild("seed"):InvokeServer()
+            end)
+        end
+    end
+
     task.spawn(function()
         for _, fName in ipairs(REMOTE_FOLDERS) do
             local folder = ReplicatedStorage:FindFirstChild(fName)
@@ -685,7 +830,7 @@ local function LoadAttack()
                 local hrp = enemy:FindFirstChild("HumanoidRootPart")
                 local head = enemy:FindFirstChild("Head")
 
-                if hum and hrp and hum.Health > 0 and (not CurrentTargetFilter or CurrentTargetFilter(enemy)) then
+                if hum and hrp and hum.Health > 0 and CurrentTargetFilter and CurrentTargetFilter(enemy) then
                     CombatState.TrackOrigin(enemy)
                     local lowName = string.lower(enemy.Name)
                     local maxRange = (enemy:GetAttribute("IsBoss") == true
@@ -788,9 +933,8 @@ local function LoadAttack()
         local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 2, 1, 2)
         pcall(function() RegisterAttack:FireServer(0) end)
         for _ = 1, burstCount do
-            if not encryptedRegisterHit(hitData) then
-                pcall(function() RegisterHit:FireServer(unpack(hitData)) end)
-            end
+            pcall(function() RegisterHit:FireServer(unpack(hitData)) end)
+            encryptedRegisterHit(hitData)
         end
 
         isFiringAttack = false
@@ -898,18 +1042,36 @@ local function BringMob()
     if now - CombatState.LastBringAt < 0.05 then return end
     CombatState.LastBringAt = now
 
-    local focusMob = CombatState.CurrentMob
-    if not focusMob or not focusMob.Parent then return end
-    local focusHum = focusMob:FindFirstChildOfClass("Humanoid")
-    local focusHRP = focusMob:FindFirstChild("HumanoidRootPart")
-    if not focusHum or not focusHRP or focusHum.Health <= 0 then return end
-
     local char = plr.Character
     local hrpChar = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrpChar or (focusHRP.Position - hrpChar.Position).Magnitude > 65 then return end
+    if not hrpChar then return end
 
     local enemiesFolder = workspace:FindFirstChild("Enemies")
     if not enemiesFolder then return end
+
+    local focusMob = CombatState.CurrentMob
+    if not (focusMob and focusMob.Parent) then
+        local bestDist = 125
+        for _, v in ipairs(enemiesFolder:GetChildren()) do
+            if not CurrentTargetFilter or CurrentTargetFilter(v) then
+                local hum = v:FindFirstChildOfClass("Humanoid")
+                local hrp = v:FindFirstChild("HumanoidRootPart")
+                if hum and hrp and hum.Health > 0 then
+                    local d = (hrp.Position - hrpChar.Position).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        focusMob = v
+                    end
+                end
+            end
+        end
+    end
+    if not focusMob or not focusMob.Parent then return end
+
+    local focusHum = focusMob:FindFirstChildOfClass("Humanoid")
+    local focusHRP = focusMob:FindFirstChild("HumanoidRootPart")
+    if not focusHum or not focusHRP or focusHum.Health <= 0 then return end
+    if (focusHRP.Position - hrpChar.Position).Magnitude > 70 then return end
 
     pcall(function()
         sethiddenproperty(plr, "SimulationRadius", math.huge)
@@ -984,17 +1146,27 @@ local function goo(mob)
         return false
     end
 
-    CombatState.TrackOrigin(mob)
+    local mobOrigin = CombatState.TrackOrigin(mob) or mobHRP.Position
     if CombatState.Brought[mob] then
         CombatState.ReleaseBrought(true)
     end
 
+    local lowMobName = string.lower(tostring(mob.Name or ""))
+    local isSeaMob = lowMobName:find("shark", 1, true) ~= nil
+        or lowMobName:find("piranha", 1, true) ~= nil
+        or lowMobName:find("fish crew", 1, true) ~= nil
+        or lowMobName:find("brigade", 1, true) ~= nil
+        or lowMobName:find("ghost", 1, true) ~= nil
+
     CombatState.CurrentMob = mob
     local hoverY = GetHoverHeight(mob)
     local stuckTick = tick()
+    local lastLoopTick = tick()
     local lastHp = mobHum.Health
-    local lastDamageAt = tick()
-    local resyncedOnce = false
+    local inRangeNoDmgSec = 0
+    local triedQuickFix = false
+    local baseResetSec = math.max(tonumber(getgenv().DojoNoDamageResetSec) or 4.0, 2.5)
+    local noDmgLimit = isSeaMob and (baseResetSec + 3.0) or baseResetSec
     local killed = false
 
     local followOpts = {
@@ -1016,6 +1188,10 @@ local function goo(mob)
     followOpts.ResetVelocity = nil
 
     while mob.Parent and mobHum.Parent and mobHRP.Parent and mobHum.Health > 0 do
+        local now = tick()
+        local dt = math.clamp(now - lastLoopTick, 0, 0.25)
+        lastLoopTick = now
+
         local root = HumanoidRootPart()
         local hum = Humanoid()
         if not root or not hum or hum.Health <= 0 then break end
@@ -1027,6 +1203,7 @@ local function goo(mob)
             break
         end
 
+        Farming = true
         local tool = EquipDragonTalon()
         if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
             module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
@@ -1037,52 +1214,63 @@ local function goo(mob)
             killed = true
             break
         end
-        if curHp < lastHp then
+
+        if curHp < lastHp - 0.1 then
             lastHp = curHp
-            lastDamageAt = tick()
+            inRangeNoDmgSec = 0
+            triedQuickFix = false
         end
 
         local distance = (root.Position - mobHRP.Position).Magnitude
-        if distance <= hoverY + 20 then
-            stuckTick = tick()
-            local noDmgSec = tick() - lastDamageAt
-            if noDmgSec >= 1.8 and not resyncedOnce then
-                resyncedOnce = true
-                CombatState.NoBring[mob] = true
-                CombatState.Brought[mob] = nil
-                local orig = CombatState.OrigPos[mob]
-                if orig and (mobHRP.Position - orig).Magnitude > 8 then
-                    pcall(function()
-                        mobHRP.AssemblyLinearVelocity = Vector3.zero
-                        mobHRP.CFrame = CFrame.new(orig)
-                        mobHum.WalkSpeed = 16
-                    end)
+        if distance <= hoverY + 24 then
+            stuckTick = now
+            if curHp >= lastHp - 0.1 then
+                inRangeNoDmgSec = inRangeNoDmgSec + dt
+
+                if inRangeNoDmgSec >= 1.6 and not triedQuickFix then
+                    triedQuickFix = true
+                    CombatState.NoBring[mob] = true
+                    CombatState.Brought[mob] = nil
+                    if type(CombatState.RefreshAttackFn) == "function" then
+                        pcall(CombatState.RefreshAttackFn)
+                    end
+                    local orig = CombatState.OrigPos[mob]
+                    if orig and (mobHRP.Position - orig).Magnitude > 8 then
+                        pcall(function()
+                            mobHRP.AssemblyLinearVelocity = Vector3.zero
+                            mobHRP.CFrame = CFrame.new(orig)
+                            mobHum.WalkSpeed = 16
+                        end)
+                    end
+                    hoverY = math.max(9, hoverY - 3)
+                    followOpts.FollowOffset = Vector3.new(0, hoverY, 0)
+                    followOpts.ResetVelocity = true
+                    module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
+                    followOpts.ResetVelocity = nil
+                    if tool then pcall(function() tool:Activate() end) end
+
+                elseif inRangeNoDmgSec >= noDmgLimit then
+                    CombatState.NoBring[mob] = true
+                    CombatState.IgnoreUntil[mob] = tick() + 18.0
+                    local orig = CombatState.OrigPos[mob]
+                    if orig and (mobHRP.Position - orig).Magnitude > 8 then
+                        pcall(function()
+                            mobHRP.AssemblyLinearVelocity = Vector3.zero
+                            mobHRP.CFrame = CFrame.new(orig)
+                            mobHum.WalkSpeed = 16
+                        end)
+                    end
+                    if getgenv().DojoResetOnNoDamage ~= false and (tick() - CombatState.LastResetAt >= 6.0) then
+                        CombatState.ResetAndReturn(orig or mobOrigin, isSeaMob)
+                        return false
+                    end
+                    break
                 end
-                hoverY = math.max(8, hoverY - 4)
-                followOpts.FollowOffset = Vector3.new(0, hoverY, 0)
-                followOpts.ResetVelocity = true
-                module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
-                followOpts.ResetVelocity = nil
-                if tool then pcall(function() tool:Activate() end) end
-            elseif noDmgSec >= 3.8 then
-                CombatState.NoBring[mob] = true
-                CombatState.IgnoreUntil[mob] = tick() + 8.0
-                local orig = CombatState.OrigPos[mob]
-                if orig and (mobHRP.Position - orig).Magnitude > 8 then
-                    pcall(function()
-                        mobHRP.AssemblyLinearVelocity = Vector3.zero
-                        mobHRP.CFrame = CFrame.new(orig)
-                        mobHum.WalkSpeed = 16
-                    end)
-                end
-                break
             end
-        else
-            lastDamageAt = tick()
         end
 
-        if tick() - stuckTick > 10 then
-            CombatState.IgnoreUntil[mob] = tick() + 6.0
+        if now - stuckTick > 10 then
+            CombatState.IgnoreUntil[mob] = tick() + 10.0
             break
         end
         task.wait(0.03)
@@ -1112,13 +1300,15 @@ local function GetNearestMob(filter)
         local hum = v:FindFirstChildOfClass("Humanoid")
         local hrp = v:FindFirstChild("HumanoidRootPart")
         if hum and hrp and hum.Health > 0 and filter(v) then
-            CombatState.TrackOrigin(v)
-            local ignoreExp = CombatState.IgnoreUntil[v]
-            if not (ignoreExp and now < ignoreExp) then
-                local dist = (root.Position - hrp.Position).Magnitude
-                if dist < nearestDistance then
-                    nearestDistance = dist
-                    nearest = v
+            if not (root.Position.Y > -300 and hrp.Position.Y < -500) then
+                CombatState.TrackOrigin(v)
+                local ignoreExp = CombatState.IgnoreUntil[v]
+                if not (ignoreExp and now < ignoreExp) then
+                    local dist = (root.Position - hrp.Position).Magnitude
+                    if dist < nearestDistance then
+                        nearestDistance = dist
+                        nearest = v
+                    end
                 end
             end
         end
@@ -1141,6 +1331,7 @@ local function FarmUntil(filter, isDone, roam, onKill)
             if not hum or not root or hum.Health <= 0 then
                 task.wait(1)
             else
+                Farming = true
                 EquipDragonTalon()
                 local mob = GetNearestMob(filter)
                 if mob then
