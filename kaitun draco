@@ -8910,6 +8910,15 @@ local RunBlackBeltVolcano = nil
 do
     local ProximityPromptService = game:GetService("ProximityPromptService")
 
+    local function RestoreCameraNormal()
+        pcall(function()
+            local cam = Workspace.CurrentCamera
+            if cam and cam.CameraType == Enum.CameraType.Scriptable then
+                cam.CameraType = Enum.CameraType.Custom
+            end
+        end)
+    end
+
     local function FindPrehistoricIslandModel()
         local map = Workspace:FindFirstChild("Map")
         if map then
@@ -9251,8 +9260,8 @@ do
         end
     end
 
-    -- ====== BỘ PHÒNG THỦ NÚI LỬA TỐI ƯU (CHỐNG CHẾT LAVA 100% + ĐIỀU PHỐI ÁP SUẤT & LAVA GOLEM) ======
-    local CachedVolcanoGeo = { model = nil, at = 0, center = nil, peakY = 200 }
+    -- ====== BỘ CHIẾN ĐẤU SỰ KIỆN NÚI LỬA (NHẬN DIỆN CHUẨN VOLCANOROCK + PHÁ ĐỊA HÌNH + LAVA GOLEM) ======
+    local CachedVolcanoGeo = { model = nil, at = 0, center = nil, peakY = 200, innerRadius = 24 }
     local LastLavaUntouchScanAt = 0
     local DisabledLavaParts = {}
 
@@ -9271,7 +9280,6 @@ do
         return true
     end
 
-    -- Tắt CanTouch trên cơ thể & các khối dung nham sát thương trong lúc thủ đảo; khôi phục đầy đủ ngay khi đi nhặt xương
     local function SetVolcanoLavaProtection(islandModel, enabled)
         local char = LocalPlayer.Character
         if char then
@@ -9328,37 +9336,50 @@ do
         end
     end
 
+    -- Tính tâm núi lửa + bán kính lõi thực tế từ VolcanoRocks để KHÔNG BAO GIỜ chặn nhầm đường bay vào mặt đá
     local function GetVolcanoCenterAndPeak(islandModel, fallbackPos)
         local baseY = (fallbackPos and fallbackPos.Y) or 25
         if not islandModel then
-            return (fallbackPos or Vector3.new(0, baseY, 0)), baseY + 150
+            return (fallbackPos or Vector3.new(0, baseY, 0)), baseY + 150, 22
         end
         if CachedVolcanoGeo.model == islandModel and CachedVolcanoGeo.center and (tick() - CachedVolcanoGeo.at < 3.0) then
-            return CachedVolcanoGeo.center, CachedVolcanoGeo.peakY
+            return CachedVolcanoGeo.center, CachedVolcanoGeo.peakY, CachedVolcanoGeo.innerRadius
         end
 
         local core = islandModel:FindFirstChild("Core")
         local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
-        local sumX, sumZ, count = 0, 0, 0
+        local rockPositions = {}
+        local sumX, sumZ = 0, 0
 
         if rocksFolder then
             for _, rock in ipairs(rocksFolder:GetChildren()) do
-                local cf = GetObjCFrame(rock)
-                if cf then
-                    sumX = sumX + cf.Position.X
-                    sumZ = sumZ + cf.Position.Z
-                    count = count + 1
+                local vRock = rock:FindFirstChild("volcanorock", true) or rock:FindFirstChildWhichIsA("BasePart", true)
+                local pos = (vRock and vRock.Position) or (GetObjCFrame(rock) and GetObjCFrame(rock).Position)
+                if pos then
+                    table.insert(rockPositions, pos)
+                    sumX = sumX + pos.X
+                    sumZ = sumZ + pos.Z
                 end
             end
         end
 
         local centerPos
-        if count >= 2 then
-            centerPos = Vector3.new(sumX / count, baseY, sumZ / count)
+        if #rockPositions >= 2 then
+            centerPos = Vector3.new(sumX / #rockPositions, baseY, sumZ / #rockPositions)
         else
             local piv = GetObjCFrame(islandModel)
             centerPos = piv and Vector3.new(piv.Position.X, baseY, piv.Position.Z) or (fallbackPos or Vector3.new(0, baseY, 0))
         end
+
+        local minRockRadius = math.huge
+        for _, rp in ipairs(rockPositions) do
+            local r2d = Vector2.new(rp.X - centerPos.X, rp.Z - centerPos.Z).Magnitude
+            if r2d > 5 and r2d < minRockRadius then
+                minRockRadius = r2d
+            end
+        end
+        if minRockRadius == math.huge then minRockRadius = 48 end
+        local innerCoreRadius = math.clamp(minRockRadius * 0.50, 14, 38)
 
         local maxTopY = baseY + 120
         for _, d in ipairs(islandModel:GetDescendants()) do
@@ -9376,8 +9397,9 @@ do
         CachedVolcanoGeo.model = islandModel
         CachedVolcanoGeo.center = centerPos
         CachedVolcanoGeo.peakY = maxTopY
+        CachedVolcanoGeo.innerRadius = innerCoreRadius
         CachedVolcanoGeo.at = tick()
-        return centerPos, maxTopY
+        return centerPos, maxTopY, innerCoreRadius
     end
 
     local LastHudReadAt = 0
@@ -9407,7 +9429,7 @@ do
     end
 
     local function ReadVolcanoHudStats()
-        if tick() - LastHudReadAt < 0.4 then
+        if tick() - LastHudReadAt < 0.35 then
             return CachedHudVisible, CachedPressurePct, CachedRelicHpPct
         end
         LastHudReadAt = tick()
@@ -9430,7 +9452,7 @@ do
                         sawHud = true
                         local n = ExtractPercentNearLabel(obj, clean)
                         if n then relicHp = n end
-                    elseif low:find("will erupt unless", 1, true) then
+                    elseif low:find("will erupt unless", 1, true) or (low:find("time left:", 1, true) and CachedHudVisible) then
                         sawHud = true
                     end
                 end
@@ -9456,176 +9478,69 @@ do
         end)
     end
 
-    local function IsPointTouchingLava(pos, ignoreModel)
-        local ok, parts = pcall(function()
-            return Workspace:GetPartBoundsInRadius(pos, 6.0)
-        end)
-        if not ok or type(parts) ~= "table" then return false end
-        local char = LocalPlayer.Character
-        for _, p in ipairs(parts) do
-            if p:IsA("BasePart")
-                and (not char or not p:IsDescendantOf(char))
-                and (not ignoreModel or not p:IsDescendantOf(ignoreModel))
-            then
-                local low = string.lower(p.Name)
-                local isHotNeon = (p.Material == Enum.Material.Neon and p.Color.R > 0.65 and p.Color.R > p.Color.B * 1.6)
-                if (low:find("lava", 1, true) or p.Material == Enum.Material.CrackedLava or isHotNeon) and p.Size.Magnitude > 14 then
-                    return true
-                end
+    -- Kiểm tra chuẩn xác 100% tảng đá "volcanorock" đang phát sáng đỏ cam RGB(185, 53, 56) / (185, 53, 57)
+    local function FindVolcanoRockMesh(rockEntry)
+        if not rockEntry then return nil end
+        if rockEntry:IsA("BasePart") and string.lower(rockEntry.Name):find("volcanorock", 1, true) then
+            return rockEntry
+        end
+        local direct = rockEntry:FindFirstChild("volcanorock") or rockEntry:FindFirstChild("VolcanoRock")
+        if direct and direct:IsA("BasePart") then
+            return direct
+        end
+        for _, d in ipairs(rockEntry:GetDescendants()) do
+            if d:IsA("BasePart") and string.lower(d.Name):find("volcanorock", 1, true) then
+                return d
             end
+        end
+        return rockEntry:IsA("BasePart") and rockEntry or rockEntry:FindFirstChildWhichIsA("BasePart", true)
+    end
+
+    local function IsActiveRockColor(c)
+        if typeof(c) ~= "Color3" then return false end
+        if c == Color3.fromRGB(185, 53, 56) or c == Color3.fromRGB(185, 53, 57) then
+            return true
+        end
+        local r = math.floor(c.R * 255 + 0.5)
+        local g = math.floor(c.G * 255 + 0.5)
+        local b = math.floor(c.B * 255 + 0.5)
+        -- Khớp dải màu đỏ cam phát sáng của volcanorock khi nứt (loại trừ hoàn toàn đá nâu/xám khi đóng)
+        if math.abs(r - 185) <= 24 and math.abs(g - 53) <= 26 and math.abs(b - 56) <= 26 then
+            return true
+        end
+        if r >= 165 and (r - g) >= 82 and (r - b) >= 82 then
+            return true
         end
         return false
     end
 
-    local function ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter)
-        local flatVec = Vector3.new(leakPart.Position.X - volcanoCenter.X, 0, leakPart.Position.Z - volcanoCenter.Z)
-        local outDir = (flatVec.Magnitude > 1) and flatVec.Unit or Vector3.new(0, 0, 1)
-        local rockRadius = flatVec.Magnitude
+    local function IsVolcanoRockLeaking(rockEntry, vRock)
+        if not rockEntry or not rockEntry.Parent then return false end
+        if rockEntry:GetAttribute("Active") == false then return false end
+        local hpAttr = tonumber(rockEntry:GetAttribute("Health"))
+        if hpAttr and hpAttr <= 0 then return false end
 
-        local candidates = {
-            leakPart.Position + outDir * 7.5  + Vector3.new(0, 3.5, 0),
-            leakPart.Position + outDir * 10.5 + Vector3.new(0, 5.5, 0),
-            leakPart.Position + outDir * 14.0 + Vector3.new(0, 8.0, 0),
-        }
-
-        for _, candPos in ipairs(candidates) do
-            local candRadius = Vector2.new(candPos.X - volcanoCenter.X, candPos.Z - volcanoCenter.Z).Magnitude
-            if candRadius >= (rockRadius + 3.5) and not IsPointTouchingLava(candPos, leakRock) then
-                local lookAt = Vector3.new(leakPart.Position.X, candPos.Y, leakPart.Position.Z)
-                if (lookAt - candPos).Magnitude < 0.2 then lookAt = candPos - outDir end
-                return CFrame.new(candPos, lookAt), outDir
+        vRock = vRock or FindVolcanoRockMesh(rockEntry)
+        if vRock and vRock.Parent and vRock.Transparency < 0.95 then
+            if IsActiveRockColor(vRock.Color) then
+                return true
             end
         end
 
-        local fallbackPos = leakPart.Position + outDir * 12.0 + Vector3.new(0, 7.0, 0)
-        local lookAt = Vector3.new(leakPart.Position.X, fallbackPos.Y, leakPart.Position.Z)
-        if (lookAt - fallbackPos).Magnitude < 0.2 then lookAt = fallbackPos - outDir end
-        return CFrame.new(fallbackPos, lookAt), outDir
-    end
-
-    local function MoveVolcanoSafe(targetCF, volcanoCenter, peakY, speed, extraOpts)
-        local root = HumanoidRootPart()
-        if not root or typeof(targetCF) ~= "CFrame" then return end
-
-        if volcanoCenter then
-            local cur2D = Vector2.new(root.Position.X - volcanoCenter.X, root.Position.Z - volcanoCenter.Z)
-            if cur2D.Magnitude < 55 and root.Position.Y < (peakY + 18) then
-                local pushUnit = (cur2D.Magnitude > 0.5) and cur2D.Unit or Vector2.new(0, 1)
-                local safeOut = Vector3.new(
-                    volcanoCenter.X + pushUnit.X * 120,
-                    math.max(root.Position.Y + 35, volcanoCenter.Y + 55),
-                    volcanoCenter.Z + pushUnit.Y * 120
-                )
-                module:topos(CFrame.new(safeOut), { Speed = 290, ArrivalDistance = 6 })
-                return
-            end
-
-            local A = Vector2.new(root.Position.X, root.Position.Z)
-            local B = Vector2.new(targetCF.Position.X, targetCF.Position.Z)
-            local C = Vector2.new(volcanoCenter.X, volcanoCenter.Z)
-            local AB = B - A
-            local lenSq = AB.X * AB.X + AB.Y * AB.Y
-
-            if lenSq > 900 and math.min(root.Position.Y, targetCF.Position.Y) < (peakY + 18) then
-                local t = math.clamp(((C.X - A.X) * AB.X + (C.Y - A.Y) * AB.Y) / lenSq, 0.05, 0.95)
-                local closest = A + AB * t
-                local distToCore = (closest - C).Magnitude
-
-                if distToCore < 92 then
-                    local away = closest - C
-                    if away.Magnitude < 1 then
-                        local p1 = Vector2.new(-AB.Y, AB.X).Unit
-                        local p2 = -p1
-                        away = (((A - C):Dot(p1)) >= ((A - C):Dot(p2))) and p1 or p2
-                    else
-                        away = away.Unit
-                    end
-
-                    local flankY = math.max(root.Position.Y, targetCF.Position.Y, volcanoCenter.Y + 55)
-                    local flankPos = Vector3.new(C.X + away.X * 135, flankY, C.Y + away.Y * 135)
-                    module:topos(CFrame.new(flankPos), { Speed = speed or 265, ArrivalDistance = 10 })
-                    return
-                end
-            end
-        end
-
-        local opts = {
-            Speed = speed or 245,
-            ArrivalDistance = 2.5,
-        }
-        if type(extraOpts) == "table" then
-            for k, v in pairs(extraOpts) do opts[k] = v end
-        end
-        module:topos(targetCF, opts)
-    end
-
-    local isCastingVolcanoSkill = false
-    local lastVolcanoSkillAt = 0
-
-    local function TryCastSafeVolcanoSkills(aimPos, canCastFn)
-        if isCastingVolcanoSkill or (tick() - lastVolcanoSkillAt < 1.7) then return end
-        if type(canCastFn) == "function" and not canCastFn() then return end
-
-        isCastingVolcanoSkill = true
-        lastVolcanoSkillAt = tick()
-
-        task.spawn(function()
-            pcall(function()
-                for _, key in ipairs({ Enum.KeyCode.C, Enum.KeyCode.X }) do
-                    if type(canCastFn) == "function" and not canCastFn() then break end
-                    local root = HumanoidRootPart()
-                    local cam = Workspace.CurrentCamera
-                    if root and cam and typeof(aimPos) == "Vector3" then
-                        local dir = aimPos - root.Position
-                        local unit = (dir.Magnitude > 0.5) and dir.Unit or root.CFrame.LookVector
-                        cam.CFrame = CFrame.new(root.Position - unit * 8 + Vector3.new(0, 2.2, 0), aimPos)
-                    end
-                    VirtualInputManager:SendKeyEvent(true, key, false, game)
-                    task.wait(0.09)
-                    VirtualInputManager:SendKeyEvent(false, key, false, game)
-                    task.wait(0.22)
-                end
-            end)
-            isCastingVolcanoSkill = false
-        end)
-    end
-
-    local function IsVolcanoMob(mob, centerPos)
-        if not mob or not mob.Parent then return false end
-        local hum = mob:FindFirstChildOfClass("Humanoid")
-        local hrp = mob:FindFirstChild("HumanoidRootPart")
-        if not hum or not hrp or hum.Health <= 0 then return false end
-        local low = string.lower(tostring(mob.Name))
-        if low:find("lava golem", 1, true) or low:find("magma", 1, true) or low:find("golem", 1, true) then
+        if rockEntry:GetAttribute("Active") == true or (hpAttr and hpAttr > 0) then
             return true
         end
-        if centerPos and (hrp.Position - centerPos).Magnitude <= 320 and hrp.Position.Y >= (centerPos.Y - 22) then
-            if not low:find("shark", 1, true) and not low:find("piranha", 1, true) and not low:find("sea beast", 1, true) and not low:find("brigade", 1, true) then
+
+        for _, desc in ipairs(rockEntry:GetDescendants()) do
+            if desc:IsA("BasePart") and desc ~= vRock and desc.Transparency < 0.90 and IsActiveRockColor(desc.Color) then
+                return true
+            elseif (desc:IsA("ParticleEmitter") or desc:IsA("Fire") or desc:IsA("PointLight") or desc:IsA("SurfaceLight") or desc:IsA("Highlight")) and desc.Enabled then
+                return true
+            elseif desc:IsA("ProximityPrompt") and desc.Enabled then
                 return true
             end
         end
         return false
-    end
-
-    local function FindPriorityLavaGolem(relicPos)
-        local enemies = Workspace:FindFirstChild("Enemies")
-        local root = HumanoidRootPart()
-        if not enemies or not root then return nil, math.huge end
-        local best, bestMetric, bestRelicDist = nil, math.huge, math.huge
-        for _, mob in ipairs(enemies:GetChildren()) do
-            if IsVolcanoMob(mob, relicPos) then
-                local hrp = mob:FindFirstChild("HumanoidRootPart")
-                if not relicPos or (hrp.Position - relicPos).Magnitude <= 1000 then
-                    local dRelic = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
-                    if dRelic < bestMetric then
-                        bestMetric = dRelic
-                        bestRelicDist = dRelic
-                        best = mob
-                    end
-                end
-            end
-        end
-        return best, bestRelicDist
     end
 
     local RockCooldownUntil = {}
@@ -9638,53 +9553,299 @@ do
 
         local now = tick()
         local root = HumanoidRootPart()
-        local bestPart, bestRock, bestDist = nil, nil, math.huge
+        local readyPart, readyRock, readyDist = nil, nil, math.huge
+        local fallbackPart, fallbackRock, fallbackDist = nil, nil, math.huge
         local totalLeaking = 0
 
-        for _, rock in ipairs(rocksFolder:GetChildren()) do
-            local attrActive = rock:GetAttribute("Active")
-            local attrHp = tonumber(rock:GetAttribute("Health"))
-            if attrActive ~= false and (not attrHp or attrHp > 0) then
-                local lava = rock:FindFirstChild("Lava", true) or rock:FindFirstChild("Crack", true)
-                local part = (lava and lava:IsA("BasePart") and lava)
-                    or (rock:IsA("BasePart") and rock)
-                    or rock:FindFirstChildWhichIsA("BasePart", true)
-
-                if part and part.Size.Magnitude < 85 then
-                    local isLeaking = (attrActive == true) or (attrHp ~= nil and attrHp > 0) or (rock:GetAttribute("Attracted") == true)
-                    if not isLeaking and lava and lava:IsA("BasePart") and lava.Transparency < 0.80 then
-                        local hot = (lava.Color.R > 0.65 and lava.Color.R > lava.Color.B * 1.5) or lava.Material == Enum.Material.Neon
-                        if hot then isLeaking = true end
-                    end
-                    if not isLeaking then
-                        for _, desc in ipairs(rock:GetDescendants()) do
-                            if (desc:IsA("ParticleEmitter") or desc:IsA("PointLight") or desc:IsA("SurfaceLight") or desc:IsA("Beam") or desc:IsA("Fire") or desc:IsA("Highlight")) and desc.Enabled then
-                                isLeaking = true
-                                break
-                            elseif desc:IsA("ProximityPrompt") and desc.Enabled then
-                                isLeaking = true
-                                break
-                            elseif desc:IsA("BasePart") and desc.Transparency < 0.75 and desc.Material == Enum.Material.Neon and desc.Color.R > 0.65 then
-                                isLeaking = true
-                                break
-                            end
-                        end
-                    end
-
-                    if isLeaking then
-                        totalLeaking = totalLeaking + 1
-                        if not RockCooldownUntil[rock] or now >= RockCooldownUntil[rock] then
-                            local d = root and (part.Position - root.Position).Magnitude or 0
-                            if d < bestDist then
-                                bestPart, bestRock, bestDist = part, rock, d
-                            end
-                        end
+        for _, rockEntry in ipairs(rocksFolder:GetChildren()) do
+            local vRock = FindVolcanoRockMesh(rockEntry)
+            if vRock and IsVolcanoRockLeaking(rockEntry, vRock) then
+                totalLeaking = totalLeaking + 1
+                local d = root and (vRock.Position - root.Position).Magnitude or 0
+                if d < fallbackDist then
+                    fallbackPart, fallbackRock, fallbackDist = vRock, rockEntry, d
+                end
+                if not RockCooldownUntil[rockEntry] or now >= RockCooldownUntil[rockEntry] then
+                    if d < readyDist then
+                        readyPart, readyRock, readyDist = vRock, rockEntry, d
                     end
                 end
             end
         end
 
-        return bestPart, bestRock, totalLeaking
+        -- Nếu chỉ có 1 vết nứt duy nhất đang mở thì vẫn bám đánh cho tới khi vỡ hẳn, không bỏ trống
+        if readyPart then
+            return readyPart, readyRock, totalLeaking
+        end
+        return fallbackPart, fallbackRock, totalLeaking
+    end
+
+    -- Đứng sát 4.2 studs ngay mặt ngoài của volcanorock, tầm thấp an toàn dưới miệng núi lửa
+    local function ComputeSafeOutwardRockCF(leakPart, volcanoCenter, peakY)
+        local flatVec = Vector3.new(leakPart.Position.X - volcanoCenter.X, 0, leakPart.Position.Z - volcanoCenter.Z)
+        local outDir = (flatVec.Magnitude > 0.5) and flatVec.Unit or Vector3.new(0, 0, 1)
+        -- Luôn giữ cao độ thấp hơn đỉnh miệng núi lửa ít nhất 18 studs để tránh vùng instant-kill trên chóp núi
+        local safeY = math.min(leakPart.Position.Y + 1.5, peakY - 18)
+        local standPos = Vector3.new(
+            leakPart.Position.X + outDir.X * 4.2,
+            safeY,
+            leakPart.Position.Z + outDir.Z * 4.2
+        )
+        return CFrame.new(standPos, leakPart.Position), outDir
+    end
+
+    local function MoveVolcanoSafe(targetCF, volcanoCenter, peakY, innerRadius, speed, extraOpts)
+        local root = HumanoidRootPart()
+        if not root or typeof(targetCF) ~= "CFrame" then return end
+        local coreR = tonumber(innerRadius) or 22
+
+        if volcanoCenter then
+            local A = Vector2.new(root.Position.X, root.Position.Z)
+            local B = Vector2.new(targetCF.Position.X, targetCF.Position.Z)
+            local C = Vector2.new(volcanoCenter.X, volcanoCenter.Z)
+            local AB = B - A
+            local lenSq = AB.X * AB.X + AB.Y * AB.Y
+
+            -- Chỉ vòng qua sườn ngoài khi đường bay cắt xuyên thẳng qua lõi giữa núi lửa
+            if lenSq > 400 and (B - C).Magnitude > coreR then
+                local t = math.clamp(((C.X - A.X) * AB.X + (C.Y - A.Y) * AB.Y) / lenSq, 0.08, 0.92)
+                local closest = A + AB * t
+                local distToCore = (closest - C).Magnitude
+
+                if distToCore < coreR then
+                    local away = closest - C
+                    if away.Magnitude < 0.5 then
+                        local p1 = Vector2.new(-AB.Y, AB.X).Unit
+                        local p2 = -p1
+                        away = (((A - C):Dot(p1)) >= ((A - C):Dot(p2))) and p1 or p2
+                    else
+                        away = away.Unit
+                    end
+                    local flankDist = math.max(coreR * 2.3, 62)
+                    local flankY = math.min(math.max(root.Position.Y, targetCF.Position.Y, volcanoCenter.Y + 25), peakY - 20)
+                    local flankPos = Vector3.new(C.X + away.X * flankDist, flankY, C.Y + away.Y * flankDist)
+                    module:topos(CFrame.new(flankPos), { Speed = speed or 270, ArrivalDistance = 8 })
+                    return
+                end
+            end
+        end
+
+        local opts = {
+            Speed = speed or 255,
+            ArrivalDistance = 2.0,
+        }
+        if type(extraOpts) == "table" then
+            for k, v in pairs(extraOpts) do opts[k] = v end
+        end
+        module:topos(targetCF, opts)
+    end
+
+    -- Xả chiêu phá địa hình luân phiên (Dragon Talon X/C/Z -> Súng -> Kiếm -> Trái) ngắm thẳng Camera vào tâm volcanorock
+    local VolcanoSkillCursor = 1
+
+    local function FindToolByKind(kind)
+        if kind == "DragonTalon" then
+            return HasDragonTalon()
+        end
+        for _, container in ipairs({ LocalPlayer.Character, Backpack() }) do
+            if container then
+                for _, item in ipairs(container:GetChildren()) do
+                    if item:IsA("Tool") and item.ToolTip == kind then
+                        return item
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function EnsureEquippedTool(tool)
+        if not tool then return false end
+        local char = LocalPlayer.Character
+        local hum = Humanoid()
+        if not char or not hum or hum.Health <= 0 then return false end
+        if tool.Parent == char then return true end
+        pcall(function() hum:EquipTool(tool) end)
+        local deadline = tick() + 0.45
+        while tool.Parent ~= char and tick() < deadline do
+            task.wait(0.04)
+        end
+        return tool.Parent == char
+    end
+
+    local function BreakVolcanoRockWithSkills(leakPart, leakRock, safeRockCF, evadeBelow)
+        if not leakPart or not leakPart.Parent or not IsVolcanoRockLeaking(leakRock, leakPart) then
+            return true
+        end
+
+        -- Tắt tạm FastAttack để M1 không khóa hoạt ảnh tung chiêu Z/X/C
+        local prevFarming = Farming
+        Farming = false
+        getgenv().VolcanoExtraHitTarget = nil
+
+        local skillActions = {}
+        if FindToolByKind("DragonTalon") then
+            table.insert(skillActions, { kind = "DragonTalon", key = Enum.KeyCode.X, hold = 0.10, waitAfter = 0.28 })
+            table.insert(skillActions, { kind = "DragonTalon", key = Enum.KeyCode.C, hold = 0.10, waitAfter = 0.30 })
+            table.insert(skillActions, { kind = "DragonTalon", key = Enum.KeyCode.Z, hold = 0.10, waitAfter = 0.26, snapBack = true })
+        end
+        if FindToolByKind("Gun") then
+            table.insert(skillActions, { kind = "Gun", key = Enum.KeyCode.Z, hold = 0.10, waitAfter = 0.26, alsoClick = true })
+            table.insert(skillActions, { kind = "Gun", key = Enum.KeyCode.X, hold = 0.10, waitAfter = 0.26, alsoClick = true })
+        end
+        if FindToolByKind("Sword") then
+            table.insert(skillActions, { kind = "Sword", key = Enum.KeyCode.Z, hold = 0.10, waitAfter = 0.28 })
+            table.insert(skillActions, { kind = "Sword", key = Enum.KeyCode.X, hold = 0.10, waitAfter = 0.28 })
+        end
+        if FindToolByKind("Blox Fruit") then
+            table.insert(skillActions, { kind = "Blox Fruit", key = Enum.KeyCode.Z, hold = 0.10, waitAfter = 0.26 })
+            table.insert(skillActions, { kind = "Blox Fruit", key = Enum.KeyCode.X, hold = 0.10, waitAfter = 0.26 })
+        end
+
+        if #skillActions == 0 then
+            Farming = prevFarming
+            return false
+        end
+
+        local cam = Workspace.CurrentCamera
+        local tries = math.min(#skillActions, 4)
+
+        for _ = 1, tries do
+            if not leakPart.Parent or not IsVolcanoRockLeaking(leakRock, leakPart) then
+                break
+            end
+            local hum = Humanoid()
+            local root = HumanoidRootPart()
+            if not hum or not root or hum.Health <= 0 then
+                break
+            end
+            if (hum.Health / math.max(hum.MaxHealth, 1)) < (evadeBelow or 0.50) then
+                break
+            end
+
+            if VolcanoSkillCursor > #skillActions then
+                VolcanoSkillCursor = 1
+            end
+            local act = skillActions[VolcanoSkillCursor]
+            VolcanoSkillCursor = (VolcanoSkillCursor % #skillActions) + 1
+
+            local tool = FindToolByKind(act.kind)
+            if tool and EnsureEquippedTool(tool) then
+                local aimPos = leakPart.Position
+                local standPos = safeRockCF.Position
+                local aimVec = aimPos - standPos
+                local aimUnit = (aimVec.Magnitude > 0.2) and aimVec.Unit or Vector3.new(0, 0, -1)
+
+                -- Khóa nhân vật & Camera Scriptable xuyên thẳng tâm tảng đá volcanorock để tia ngắm Mobile trúng 100%
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.new(standPos, aimPos)
+                module:topos(CFrame.new(standPos, aimPos), { Speed = 260, ArrivalDistance = 2.0 })
+
+                if cam then
+                    pcall(function()
+                        cam.CameraType = Enum.CameraType.Scriptable
+                        cam.CFrame = CFrame.new(standPos - aimUnit * 9 + Vector3.new(0, 1.5, 0), aimPos)
+                    end)
+                end
+                task.wait(0.04)
+
+                if act.alsoClick then
+                    pcall(function() tool:Activate() end)
+                end
+
+                VirtualInputManager:SendKeyEvent(true, act.key, false, game)
+                local holdEnd = tick() + (act.hold or 0.10)
+                while tick() < holdEnd do
+                    local rNow = HumanoidRootPart()
+                    if rNow and leakPart.Parent then
+                        if not act.snapBack then
+                            rNow.AssemblyLinearVelocity = Vector3.zero
+                            rNow.CFrame = CFrame.new(standPos, leakPart.Position)
+                        end
+                        if cam then
+                            pcall(function()
+                                cam.CFrame = CFrame.new(standPos - aimUnit * 9 + Vector3.new(0, 1.5, 0), leakPart.Position)
+                            end)
+                        end
+                    end
+                    task.wait(0.03)
+                end
+                VirtualInputManager:SendKeyEvent(false, act.key, false, game)
+
+                local waitEnd = tick() + (act.waitAfter or 0.26)
+                while tick() < waitEnd do
+                    if not leakPart.Parent or not IsVolcanoRockLeaking(leakRock, leakPart) then
+                        break
+                    end
+                    task.wait(0.04)
+                end
+
+                -- Kéo nhân vật ngay về vị trí an toàn ngoài sườn núi sau chiêu lướt Z
+                local rAfter = HumanoidRootPart()
+                if rAfter then
+                    rAfter.AssemblyLinearVelocity = Vector3.zero
+                    rAfter.CFrame = safeRockCF
+                end
+
+                if not leakPart.Parent or not IsVolcanoRockLeaking(leakRock, leakPart) then
+                    break
+                end
+            end
+        end
+
+        RestoreCameraNormal()
+        EquipDragonTalon()
+        Farming = prevFarming
+        return (not leakPart.Parent) or (not IsVolcanoRockLeaking(leakRock, leakPart))
+    end
+
+    local function IsVolcanoMob(mob, centerPos)
+        if not mob or not mob.Parent then return false end
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local hrp = mob:FindFirstChild("HumanoidRootPart")
+        if not hum or not hrp or hum.Health <= 0 then return false end
+        local low = string.lower(tostring(mob.Name))
+        if low:find("lava golem", 1, true) or low:find("magma", 1, true) or low:find("golem", 1, true) then
+            return true
+        end
+        if centerPos and (hrp.Position - centerPos).Magnitude <= 350 and hrp.Position.Y >= (centerPos.Y - 25) then
+            if not low:find("shark", 1, true) and not low:find("piranha", 1, true) and not low:find("sea beast", 1, true) and not low:find("brigade", 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    -- Vừa khóa chân toàn bộ Lava Golem (WalkSpeed = 0 để không chạm tới Relic) vừa chọn Golem gần Relic nhất
+    local function FreezeAndFindPriorityLavaGolem(relicPos)
+        local enemies = Workspace:FindFirstChild("Enemies")
+        local root = HumanoidRootPart()
+        if not enemies or not root then return nil, math.huge end
+
+        pcall(function()
+            sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
+        end)
+
+        local best, bestRelicDist = nil, math.huge
+        for _, mob in ipairs(enemies:GetChildren()) do
+            if IsVolcanoMob(mob, relicPos) then
+                local hum = mob:FindFirstChildOfClass("Humanoid")
+                local hrp = mob:FindFirstChild("HumanoidRootPart")
+                if hum and hrp and hum.Health > 0 then
+                    pcall(function()
+                        hum.WalkSpeed = 0
+                        hum.JumpPower = 0
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                    end)
+                    local dRelic = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
+                    if dRelic < bestRelicDist then
+                        bestRelicDist = dRelic
+                        best = mob
+                    end
+                end
+            end
+        end
+        return best, bestRelicDist
     end
 
     local function FindDinosaurBones(islandModel, centerPos)
@@ -9719,7 +9880,7 @@ do
                         if part and part.Transparency < 1 and (not maxDist or not centerPos or (part.Position - centerPos).Magnitude <= maxDist) then
                             local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
                             local touch = part:FindFirstChildOfClass("TouchTransmitter")
-                            if prompt or touch or container == Workspace then
+                            if low:find("dinobone", 1, true) or prompt or touch or container == Workspace then
                                 seen[obj] = true
                                 table.insert(bones, { obj = obj, part = part, prompt = prompt })
                             end
@@ -9746,7 +9907,7 @@ do
                 collectFrom(islandModel, nil)
             end
         end
-        collectFrom(Workspace, 650)
+        collectFrom(Workspace, 700)
 
         return bones
     end
@@ -9756,7 +9917,7 @@ do
         local sawHud = ReadVolcanoHudStats()
         if sawHud then return true end
         if (FindActiveLavaLeak(islandModel)) ~= nil then return true end
-        if (FindPriorityLavaGolem(relicPos)) ~= nil then return true end
+        if (FreezeAndFindPriorityLavaGolem(relicPos)) ~= nil then return true end
         if #FindDinosaurBones(islandModel, relicPos) > 0 then return true end
         if hadEnabledPrompt and (not currentPrompt or not currentPrompt.Parent or currentPrompt.Enabled == false) then
             return true
@@ -9768,6 +9929,7 @@ do
         Farming = false
         CurrentTargetFilter = nil
         getgenv().VolcanoExtraHitTarget = nil
+        RestoreCameraNormal()
         SetVolcanoLavaProtection(islandModel, false)
         K4CancelMoveTween()
 
@@ -9811,7 +9973,7 @@ do
                         end
 
                         collected = collected + 1
-                        SetDojoProgress(displayBelt, collected, math.max(collected, 3))
+                        SetDojoProgress(displayBelt, collected, math.max(collected, 5))
                         task.wait(0.25)
                     end
                 end
@@ -9830,6 +9992,7 @@ do
 
         while not HasDojoItem(belt.itemName) do
             getgenv().VolcanoExtraHitTarget = nil
+            RestoreCameraNormal()
 
             -- 1. Kiểm tra tiến độ Đai Đen
             if tick() - lastQuestPoll >= 6 then
@@ -10029,10 +10192,10 @@ do
                     end
                 end
 
-                -- GIAI ĐOẠN 3: THỦ SỰ KIỆN NÚI LỬA (CHỐNG LAVA 100% + CÂN BẰNG LAVA GOLEM & VOLCANO ROCKS)
-                local evadeBelow        = math.max(tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.55, 0.52)
-                local resumeAt          = math.max(tonumber(getgenv().DojoBlackResumeAtPct) or 0.85, evadeBelow + 0.20)
-                local golemH            = math.max(tonumber(getgenv().DojoBlackGolemHoverY) or 26, 24)
+                -- GIAI ĐOẠN 3: PHÁ VẾT NỨT VOLCANOROCK GIẢM ÁP SUẤT & DIỆT LAVA GOLEM BẢO VỆ RELIC
+                local evadeBelow        = math.clamp(tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.45, 0.35, 0.60)
+                local resumeAt          = math.clamp(tonumber(getgenv().DojoBlackResumeAtPct) or 0.80, evadeBelow + 0.20, 0.92)
+                local golemH            = math.max(tonumber(getgenv().DojoBlackGolemHoverY) or 22, 20)
                 local evading           = false
                 local evadeStartAt      = 0
                 local eventStart        = tick()
@@ -10052,6 +10215,7 @@ do
                         Farming = false
                         CurrentTargetFilter = nil
                         getgenv().VolcanoExtraHitTarget = nil
+                        RestoreCameraNormal()
                         task.wait(0.5)
                     else
                         skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
@@ -10088,6 +10252,7 @@ do
                             Farming = false
                             CurrentTargetFilter = nil
                             getgenv().VolcanoExtraHitTarget = nil
+                            RestoreCameraNormal()
                             SetVolcanoLavaProtection(islandModel, false)
                             retryAttempt = retryAttempt + 1
                             StepToBestRelicStand(retryAttempt)
@@ -10100,8 +10265,14 @@ do
                                 EnableVolcanoBuffs()
                             end
 
-                            local volcanoCenter, peakY = GetVolcanoCenterAndPeak(islandModel, anchorCF and anchorCF.Position)
+                            local relicPos = anchorCF and anchorCF.Position
+                            local volcanoCenter, peakY, innerRadius = GetVolcanoCenterAndPeak(islandModel, relicPos)
                             local hpPct = curHum.Health / math.max(curHum.MaxHealth, 1)
+
+                            -- Né máu thấp ra phía bờ biển sau lưng Ancient Relic (tầm thấp Y+45, tránh xa đỉnh miệng núi lửa instant-kill!)
+                            local awayVec = relicPos and Vector3.new(relicPos.X - volcanoCenter.X, 0, relicPos.Z - volcanoCenter.Z) or Vector3.new(0, 0, 1)
+                            local safeBeachDir = (awayVec.Magnitude > 1) and awayVec.Unit or Vector3.new(0, 0, 1)
+                            local safeEvadePos = (relicPos or root.Position) + safeBeachDir * 50 + Vector3.new(0, 45, 0)
 
                             if not evading and hpPct < evadeBelow then
                                 evading = true
@@ -10109,11 +10280,9 @@ do
                                 Farming = false
                                 CurrentTargetFilter = nil
                                 getgenv().VolcanoExtraHitTarget = nil
-                                local escapeY = math.max(root.Position.Y + 115, peakY + 45, (anchorCF and anchorCF.Position.Y or root.Position.Y) + 145)
-                                root.AssemblyLinearVelocity = Vector3.zero
-                                root.CFrame = CFrame.new(root.Position.X, escapeY, root.Position.Z)
-                                module:topos(CFrame.new(root.Position.X, escapeY, root.Position.Z), { Speed = 300, ResetVelocity = true })
-                            elseif evading and (hpPct >= resumeAt or (tick() - evadeStartAt >= 24)) then
+                                RestoreCameraNormal()
+                                module:topos(CFrame.new(safeEvadePos), { Speed = 290, ResetVelocity = true })
+                            elseif evading and (hpPct >= resumeAt or (tick() - evadeStartAt >= 22)) then
                                 evading = false
                             end
 
@@ -10121,25 +10290,26 @@ do
                                 Farming = false
                                 CurrentTargetFilter = nil
                                 getgenv().VolcanoExtraHitTarget = nil
-                                local safeHoldPos = Vector3.new(
-                                    (anchorCF and anchorCF.Position.X or root.Position.X),
-                                    math.max(peakY + 45, (anchorCF and anchorCF.Position.Y or root.Position.Y) + 145),
-                                    (anchorCF and anchorCF.Position.Z or root.Position.Z)
-                                )
-                                module:topos(CFrame.new(safeHoldPos), { Speed = 280 })
-                                SetDojoStatus(string.format("Hồi máu an toàn (%d%% -> %d%%) | Áp suất: %d%% | Relic: %d%%",
+                                RestoreCameraNormal()
+                                module:topos(CFrame.new(safeEvadePos), { Speed = 275 })
+                                SetDojoStatus(string.format("Hồi máu bờ biển an toàn (%d%% -> %d%%) | Áp suất: %d%% | Relic: %d%%",
                                     math.floor(hpPct * 100), math.floor(resumeAt * 100), pressurePct, relicHpPct))
                             else
-                                local relicPos = anchorCF and anchorCF.Position
-                                local golem, golemDistToRelic = FindPriorityLavaGolem(relicPos)
+                                local golem, golemDistToRelic = FreezeAndFindPriorityLavaGolem(relicPos)
                                 local leakPart, leakRock, activeLeakCount = FindActiveLavaLeak(islandModel)
 
-                                local fightGolemFirst = (golem ~= nil) and (not leakPart or (pressurePct < 70 and activeLeakCount < 3) or golemDistToRelic <= 55)
+                                -- Diệt Golem ngay nếu áp sát Relic <= 70m (hoặc không có vết nứt, hoặc Áp suất thấp < 32% và chỉ có <= 1 vết nứt)
+                                local fightGolemFirst = (golem ~= nil) and (
+                                    not leakPart
+                                    or golemDistToRelic <= 70
+                                    or (pressurePct < 32 and activeLeakCount <= 1)
+                                )
 
                                 if fightGolemFirst and golem then
                                     lastIdleCheck = tick()
                                     currentRockTarget = nil
                                     getgenv().VolcanoExtraHitTarget = nil
+                                    RestoreCameraNormal()
 
                                     local gHRP = golem:FindFirstChild("HumanoidRootPart")
                                     local gHum = golem:FindFirstChildOfClass("Humanoid")
@@ -10150,19 +10320,12 @@ do
                                         Farming = true
                                         EquipDragonTalon()
 
-                                        -- CFrame tịnh tiến thuần (tránh CFrame.new(pos, lookAt) thẳng đứng gây lỗi NaN)
                                         local hoverGolemCF = CFrame.new(gHRP.Position + Vector3.new(0, golemH, 0))
-                                        MoveVolcanoSafe(hoverGolemCF, volcanoCenter, peakY, 245, {
+                                        MoveVolcanoSafe(hoverGolemCF, volcanoCenter, peakY, innerRadius, 255, {
                                             Follow = true,
                                             FollowPart = gHRP,
                                             FollowOffset = Vector3.new(0, golemH, 0),
                                         })
-
-                                        if hpPct >= 0.68 and (root.Position - gHRP.Position).Magnitude <= (golemH + 22) then
-                                            TryCastSafeVolcanoSkills(gHRP.Position, function()
-                                                return not evading and Farming and gHum.Parent and gHum.Health > 0
-                                            end)
-                                        end
 
                                         SetDojoStatus(string.format("Diệt %s (HP: %d) | Áp suất: %d%% | Relic: %d%%",
                                             tostring(golem.Name), math.floor(gHum.Health), pressurePct, relicHpPct))
@@ -10173,54 +10336,39 @@ do
                                     if currentRockTarget ~= leakRock then
                                         currentRockTarget = leakRock
                                         rockHitStartedAt = tick()
-                                    elseif leakRock and (tick() - rockHitStartedAt > 3.6) then
-                                        RockCooldownUntil[leakRock] = tick() + 4.2
+                                    elseif leakRock and (tick() - rockHitStartedAt > 3.2) and (activeLeakCount >= 2 or golem ~= nil) then
+                                        -- Tạm chuyển sang vết nứt kế bên hoặc dọn Golem 2.5s cho hồi chiêu rồi quay lại
+                                        RockCooldownUntil[leakRock] = tick() + 2.5
                                         currentRockTarget = nil
                                     end
 
-                                    local safeRockCF = ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter)
-                                    MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, 260)
+                                    local safeRockCF = ComputeSafeOutwardRockCF(leakPart, volcanoCenter, peakY)
+                                    MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, innerRadius, 270)
 
-                                    CurrentTargetFilter = function(m)
-                                        return IsVolcanoMob(m, relicPos)
-                                    end
-                                    getgenv().VolcanoExtraHitTarget = { model = leakRock, part = leakPart }
-                                    Farming = true
-                                    EquipDragonTalon()
+                                    SetDojoStatus(string.format("Đang phá vết nứt núi lửa (%d%% | %d lỗ) | Relic: %d%%",
+                                        pressurePct, activeLeakCount, relicHpPct))
 
-                                    if (root.Position - leakPart.Position).Magnitude <= 26 then
-                                        local leakPrompt = leakPart:FindFirstChildWhichIsA("ProximityPrompt", true)
-                                            or (leakRock and leakRock:FindFirstChildWhichIsA("ProximityPrompt", true))
-                                        if leakPrompt and leakPrompt.Enabled and type(fireproximityprompt) == "function" then
-                                            pcall(function()
-                                                leakPrompt.HoldDuration = 0
-                                                fireproximityprompt(leakPrompt)
-                                            end)
-                                        end
-
-                                        if hpPct >= 0.62 then
-                                            TryCastSafeVolcanoSkills(leakPart.Position, function()
-                                                return not evading and leakPart.Parent ~= nil
-                                            end)
+                                    if (root.Position - safeRockCF.Position).Magnitude <= 14 or (root.Position - leakPart.Position).Magnitude <= 20 then
+                                        local closed = BreakVolcanoRockWithSkills(leakPart, leakRock, safeRockCF, evadeBelow)
+                                        if closed then
+                                            currentRockTarget = nil
                                         end
                                     end
-
-                                    SetDojoStatus(string.format("Phá đá giảm áp suất (%d%% | %d lỗ) | Relic: %d%% | Máu: %d%%",
-                                        pressurePct, activeLeakCount, relicHpPct, math.floor(hpPct * 100)))
                                 else
                                     currentRockTarget = nil
                                     Farming = false
                                     CurrentTargetFilter = nil
                                     getgenv().VolcanoExtraHitTarget = nil
+                                    RestoreCameraNormal()
 
                                     if not sawHudEver and (tick() - lastIdleCheck >= 15) and not IsVolcanoEventActive(islandModel, relicPos, false, skullPrompt, false) then
                                         relicTriggeredConfirmed = false
                                         eventActive = false
                                         lastIdleCheck = tick()
                                     elseif anchorCF then
-                                        local guardCF = CFrame.new(anchorCF.Position + Vector3.new(0, 26, 0))
-                                        MoveVolcanoSafe(guardCF, volcanoCenter, peakY, 235)
-                                        SetDojoStatus(string.format("Thủ Đảo Núi Lửa (%ds) | Áp suất: %d%% | Relic: %d%%",
+                                        local guardCF = CFrame.new(anchorCF.Position + Vector3.new(0, 24, 0))
+                                        MoveVolcanoSafe(guardCF, volcanoCenter, peakY, innerRadius, 240)
+                                        SetDojoStatus(string.format("Canh Relic & Vết nứt (%ds) | Áp suất: %d%% | Relic: %d%%",
                                             math.floor(tick() - eventStart), pressurePct, relicHpPct))
                                     end
                                 end
@@ -10231,14 +10379,15 @@ do
                             break
                         end
                     end
-                    task.wait(0.10)
+                    task.wait(0.08)
                 end
 
                 if promptTrigConn then
                     pcall(function() promptTrigConn:Disconnect() end)
                 end
+                RestoreCameraNormal()
 
-                -- GIAI ĐOẠN 4: Khôi phục CanTouch để nhặt toàn bộ xương khủng long
+                -- GIAI ĐOẠN 4: Khôi phục CanTouch để nhặt toàn bộ xương khủng long (DinoBone)
                 Farming = false
                 CurrentTargetFilter = nil
                 getgenv().VolcanoExtraHitTarget = nil
@@ -10252,7 +10401,7 @@ do
                     SetDojoStatus(string.format("Đã nhặt %d xương khủng long -> Kiểm tra trả nhiệm vụ Đai Đen...", picked))
                 end
 
-                -- GIAI ĐOẠN 5: Chỉ Reset về Dojo Trainer khi đã nhặt được xương hoặc Server báo hoàn thành nhiệm vụ
+                -- GIAI ĐOẠN 5: Reset về Dojo Trainer trả nhiệm vụ Đai Đen
                 local _, postReason = GetDojoQuestState(belt.key)
                 if picked > 0 or postReason == "ready_to_claim" or postReason == "completed" or HasDojoItem(belt.itemName) then
                     ResetCharacterAndWait()
@@ -10279,6 +10428,7 @@ do
         Farming = false
         CurrentTargetFilter = nil
         getgenv().VolcanoExtraHitTarget = nil
+        RestoreCameraNormal()
         SetVolcanoLavaProtection(nil, false)
         K4CancelMoveTween()
     end
