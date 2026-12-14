@@ -13128,8 +13128,10 @@ getgenv().TargetDragonstormMastery = tonumber(getgenv().TargetDragonstormMastery
 getgenv().DragonheartCutOffPct = tonumber(getgenv().DragonheartCutOffPct) or 0.40
 getgenv().DojoDracoV2ZoneRadius = tonumber(getgenv().DojoDracoV2ZoneRadius) or 420 -- Bán kính khóa chặt quanh khu làng Forest Pirate (Floating Turtle)
 getgenv().DojoDracoV2FlowerRadius = tonumber(getgenv().DojoDracoV2FlowerRadius) or 680 -- Bán kính quét nhặt Fire Flower rơi ra quanh khu vực Forest Pirate
-getgenv().DojoDracoV2AutoHop = (getgenv().DojoDracoV2AutoHop == nil) and false or getgenv().DojoDracoV2AutoHop -- Mặc định đứng cày Forest Pirate tại chỗ, rơi hoa là nhặt
-getgenv().DojoDracoV2MaxPlayers = tonumber(getgenv().DojoDracoV2MaxPlayers) or 6
+getgenv().DojoDracoV2HopOnNearbyPlayer = (getgenv().DojoDracoV2HopOnNearbyPlayer == nil) and true or getgenv().DojoDracoV2HopOnNearbyPlayer -- Tự Hop Server ngay khi có người ở gần bãi Forest Pirate
+getgenv().DojoDracoV2NearbyPlayerRadius = tonumber(getgenv().DojoDracoV2NearbyPlayerRadius) or 420 -- Bán kính phát hiện người lạ quanh bãi Forest Pirate (đã loại trừ vùng an toàn trong Mansion)
+getgenv().DojoDracoV2AutoHop = (getgenv().DojoDracoV2AutoHop == nil) and false or getgenv().DojoDracoV2AutoHop
+getgenv().DojoDracoV2MaxPlayers = tonumber(getgenv().DojoDracoV2MaxPlayers) or 5
 getgenv().DojoDracoV2NoFlowerHopSec = tonumber(getgenv().DojoDracoV2NoFlowerHopSec) or 420
 
 if getgenv().AutoCraftDragonWeapons ~= false then
@@ -14453,54 +14455,137 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return pickedAny
     end
 
-    local function ScanAscensionWizardDialogue()
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        if not pg then return nil, nil, false, false end
+    local function ClickAscensionButtonSafely(obj)
+        if not obj or not obj:IsA("GuiObject") then return false end
+        local targetBtn = obj:IsA("GuiButton") and obj
+            or obj:FindFirstAncestorWhichIsA("GuiButton")
+        if not targetBtn and obj.Parent and obj.Parent:IsA("GuiObject") and obj.Parent.AbsoluteSize.Y <= 95 then
+            targetBtn = obj.Parent:FindFirstChildWhichIsA("GuiButton", true)
+        end
 
-        local ascensionBtn, actionBtn = nil, nil
-        local sawQuestOrFlowerText = false
-        local sawAlreadyV2Text = false
+        local clickRef = (targetBtn and targetBtn.AbsoluteSize.X > 5) and targetBtn or obj
+        local screenGui = clickRef:FindFirstAncestorOfClass("ScreenGui")
+        local insetY = (screenGui and screenGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+        local pos, size = clickRef.AbsolutePosition, clickRef.AbsoluteSize
+        local x = math.floor(pos.X + size.X * 0.5)
+        local y = math.floor(pos.Y + size.Y * 0.5 + insetY)
+
+        pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(x, y, game)
+        end)
+        task.wait(0.06)
+
+        local firedSignal = false
+        if targetBtn and targetBtn:IsA("GuiButton") and type(firesignal) == "function" then
+            firedSignal = true
+            pcall(firesignal, targetBtn.Activated)
+            pcall(firesignal, targetBtn.MouseButton1Click)
+            task.wait(0.22)
+        end
+
+        if (not firedSignal) or (obj.Parent and IsScreenLabelVisible(obj) and obj.TextTransparency < 0.25) then
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+            task.wait(0.06)
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+        end
+        return true
+    end
+
+    local function ScanAscensionWizardDialogue()
+        local state = {
+            ascensionBtn = nil,
+            beginBtn = nil,
+            payConfirmBtn = nil,
+            nevermindBtn = nil,
+            sawWelcome = false,
+            sawAcquireFlowers = false,
+            sawGoodLuck = false,
+            sawAlreadyActiveNoBegin = false,
+            sawAlreadyV2 = false,
+        }
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return state end
 
         for _, obj in ipairs(pg:GetDescendants()) do
             if (obj:IsA("TextLabel") or obj:IsA("TextButton"))
                 and not (StatusGui and obj:IsDescendantOf(StatusGui))
-                and obj.TextTransparency < 0.95
+                and obj.TextTransparency < 0.92
                 and IsScreenLabelVisible(obj)
             then
                 local raw = tostring(obj.Text or "")
                 if raw ~= "" then
                     local clean = CleanWizardText(raw)
-                    if clean == "ascension" or clean == "upgrade" or clean == "evolve" then
-                        ascensionBtn = obj
-                    elseif clean == "begin" or clean == "confirm" or clean == "pay" or clean == "yes" or clean == "accept" or clean == "upgrade" or clean == "continue" or clean == "learn" then
-                        if obj ~= ascensionBtn then
-                            actionBtn = obj
+                    if clean == "ascension" then
+                        state.ascensionBtn = obj
+                    elseif clean == "begin" then
+                        state.beginBtn = obj
+                    elseif clean == "pay" or clean == "confirm" or clean == "yes" or clean == "accept" or clean == "exchange" or clean == "upgrade" then
+                        state.payConfirmBtn = obj
+                    elseif clean == "nevermind" or clean == "goodbye" or clean == "cancel" or clean == "no" then
+                        state.nevermindBtn = obj
+                    else
+                        if clean:find("welcome back, young dragon", 1, true) then
+                            state.sawWelcome = true
                         end
-                    elseif #clean > 16 then
-                        if clean:find("fire flower", 1, true) or clean:find("flowers", 1, true) or clean:find("1,000,000", 1, true) or clean:find("ascension", 1, true) then
-                            sawQuestOrFlowerText = true
+                        if clean == "good luck." or clean == "good luck" or clean:find("good luck.", 1, true) then
+                            state.sawGoodLuck = true
                         end
-                        if clean:find("terrorshark", 1, true) or clean:find("already", 1, true) or clean:find("nothing more", 1, true) or clean:find("trial", 1, true) then
-                            sawAlreadyV2Text = true
+                        if clean:find("acquire five fire flowers", 1, true)
+                            or clean:find("five fire flowers to start your ascension", 1, true)
+                        then
+                            state.sawAcquireFlowers = true
+                        end
+                        if (clean:find("fire flower", 1, true) or clean:find("flowers", 1, true))
+                            and (clean:find("come back", 1, true)
+                                or clean:find("haven't", 1, true)
+                                or clean:find("still need", 1, true)
+                                or clean:find("return when", 1, true)
+                                or clean:find("not enough", 1, true))
+                        then
+                            state.sawAlreadyActiveNoBegin = true
+                        end
+                        if clean:find("terrorshark", 1, true)
+                            or clean:find("horned man", 1, true)
+                            or clean:find("nothing more", 1, true)
+                        then
+                            state.sawAlreadyV2 = true
                         end
                     end
                 end
             end
         end
 
-        if not actionBtn then
+        if not state.payConfirmBtn then
             local main = pg:FindFirstChild("Main")
             local dlg = main and main:FindFirstChild("Dialogue")
             local opt1 = dlg and dlg.Visible and dlg:FindFirstChild("Option1", true)
             if opt1 and opt1:IsA("GuiButton") and opt1.Visible then
                 local t = CleanWizardText(opt1:IsA("TextButton") and opt1.Text or "")
-                if t ~= "" and t ~= "nevermind" and t ~= "cancel" and t ~= "no" and t ~= "goodbye" and t ~= "dragon tether" and t ~= "draco" then
-                    actionBtn = opt1
+                if t ~= "" and t ~= "nevermind" and t ~= "cancel" and t ~= "no" and t ~= "goodbye"
+                    and t ~= "dragon tether" and t ~= "draco" and t ~= "ascension"
+                then
+                    state.payConfirmBtn = opt1
                 end
             end
         end
 
-        return ascensionBtn, actionBtn, sawQuestOrFlowerText, sawAlreadyV2Text
+        return state
+    end
+
+    local function DismissGoodLuckWithoutNevermind()
+        pcall(function()
+            local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
+            if main and main:FindFirstChild("Dialogue") then
+                main.Dialogue.Visible = false
+            end
+            if main and main:FindFirstChild("Skills") then
+                main.Skills.Visible = true
+            end
+            local cam = Workspace.CurrentCamera
+            if cam and cam.CameraType == Enum.CameraType.Scriptable then
+                cam.CameraType = Enum.CameraType.Custom
+            end
+        end)
     end
 
     local function InteractDracoV2AtWizard(tryFinishUpgrade)
@@ -14520,95 +14605,169 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         local rf = GetDragonQuestRF()
         local beliBefore = ReadLivePlayerStats().beli
-        local questAccepted = false
 
-        for attempt = 1, 3 do
+        for attempt = 1, 4 do
             if HasDracoV2Local() then
-                CloseDragonWizardGui()
+                DismissGoodLuckWithoutNevermind()
                 getgenv().DracoV2Completed = true
                 return "completed"
             end
 
             local root = HumanoidRootPart()
-            if not root or (root.Position - DRAGON_WIZARD_POS.Position).Magnitude > 22 then
+            if not root or (root.Position - DRAGON_WIZARD_POS.Position).Magnitude > 18 then
                 if not GoToDragonWizard() then break end
             end
 
             SetDojoStatus(tryFinishUpgrade
-                and string.format("🐉 Đang trả 5 Fire Flowers & 1M$ nâng cấp Tộc Rồng V2 (lần %d)...", attempt)
-                or string.format("🐉 Đang nhận nhiệm vụ Tộc Rồng V2 (Ascension) tại Dragon Wizard (lần %d)...", attempt))
+                and string.format("🐉 Đang trả 5 Fire Flowers & 1M$ nâng cấp Draco V2 (lần %d/4)...", attempt)
+                or string.format("🐉 Đang mở Dragon Wizard -> chọn Ascension -> Begin (lần %d/4)...", attempt))
 
             OpenDragonWizardDialogue(FindDragonWizardNPC())
-            local pollEnd = tick() + 2.6
-            local clickedAsc = false
 
-            while tick() < pollEnd do
-                if HasDracoV2Local() then break end
-                local ascBtn, actBtn, sawFlowerTxt, sawV2DoneTxt = ScanAscensionWizardDialogue()
-                if sawFlowerTxt then questAccepted = true end
-                if sawV2DoneTxt and not sawFlowerTxt then
-                    CloseDragonWizardGui()
+            -- BƯỚC 1: Chờ nút Ascension xuất hiện ("Welcome back, young dragon.") và bấm Ascension
+            local clickedAsc = false
+            local lastAscClickAt = 0
+            local step1End = tick() + 4.2
+            while tick() < step1End do
+                if HasDracoV2Local() then return "completed" end
+                local st = ScanAscensionWizardDialogue()
+                if st.sawAlreadyV2 then
+                    DismissGoodLuckWithoutNevermind()
                     getgenv().DracoV2Completed = true
                     return "completed"
                 end
-
-                if ascBtn and not clickedAsc then
+                if st.beginBtn or st.sawAcquireFlowers or st.sawGoodLuck or (clickedAsc and not st.ascensionBtn and not st.sawWelcome) then
                     clickedAsc = true
-                    questAccepted = true
-                    ClickWizardChoice(ascBtn)
-                    task.wait(0.45)
-                elseif actBtn then
-                    questAccepted = true
-                    ClickWizardChoice(actBtn)
-                    task.wait(0.5)
                     break
                 end
-                task.wait(0.15)
+                if st.ascensionBtn and (tick() - lastAscClickAt >= 0.85) then
+                    clickedAsc = true
+                    lastAscClickAt = tick()
+                    SetDojoStatus("🐉 Đã thấy nút Ascension -> Đang bấm Ascension...")
+                    ClickAscensionButtonSafely(st.ascensionBtn)
+                end
+                task.wait(0.12)
             end
 
-            if rf then
-                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" }) end)
-                task.wait(0.25)
-                local okUp, resUp = pcall(function()
-                    return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Upgrade" })
-                end)
-                print("[DragonWizard] Command Upgrade ->", okUp, resUp)
-                if okUp and resUp ~= nil then
-                    questAccepted = true
-                    if type(resUp) == "string" then
-                        local low = CleanWizardText(resUp)
-                        if low:find("terrorshark", 1, true) or low:find("already", 1, true) then
-                            getgenv().DracoV2Completed = true
+            if not tryFinishUpgrade then
+                -- BƯỚC 2: Đợi chạy hết chữ "Very well. You'll need to acquire five Fire Flowers..." -> bấm Begin
+                local clickedBegin = false
+                local lastBeginClickAt = 0
+                local confirmedGoodLuck = false
+                local ascDoneAt = tick()
+                local step2End = ascDoneAt + 5.5
+
+                while tick() < step2End do
+                    if HasDracoV2Local() then return "completed" end
+                    local st = ScanAscensionWizardDialogue()
+
+                    if st.sawAlreadyV2 then
+                        DismissGoodLuckWithoutNevermind()
+                        getgenv().DracoV2Completed = true
+                        return "completed"
+                    end
+                    if st.sawGoodLuck then
+                        confirmedGoodLuck = true
+                        break
+                    end
+                    if st.beginBtn and (tick() - lastBeginClickAt >= 0.9) then
+                        clickedBegin = true
+                        lastBeginClickAt = tick()
+                        SetDojoStatus("🐉 Đã hiện nút Begin -> Đang bấm Begin nhận nhiệm vụ...")
+                        ClickAscensionButtonSafely(st.beginBtn)
+                    elseif clickedAsc and not clickedBegin and st.sawAlreadyActiveNoBegin and not st.beginBtn and (tick() - ascDoneAt >= 2.2) then
+                        -- Trường hợp nhiệm vụ đã được nhận từ phiên trước (NPC báo chưa đủ hoa và không có nút Begin)
+                        confirmedGoodLuck = true
+                        break
+                    end
+                    task.wait(0.12)
+                end
+
+                -- BƯỚC 3: Sau khi bấm Begin, bắt buộc chờ xác nhận chữ "Good luck." hiện lên như trong video
+                if clickedBegin and not confirmedGoodLuck then
+                    local step3End = tick() + 4.2
+                    while tick() < step3End do
+                        local st = ScanAscensionWizardDialogue()
+                        if st.sawGoodLuck then
+                            confirmedGoodLuck = true
+                            break
                         end
-                    elseif type(resUp) == "table" and (resUp.Upgraded == true or resUp.Completed == true or (tonumber(resUp.Stage or resUp.Level) or 0) >= 2) then
+                        if st.beginBtn and (tick() - lastBeginClickAt >= 1.0) then
+                            lastBeginClickAt = tick()
+                            ClickAscensionButtonSafely(st.beginBtn)
+                        end
+                        task.wait(0.1)
+                    end
+                end
+
+                if confirmedGoodLuck then
+                    SetDojoStatus("✅ Dragon Wizard đã báo 'Good luck.' -> Xác nhận nhận xong NV Draco V2!")
+                    task.wait(1.0)
+                    DismissGoodLuckWithoutNevermind()
+                    return "quest_confirmed"
+                end
+
+                -- Tuyệt đối KHÔNG bấm Nevermind khi chưa nhận xong, chỉ đóng nhẹ hoặc đợi thử lại
+                task.wait(0.6)
+                CloseDragonWizardGui()
+                task.wait(0.5)
+            else
+                -- CHẾ ĐỘ TRẢ 5 FIRE FLOWERS + 1,000,000$ ĐỂ LÊN DRACO V2
+                local stepPayEnd = tick() + 5.5
+                local lastPayClickAt = 0
+                while tick() < stepPayEnd do
+                    if HasDracoV2Local() then break end
+                    local st = ScanAscensionWizardDialogue()
+                    if st.sawAlreadyV2 then
+                        DismissGoodLuckWithoutNevermind()
+                        getgenv().DracoV2Completed = true
+                        return "completed"
+                    end
+                    local btnToClick = st.payConfirmBtn or st.beginBtn
+                    if btnToClick and (tick() - lastPayClickAt >= 0.9) then
+                        lastPayClickAt = tick()
+                        ClickAscensionButtonSafely(btnToClick)
+                    end
+                    local beliNow = ReadLivePlayerStats().beli
+                    if (beliBefore - beliNow) >= 900000 then
+                        break
+                    end
+                    task.wait(0.15)
+                end
+
+                if not HasDracoV2Local() and (beliBefore - ReadLivePlayerStats().beli) < 900000 and rf then
+                    pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" }) end)
+                    task.wait(0.25)
+                    local okUp, resUp = pcall(function()
+                        return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Upgrade" })
+                    end)
+                    if okUp and type(resUp) == "table" and (resUp.Upgraded == true or resUp.Completed == true or (tonumber(resUp.Stage or resUp.Level) or 0) >= 2) then
                         getgenv().DracoV2Completed = true
                     end
                 end
-            end
 
-            local waitCheck = tick() + (tryFinishUpgrade and 2.2 or 1.0)
-            while tick() < waitCheck do
-                local beliNow = ReadLivePlayerStats().beli
-                if HasDracoV2Local() or (tryFinishUpgrade and (beliBefore - beliNow >= 900000)) then
-                    CloseDragonWizardGui()
-                    getgenv().DracoV2Completed = true
-                    InvalidateInventoryCache()
-                    CachedServiceTables = nil
-                    LastGcMatScanAt = 0
-                    return "completed"
+                local waitVerify = tick() + 2.5
+                while tick() < waitVerify do
+                    local beliNow = ReadLivePlayerStats().beli
+                    if HasDracoV2Local() or (beliBefore - beliNow >= 900000) then
+                        DismissGoodLuckWithoutNevermind()
+                        getgenv().DracoV2Completed = true
+                        InvalidateInventoryCache()
+                        CachedServiceTables = nil
+                        LastGcMatScanAt = 0
+                        return "completed"
+                    end
+                    local st2 = ScanAscensionWizardDialogue()
+                    local btn2 = st2.payConfirmBtn or st2.beginBtn
+                    if btn2 then
+                        ClickAscensionButtonSafely(btn2)
+                    end
+                    task.wait(0.2)
                 end
-                local _, actBtn2 = ScanAscensionWizardDialogue()
-                if actBtn2 then
-                    ClickWizardChoice(actBtn2)
-                end
-                task.wait(0.2)
-            end
 
-            CloseDragonWizardGui()
-            if not tryFinishUpgrade and questAccepted then
-                return "quest_active"
+                CloseDragonWizardGui()
+                task.wait(0.5)
             end
-            task.wait(0.4)
         end
 
         CloseDragonWizardGui()
@@ -14616,7 +14775,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             getgenv().DracoV2Completed = true
             return "completed"
         end
-        return questAccepted and "quest_active" or "quest_pending"
+        return "quest_failed"
     end
 
     local function IsDracoV2FarmMob(mob)
@@ -14636,6 +14795,43 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             end
         end
         return true
+    end
+
+    -- Kiểm tra có người chơi khác ở gần bãi Forest Pirate không (loại trừ người đứng bên trong Mansion X > -12740)
+    local MANSION_SAFEZONE_CENTER = Vector3.new(-12546.0, 337.2, -7546.0)
+    local function FindNearbyPlayerAtForestPirateZone()
+        if getgenv().DojoDracoV2HopOnNearbyPlayer == false then
+            return nil, nil
+        end
+        local root = HumanoidRootPart()
+        if not root then return nil, nil end
+
+        local zoneCenter = GetForestPirateZoneData()
+        local maxZoneR = math.max(tonumber(getgenv().DojoDracoV2ZoneRadius) or 420, 220)
+        local myFlatDistFromZone = Vector2.new(root.Position.X - zoneCenter.X, root.Position.Z - zoneCenter.Z).Magnitude
+        if myFlatDistFromZone > (maxZoneR + 150) then
+            return nil, nil
+        end
+
+        local nearbyRadius = math.max(tonumber(getgenv().DojoDracoV2NearbyPlayerRadius) or 420, 200)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character then
+                local oHRP = p.Character:FindFirstChild("HumanoidRootPart")
+                local oHum = p.Character:FindFirstChildOfClass("Humanoid")
+                if oHRP and oHum and oHum.Health > 0 then
+                    local oPos = oHRP.Position
+                    local inMansionSafezone = (oPos.X > -12740) or ((oPos - MANSION_SAFEZONE_CENTER).Magnitude <= 255)
+                    if not inMansionSafezone then
+                        local dZone = Vector2.new(oPos.X - zoneCenter.X, oPos.Z - zoneCenter.Z).Magnitude
+                        local dMe = (oPos - root.Position).Magnitude
+                        if (dZone <= nearbyRadius and math.abs(oPos.Y - zoneCenter.Y) <= 260) or dMe <= nearbyRadius then
+                            return p, math.floor(dMe)
+                        end
+                    end
+                end
+            end
+        end
+        return nil, nil
     end
 
     local function FindStoredForestPirateCFrame()
@@ -14786,7 +14982,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return vpX, vpY
     end
 
-    -- Đánh 1 mục tiêu bằng Combo: Dragonheart kéo xuống <= 40% HP -> Dragonstorm đánh thường (M1) + Skill (Z, X) kết liễu
     local function FightMobWithHeartAndStorm(mob, curFlowers, flowerGoal)
         local mobHum = mob and mob:FindFirstChildOfClass("Humanoid")
         local mobHRP = mob and mob:FindFirstChild("HumanoidRootPart")
@@ -14804,7 +14999,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         CombatState.CurrentMob = mob
         CombatState.TrackOrigin(mob)
 
-        -- Phanh Stepped chạy trước Heartbeat mỗi frame: khóa cứng FastAttack ngay khoảnh khắc máu quái chạm <= 40%
         local steppedBrakeConn = nil
         steppedBrakeConn = RunService.Stepped:Connect(function()
             if not mob or not mob.Parent or not mobHum or not mobHum.Parent then
@@ -14822,6 +15016,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         local skillToggle = 1
         local holdBurstStartedAt = 0
         local lastShootRemoteAt = 0
+        local lastPlayerCheckAt = 0
         local lastHp = mobHum.Health
         local noDmgSec = 0
         local lastTick = tick()
@@ -14859,13 +15054,25 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     break
                 end
 
-                -- Ưu tiên số 1: Hễ có Fire Flower mọc ra trên bản đồ là ngắt đánh lao đi nhặt ngay!
+                -- Ưu tiên 1: Có Fire Flower trên mặt đất -> nhặt ngay trước khi làm bất kỳ việc gì khác
                 if HasCollectibleFireFlower() then
                     ReleaseStormMouseHold(stormTool)
                     Farming = false
                     K4CancelMoveTween()
                     CollectNearbyFireFlowers()
                     break
+                end
+
+                -- Ưu tiên 2: Có người chơi khác ở gần bãi Forest Pirate -> ngắt đánh ngay để ra ngoài Hop Server
+                if now - lastPlayerCheckAt >= 0.35 then
+                    lastPlayerCheckAt = now
+                    local nearPlr = FindNearbyPlayerAtForestPirateZone()
+                    if nearPlr then
+                        ReleaseStormMouseHold(stormTool)
+                        Farming = false
+                        K4CancelMoveTween()
+                        break
+                    end
                 end
 
                 if not heartTool or not heartTool.Parent then heartTool = FindDragonheartTool() end
@@ -14891,7 +15098,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 end
 
                 if hpRatio > cutOffPct and heartTool then
-                    -- GIAI ĐOẠN 1: Dùng Dragonheart đánh quái xuống 40% máu (chỉ đánh những con > 40% HP)
                     ReleaseStormMouseHold(stormTool)
                     followOpts.FollowOffset = swordOffset
                     if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
@@ -14910,7 +15116,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     SetDojoStatus(string.format("⚔️ Dragonheart kéo máu (%d%% -> 40%%) | Hoa lửa: %d/%d | Storm Mas: %d",
                         math.floor(hpRatio * 100), curFlowers, flowerGoal, mas(stormTool)))
                 else
-                    -- GIAI ĐOẠN 2: Máu <= 40% -> Đổi sang Dragonstorm vừa đánh thường (M1) vừa dùng Skill (Z, X) kết liễu!
                     Farming = false
                     CurrentTargetFilter = nil
 
@@ -14925,7 +15130,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     local vpX, vpY = AimCharacterAndCameraAt(aimPos)
                     local stormMas = mas(stormTool)
 
-                    -- Xả Skill Z (>=150 Mas) & Skill X (>=250/300 Mas) xen kẽ giữa các loạt bắn thường M1
                     local canUseZ = (stormMas >= 150)
                     local canUseX = (stormMas >= 250)
                     if eqStorm and (canUseZ or canUseX) and (now - lastSkillAt >= 1.75) and (root.Position - mobHRP.Position).Magnitude <= 35 then
@@ -14956,7 +15160,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         holdBurstStartedAt = 0
                     end
 
-                    -- Đánh thường M1 liên thanh (Hold burst 1.25s + nhả 0.10s chống kẹt nhiệt + hỗ trợ RE/ShootGunEvent)
                     if eqStorm and mob.Parent and mobHum.Health > 0 then
                         vpX, vpY = AimCharacterAndCameraAt(aimPos)
                         if not stormMouseHeld then
@@ -15022,14 +15225,15 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return killed
     end
 
+    -- Dùng file đánh dấu mới (chỉ ghi khi thực sự thấy "Good luck."), bỏ qua file cũ bị ghi nhầm từ v18-v22
     local function GetDracoV2QuestMarkerFile()
-        return "draco_v2_quest_" .. string.lower(tostring(LocalPlayer.Name)) .. ".txt"
+        return "draco_v2_goodluck_" .. string.lower(tostring(LocalPlayer.Name)) .. ".txt"
     end
 
     local function MarkDracoV2QuestAccepted()
         getgenv().DracoV2QuestAccepted = true
         if type(writefile) == "function" then
-            pcall(writefile, GetDracoV2QuestMarkerFile(), "accepted")
+            pcall(writefile, GetDracoV2QuestMarkerFile(), "good_luck_confirmed")
         end
     end
 
@@ -15042,28 +15246,41 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             MarkDracoV2QuestAccepted()
             return true
         end
-        if type(isfile) == "function" then
-            local okFile, exists = pcall(isfile, GetDracoV2QuestMarkerFile())
+        if type(isfile) == "function" and type(readfile) == "function" then
+            local markerPath = GetDracoV2QuestMarkerFile()
+            local okFile, exists = pcall(isfile, markerPath)
             if okFile and exists == true then
-                getgenv().DracoV2QuestAccepted = true
-                return true
+                local okRead, content = pcall(readfile, markerPath)
+                if okRead and tostring(content or ""):find("good_luck_confirmed", 1, true) then
+                    getgenv().DracoV2QuestAccepted = true
+                    return true
+                end
             end
         end
         return false
     end
 
-    local function TryHopServerForFireFlower(reasonText)
-        if getgenv().DojoDracoV2AutoHop == false then
+    local function TryHopServerForFireFlower(reasonText, forceHop)
+        if not forceHop and getgenv().DojoDracoV2AutoHop ~= true then
             return false
         end
         ReleaseStormMouseHold()
         Farming = false
         CurrentTargetFilter = nil
         K4CancelMoveTween()
-        MarkDracoV2QuestAccepted()
+
+        -- Nhấc nhân vật lên độ cao an toàn để không bị người ở gần đánh chết trong lúc chờ đổi Server
+        local root = HumanoidRootPart()
+        if root then
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.new(root.Position.X, math.max(root.Position.Y + 130, 520), root.Position.Z)
+            end)
+        end
+
         local hopFn = getgenv().DojoHopServerSea3
         if type(hopFn) == "function" then
-            local maxP = tonumber(getgenv().DojoDracoV2MaxPlayers) or tonumber(getgenv().DojoPurpleMaxPlayers) or 6
+            local maxP = tonumber(getgenv().DojoDracoV2MaxPlayers) or 5
             return hopFn(reasonText, maxP)
         end
         return false
@@ -15080,30 +15297,38 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         if HasDracoV2Local() then
             getgenv().DracoV2Completed = true
         elseif wantV2 then
-            local initFlowers = GetMaterialCount("Fire Flower", true)
-            local initBeli = ReadLivePlayerStats().beli
+            -- Vòng lặp bắt buộc: Chưa thấy "Good luck." (hoặc chưa có sẵn >= 1 Fire Flower) thì KHÔNG ĐƯỢC đi farm!
+            while not HasDracoV2Local() do
+                local initFlowers = GetMaterialCount("Fire Flower", true)
+                local initBeli = ReadLivePlayerStats().beli
 
-            -- Nếu đã đủ 5/5 Fire Flowers & >= 1M$ ngay khi vào game -> bay thẳng qua Dragon Wizard nâng cấp V2 luôn!
-            if initFlowers >= flowerGoal and initBeli >= beliGoal then
-                MarkDracoV2QuestAccepted()
-                SetDojoProgress(string.format("Draco V2 (Đủ %d/%d Hoa -> Nâng cấp)", initFlowers, flowerGoal), flowerGoal, flowerGoal)
-                local upInit = InteractDracoV2AtWizard(true)
-                if upInit == "completed" or HasDracoV2Local() then
-                    getgenv().DracoV2Completed = true
-                    RefreshAllBeltsUI(true)
-                end
-            -- Chỉ nhận nhiệm vụ Draco V2 đúng 1 lần đầu tiên; nếu đã nhận trước đó (hoặc vừa Hop Server sang) thì KHÔNG bay lại Dragon Wizard!
-            elseif IsDracoV2QuestAlreadyAccepted(initFlowers) then
-                SetDojoProgress(string.format("Draco V2 (Hoa %d/%d)", initFlowers, flowerGoal), math.min(initFlowers, flowerGoal), flowerGoal)
-                SetDojoStatus(string.format("🐉 Đã nhận NV Draco V2 từ trước (Hoa %d/%d) -> Không nhận lại, ra thẳng bãi farm!", initFlowers, flowerGoal))
-            else
-                SetDojoProgress("Tộc Rồng V2 (Nhận Quest lần đầu)", 0, flowerGoal)
-                local initWiz = InteractDracoV2AtWizard(false)
-                if initWiz == "completed" or HasDracoV2Local() then
-                    getgenv().DracoV2Completed = true
+                if initFlowers >= flowerGoal and initBeli >= beliGoal then
                     MarkDracoV2QuestAccepted()
-                elseif initWiz == "quest_active" or initWiz == "quest_pending" then
-                    MarkDracoV2QuestAccepted()
+                    SetDojoProgress(string.format("Draco V2 (Đủ %d/%d Hoa -> Nâng cấp)", initFlowers, flowerGoal), flowerGoal, flowerGoal)
+                    local upInit = InteractDracoV2AtWizard(true)
+                    if upInit == "completed" or HasDracoV2Local() then
+                        getgenv().DracoV2Completed = true
+                        RefreshAllBeltsUI(true)
+                    end
+                    break
+                elseif IsDracoV2QuestAlreadyAccepted(initFlowers) then
+                    SetDojoProgress(string.format("Draco V2 (Hoa %d/%d)", initFlowers, flowerGoal), math.min(initFlowers, flowerGoal), flowerGoal)
+                    SetDojoStatus(string.format("🐉 Đã xác nhận NV Draco V2 ('Good luck.') | Hoa %d/%d -> Ra thẳng bãi Forest Pirate!", initFlowers, flowerGoal))
+                    break
+                else
+                    SetDojoProgress("Tộc Rồng V2 (Nhận Quest: Ascension -> Begin)", 0, flowerGoal)
+                    local initWiz = InteractDracoV2AtWizard(false)
+                    if initWiz == "completed" or HasDracoV2Local() then
+                        getgenv().DracoV2Completed = true
+                        MarkDracoV2QuestAccepted()
+                        break
+                    elseif initWiz == "quest_confirmed" then
+                        MarkDracoV2QuestAccepted()
+                        break
+                    else
+                        SetDojoStatus("⚠️ Chưa hiện 'Good luck.' tại Dragon Wizard -> Chờ 1.5s thử nhận lại NV Draco V2...")
+                        task.wait(1.5)
+                    end
                 end
             end
         end
@@ -15128,7 +15353,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 return true
             end
 
-            -- Kiểm tra nhặt Fire Flower ngay nếu có trên mặt đất
+            -- 1. Nhặt Fire Flower trước tiên nếu có sẵn dưới đất
             local pickedNow = CollectNearbyFireFlowers()
             local curFlowers = GetMaterialCount("Fire Flower", pickedNow == true)
             local curBeli = ReadLivePlayerStats().beli
@@ -15151,18 +15376,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 )
             end
 
-            -- Vừa nhặt được thêm Fire Flower mới mà vẫn < 5 bông -> Hop Server ngay để bỏ qua cooldown 5-15p của server cũ (sang server mới không cần nhận lại Quest)
-            if not v2Done and curFlowers > lastKnownFlowers then
-                lastKnownFlowers = curFlowers
-                serverFarmStartedAt = tick()
-                if curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true then
-                    SetDojoStatus(string.format("🌺 Đã nhặt Fire Flower (%d/%d) -> Hop Server săn bông tiếp theo (không cần nhận lại Quest)...", curFlowers, flowerGoal))
-                    task.wait(0.4)
-                    TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", curFlowers, flowerGoal))
-                end
-            end
-
-            -- Đủ 5 Fire Flowers + >= 1,000,000 Beli -> Bay về Dragon Wizard nâng cấp lên Draco V2!
+            -- 2. Đủ 5 Fire Flowers + >= 1,000,000 Beli -> Bay về Dragon Wizard nâng cấp lên Draco V2!
             if not v2Done and curFlowers >= flowerGoal and curBeli >= beliGoal and (tick() - lastUpgradeTryAt >= 20) then
                 lastUpgradeTryAt = tick()
                 curFlowers = GetMaterialCount("Fire Flower", true)
@@ -15176,16 +15390,36 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 end
             end
 
-            -- Nếu farm trong 1 server quá lâu (mặc định 7 phút) chưa ra bông Fire Flower nào -> tự Hop Server làm mới cooldown
-            if not v2Done and curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true and (tick() - serverFarmStartedAt >= noFlowerHopLimit) then
-                serverFarmStartedAt = tick()
-                SetDojoStatus(string.format("⏳ Quá %ds chưa mọc Fire Flower (%d/%d) -> Hop Server mới (không cần nhận lại Quest)...",
-                    math.floor(noFlowerHopLimit), curFlowers, flowerGoal))
-                task.wait(0.3)
-                TryHopServerForFireFlower(string.format("Đổi Server săn Fire Flower %d/%d", curFlowers, flowerGoal))
+            -- 3. Có người chơi khác ở gần bãi Forest Pirate -> Bắt buộc Hop Server ngay lập tức (forceHop = true)
+            local nearPlr, nearDist = FindNearbyPlayerAtForestPirateZone()
+            if nearPlr then
+                CollectNearbyFireFlowers()
+                SetDojoStatus(string.format("⚠️ Có người ở gần (%s - %dm) -> Đang Hop Server tránh KS/PvP...", tostring(nearPlr.Name), nearDist or 0))
+                task.wait(0.2)
+                TryHopServerForFireFlower(string.format("Né người ở gần (%s)", tostring(nearPlr.Name)), true)
+                task.wait(0.5)
+                continue
             end
 
-            -- Chỉ đánh Forest Pirate quanh khu vực làng bên ngoài Mansion; rơi ra Fire Flower là bay tới nhặt ngay!
+            if not v2Done and curFlowers > lastKnownFlowers then
+                lastKnownFlowers = curFlowers
+                serverFarmStartedAt = tick()
+                if curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true then
+                    SetDojoStatus(string.format("🌺 Đã nhặt Fire Flower (%d/%d) -> Hop Server săn bông tiếp theo...", curFlowers, flowerGoal))
+                    task.wait(0.4)
+                    TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", curFlowers, flowerGoal), false)
+                end
+            end
+
+            if not v2Done and curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true and (tick() - serverFarmStartedAt >= noFlowerHopLimit) then
+                serverFarmStartedAt = tick()
+                SetDojoStatus(string.format("⏳ Quá %ds chưa mọc Fire Flower (%d/%d) -> Hop Server mới...",
+                    math.floor(noFlowerHopLimit), curFlowers, flowerGoal))
+                task.wait(0.3)
+                TryHopServerForFireFlower(string.format("Đổi Server săn Fire Flower %d/%d", curFlowers, flowerGoal), false)
+            end
+
+            -- 4. Đánh Forest Pirate quanh khu vực làng bên ngoài Mansion; rơi ra Fire Flower là nhặt ngay
             local hum, root = Humanoid(), HumanoidRootPart()
             if not hum or not root or hum.Health <= 0 then
                 ReleaseStormMouseHold()
@@ -15197,10 +15431,18 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     GoToTurtleMasterySpot(1, curFlowers, flowerGoal, curMas)
                 end
 
+                local nearAfterMove, nearDist2 = FindNearbyPlayerAtForestPirateZone()
+                if nearAfterMove then
+                    CollectNearbyFireFlowers()
+                    SetDojoStatus(string.format("⚠️ Có người ở gần bãi Forest Pirate (%s - %dm) -> Hop Server...", tostring(nearAfterMove.Name), nearDist2 or 0))
+                    TryHopServerForFireFlower(string.format("Né người ở gần (%s)", tostring(nearAfterMove.Name)), true)
+                    task.wait(0.5)
+                    continue
+                end
+
                 local mob = GetNearestMob(IsDracoV2FarmMob)
                 if mob then
                     FightMobWithHeartAndStorm(mob, curFlowers, flowerGoal)
-                    -- Quét nhặt ngay sau khi hạ Forest Pirate (phòng hoa mọc trễ vài nhịp sau khi quái chết)
                     for _ = 1, 3 do
                         if HasCollectibleFireFlower() then
                             CollectNearbyFireFlowers()
@@ -15211,12 +15453,12 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 if postFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true then
                                     SetDojoStatus(string.format("🌺 Đã nhặt Fire Flower (%d/%d) -> Hop Server săn bông tiếp theo...", postFlowers, flowerGoal))
                                     task.wait(0.4)
-                                    TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", postFlowers, flowerGoal))
+                                    TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", postFlowers, flowerGoal), false)
                                 end
                             end
                             break
                         end
-                        if GetNearestMob(IsDracoV2FarmMob) ~= nil then
+                        if FindNearbyPlayerAtForestPirateZone() ~= nil or GetNearestMob(IsDracoV2FarmMob) ~= nil then
                             break
                         end
                         task.wait(0.15)
@@ -15224,14 +15466,13 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 else
                     GoToTurtleMasterySpot(spotIdx, curFlowers, flowerGoal, curMas)
                     spotIdx = (spotIdx % math.max(#zoneSpots, 1)) + 1
-                    -- Trong 20s chờ 6 con Forest Pirate hồi sinh, đứng ngay trong làng quét Fire Flower liên tục
                     local waitWaveEnd = tick() + 1.2
                     while tick() < waitWaveEnd do
                         if HasCollectibleFireFlower() then
                             CollectNearbyFireFlowers()
                             break
                         end
-                        if GetNearestMob(IsDracoV2FarmMob) ~= nil then
+                        if FindNearbyPlayerAtForestPirateZone() ~= nil or GetNearestMob(IsDracoV2FarmMob) ~= nil then
                             break
                         end
                         task.wait(0.15)
