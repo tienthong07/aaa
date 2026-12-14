@@ -13126,7 +13126,9 @@ getgenv().TargetFireFlowers = tonumber(getgenv().TargetFireFlowers) or 5
 getgenv().TargetDracoV2Beli = tonumber(getgenv().TargetDracoV2Beli) or 1000000
 getgenv().TargetDragonstormMastery = tonumber(getgenv().TargetDragonstormMastery) or 0 -- Đặt 500 nếu muốn ép farm đủ 500 Mastery ngay cả sau khi đã lên Draco V2
 getgenv().DragonheartCutOffPct = tonumber(getgenv().DragonheartCutOffPct) or 0.40
-getgenv().DojoDracoV2AutoHop = (getgenv().DojoDracoV2AutoHop == nil) and true or getgenv().DojoDracoV2AutoHop
+getgenv().DojoDracoV2ZoneRadius = tonumber(getgenv().DojoDracoV2ZoneRadius) or 420 -- Bán kính khóa chặt quanh khu làng Forest Pirate (Floating Turtle)
+getgenv().DojoDracoV2FlowerRadius = tonumber(getgenv().DojoDracoV2FlowerRadius) or 680 -- Bán kính quét nhặt Fire Flower rơi ra quanh khu vực Forest Pirate
+getgenv().DojoDracoV2AutoHop = (getgenv().DojoDracoV2AutoHop == nil) and false or getgenv().DojoDracoV2AutoHop -- Mặc định đứng cày Forest Pirate tại chỗ, rơi hoa là nhặt
 getgenv().DojoDracoV2MaxPlayers = tonumber(getgenv().DojoDracoV2MaxPlayers) or 6
 getgenv().DojoDracoV2NoFlowerHopSec = tonumber(getgenv().DojoDracoV2NoFlowerHopSec) or 420
 
@@ -13174,10 +13176,46 @@ end
 local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDracoV2AndStormMastery, CheckHasDracoRace, CheckHasDracoV2 = (function()
     local DRAGON_WIZARD_POS = CFrame.new(5773.936035, 1209.442871, 809.224548)
     local MANSION_PORTAL_VEC = Vector3.new(-12471.169921875, 374.94024658203125, -7551.677734375)
-    local TURTLE_FARM_SPOTS = {
-        CFrame.new(-13446.0, 428.0, -7760.0), -- Forest Pirate [Lv. 1825]
-        CFrame.new(-13510.0, 484.0, -6985.0), -- Mythological Pirate [Lv. 1850]
+    local FOREST_PIRATE_DEFAULT_CENTER = Vector3.new(-13446.0, 338.0, -7760.0)
+    local FOREST_PIRATE_FALLBACK_SPOTS = {
+        CFrame.new(-13446.0, 372.0, -7760.0), -- Tâm làng Forest Pirate [Lv. 1825]
+        CFrame.new(-13365.0, 368.0, -7695.0), -- Cổng đông làng Forest Pirate (sát Mansion)
+        CFrame.new(-13525.0, 368.0, -7815.0), -- Góc tây làng Forest Pirate
     }
+    local CachedForestPirateZone = { center = FOREST_PIRATE_DEFAULT_CENTER, spots = FOREST_PIRATE_FALLBACK_SPOTS, at = 0 }
+
+    local function GetForestPirateZoneData()
+        local now = os.clock()
+        if now - CachedForestPirateZone.at < 4.0 and #CachedForestPirateZone.spots > 0 then
+            return CachedForestPirateZone.center, CachedForestPirateZone.spots
+        end
+        CachedForestPirateZone.at = now
+
+        local rawSpawns = GetMobSpawnCFrames({ "forest pirate" })
+        local validSpawns = {}
+        local sumX, sumY, sumZ = 0, 0, 0
+        for _, cf in ipairs(rawSpawns) do
+            local p = cf.Position
+            if p.X < -11800 and p.X > -14800 and p.Z < -6700 and p.Z > -8900 then
+                validSpawns[#validSpawns + 1] = cf
+                sumX = sumX + p.X
+                sumY = sumY + p.Y
+                sumZ = sumZ + p.Z
+            end
+        end
+
+        if #validSpawns > 0 then
+            local cVec = Vector3.new(sumX / #validSpawns, (sumY / #validSpawns) - 18, sumZ / #validSpawns)
+            local patrol = { CFrame.new(cVec.X, cVec.Y + 34, cVec.Z) }
+            for _, spCF in ipairs(validSpawns) do
+                patrol[#patrol + 1] = CFrame.new(spCF.Position.X, math.max(spCF.Position.Y + 8, cVec.Y + 26), spCF.Position.Z)
+            end
+            CachedForestPirateZone.center = cVec
+            CachedForestPirateZone.spots = patrol
+        end
+
+        return CachedForestPirateZone.center, CachedForestPirateZone.spots
+    end
 
     local function FindDragonWizardNPC()
         local npcs = Workspace:FindFirstChild("NPCs")
@@ -14134,18 +14172,65 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return (tool.Parent == char) and tool or nil
     end
 
-    local function ExtractFlowerPart(obj)
+    local LastSpatialFlowerScanAt = 0
+
+    local function InspectActiveFireFlower(obj)
         if not obj or not obj.Parent then return nil end
-        if obj:IsA("BasePart") then return obj end
-        return obj:FindFirstChild("Handle")
+        if obj:GetAttribute("Active") == false or obj:GetAttribute("Spawned") == false or obj:GetAttribute("Collected") == true then
+            return nil
+        end
+
+        if obj:IsA("BasePart") then
+            local hasPrompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+            local hasVfx = obj:FindFirstChildWhichIsA("ParticleEmitter", true) or obj:FindFirstChildWhichIsA("Fire", true)
+            if obj.Transparency >= 0.98 and not (hasPrompt and hasPrompt.Enabled) and not (hasVfx and hasVfx.Enabled) then
+                return nil
+            end
+            return obj
+        end
+
+        local promptPart, touchPart, visiblePart, anyPart = nil, nil, nil, nil
+        local hasEnabledPrompt, hasActiveVfx = false, false
+
+        for _, d in ipairs(obj:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                hasEnabledPrompt = true
+                if d.Parent and d.Parent:IsA("BasePart") then
+                    promptPart = promptPart or d.Parent
+                elseif d.Parent and d.Parent:IsA("Attachment") and d.Parent.Parent and d.Parent.Parent:IsA("BasePart") then
+                    promptPart = promptPart or d.Parent.Parent
+                end
+            elseif (d:IsA("ParticleEmitter") or d:IsA("Fire") or d:IsA("Sparkles")) and d.Enabled then
+                hasActiveVfx = true
+            elseif d:IsA("BasePart") then
+                anyPart = anyPart or d
+                if d.Transparency < 0.96 then
+                    visiblePart = visiblePart or d
+                end
+                if d:FindFirstChildOfClass("TouchTransmitter") then
+                    touchPart = touchPart or d
+                end
+            end
+        end
+
+        if not visiblePart and not hasEnabledPrompt and not hasActiveVfx then
+            return nil
+        end
+        return promptPart
+            or touchPart
+            or visiblePart
+            or obj:FindFirstChild("Handle")
             or obj:FindFirstChild("Part")
-            or obj:FindFirstChildWhichIsA("BasePart", true)
+            or (obj:IsA("Model") and obj.PrimaryPart)
+            or anyPart
     end
 
     local function FindAllFireFlowerPickups()
         local root = HumanoidRootPart()
         if not root then return {} end
         local now = tick()
+        local zoneCenter = GetForestPirateZoneData()
+        local maxFlowerRadius = math.max(tonumber(getgenv().DojoDracoV2FlowerRadius) or 680, 350)
         local list, seen = {}, {}
 
         local function tryAddFlower(obj)
@@ -14153,31 +14238,40 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if IgnoreFlowerUntil[obj] and now < IgnoreFlowerUntil[obj] then return end
             if LocalPlayer.Character and (obj == LocalPlayer.Character or obj:IsDescendantOf(LocalPlayer.Character)) then return end
             if obj:FindFirstAncestorOfClass("Tool") then return end
+            local charsFolder = Workspace:FindFirstChild("Characters")
+            local enemiesFolder = Workspace:FindFirstChild("Enemies")
+            local npcsFolder = Workspace:FindFirstChild("NPCs")
+            if (charsFolder and obj:IsDescendantOf(charsFolder))
+                or (enemiesFolder and obj:IsDescendantOf(enemiesFolder))
+                or (npcsFolder and obj:IsDescendantOf(npcsFolder))
+            then
+                return
+            end
 
-            local part = ExtractFlowerPart(obj)
+            local part = InspectActiveFireFlower(obj)
             if part and part.Parent and part.Position.Y > -50 then
-                seen[obj] = true
-                table.insert(list, {
-                    obj = obj,
-                    part = part,
-                    dist = (part.Position - root.Position).Magnitude,
-                })
+                local distFromZone = (Vector2.new(part.Position.X - zoneCenter.X, part.Position.Z - zoneCenter.Z)).Magnitude
+                local distFromMe = (part.Position - root.Position).Magnitude
+                if distFromZone <= maxFlowerRadius or distFromMe <= maxFlowerRadius then
+                    seen[obj] = true
+                    seen[part] = true
+                    table.insert(list, {
+                        obj = obj,
+                        part = part,
+                        dist = distFromMe,
+                    })
+                end
             end
         end
 
         -- Ưu tiên 1: Thư mục chuẩn Workspace.FireFlowers của Blox Fruits
         for _, folderName in ipairs({ "FireFlowers", "FireFlower", "Flowers" }) do
-            local ffFolder = Workspace:FindFirstChild(folderName)
-            if ffFolder then
-                for _, ch in ipairs(ffFolder:GetChildren()) do
-                    tryAddFlower(ch)
-                end
-            end
-            local mapObj = Workspace:FindFirstChild("Map")
-            local mapFF = mapObj and mapObj:FindFirstChild(folderName)
-            if mapFF then
-                for _, ch in ipairs(mapFF:GetChildren()) do
-                    tryAddFlower(ch)
+            for _, parentObj in ipairs({ Workspace, Workspace:FindFirstChild("Map"), Workspace:FindFirstChild("_WorldOrigin") }) do
+                local ffFolder = parentObj and parentObj:FindFirstChild(folderName)
+                if ffFolder then
+                    for _, ch in ipairs(ffFolder:GetChildren()) do
+                        tryAddFlower(ch)
+                    end
                 end
             end
         end
@@ -14190,6 +14284,39 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         local low = string.lower(ch.Name)
                         if low:find("fireflower", 1, true) or low:find("fire flower", 1, true) then
                             tryAddFlower(ch)
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Ưu tiên 3: Quét không gian hộp 3D ngay quanh khu vực làng Forest Pirate (bắt mọi Fire Flower mọc dưới đất / bụi cây trong khu vực)
+        if #list == 0 and (os.clock() - LastSpatialFlowerScanAt >= 0.65) then
+            LastSpatialFlowerScanAt = os.clock()
+            local okBox, boxParts = pcall(function()
+                return Workspace:GetPartBoundsInBox(
+                    CFrame.new(zoneCenter),
+                    Vector3.new(maxFlowerRadius * 1.6, 360, maxFlowerRadius * 1.6)
+                )
+            end)
+            if okBox and type(boxParts) == "table" then
+                for _, bp in ipairs(boxParts) do
+                    if bp and bp.Parent and not seen[bp] then
+                        local pLow = string.lower(bp.Name)
+                        local par = bp.Parent
+                        local parLow = par and string.lower(par.Name) or ""
+                        if pLow:find("fireflower", 1, true) or pLow:find("fire flower", 1, true) then
+                            tryAddFlower((par and par:IsA("Model") and par ~= Workspace) and par or bp)
+                        elseif parLow:find("fireflower", 1, true) or parLow:find("fire flower", 1, true) then
+                            tryAddFlower(par)
+                        else
+                            local pp = bp:FindFirstChildWhichIsA("ProximityPrompt") or (par and par:FindFirstChildWhichIsA("ProximityPrompt"))
+                            if pp and pp.Enabled then
+                                local ot = string.lower(tostring(pp.ObjectText or "")) .. " " .. string.lower(tostring(pp.ActionText or ""))
+                                if ot:find("fire flower", 1, true) or ot:find("fireflower", 1, true) then
+                                    tryAddFlower((par and par:IsA("Model") and par ~= Workspace) and par or bp)
+                                end
+                            end
                         end
                     end
                 end
@@ -14210,38 +14337,56 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         ReleaseStormMouseHold()
         Farming = false
+        CurrentTargetFilter = nil
         K4CancelMoveTween()
+        EnsureCharacterCanTouch()
 
+        local beforeCount = GetMaterialCount("Fire Flower", false)
         local pickedAny = false
+
         for _, item in ipairs(candidates) do
             local obj, part = item.obj, item.part
             if obj and obj.Parent and part and part.Parent then
-                SetDojoStatus(string.format("🌺 Phát hiện Fire Flower (cách %dm) -> Đang bay tới nhặt!", math.floor(item.dist)))
+                SetDojoStatus(string.format("🌺 Rơi ra Fire Flower quanh khu vực Forest Pirate (cách %dm) -> Bay tới nhặt!", math.floor(item.dist)))
                 local root = HumanoidRootPart()
-                if root and (root.Position - part.Position).Magnitude > 14 then
-                    SafeFlyTo(part.CFrame * CFrame.new(0, 3, 0), math.max(part.Position.Y + 95, 460))
-                    K4CancelMoveTween()
+                if root then
+                    local dNow = (root.Position - part.Position).Magnitude
+                    if dNow > 520 then
+                        SafeFlyTo(CFrame.new(part.Position + Vector3.new(0, 2.0, 0)), math.max(part.Position.Y + 90, 440))
+                        K4CancelMoveTween()
+                    elseif dNow > 10 then
+                        TweenTo(CFrame.new(part.Position + Vector3.new(0, 1.5, 0)), 250)
+                        K4CancelMoveTween()
+                    end
                 end
 
+                EnsureCharacterCanTouch()
                 local step = 0
-                local deadline = tick() + 2.5
+                local deadline = tick() + 2.8
                 while obj.Parent and part.Parent and tick() < deadline do
+                    if not InspectActiveFireFlower(obj) then
+                        break
+                    end
                     root = HumanoidRootPart()
                     if not root then break end
                     step = step + 1
-                    pcall(function() root.CanTouch = true end)
+                    pcall(function()
+                        root.CanTouch = true
+                        part.CanTouch = true
+                    end)
 
-                    local dy = (step % 2 == 0) and 0.2 or -0.2
+                    local dy = (step % 3 == 0 and 1.0) or (step % 2 == 0 and 0.25) or -0.15
                     root.AssemblyLinearVelocity = Vector3.zero
-                    root.CFrame = part.CFrame * CFrame.new(0, dy, 0)
+                    root.CFrame = CFrame.new(part.Position + Vector3.new(0, dy, 0))
 
                     if type(firetouchinterest) == "function" then
                         pcall(function()
                             firetouchinterest(root, part, 0)
                             firetouchinterest(root, part, 1)
-                            if obj:IsA("Model") then
+                            if obj:IsA("Model") or obj:IsA("Folder") then
                                 for _, d in ipairs(obj:GetDescendants()) do
                                     if d:IsA("BasePart") then
+                                        d.CanTouch = true
                                         firetouchinterest(root, d, 0)
                                         firetouchinterest(root, d, 1)
                                     end
@@ -14251,14 +14396,23 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     end
 
                     local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true) or part:FindFirstChildWhichIsA("ProximityPrompt", true)
-                    if prompt then
+                    if prompt and prompt.Enabled then
                         pcall(function()
                             prompt.HoldDuration = 0
                             prompt.RequiresLineOfSight = false
-                            if prompt.MaxActivationDistance < 40 then prompt.MaxActivationDistance = 40 end
+                            if prompt.MaxActivationDistance < 45 then prompt.MaxActivationDistance = 45 end
                             if type(fireproximityprompt) == "function" then
                                 fireproximityprompt(prompt)
                             end
+                            prompt:InputHoldBegin()
+                        end)
+                    end
+
+                    local clickDet = obj:FindFirstChildWhichIsA("ClickDetector", true) or part:FindFirstChildWhichIsA("ClickDetector", true)
+                    if clickDet and type(fireclickdetector) == "function" then
+                        pcall(function()
+                            if clickDet.MaxActivationDistance < 45 then clickDet.MaxActivationDistance = 45 end
+                            fireclickdetector(clickDet)
                         end)
                     end
 
@@ -14266,15 +14420,24 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
                         task.wait(0.06)
                         VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+                        if prompt and prompt.Parent then pcall(function() prompt:InputHoldEnd() end) end
                     else
                         task.wait(0.05)
+                    end
+
+                    if step % 8 == 0 then
+                        InvalidateInventoryCache()
+                        if GetMaterialCount("Fire Flower", true) > beforeCount then
+                            break
+                        end
                     end
                 end
 
                 if obj.Parent then
-                    IgnoreFlowerUntil[obj] = tick() + 4.0
+                    IgnoreFlowerUntil[obj] = tick() + 4.5
                 end
                 pickedAny = true
+                task.wait(0.25)
             end
         end
 
@@ -14282,7 +14445,10 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             InvalidateInventoryCache()
             CachedServiceTables = nil
             LastGcMatScanAt = 0
-            GetMaterialCount("Fire Flower", true)
+            local afterCount = GetMaterialCount("Fire Flower", true)
+            if afterCount > beforeCount then
+                SetDojoStatus(string.format("🌺 Đã nhặt thành công Fire Flower (%d/%d)!", afterCount, math.max(tonumber(getgenv().TargetFireFlowers) or 5, 5)))
+            end
         end
         return pickedAny
     end
@@ -14456,32 +14622,65 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
     local function IsDracoV2FarmMob(mob)
         if not mob or not mob.Parent then return false end
         local low = string.lower(tostring(mob.Name or ""))
-        return low:find("forest pirate", 1, true) ~= nil
-            or low:find("mythological pirate", 1, true) ~= nil
+        if low:find("forest pirate", 1, true) == nil then
+            return false
+        end
+        local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
+        if hrp then
+            local zoneCenter = GetForestPirateZoneData()
+            local maxZoneR = math.max(tonumber(getgenv().DojoDracoV2ZoneRadius) or 420, 220)
+            local checkPos = CombatState.OrigPos[mob] or hrp.Position
+            local flatDist = Vector2.new(checkPos.X - zoneCenter.X, checkPos.Z - zoneCenter.Z).Magnitude
+            if flatDist > maxZoneR then
+                return false
+            end
+        end
+        return true
     end
 
-    local function GoToTurtleMasterySpot(spotIndex)
-        local targetCF = TURTLE_FARM_SPOTS[((spotIndex - 1) % #TURTLE_FARM_SPOTS) + 1]
+    local function FindStoredForestPirateCFrame()
+        for _, m in ipairs(ReplicatedStorage:GetChildren()) do
+            if m:IsA("Model") and IsDracoV2FarmMob(m) then
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                if hrp and (not hum or hum.Health > 0) then
+                    return CFrame.new(hrp.Position + Vector3.new(0, 20, 0))
+                end
+            end
+        end
+        return nil
+    end
+
+    local function GoToTurtleMasterySpot(spotIndex, curFlowers, flowerGoal, curMas)
+        local zoneCenter, spots = GetForestPirateZoneData()
+        local storedCF = FindStoredForestPirateCFrame()
+        local targetCF = storedCF or spots[((spotIndex - 1) % #spots) + 1] or CFrame.new(zoneCenter + Vector3.new(0, 34, 0))
         local root = HumanoidRootPart()
         if not root then return false end
 
         local dist = (root.Position - targetCF.Position).Magnitude
-        if dist > 2000 then
+        if dist > 1800 then
             local commf = CommF()
             if commf then
-                SetDojoStatus("🐢 Dịch chuyển qua cổng Mansion tới bãi farm Draco V2 & Mastery...")
+                SetDojoStatus("🐢 Dịch chuyển qua cổng Mansion tới khu vực Forest Pirate...")
                 pcall(function()
                     commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC)
                 end)
-                task.wait(0.6)
+                task.wait(0.55)
             end
         end
 
         root = HumanoidRootPart()
-        if root and (root.Position - targetCF.Position).Magnitude > 90 then
-            SafeFlyTo(targetCF, 520)
-        else
-            TweenTo(targetCF, 240)
+        if not root then return false end
+        local dAfter = (root.Position - targetCF.Position).Magnitude
+        if dAfter > 260 then
+            SafeFlyTo(targetCF, 455)
+            K4CancelMoveTween()
+        elseif dAfter > 10 then
+            SetDojoStatus(string.format("🌲 Chờ Forest Pirate hồi sinh (20s) & quét Fire Flower | Hoa: %d/%d | Storm Mas: %d",
+                tonumber(curFlowers) or 0, tonumber(flowerGoal) or 5, tonumber(curMas) or 0))
+            TweenTo(targetCF, 235)
+            K4CancelMoveTween()
         end
         return true
     end
@@ -14524,7 +14723,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         end
 
         for _, v in ipairs(enemies:GetChildren()) do
-            if v ~= anchorMob and v.Name == anchorMob.Name and not CombatState.NoBring[v] then
+            if v ~= anchorMob and IsDracoV2FarmMob(v) and not CombatState.NoBring[v] then
                 local hum = v:FindFirstChildOfClass("Humanoid")
                 local hrp = v:FindFirstChild("HumanoidRootPart")
                 if hum and hrp and hum.Health > 0 then
@@ -14956,7 +15155,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if not v2Done and curFlowers > lastKnownFlowers then
                 lastKnownFlowers = curFlowers
                 serverFarmStartedAt = tick()
-                if curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop ~= false then
+                if curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true then
                     SetDojoStatus(string.format("🌺 Đã nhặt Fire Flower (%d/%d) -> Hop Server săn bông tiếp theo (không cần nhận lại Quest)...", curFlowers, flowerGoal))
                     task.wait(0.4)
                     TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", curFlowers, flowerGoal))
@@ -14978,7 +15177,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             end
 
             -- Nếu farm trong 1 server quá lâu (mặc định 7 phút) chưa ra bông Fire Flower nào -> tự Hop Server làm mới cooldown
-            if not v2Done and curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop ~= false and (tick() - serverFarmStartedAt >= noFlowerHopLimit) then
+            if not v2Done and curFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true and (tick() - serverFarmStartedAt >= noFlowerHopLimit) then
                 serverFarmStartedAt = tick()
                 SetDojoStatus(string.format("⏳ Quá %ds chưa mọc Fire Flower (%d/%d) -> Hop Server mới (không cần nhận lại Quest)...",
                     math.floor(noFlowerHopLimit), curFlowers, flowerGoal))
@@ -14986,32 +15185,57 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 TryHopServerForFireFlower(string.format("Đổi Server săn Fire Flower %d/%d", curFlowers, flowerGoal))
             end
 
-            -- Tìm & đánh quái Floating Turtle bằng Combo Dragonheart 40% -> Dragonstorm M1 + Skill
+            -- Chỉ đánh Forest Pirate quanh khu vực làng bên ngoài Mansion; rơi ra Fire Flower là bay tới nhặt ngay!
             local hum, root = Humanoid(), HumanoidRootPart()
             if not hum or not root or hum.Health <= 0 then
                 ReleaseStormMouseHold()
                 task.wait(1.0)
             else
+                local zoneCenter, zoneSpots = GetForestPirateZoneData()
+                local maxZoneR = math.max(tonumber(getgenv().DojoDracoV2ZoneRadius) or 420, 220)
+                if Vector2.new(root.Position.X - zoneCenter.X, root.Position.Z - zoneCenter.Z).Magnitude > (maxZoneR + 80) then
+                    GoToTurtleMasterySpot(1, curFlowers, flowerGoal, curMas)
+                end
+
                 local mob = GetNearestMob(IsDracoV2FarmMob)
                 if mob then
                     FightMobWithHeartAndStorm(mob, curFlowers, flowerGoal)
-                    if CollectNearbyFireFlowers() then
-                        local postFlowers = GetMaterialCount("Fire Flower", true)
-                        if not v2Done and postFlowers > lastKnownFlowers then
-                            lastKnownFlowers = postFlowers
-                            serverFarmStartedAt = tick()
-                            if postFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop ~= false then
-                                SetDojoStatus(string.format("🌺 Đã nhặt Fire Flower (%d/%d) -> Hop Server săn bông tiếp theo (không cần nhận lại Quest)...", postFlowers, flowerGoal))
-                                task.wait(0.4)
-                                TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", postFlowers, flowerGoal))
+                    -- Quét nhặt ngay sau khi hạ Forest Pirate (phòng hoa mọc trễ vài nhịp sau khi quái chết)
+                    for _ = 1, 3 do
+                        if HasCollectibleFireFlower() then
+                            CollectNearbyFireFlowers()
+                            local postFlowers = GetMaterialCount("Fire Flower", true)
+                            if not v2Done and postFlowers > lastKnownFlowers then
+                                lastKnownFlowers = postFlowers
+                                serverFarmStartedAt = tick()
+                                if postFlowers < flowerGoal and getgenv().DojoDracoV2AutoHop == true then
+                                    SetDojoStatus(string.format("🌺 Đã nhặt Fire Flower (%d/%d) -> Hop Server săn bông tiếp theo...", postFlowers, flowerGoal))
+                                    task.wait(0.4)
+                                    TryHopServerForFireFlower(string.format("Đã nhặt Fire Flower %d/%d", postFlowers, flowerGoal))
+                                end
                             end
+                            break
                         end
+                        if GetNearestMob(IsDracoV2FarmMob) ~= nil then
+                            break
+                        end
+                        task.wait(0.15)
                     end
                 else
-                    GoToTurtleMasterySpot(spotIdx)
-                    spotIdx = (spotIdx % #TURTLE_FARM_SPOTS) + 1
-                    CollectNearbyFireFlowers()
-                    task.wait(0.6)
+                    GoToTurtleMasterySpot(spotIdx, curFlowers, flowerGoal, curMas)
+                    spotIdx = (spotIdx % math.max(#zoneSpots, 1)) + 1
+                    -- Trong 20s chờ 6 con Forest Pirate hồi sinh, đứng ngay trong làng quét Fire Flower liên tục
+                    local waitWaveEnd = tick() + 1.2
+                    while tick() < waitWaveEnd do
+                        if HasCollectibleFireFlower() then
+                            CollectNearbyFireFlowers()
+                            break
+                        end
+                        if GetNearestMob(IsDracoV2FarmMob) ~= nil then
+                            break
+                        end
+                        task.wait(0.15)
+                    end
                 end
             end
 
