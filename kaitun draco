@@ -9424,133 +9424,307 @@ local function GoToDragonHunter()
     return false
 end
 
-local function GetMobSpawnCFrames(keywords)
-    local list = {}
-    local wo = Workspace:FindFirstChild("_WorldOrigin")
-    local spawns = wo and wo:FindFirstChild("EnemySpawns")
-    if not spawns then return list end
-    for _, sp in ipairs(spawns:GetChildren()) do
-        local low = string.lower(sp.Name)
-        for _, kw in ipairs(keywords) do
-            if low:find(kw, 1, true) then
-                if sp:IsA("BasePart") then
-                    table.insert(list, sp.CFrame * CFrame.new(0, 20, 0))
-                elseif sp:IsA("Model") then
-                    local ok, piv = pcall(function() return sp:GetPivot() end)
-                    if ok and piv then table.insert(list, piv * CFrame.new(0, 20, 0)) end
-                end
-                break
-            end
-        end
-    end
-    return list
-end
-
+local GetMobSpawnCFrames, ReadExactInventoryCount, RefreshInventoryCardsUI, RefreshAllBeltsUI, GetMaterialCount
+local HasDragonWeapon, MarkDragonWeaponCrafted, RunFarmAndCraftDragonWeapons
 local MaterialCountCache = {}
-local STACKABLE_MATERIALS = {
-    ["scrap metal"] = true,
-    ["blaze ember"] = true,
-    ["wooden plank"] = true,
-    ["bones"] = true,
-    ["dinosaur bones"] = true,
-    ["dragon egg"] = true,
-}
-
 local CraftedMagnetSessionFlag = false
 
-local function ReadExactInventoryCount(itemName, forceFresh)
-    local targetLow = string.lower(tostring(itemName or ""))
-    local targetCompact = targetLow:gsub("%s+", "")
-    if targetLow == "" then return 0 end
+do
+    local STACKABLE_MATERIALS = {
+        ["scrap metal"] = true,
+        ["blaze ember"] = true,
+        ["blaze embers"] = true,
+        ["wooden plank"] = true,
+        ["bones"] = true,
+        ["dinosaur bones"] = true,
+        ["dinosaur bone"] = true,
+        ["dragon egg"] = true,
+        ["dragon eggs"] = true,
+        ["dragon scale"] = true,
+        ["dragon scales"] = true,
+    }
+    local MATERIAL_ALIASES = {
+        ["dinosaur bones"] = { "Dinosaur Bones", "Dinosaur Bone" },
+        ["dragon scale"]   = { "Dragon Scale", "Dragon Scales" },
+        ["dragon egg"]     = { "Dragon Egg", "Dragon Eggs" },
+        ["blaze ember"]    = { "Blaze Ember", "Blaze Embers" },
+    }
+    local CraftedWeaponsSession = { dragonheart = false, dragonstorm = false }
+    local LastPrintedMatCount = {}
+    local LastMatUiRefreshClock = 0
+    local ExtraWeaponUiCards = nil
 
-    if targetLow == "volcanic magnet" and CraftedMagnetSessionFlag then
-        MaterialCountCache[targetLow] = 1
-        return 1
-    end
-
-    if forceFresh then
-        CachedServiceTables = nil
-        InvalidateInventoryCache()
-    end
-
-    local isStackable = STACKABLE_MATERIALS[targetLow] == true
-    local ctrlExists, ctrlCount, matchedId, tilesPopulated = ScanControllerItem(itemName)
-    local invMap, serverReady = FetchServerInventory(forceFresh == true and not ServerInvEmptyInBFNew)
-    local serverCount = invMap[targetLow] or invMap[targetCompact] or 0
-
-    if ctrlExists and not isStackable then
-        local c = math.max(ctrlCount, serverCount, 1)
-        MaterialCountCache[targetLow] = c
-        return c
-    end
-
-    local bestCount = 0
-    if tilesPopulated and not ctrlExists then
-        bestCount = serverReady and serverCount or 0
-    elseif ctrlCount > 0 or serverReady then
-        bestCount = math.max(ctrlCount, serverCount)
-        if bestCount == 0 and ctrlExists then
-            bestCount = 1
+    MarkDragonWeaponCrafted = function(weaponName)
+        local norm = tostring(weaponName or ""):lower():gsub("[^%w]", "")
+        if norm ~= "" then
+            CraftedWeaponsSession[norm] = true
         end
-    else
-        local gcCount = GetVerifiedGcCount(targetLow, targetCompact, matchedId)
-        bestCount = math.max(gcCount, ctrlExists and 1 or 0)
     end
 
-    if targetLow == "dragon egg" and (tonumber(MaterialCountCache.__minDragonEggs) or 0) > bestCount then
-        bestCount = tonumber(MaterialCountCache.__minDragonEggs) or bestCount
+    GetMobSpawnCFrames = function(keywords)
+        local list, seen = {}, {}
+        local wo = Workspace:FindFirstChild("_WorldOrigin")
+        local spawns = wo and wo:FindFirstChild("EnemySpawns")
+        if spawns then
+            for _, sp in ipairs(spawns:GetDescendants()) do
+                if (sp:IsA("BasePart") or sp:IsA("Model")) and not seen[sp] then
+                    local low = string.lower(sp.Name)
+                    for _, kw in ipairs(keywords) do
+                        if low:find(kw, 1, true) then
+                            seen[sp] = true
+                            if sp:IsA("BasePart") then
+                                if not (sp.Parent and seen[sp.Parent]) then
+                                    table.insert(list, sp.CFrame * CFrame.new(0, 20, 0))
+                                end
+                            else
+                                local ok, piv = pcall(function() return sp:GetPivot() end)
+                                if ok and piv then table.insert(list, piv * CFrame.new(0, 20, 0)) end
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        if #list == 0 then
+            for _, folder in ipairs({ Workspace:FindFirstChild("Enemies"), ReplicatedStorage }) do
+                if folder then
+                    for _, m in ipairs(folder:GetChildren()) do
+                        if m:IsA("Model") then
+                            local low = string.lower(m.Name)
+                            for _, kw in ipairs(keywords) do
+                                if low:find(kw, 1, true) then
+                                    local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                                    if hrp then table.insert(list, hrp.CFrame * CFrame.new(0, 20, 0)) end
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return list
     end
 
-    MaterialCountCache[targetLow] = bestCount
-    return bestCount
-end
+    local function ReadSingleMaterialCount(itemName, forceFresh)
+        local targetLow = string.lower(tostring(itemName or ""))
+        local targetCompact = targetLow:gsub("%s+", "")
+        local targetAlpha = targetLow:gsub("[^%w]", "")
+        if targetLow == "" then return 0 end
+        if targetLow == "volcanic magnet" and CraftedMagnetSessionFlag then return 1 end
 
-local function RefreshInventoryCardsUI(forceFresh)
-    local scrap  = ReadExactInventoryCount("Scrap Metal", forceFresh)
-    local ember  = ReadExactInventoryCount("Blaze Ember", forceFresh)
-    local magnet = ReadExactInventoryCount("Volcanic Magnet", forceFresh)
-    local egg    = ReadExactInventoryCount("Dragon Egg", forceFresh)
-    if UpdateMaterialSummary then
-        UpdateMaterialSummary(TalonMastery(), scrap, ember, magnet, egg)
-    end
-end
+        local isStackable = STACKABLE_MATERIALS[targetLow] == true
+        local ctrlExists, ctrlCount, matchedId, tilesPopulated = ScanControllerItem(itemName)
+        local invMap, serverReady = FetchServerInventory(forceFresh == true and not ServerInvEmptyInBFNew)
+        local serverCount = invMap[targetLow] or invMap[targetCompact] or invMap[targetAlpha] or 0
 
-local function RefreshAllBeltsUI(forceFresh)
-    if forceFresh then
-        InvalidateInventoryCache()
-        CachedServiceTables = nil
-        LastGcMatScanAt = 0
+        if ctrlExists and not isStackable then
+            return math.max(ctrlCount, serverCount, 1)
+        end
+        if tilesPopulated and not ctrlExists then
+            return serverReady and serverCount or 0
+        elseif ctrlCount > 0 or serverReady then
+            local c = math.max(ctrlCount, serverCount)
+            return (c == 0 and ctrlExists) and 1 or c
+        end
+        return math.max(GetVerifiedGcCount(targetLow, targetCompact, matchedId), ctrlExists and 1 or 0)
     end
-    UpdateBeltSummary(
-        HasDojoItem("Dojo Belt (White)"),
-        HasDojoItem("Dojo Belt (Yellow)"),
-        HasDojoItem("Dojo Belt (Orange)"),
-        HasDojoItem("Dojo Belt (Green)"),
-        HasDojoItem("Dojo Belt (Blue)"),
-        HasDojoItem("Dojo Belt (Purple)"),
-        HasDojoItem("Dojo Belt (Red)"),
-        HasDojoItem("Dojo Belt (Black)")
-    )
-    RefreshInventoryCardsUI(forceFresh == true)
-end
 
-local LastPrintedMatCount = {}
-local LastMatUiRefreshClock = 0
+    ReadExactInventoryCount = function(itemName, forceFresh)
+        local targetLow = string.lower(tostring(itemName or ""))
+        if targetLow == "" then return 0 end
+        if forceFresh then
+            CachedServiceTables = nil
+            InvalidateInventoryCache()
+        end
 
-local function GetMaterialCount(itemName, forceFresh)
-    local bestCount = ReadExactInventoryCount(itemName, forceFresh == true)
-    local key = string.lower(tostring(itemName or ""))
-    local changed = (LastPrintedMatCount[key] ~= bestCount)
-    local now = os.clock()
-    if changed or (now - LastMatUiRefreshClock >= 1.0) then
-        LastMatUiRefreshClock = now
-        RefreshInventoryCardsUI(false)
+        local bestCount = 0
+        local aliases = MATERIAL_ALIASES[targetLow]
+        if aliases then
+            for i = 1, #aliases do
+                local c = ReadSingleMaterialCount(aliases[i], i == 1 and forceFresh)
+                if c > bestCount then bestCount = c end
+            end
+        else
+            bestCount = ReadSingleMaterialCount(itemName, forceFresh)
+        end
+
+        if targetLow == "dragon egg" and (tonumber(MaterialCountCache.__minDragonEggs) or 0) > bestCount then
+            bestCount = tonumber(MaterialCountCache.__minDragonEggs) or bestCount
+        end
+        MaterialCountCache[targetLow] = bestCount
+        return bestCount
     end
-    if changed then
-        LastPrintedMatCount[key] = bestCount
-        print(string.format("[MaterialCheck] %s = %d", itemName, bestCount))
+
+    HasDragonWeapon = function(weaponName)
+        local norm = tostring(weaponName or ""):lower():gsub("[^%w]", "")
+        if norm == "" then return false end
+        if CraftedWeaponsSession[norm] == true then return true end
+        local spaced = (norm == "dragonheart" and "Dragon Heart") or (norm == "dragonstorm" and "Dragon Storm") or weaponName
+        if FindTool(weaponName) or FindTool(spaced) then
+            CraftedWeaponsSession[norm] = true
+            return true
+        end
+        local c1, _, _, pop = ScanControllerItem(weaponName, false)
+        local c2 = (not c1 and spaced ~= weaponName) and select(1, ScanControllerItem(spaced, false)) or false
+        if c1 or c2 or (not pop and (HasDojoItem(weaponName) or GetVerifiedGcCount(norm, norm, nil) >= 1)) then
+            CraftedWeaponsSession[norm] = true
+            return true
+        end
+        return false
     end
-    return bestCount
+
+    local function UpdateExtraWeaponUiRow(ember, egg, bone, scale, hasHeart, hasStorm)
+        pcall(function()
+            local panel = StatusGui and StatusGui:FindFirstChild("MainPanel")
+            local body = panel and panel:FindFirstChild("Body")
+            if not panel or not body then return end
+
+            if not ExtraWeaponUiCards then
+                ExtraWeaponUiCards = {}
+                for _, ch in ipairs(body:GetChildren()) do
+                    if ch:IsA("Frame") and ch.Name ~= "BeltGrid" and ch.Name ~= "MaterialGrid" and ch.Name ~= "WeaponGrid" then
+                        ch.Position = UDim2.new(0, 0, 0, 150)
+                    elseif ch:IsA("TextLabel") then
+                        ch.Position = UDim2.new(0, 2, 0, 176)
+                    end
+                end
+                local wGrid = Instance.new("Frame")
+                wGrid.Name = "WeaponGrid"
+                wGrid.Size = UDim2.new(1, 0, 0, 30)
+                wGrid.Position = UDim2.new(0, 0, 0, 114)
+                wGrid.BackgroundTransparency = 1
+                wGrid.Parent = body
+
+                local defs = {
+                    { key = "bone",  label = "BONE",  ok = Color3.fromRGB(222, 198, 138) },
+                    { key = "scale", label = "SCALE", ok = Color3.fromRGB(72, 212, 168) },
+                    { key = "heart", label = "HEART", ok = Color3.fromRGB(255, 88, 88) },
+                    { key = "storm", label = "STORM", ok = Color3.fromRGB(255, 158, 42) },
+                }
+                for idx, d in ipairs(defs) do
+                    local card = Instance.new("Frame")
+                    card.Name = "Mat_" .. d.label
+                    card.Size = UDim2.new(0, 94, 0, 30)
+                    card.Position = UDim2.new(0, (idx - 1) * 99, 0, 0)
+                    card.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
+                    card.BorderSizePixel = 0
+                    card.Parent = wGrid
+                    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 6)
+                    local st = Instance.new("UIStroke", card)
+                    st.Color = Color3.fromRGB(58, 65, 84)
+                    st.Thickness = 1.2
+                    local lb = Instance.new("TextLabel", card)
+                    lb.Name = "StateText"
+                    lb.Size = UDim2.new(1, -4, 1, -2)
+                    lb.Position = UDim2.new(0, 2, 0, 1)
+                    lb.BackgroundTransparency = 1
+                    lb.Font = Enum.Font.GothamBlack
+                    lb.TextSize = 10
+                    lb.TextColor3 = Color3.fromRGB(205, 212, 230)
+                    lb.Text = d.label .. ": .."
+                    ExtraWeaponUiCards[d.key] = { frame = card, stroke = st, text = lb, ok = d.ok }
+                end
+                panel.Size = UDim2.new(0, 412, 0, 250)
+                panel:GetPropertyChangedSignal("Size"):Connect(function()
+                    if body.Visible and panel.Size.Y.Offset == 216 then
+                        panel.Size = UDim2.new(0, 412, 0, 250)
+                    end
+                end)
+            end
+
+            local function paint(c, str, isOk)
+                if not c then return end
+                c.text.Text = str
+                c.frame.BackgroundColor3 = isOk and c.ok or Color3.fromRGB(22, 25, 34)
+                c.stroke.Color = isOk and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(58, 65, 84)
+                c.text.TextColor3 = isOk and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(205, 212, 230)
+            end
+
+            local bothOwned = hasHeart and hasStorm
+            local boneGoal = bothOwned and 0 or math.max((tonumber(getgenv().TargetDinosaurBones) or 16) - (hasHeart and 6 or 0) - (hasStorm and 10 or 0), 0)
+            local scaleGoal = hasStorm and 0 or math.max(tonumber(getgenv().TargetDragonScales) or 5, 0)
+            paint(ExtraWeaponUiCards.bone, (boneGoal == 0) and string.format("BONE: %d", bone) or string.format("BONE: %d/%d", bone, boneGoal), bone >= boneGoal)
+            paint(ExtraWeaponUiCards.scale, hasStorm and string.format("SCALE: %d", scale) or string.format("SCALE: %d/%d", scale, scaleGoal), hasStorm or scale >= scaleGoal)
+            paint(ExtraWeaponUiCards.heart, hasHeart and "HEART: OK" or "HEART: NO", hasHeart)
+            paint(ExtraWeaponUiCards.storm, hasStorm and "STORM: OK" or "STORM: NO", hasStorm)
+
+            local mGrid = body:FindFirstChild("MaterialGrid")
+            local emCard = mGrid and mGrid:FindFirstChild("Mat_EMBER")
+            if emCard and (getgenv().VolcanoStageDone == true or bothOwned) then
+                local emGoal = bothOwned and 0 or math.max((tonumber(getgenv().TargetWeaponBlazeEmbers) or 45) - (hasHeart and 15 or 0) - (hasStorm and 30 or 0), 0)
+                local okEm = bothOwned or (ember >= emGoal)
+                local lb = emCard:FindFirstChild("StateText")
+                local st = emCard:FindFirstChildOfClass("UIStroke")
+                if lb then lb.Text = (emGoal == 0) and string.format("EMBER: %d", ember) or string.format("EMBER: %d/%d", ember, emGoal) end
+                emCard.BackgroundColor3 = okEm and Color3.fromRGB(245, 140, 38) or Color3.fromRGB(22, 25, 34)
+                if st then st.Color = okEm and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(58, 65, 84) end
+                if lb then lb.TextColor3 = okEm and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(205, 212, 230) end
+            end
+            local eggCard = mGrid and mGrid:FindFirstChild("Mat_EGG")
+            if eggCard and (hasHeart or hasStorm) then
+                local egGoal = bothOwned and 0 or math.max((tonumber(getgenv().TargetDragonEggs) or 4) - (hasHeart and 1 or 0) - (hasStorm and 2 or 0), 0)
+                local okEg = bothOwned or (egg >= egGoal)
+                local lb = eggCard:FindFirstChild("StateText")
+                local st = eggCard:FindFirstChildOfClass("UIStroke")
+                if lb then lb.Text = (egGoal == 0) and string.format("EGG: %d", egg) or string.format("EGG: %d/%d", egg, egGoal) end
+                eggCard.BackgroundColor3 = okEg and Color3.fromRGB(255, 196, 45) or Color3.fromRGB(22, 25, 34)
+                if st then st.Color = okEg and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(58, 65, 84) end
+                if lb then lb.TextColor3 = okEg and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(205, 212, 230) end
+            end
+        end)
+    end
+
+    RefreshInventoryCardsUI = function(forceFresh)
+        local scrap  = ReadExactInventoryCount("Scrap Metal", forceFresh)
+        local ember  = ReadExactInventoryCount("Blaze Ember", false)
+        local magnet = ReadExactInventoryCount("Volcanic Magnet", false)
+        local egg    = ReadExactInventoryCount("Dragon Egg", false)
+        local bone   = ReadExactInventoryCount("Dinosaur Bones", false)
+        local scale  = ReadExactInventoryCount("Dragon Scale", false)
+        local heart  = HasDragonWeapon("Dragonheart")
+        local storm  = HasDragonWeapon("Dragonstorm")
+        if UpdateMaterialSummary then
+            UpdateMaterialSummary(TalonMastery(), scrap, ember, magnet, egg)
+        end
+        UpdateExtraWeaponUiRow(ember, egg, bone, scale, heart, storm)
+    end
+
+    RefreshAllBeltsUI = function(forceFresh)
+        if forceFresh then
+            InvalidateInventoryCache()
+            CachedServiceTables = nil
+            LastGcMatScanAt = 0
+        end
+        UpdateBeltSummary(
+            HasDojoItem("Dojo Belt (White)"),
+            HasDojoItem("Dojo Belt (Yellow)"),
+            HasDojoItem("Dojo Belt (Orange)"),
+            HasDojoItem("Dojo Belt (Green)"),
+            HasDojoItem("Dojo Belt (Blue)"),
+            HasDojoItem("Dojo Belt (Purple)"),
+            HasDojoItem("Dojo Belt (Red)"),
+            HasDojoItem("Dojo Belt (Black)")
+        )
+        RefreshInventoryCardsUI(forceFresh == true)
+    end
+
+    GetMaterialCount = function(itemName, forceFresh)
+        local bestCount = ReadExactInventoryCount(itemName, forceFresh == true)
+        local key = string.lower(tostring(itemName or ""))
+        local changed = (LastPrintedMatCount[key] ~= bestCount)
+        local now = os.clock()
+        if changed or (now - LastMatUiRefreshClock >= 1.0) then
+            LastMatUiRefreshClock = now
+            RefreshInventoryCardsUI(false)
+        end
+        if changed then
+            LastPrintedMatCount[key] = bestCount
+            print(string.format("[MaterialCheck] %s = %d", itemName, bestCount))
+        end
+        return bestCount
+    end
 end
 
 local IgnoreEmberUntil = {}
@@ -9749,45 +9923,46 @@ end
 
 CollectBlazeEmbersNow = CollectNearbyBlazeEmbers
 
-local function EnsureVolcanicMagnet()
-    SetDojoStatus("Đang đồng bộ kho đồ & nguyên liệu Volcanic Magnet...")
-    RefreshAllBeltsUI(true)
-    if GetMaterialCount("Volcanic Magnet") >= 1 then
-        SetDojoStatus("Đã có sẵn Volcanic Magnet -> Chuẩn bị tìm Đảo Núi Lửa!")
-        return true
-    end
+local function EnsureVolcanicMagnet(customEmberTargetOnly)
+    local emberOnlyGoal = tonumber(customEmberTargetOnly)
+    if not emberOnlyGoal then
+        SetDojoStatus("Đang đồng bộ kho đồ & nguyên liệu Volcanic Magnet...")
+        RefreshAllBeltsUI(true)
+        if GetMaterialCount("Volcanic Magnet") >= 1 then
+            SetDojoStatus("Đã có sẵn Volcanic Magnet -> Chuẩn bị tìm Đảo Núi Lửa!")
+            return true
+        end
 
-    -- 1. Cày 10 Scrap Metal tại Port Town (Sea 3)
-    local scrapNeed = 10
-    if GetMaterialCount("Scrap Metal") < scrapNeed then
-        SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet...")
-        local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
-        local sIdx = 1
-        SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
-        FarmUntil(
-            function(mob)
-                local n = string.lower(mob.Name)
-                return n:find("pirate millionaire", 1, true) or n:find("pistol billionaire", 1, true)
-            end,
-            function()
-                local cur = GetMaterialCount("Scrap Metal")
-                SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
-                return cur >= scrapNeed
-            end,
-            function()
-                if #scrapSpawns > 0 then
-                    TweenTo(scrapSpawns[sIdx], 220)
-                    sIdx = (sIdx % #scrapSpawns) + 1
-                else
-                    TweenTo(SCRAP_FARM_POS, 220)
+        local scrapNeed = 10
+        if GetMaterialCount("Scrap Metal") < scrapNeed then
+            SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet...")
+            local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
+            local sIdx = 1
+            SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
+            FarmUntil(
+                function(mob)
+                    local n = string.lower(mob.Name)
+                    return n:find("pirate millionaire", 1, true) or n:find("pistol billionaire", 1, true)
+                end,
+                function()
+                    local cur = GetMaterialCount("Scrap Metal")
+                    SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
+                    return cur >= scrapNeed
+                end,
+                function()
+                    if #scrapSpawns > 0 then
+                        TweenTo(scrapSpawns[sIdx], 220)
+                        sIdx = (sIdx % #scrapSpawns) + 1
+                    else
+                        TweenTo(SCRAP_FARM_POS, 220)
+                    end
+                    task.wait(0.8)
                 end
-                task.wait(0.8)
-            end
-        )
+            )
+        end
     end
 
-    -- 2. Cày 15 Blaze Ember qua nhiệm vụ Dragon Hunter tại Hydra Island
-    local emberNeed = 15
+    local emberNeed = emberOnlyGoal or 15
     local rfHunter = GetDragonHunterRF()
     local hydraSpawns = GetMobSpawnCFrames({ "hydra enforcer", "venomous assailant" })
     local HYDRA_ARENA_POS = Vector3.new(5285, 1005, 395)
@@ -10331,102 +10506,192 @@ local function EnsureVolcanicMagnet()
     end
 
  -- 3. Về Dragon Hunter chế tạo Volcanic Magnet (Chuẩn cơ chế RF/Craft 4 tham số)
+    if emberOnlyGoal then
+        RefreshInventoryCardsUI(true)
+        return GetMaterialCount("Blaze Ember", true) >= emberNeed
+    end
+
     SetDojoStatus("Đủ 15 Blaze Ember & 10 Scrap Metal -> Về Dragon Hunter chế tạo Volcanic Magnet...")
     GoToDragonHunter()
     task.wait(0.4)
 
     local craftRF = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"):WaitForChild("RF/Craft")
-
-    -- Kiểm tra sở hữu Volcanic Magnet trực tiếp qua Inventory:GetTiles() giống hệt file mẫu
-    local function HasVolcanicMagnetInTiles()
-        if InitInventoryModules(1.5) and InventoryController and ItemConfig then
-            local ok, tiles = pcall(function()
-                return InventoryController:GetTiles()
-            end)
-            if ok and type(tiles) == "table" then
-                for _, tile in pairs(tiles) do
-                    if type(tile) == "table" and tile.ItemId then
-                        local okCfg, cfg = pcall(function()
-                            return ItemConfig.match(tile.ItemId):unwrap()
-                        end)
-                        if okCfg and type(cfg) == "table" then
-                            local disp = cfg.Display and cfg.Display.Name
-                            local skey = cfg.Index and (cfg.Index.StorageKey or cfg.Index.Name)
-                            local n1 = tostring(disp or ""):lower():gsub("[^%w]", "")
-                            local n2 = tostring(skey or ""):lower():gsub("[^%w]", "")
-                            if n1 == "volcanicmagnet" or n2 == "volcanicmagnet" then
-                                return true
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return false
-    end
-
-    local function CraftVolcanicMagnetDirect()
-        if HasVolcanicMagnetInTiles() or GetMaterialCount("Volcanic Magnet", true) >= 1 then
+    for attempt = 1, 4 do
+        if select(1, ScanControllerItem("Volcanic Magnet", false)) or GetMaterialCount("Volcanic Magnet", true) >= 1 then
             CraftedMagnetSessionFlag = true
-            return true
+            break
         end
-
-        -- Thử cả 2 tên khóa công thức ("VolcanicMagnet" viết liền và "Volcanic Magnet" có dấu cách)
-        local candidateNames = { "VolcanicMagnet", "Volcanic Magnet" }
-
-        for attempt = 1, 4 do
-            GoToDragonHunter()
-            SetDojoStatus(string.format("Đang chế tạo Volcanic Magnet qua RF/Craft (lần %d/4)...", attempt))
-
-            for _, itemName in ipairs(candidateNames) do
-                local possibleOk, possible = pcall(function()
-                    return craftRF:InvokeServer("PossibleHardcode", itemName)
-                end)
-                print("[CRAFT] PossibleHardcode", itemName, "->", possibleOk, possible)
-
-                local checkOk, checkResult = pcall(function()
-                    return craftRF:InvokeServer("Check", itemName)
-                end)
-
-                if checkOk and type(checkResult) == "table" then
-                    local recipe = (checkResult.Result and checkResult.Result.Recipe) or itemName
-                    local craftOk, craftResult = pcall(function()
-                        return craftRF:InvokeServer("Craft", recipe, 1, {})
-                    end)
-                    print("[CRAFT] Invoke Craft", itemName, "->", craftOk, craftResult)
-
-                    task.wait(1.2)
-                    if HasVolcanicMagnetInTiles() or GetMaterialCount("Volcanic Magnet", true) >= 1 then
-                        CraftedMagnetSessionFlag = true
-                        return true
-                    end
-                else
-                    warn("[CRAFT] Check chưa khớp cho khóa: " .. tostring(itemName), checkResult)
+        GoToDragonHunter()
+        SetDojoStatus(string.format("Đang chế tạo Volcanic Magnet qua RF/Craft (lần %d/4)...", attempt))
+        for _, itemName in ipairs({ "VolcanicMagnet", "Volcanic Magnet" }) do
+            pcall(function() return craftRF:InvokeServer("PossibleHardcode", itemName) end)
+            local checkOk, checkResult = pcall(function() return craftRF:InvokeServer("Check", itemName) end)
+            if checkOk and type(checkResult) == "table" then
+                local recipe = (checkResult.Result and checkResult.Result.Recipe) or itemName
+                pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
+                task.wait(1.2)
+                if select(1, ScanControllerItem("Volcanic Magnet", false)) or GetMaterialCount("Volcanic Magnet", true) >= 1 then
+                    CraftedMagnetSessionFlag = true
+                    break
                 end
             end
-
-            task.wait(1.5)
-            if HasVolcanicMagnetInTiles() or GetMaterialCount("Volcanic Magnet", true) >= 1 then
-                CraftedMagnetSessionFlag = true
-                return true
-            end
         end
-
-        return false
+        if CraftedMagnetSessionFlag then break end
+        task.wait(1.2)
     end
 
-    local craftedOk = CraftVolcanicMagnetDirect()
     RefreshInventoryCardsUI(true)
-
-    if craftedOk or HasVolcanicMagnetInTiles() or GetMaterialCount("Volcanic Magnet", true) >= 1 then
+    if CraftedMagnetSessionFlag or GetMaterialCount("Volcanic Magnet", true) >= 1 then
         CraftedMagnetSessionFlag = true
         RefreshInventoryCardsUI(true)
         SetDojoStatus("Chế tạo thành công Volcanic Magnet! Bắt đầu đi tìm Đảo Núi Lửa...")
         return true
     end
-
     SetDojoStatus("Chưa chế tạo được Volcanic Magnet (kiểm tra F9 log [CRAFT])...")
     return false
+end
+
+do
+    local DRAGON_CREW_FALLBACK_1 = CFrame.new(6709.76, 92.0, -1139.03)
+    local DRAGON_CREW_FALLBACK_2 = CFrame.new(7014.84, 215.0, -1024.29)
+
+    local function CraftWeaponAtDragonHunter(displayName, candidateKeys, expectedEmberCost)
+        if HasDragonWeapon(displayName) then return true end
+        local craftRF = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"):WaitForChild("RF/Craft")
+
+        for attempt = 1, 4 do
+            GoToDragonHunter()
+            task.wait(0.35)
+            local emberBefore = GetMaterialCount("Blaze Ember", true)
+            SetDojoStatus(string.format("🛠️ Đang chế tạo %s tại Dragon Hunter (lần %d/4)...", displayName, attempt))
+
+            for _, keyName in ipairs(candidateKeys) do
+                pcall(function() return craftRF:InvokeServer("PossibleHardcode", keyName) end)
+                local checkOk, checkResult = pcall(function() return craftRF:InvokeServer("Check", keyName) end)
+                if (checkOk and type(checkResult) == "table") or attempt >= 2 then
+                    local recipe = (type(checkResult) == "table" and checkResult.Result and checkResult.Result.Recipe) or keyName
+                    local craftOk, craftRes = pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
+                    print("[CRAFT WEAPON]", keyName, "->", craftOk, craftRes)
+                    MaterialCountCache.__minDragonEggs = nil
+                    InvalidateInventoryCache()
+                    CachedServiceTables = nil
+                    LastGcMatScanAt = 0
+                    task.wait(1.4)
+
+                    local emberAfter = GetMaterialCount("Blaze Ember", true)
+                    local spentEmber = (tonumber(expectedEmberCost) or 0) > 0 and (emberBefore - emberAfter >= (expectedEmberCost - 2))
+                    if HasDragonWeapon(displayName) or (craftOk and spentEmber) then
+                        MarkDragonWeaponCrafted(displayName)
+                        RefreshInventoryCardsUI(true)
+                        return true
+                    end
+                end
+            end
+            task.wait(1.0)
+            if HasDragonWeapon(displayName) then
+                MarkDragonWeaponCrafted(displayName)
+                RefreshInventoryCardsUI(true)
+                return true
+            end
+        end
+        return HasDragonWeapon(displayName)
+    end
+
+    RunFarmAndCraftDragonWeapons = function()
+        getgenv().VolcanoStageDone = true
+        RefreshAllBeltsUI(true)
+
+        local hasHeart = HasDragonWeapon("Dragonheart")
+        local hasStorm = HasDragonWeapon("Dragonstorm")
+        if hasHeart and hasStorm then
+            return true
+        end
+
+        local needScales = hasStorm and 0 or math.max(tonumber(getgenv().TargetDragonScales) or 5, 0)
+        local baseEmbers = math.max(tonumber(getgenv().TargetWeaponBlazeEmbers) or 45, 0)
+        local needEmbers = math.max(baseEmbers - (hasHeart and 15 or 0) - (hasStorm and 30 or 0), 0)
+
+        -- 1. Cày 5 Dragon Scale trên đảo Hydra (Dragon Crew Warrior & Dragon Crew Archer)
+        if needScales > 0 and GetMaterialCount("Dragon Scale", true) < needScales then
+            WaitCharacterReady(15)
+            local root = HumanoidRootPart()
+            if root and (root.Position - DRAGON_CREW_FALLBACK_1.Position).Magnitude > 2200 then
+                local commf = CommF()
+                if commf then
+                    SetDojoStatus("🐉 Dịch chuyển qua cổng Hydra đi cày 5 Dragon Scale...")
+                    for _, pVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
+                        pcall(function() commf:InvokeServer("requestEntrance", pVec) end)
+                        task.wait(0.5)
+                        root = HumanoidRootPart()
+                        if root and (root.Position - DRAGON_CREW_FALLBACK_1.Position).Magnitude < 2600 then break end
+                    end
+                end
+            end
+
+            local scaleSpawns = GetMobSpawnCFrames({ "dragon crew warrior", "dragon crew archer" })
+            if #scaleSpawns == 0 then
+                scaleSpawns = { DRAGON_CREW_FALLBACK_1, DRAGON_CREW_FALLBACK_2 }
+            end
+            local sIdx = 1
+            SafeFlyTo(scaleSpawns[1], 1320)
+
+            FarmUntil(
+                function(mob)
+                    local n = string.lower(tostring(mob and mob.Name or ""))
+                    return n:find("dragon crew warrior", 1, true) ~= nil or n:find("dragon crew archer", 1, true) ~= nil
+                end,
+                function()
+                    local c = GetMaterialCount("Dragon Scale", false)
+                    SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
+                    if c >= needScales then return true end
+                    local cFresh = GetMaterialCount("Dragon Scale", true)
+                    SetDojoProgress("Cày Dragon Scale [Black]", cFresh, needScales)
+                    return cFresh >= needScales
+                end,
+                function()
+                    local cf = scaleSpawns[sIdx] or DRAGON_CREW_FALLBACK_1
+                    sIdx = (sIdx % #scaleSpawns) + 1
+                    local rNow = HumanoidRootPart()
+                    if rNow and (rNow.Position - cf.Position).Magnitude > 450 then
+                        SafeFlyTo(cf, math.max(cf.Position.Y + 180, 680))
+                    else
+                        TweenTo(cf, 230)
+                    end
+                    task.wait(0.5)
+                end,
+                function()
+                    local c = GetMaterialCount("Dragon Scale", true)
+                    SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
+                    SetDojoStatus(string.format("🐉 Đang cày Dragon Scale: %d/%d...", c, needScales))
+                end
+            )
+        end
+
+        -- 2. Cày 45 Blaze Ember qua nhiệm vụ Dragon Hunter
+        if needEmbers > 0 and GetMaterialCount("Blaze Ember", true) < needEmbers then
+            SetDojoStatus(string.format("🔥 Bắt đầu cày %d Blaze Ember cho Dragonheart & Dragonstorm...", needEmbers))
+            EnsureVolcanicMagnet(needEmbers)
+        end
+
+        -- 3. Teleport đến Dragon Hunter và Craft Dragonheart, Dragonstorm
+        SetDojoStatus("🛠️ Đã đủ nguyên liệu -> Teleport đến Dragon Hunter craft Dragonheart & Dragonstorm...")
+        GoToDragonHunter()
+        task.wait(0.4)
+
+        if not HasDragonWeapon("Dragonheart") then
+            SetDojoProgress("Craft Dragonheart & Dragonstorm [Black]", hasStorm and 1 or 0, 2)
+            CraftWeaponAtDragonHunter("Dragonheart", { "Dragonheart", "DragonHeart", "Dragon Heart" }, 15)
+        end
+        hasHeart = HasDragonWeapon("Dragonheart")
+
+        if not HasDragonWeapon("Dragonstorm") then
+            SetDojoProgress("Craft Dragonheart & Dragonstorm [Black]", hasHeart and 1 or 0, 2)
+            CraftWeaponAtDragonHunter("Dragonstorm", { "Dragonstorm", "DragonStorm", "Dragon Storm" }, 30)
+        end
+
+        RefreshAllBeltsUI(true)
+        return HasDragonWeapon("Dragonheart") and HasDragonWeapon("Dragonstorm")
+    end
 end
 
 getgenv().DojoVolcanoHighPressurePct = tonumber(getgenv().DojoVolcanoHighPressurePct) or 80
@@ -12147,16 +12412,34 @@ local RunBlackBeltVolcano = (function()
     return function(belt, displayBelt)
         LoadAttack()
         local isEggMode = (type(belt) == "table" and belt.mode == "dragon_egg")
-        local targetEggs = isEggMode and math.max(tonumber(belt.targetEggs) or tonumber(getgenv().TargetDragonEggs) or 1, 1) or 1
+        local targetEggs = isEggMode and math.max(tonumber(belt.targetEggs) or tonumber(getgenv().TargetDragonEggs) or 4, 0) or 1
+        local targetBones = isEggMode and math.max(tonumber(belt.targetBones) or tonumber(getgenv().TargetDinosaurBones) or 16, 0) or 0
 
         local function IsGoalReached(forceInv)
             if isEggMode then
                 return GetMaterialCount("Dragon Egg", forceInv == true) >= targetEggs
+                    and GetMaterialCount("Dinosaur Bones", forceInv == true) >= targetBones
             end
             return HasDojoItem(belt.itemName)
         end
 
-        SetDojoProgress(displayBelt, isEggMode and GetMaterialCount("Dragon Egg", true) or 0, isEggMode and targetEggs or 1)
+        local function RefreshVolcanoGoalUI(forceInv)
+            if not isEggMode then return false end
+            local curE = GetMaterialCount("Dragon Egg", forceInv == true)
+            local curB = GetMaterialCount("Dinosaur Bones", forceInv == true)
+            SetDojoProgress(
+                string.format("Đảo Núi Lửa (Xương %d/%d | Trứng %d/%d)", curB, targetBones, curE, targetEggs),
+                math.min(curB, targetBones) + math.min(curE, targetEggs),
+                math.max(targetBones + targetEggs, 1)
+            )
+            return (curE >= targetEggs) and (curB >= targetBones)
+        end
+
+        if isEggMode then
+            RefreshVolcanoGoalUI(true)
+        else
+            SetDojoProgress(displayBelt, 0, 1)
+        end
         local lastQuestPoll = 0
 
         while not IsGoalReached(false) do
@@ -12186,9 +12469,7 @@ local RunBlackBeltVolcano = (function()
                 end
             elseif isEggMode and (tick() - lastQuestPoll >= 6) then
                 lastQuestPoll = tick()
-                local curE = GetMaterialCount("Dragon Egg", false)
-                SetDojoProgress(displayBelt, curE, targetEggs)
-                if curE >= targetEggs then break end
+                if RefreshVolcanoGoalUI(false) then break end
             end
 
             local currentIsland = FindPrehistoricIslandModel()
@@ -12204,7 +12485,11 @@ local RunBlackBeltVolcano = (function()
                     end
                 end
 
-                SetDojoProgress(displayBelt, isEggMode and GetMaterialCount("Dragon Egg", false) or 0, isEggMode and targetEggs or 1)
+                if isEggMode then
+                    RefreshVolcanoGoalUI(false)
+                else
+                    SetDojoProgress(displayBelt, 0, 1)
+                end
                 SailBoat10000mStep(
                     function()
                         if IsGoalReached(false) then return true end
@@ -12213,7 +12498,11 @@ local RunBlackBeltVolcano = (function()
                     end,
                     function(_, inOrbit, displayDist, wpIdx, liveRaw)
                         local mStr = liveRaw or (tostring(math.floor(displayDist / 4.0)) .. "m")
-                        local note = isEggMode and "săn Đảo Núi Lửa (Trứng Rồng & Xương)" or "tìm Đảo Núi Lửa"
+                        local note = isEggMode
+                            and string.format("săn Núi Lửa (Xương %d/%d | Trứng %d/%d)",
+                                GetMaterialCount("Dinosaur Bones", false), targetBones,
+                                GetMaterialCount("Dragon Egg", false), targetEggs)
+                            or "tìm Đảo Núi Lửa"
                         if inOrbit then
                             SetDojoStatus(string.format("La bàn %s -> Chạy vòng %s (góc %d/4)...", mStr, note, wpIdx))
                         else
@@ -12625,7 +12914,8 @@ local RunBlackBeltVolcano = (function()
                 local pickedBones, gotEgg, rejectReason = 0, false, nil
                 islandModel = FindPrehistoricIslandModel() or islandModel
                 if not eventFailedErupt and not deadStaleIsland and not respawnedFarAway and islandModel and islandModel.Parent then
-                    pickedBones, gotEgg, rejectReason = CollectVolcanoRewards(islandModel, anchorCF and anchorCF.Position, displayBelt, isEggMode, startEggCount)
+                    local wantEggNow = isEggMode and (startEggCount < targetEggs)
+                    pickedBones, gotEgg, rejectReason = CollectVolcanoRewards(islandModel, anchorCF and anchorCF.Position, displayBelt, wantEggNow, startEggCount)
                     if pickedBones > 0 or gotEgg or sawHudEver then
                         MarkIslandIgnored(islandModel, anchorCF and anchorCF.Position)
                     end
@@ -12640,18 +12930,19 @@ local RunBlackBeltVolcano = (function()
                         ResetCharacterAndWait()
                         break
                     end
-                    local nowEggs = GetMaterialCount("Dragon Egg", true)
-                    SetDojoProgress(displayBelt, nowEggs, targetEggs)
-                    if nowEggs >= targetEggs then
-                        SetDojoStatus(string.format("🥚 Đã nhặt đủ %d/%d Trứng Rồng & +%d Xương khủng long!", nowEggs, targetEggs, pickedBones))
+                    local doneBoth = RefreshVolcanoGoalUI(true)
+                    local nowEggs = GetMaterialCount("Dragon Egg", false)
+                    local nowBones = GetMaterialCount("Dinosaur Bones", false)
+                    if doneBoth then
+                        SetDojoStatus(string.format("✅ Đã đủ %d/%d Xương khủng long & %d/%d Trứng Rồng!", nowBones, targetBones, nowEggs, targetEggs))
                         ResetCharacterAndWait()
                         break
                     end
-                    if eventFailedErupt or deadStaleIsland or pickedBones > 0 or sawHudEver then
+                    if eventFailedErupt or deadStaleIsland or pickedBones > 0 or gotEgg or sawHudEver then
                         ResetCharacterAndWait()
                     end
-                    SetDojoStatus(string.format("Trứng Rồng: %d/%d (+%d Xương) -> Cày lại Volcanic Magnet tìm Đảo Núi Lửa tiếp...",
-                        GetMaterialCount("Dragon Egg", false), targetEggs, pickedBones))
+                    SetDojoStatus(string.format("Đảo Núi Lửa: Xương %d/%d | Trứng %d/%d -> Cày Volcanic Magnet đi tiếp...",
+                        nowBones, targetBones, nowEggs, targetEggs))
                     task.wait(1)
                 else
                     SetDojoStatus(string.format("Đã nhặt %d xương khủng long -> Kiểm tra trả nhiệm vụ Đai Đen...", pickedBones))
@@ -12769,10 +13060,15 @@ Belts = {
 -- ============================================================================
 getgenv().AutoLearnDragonTether = (getgenv().AutoLearnDragonTether == nil) and true or getgenv().AutoLearnDragonTether
 getgenv().AutoFarmDragonEgg = (getgenv().AutoFarmDragonEgg == nil) and true or getgenv().AutoFarmDragonEgg
-getgenv().TargetDragonEggs = tonumber(getgenv().TargetDragonEggs) or 1
+getgenv().AutoCraftDragonWeapons = (getgenv().AutoCraftDragonWeapons == nil) and true or getgenv().AutoCraftDragonWeapons
+getgenv().TargetDragonEggs = tonumber(getgenv().TargetDragonEggs) or 4
+getgenv().TargetDinosaurBones = tonumber(getgenv().TargetDinosaurBones) or 16
+getgenv().TargetDragonScales = tonumber(getgenv().TargetDragonScales) or 5
+getgenv().TargetWeaponBlazeEmbers = tonumber(getgenv().TargetWeaponBlazeEmbers) or 45
 getgenv().ForceExtraVolcanoAfterTether = getgenv().ForceExtraVolcanoAfterTether or false
 getgenv().DragonTetherCompleted = getgenv().DragonTetherCompleted or false
 getgenv().DragonEggCompleted = getgenv().DragonEggCompleted or false
+getgenv().DragonWeaponsCompleted = getgenv().DragonWeaponsCompleted or false
 
 local function WriteCompletedDracuFile()
     if type(writefile) ~= "function" then
@@ -13431,43 +13727,79 @@ local function DoDojoTrainer()
             return
         end
 
-        if getgenv().AutoFarmDragonEgg ~= false then
-            local initEggs = GetMaterialCount("Dragon Egg", true)
-            local targetEggs = math.max(tonumber(getgenv().TargetDragonEggs) or 1, 1)
-            if getgenv().ForceExtraVolcanoAfterTether == true and initEggs >= targetEggs then
-                targetEggs = initEggs + 1
-            end
+        for masterRound = 1, 3 do
+            RefreshAllBeltsUI(true)
+            local alreadyHeart = HasDragonWeapon("Dragonheart")
+            local alreadyStorm = HasDragonWeapon("Dragonstorm")
 
-            while GetMaterialCount("Dragon Egg", true) < targetEggs do
-                if getgenv().AutoLearnDragonTether ~= false and getgenv().DragonTetherCompleted ~= true then
-                    if not RunAutoDragonTether() then
-                        SetDojoStatus("❌ Học lại Dragon Tether thất bại!")
-                        return
+            local effEggs  = math.max(tonumber(getgenv().TargetDragonEggs) or 4, 1)
+            local effBones = math.max(tonumber(getgenv().TargetDinosaurBones) or 16, 0)
+            if getgenv().AutoCraftDragonWeapons ~= false then
+                if alreadyHeart and alreadyStorm then
+                    effEggs, effBones = 0, 0
+                else
+                    if alreadyHeart then
+                        effEggs  = math.max(effEggs - 1, 0)
+                        effBones = math.max(effBones - 6, 0)
+                    end
+                    if alreadyStorm then
+                        effEggs  = math.max(effEggs - 2, 0)
+                        effBones = math.max(effBones - 10, 0)
                     end
                 end
-
-                CraftedMagnetSessionFlag = false
-                SetDojoStatus(string.format("🥚 Bắt đầu cày Volcanic Magnet & tìm Đảo Núi Lửa săn Trứng Rồng (%d/%d)...",
-                    GetMaterialCount("Dragon Egg", false), targetEggs))
-
-                RunBlackBeltVolcano({
-                    name = "DragonEgg",
-                    key = "dragonegg",
-                    mode = "dragon_egg",
-                    targetEggs = targetEggs,
-                }, "Đảo Núi Lửa (Trứng Rồng & Xương)")
-
-                RefreshAllBeltsUI(true)
-                task.wait(0.8)
             end
 
-            getgenv().DragonEggCompleted = true
+            if getgenv().AutoFarmDragonEgg ~= false and (effEggs > 0 or effBones > 0) then
+                while GetMaterialCount("Dragon Egg", true) < effEggs or GetMaterialCount("Dinosaur Bones", true) < effBones do
+                    if getgenv().AutoLearnDragonTether ~= false and getgenv().DragonTetherCompleted ~= true then
+                        if not RunAutoDragonTether() then
+                            SetDojoStatus("❌ Học lại Dragon Tether thất bại!")
+                            return
+                        end
+                    end
+
+                    CraftedMagnetSessionFlag = false
+                    local curB = GetMaterialCount("Dinosaur Bones", false)
+                    local curE = GetMaterialCount("Dragon Egg", false)
+                    SetDojoStatus(string.format("🌋 Đi Đảo Núi Lửa cày Xương (%d/%d) & Trứng Rồng (%d/%d)...",
+                        curB, effBones, curE, effEggs))
+
+                    RunBlackBeltVolcano({
+                        name = "DragonEgg",
+                        key = "dragonegg",
+                        mode = "dragon_egg",
+                        targetEggs = effEggs,
+                        targetBones = effBones,
+                    }, string.format("Đảo Núi Lửa (Xương %d/%d | Trứng %d/%d)", curB, effBones, curE, effEggs))
+
+                    RefreshAllBeltsUI(true)
+                    task.wait(0.8)
+                end
+            end
+
+            getgenv().VolcanoStageDone = true
+            if getgenv().AutoCraftDragonWeapons ~= false then
+                if RunFarmAndCraftDragonWeapons() then
+                    getgenv().DragonWeaponsCompleted = true
+                    break
+                end
+            else
+                getgenv().DragonWeaponsCompleted = true
+                break
+            end
+            task.wait(1.0)
         end
 
+        if getgenv().AutoCraftDragonWeapons ~= false and not getgenv().DragonWeaponsCompleted then
+            SetDojoStatus("❌ Chưa craft đủ cả 2 vũ khí Dragonheart & Dragonstorm!")
+            return
+        end
+
+        getgenv().DragonEggCompleted = true
         WriteCompletedDracuFile()
         RefreshAllBeltsUI(true)
         SetDojoProgress("Dojo Belt (Black) - DONE", 8, 8)
-        SetDojoStatus("✅ Đủ 8 Đai + Dragon Tether + Dragon Egg & Xương (Completed-Dracu) -> Sẵn sàng Change Acc!")
+        SetDojoStatus("✅ Đủ 8 Đai + 16 Xương + 4 Trứng + Craft xong Dragonheart & Dragonstorm -> Sẵn sàng Change Acc!")
     end
 end
 
