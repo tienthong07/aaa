@@ -1795,9 +1795,21 @@ do
         end
     end
 
+    local lastStatusText = ""
+    local lastStatusPrintAt = 0
+    local lastStatusPrefix = ""
     SetDojoStatus = function(msg)
-        StatusLabel.Text = tostring(msg or "")
-        print("[Dojo]", msg)
+        local text = tostring(msg or "")
+        if text == lastStatusText then return end
+        lastStatusText = text
+        StatusLabel.Text = text
+        local now = os.clock()
+        local prefix = string.sub(text, 1, 18)
+        if prefix ~= lastStatusPrefix or (now - lastStatusPrintAt >= 3.0) then
+            lastStatusPrefix = prefix
+            lastStatusPrintAt = now
+            print("[Dojo]", text)
+        end
     end
 
     SetDojoProgress = function(questName, current, goal)
@@ -8770,7 +8782,6 @@ local function ReadExactInventoryCount(itemName, forceFresh)
 
     if forceFresh then
         CachedServiceTables = nil
-        LastGcMatScanAt = 0
         InvalidateInventoryCache()
     end
 
@@ -9697,37 +9708,35 @@ end
 getgenv().DojoVolcanoHighPressurePct = tonumber(getgenv().DojoVolcanoHighPressurePct) or 80
 getgenv().DojoVolcanoLowPressurePct  = tonumber(getgenv().DojoVolcanoLowPressurePct) or 50
 
+getgenv().DojoVolcanoHighPressurePct = tonumber(getgenv().DojoVolcanoHighPressurePct) or 80
+getgenv().DojoVolcanoLowPressurePct  = tonumber(getgenv().DojoVolcanoLowPressurePct) or 50
+
 local RunBlackBeltVolcano = (function()
     local ProximityPromptService = game:GetService("ProximityPromptService")
     local VOLCANO_AIM_STEP = "K4VolcanoPrecisionAim"
-    local activeAimHeartbeatConn = nil
+    local isVolcanoAimBound = false
 
     local function UnbindVolcanoSkillAim()
-        pcall(function()
-            RunService:UnbindFromRenderStep(VOLCANO_AIM_STEP)
-        end)
-        if activeAimHeartbeatConn then
-            pcall(function() activeAimHeartbeatConn:Disconnect() end)
-            activeAimHeartbeatConn = nil
+        if isVolcanoAimBound then
+            isVolcanoAimBound = false
+            pcall(function()
+                RunService:UnbindFromRenderStep(VOLCANO_AIM_STEP)
+            end)
         end
         local root = HumanoidRootPart()
         local gyro = root and root:FindFirstChild(K4_MOVE_GYRO_NAME)
         if gyro then
-            pcall(function()
-                gyro.MaxTorque = Vector3.new(0, 1e9, 0)
-                gyro.P = 5000
-            end)
+            gyro.MaxTorque = Vector3.new(0, 1e9, 0)
+            gyro.P = 5000
         end
     end
 
     local function RestoreCameraNormal()
         UnbindVolcanoSkillAim()
-        pcall(function()
-            local cam = Workspace.CurrentCamera
-            if cam and cam.CameraType == Enum.CameraType.Scriptable then
-                cam.CameraType = Enum.CameraType.Custom
-            end
-        end)
+        local cam = Workspace.CurrentCamera
+        if cam and cam.CameraType == Enum.CameraType.Scriptable then
+            cam.CameraType = Enum.CameraType.Custom
+        end
     end
 
     local function SafeLookCFrame(fromPos, toPos)
@@ -9741,23 +9750,36 @@ local RunBlackBeltVolcano = (function()
         return CFrame.new(fromPos, toPos)
     end
 
+    local CachedIslandLookup = { model = nil, at = 0 }
     local function FindPrehistoricIslandModel()
+        local now = os.clock()
+        if CachedIslandLookup.model and CachedIslandLookup.model.Parent and (now - CachedIslandLookup.at < 0.6) then
+            return CachedIslandLookup.model
+        end
+        CachedIslandLookup.at = now
+        local found = nil
         local map = Workspace:FindFirstChild("Map")
         if map then
-            local direct = map:FindFirstChild("PrehistoricIsland")
-            if direct then return direct end
-            for _, ch in ipairs(map:GetChildren()) do
-                if ch:IsA("Model") and string.find(string.lower(ch.Name), "prehistoric", 1, true) then
-                    return ch
+            found = map:FindFirstChild("PrehistoricIsland")
+            if not found then
+                for _, ch in ipairs(map:GetChildren()) do
+                    if ch:IsA("Model") and string.find(string.lower(ch.Name), "prehistoric", 1, true) then
+                        found = ch
+                        break
+                    end
                 end
             end
         end
-        for _, ch in ipairs(Workspace:GetChildren()) do
-            if ch:IsA("Model") and ch.Name ~= "_WorldOrigin" and string.find(string.lower(ch.Name), "prehistoric", 1, true) then
-                return ch
+        if not found then
+            for _, ch in ipairs(Workspace:GetChildren()) do
+                if ch:IsA("Model") and ch.Name ~= "_WorldOrigin" and string.find(string.lower(ch.Name), "prehistoric", 1, true) then
+                    found = ch
+                    break
+                end
             end
         end
-        return nil
+        CachedIslandLookup.model = found
+        return found
     end
 
     local function FindPrehistoricMarker()
@@ -9841,8 +9863,16 @@ local RunBlackBeltVolcano = (function()
         return false, nil, nil
     end
 
-    local function FindVolcanoRelicData(islandModel)
+    -- Cache dữ liệu Relic 2.5s/lần và TUYỆT ĐỐI không quét Workspace.Map:GetDescendants()
+    local CachedRelicData = { model = nil, at = 0, obj = nil, prompt = nil, click = nil, standCF = nil, anchorCF = nil, probes = {} }
+
+    local function FindVolcanoRelicData(islandModel, forceRefresh)
         if not islandModel then return nil, nil, nil, nil, nil, {} end
+        local now = os.clock()
+        if not forceRefresh and CachedRelicData.model == islandModel and CachedRelicData.anchorCF and (now - CachedRelicData.at < 2.5) then
+            return CachedRelicData.obj, CachedRelicData.prompt, CachedRelicData.click, CachedRelicData.standCF, CachedRelicData.anchorCF, CachedRelicData.probes
+        end
+
         local core = islandModel:FindFirstChild("Core")
         local relic = (core and core:FindFirstChild("PrehistoricRelic")) or islandModel:FindFirstChild("PrehistoricRelic", true)
         local skull = (relic and relic:FindFirstChild("Skull")) or islandModel:FindFirstChild("Skull", true)
@@ -9857,7 +9887,7 @@ local RunBlackBeltVolcano = (function()
             if d:IsA("ProximityPrompt") then
                 local objTxt = string.lower(tostring(d.ObjectText or ""))
                 local actTxt = string.lower(tostring(d.ActionText or ""))
-                local fullLow = string.lower(d:GetFullName())
+                local fullLow = string.lower(d.Name)
                 local isExplicitRelic = objTxt:find("relic", 1, true) ~= nil or objTxt:find("ancient", 1, true) ~= nil
 
                 if not isExplicitRelic then
@@ -9875,7 +9905,7 @@ local RunBlackBeltVolcano = (function()
                 local score = 50
                 if isExplicitRelic then
                     score = 100
-                elseif fullLow:find("prehistoricrelic", 1, true) or fullLow:find("ancientrelic", 1, true) then
+                elseif fullLow:find("relic", 1, true) then
                     score = 95
                 elseif actTxt == "touch" or actTxt:find("touch", 1, true) then
                     score = 90
@@ -9900,28 +9930,21 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        for _, d in ipairs(islandModel:GetDescendants()) do
-            considerDescendant(d)
-        end
-
-        local islandCF = GetObjCFrame(relic or core or islandModel)
-        if not bestPrompt and islandCF then
-            for _, ch in ipairs(Workspace:GetChildren()) do
-                if ch ~= islandModel and ch.Name ~= "Characters" and ch.Name ~= "Enemies" and ch.Name ~= "Boats" and ch.Name ~= "NPCs" then
-                    if ch:IsA("Model") or ch:IsA("BasePart") or ch:IsA("Folder") then
-                        for _, d in ipairs(ch:GetDescendants()) do
-                            if d:IsA("ProximityPrompt") then
-                                local pPos = GetExactPromptPosition(d)
-                                if pPos and (pPos - islandCF.Position).Magnitude <= 500 then
-                                    considerDescendant(d)
-                                end
-                            end
-                        end
-                    end
+        for _, container in ipairs({ relic, skull, core }) do
+            if container then
+                for _, d in ipairs(container:GetDescendants()) do
+                    considerDescendant(d)
                 end
+                if bestPrompt then break end
+            end
+        end
+        if not bestPrompt then
+            for _, d in ipairs(islandModel:GetDescendants()) do
+                considerDescendant(d)
             end
         end
 
+        local islandCF = GetObjCFrame(relic or core or islandModel)
         local promptPos = GetExactPromptPosition(bestPrompt)
         local anchorCF = promptPos and CFrame.new(promptPos) or nil
         if not anchorCF and clickDet and clickDet.Parent then anchorCF = GetObjCFrame(clickDet.Parent) end
@@ -9946,7 +9969,7 @@ local RunBlackBeltVolcano = (function()
             addProbe(promptPos + Vector3.new(0, 2.0, 0))
         end
 
-        for _, container in ipairs({ relic, skull, core }) do
+        for _, container in ipairs({ relic, skull }) do
             if container then
                 local pivCF = GetObjCFrame(container)
                 if pivCF then addProbe(pivCF.Position + Vector3.new(0, 2.0, 2.5)) end
@@ -9957,7 +9980,7 @@ local RunBlackBeltVolcano = (function()
                     end
                 end
                 table.sort(parts, function(a, b) return a.Position.Y < b.Position.Y end)
-                for i = 1, math.min(#parts, 8) do
+                for i = 1, math.min(#parts, 6) do
                     addProbe(parts[i].Position + Vector3.new(0, 2.0, 2.2))
                 end
             end
@@ -9970,10 +9993,19 @@ local RunBlackBeltVolcano = (function()
             standCF = SafeLookCFrame(sPos, lookAt)
         end
 
-        return (relic or skull or core or islandModel), bestPrompt, clickDet, standCF, anchorCF, probePositions
+        local mainObj = relic or skull or core or islandModel
+        CachedRelicData.model = islandModel
+        CachedRelicData.at = now
+        CachedRelicData.obj = mainObj
+        CachedRelicData.prompt = bestPrompt
+        CachedRelicData.click = clickDet
+        CachedRelicData.standCF = standCF
+        CachedRelicData.anchorCF = anchorCF
+        CachedRelicData.probes = probePositions
+        return mainObj, bestPrompt, clickDet, standCF, anchorCF, probePositions
     end
 
-    local OriginalPromptHoldCache = {}
+    local OriginalPromptHoldCache = setmetatable({}, { __mode = "k" })
 
     local function TriggerPrompt(prompt, forceFire)
         if not prompt or not prompt:IsA("ProximityPrompt") then return false end
@@ -10088,8 +10120,7 @@ local RunBlackBeltVolcano = (function()
     end
 
     local CachedVolcanoGeo = { model = nil, at = 0, center = nil, peakY = 200 }
-    local LastLavaUntouchScanAt = 0
-    local DisabledLavaParts = {}
+    local LavaProtectState = { lastCharAt = 0, lastIslandAt = 0, scannedIsland = nil, disabledParts = {} }
 
     local function IsGuiTrulyVisible(obj)
         if not obj or not obj:IsA("GuiObject") then return false end
@@ -10107,27 +10138,42 @@ local RunBlackBeltVolcano = (function()
     end
 
     local function SetVolcanoLavaProtection(islandModel, enabled)
-        local char = LocalPlayer.Character
-        if char then
-            for _, p in ipairs(char:GetDescendants()) do
-                if p:IsA("BasePart") then
-                    pcall(function() p.CanTouch = not enabled end)
+        local now = os.clock()
+        if not enabled then
+            LavaProtectState.lastCharAt = 0
+            LavaProtectState.scannedIsland = nil
+            local char = LocalPlayer.Character
+            if char then
+                for _, p in ipairs(char:GetDescendants()) do
+                    if p:IsA("BasePart") and not p.CanTouch then
+                        p.CanTouch = true
+                    end
                 end
             end
-        end
-
-        if not enabled then
-            for part in pairs(DisabledLavaParts) do
+            for part in pairs(LavaProtectState.disabledParts) do
                 if part and part.Parent then
                     pcall(function() part.CanTouch = true end)
                 end
-                DisabledLavaParts[part] = nil
+                LavaProtectState.disabledParts[part] = nil
             end
             return
         end
 
-        if islandModel and (tick() - LastLavaUntouchScanAt >= 1.5) then
-            LastLavaUntouchScanAt = tick()
+        if now - LavaProtectState.lastCharAt >= 0.8 then
+            LavaProtectState.lastCharAt = now
+            local char = LocalPlayer.Character
+            if char then
+                for _, p in ipairs(char:GetDescendants()) do
+                    if p:IsA("BasePart") and p.CanTouch then
+                        p.CanTouch = false
+                    end
+                end
+            end
+        end
+
+        if islandModel and (islandModel ~= LavaProtectState.scannedIsland or (now - LavaProtectState.lastIslandAt >= 6.0)) then
+            LavaProtectState.scannedIsland = islandModel
+            LavaProtectState.lastIslandAt = now
             local core = islandModel:FindFirstChild("Core")
             local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
             local bonesFolder = (core and core:FindFirstChild("Bones")) or islandModel:FindFirstChild("Bones", true)
@@ -10135,7 +10181,7 @@ local RunBlackBeltVolcano = (function()
             local eggsFolder  = (core and core:FindFirstChild("DragonEggs")) or islandModel:FindFirstChild("DragonEggs", true)
 
             for _, d in ipairs(islandModel:GetDescendants()) do
-                if d:IsA("BasePart")
+                if d:IsA("BasePart") and d.CanTouch
                     and not (rocksFolder and d:IsDescendantOf(rocksFolder))
                     and not (bonesFolder and d:IsDescendantOf(bonesFolder))
                     and not (relicFolder and d:IsDescendantOf(relicFolder))
@@ -10153,10 +10199,8 @@ local RunBlackBeltVolcano = (function()
                             or d.Material == Enum.Material.CrackedLava
                             or (d.Material == Enum.Material.Neon and isHotColor)
                         then
-                            if d.CanTouch then
-                                DisabledLavaParts[d] = true
-                                pcall(function() d.CanTouch = false end)
-                            end
+                            LavaProtectState.disabledParts[d] = true
+                            pcall(function() d.CanTouch = false end)
                         end
                     end
                 end
@@ -10169,7 +10213,8 @@ local RunBlackBeltVolcano = (function()
         if not islandModel then
             return (fallbackPos or Vector3.new(0, baseY, 0)), baseY + 150
         end
-        if CachedVolcanoGeo.model == islandModel and CachedVolcanoGeo.center and (tick() - CachedVolcanoGeo.at < 3.0) then
+        local now = os.clock()
+        if CachedVolcanoGeo.model == islandModel and CachedVolcanoGeo.center and (now - CachedVolcanoGeo.at < 8.0) then
             return CachedVolcanoGeo.center, CachedVolcanoGeo.peakY
         end
 
@@ -10212,12 +10257,21 @@ local RunBlackBeltVolcano = (function()
         CachedVolcanoGeo.model = islandModel
         CachedVolcanoGeo.center = centerPos
         CachedVolcanoGeo.peakY = maxTopY
-        CachedVolcanoGeo.at = tick()
+        CachedVolcanoGeo.at = now
         return centerPos, maxTopY
     end
 
-    local LastHudReadAt = 0
-    local CachedHudVisible, CachedPressurePct, CachedRelicHpPct, CachedEventFailed = false, 0, 100, false
+    -- Cache trực tiếp các TextLabel của HUD Núi Lửa -> Đọc O(1) không cần quét 10.000 UI mỗi 0.2s
+    local HudCache = {
+        lastReadAt = 0,
+        lastFullScanAt = 0,
+        visible = false,
+        pressure = 0,
+        relicHp = 100,
+        failed = false,
+        labels = {},
+        seen = setmetatable({}, { __mode = "k" }),
+    }
 
     local function ExtractPercentNearLabel(lbl, cleanText, oppositeKeyword)
         local direct = tonumber(cleanText:match("(%d+%.?%d*)%s*%%"))
@@ -10275,47 +10329,98 @@ local RunBlackBeltVolcano = (function()
         return nil
     end
 
+    local function ResetVolcanoHudCache()
+        HudCache.lastReadAt = 0
+        HudCache.lastFullScanAt = 0
+        HudCache.visible = false
+        HudCache.pressure = 0
+        HudCache.relicHp = 100
+        HudCache.failed = false
+        table.clear(HudCache.labels)
+        HudCache.seen = setmetatable({}, { __mode = "k" })
+    end
+
     local function ReadVolcanoHudStats(forceFresh)
-        if not forceFresh and (tick() - LastHudReadAt < 0.20) then
-            return CachedHudVisible, CachedPressurePct, CachedRelicHpPct, CachedEventFailed
+        local now = os.clock()
+        if not forceFresh and (now - HudCache.lastReadAt < 0.25) then
+            return HudCache.visible, HudCache.pressure, HudCache.relicHp, HudCache.failed
         end
-        LastHudReadAt = tick()
+        HudCache.lastReadAt = now
 
         local sawHud = false
         local failed = false
-        local pressure = CachedPressurePct
-        local relicHp = CachedRelicHpPct
+        local pressure = HudCache.pressure
+        local relicHp = HudCache.relicHp
+
+        local function evalHudLabel(obj, cacheIfMatch)
+            if not obj or not obj.Parent or not obj:IsA("TextLabel") then return end
+            if StatusGui and obj:IsDescendantOf(StatusGui) then return end
+            if not IsGuiTrulyVisible(obj) then return end
+            local raw = tostring(obj.Text or "")
+            if raw == "" then return end
+            local clean = raw:gsub("<[^>]->", "")
+            local low = string.lower(clean)
+            local matched = false
+
+            if low:find("volcano pressure", 1, true) then
+                sawHud = true
+                matched = true
+                local n = ExtractPercentNearLabel(obj, clean, "relic")
+                if n ~= nil then pressure = n end
+            elseif low:find("relic health", 1, true) then
+                sawHud = true
+                matched = true
+                local n = ExtractPercentNearLabel(obj, clean, "pressure")
+                if n ~= nil then relicHp = n end
+            elseif low:find("will erupt unless", 1, true) then
+                sawHud = true
+                matched = true
+            elseif low:find("maximum pressure has been reached", 1, true)
+                or low:find("relic has been destroyed", 1, true)
+            then
+                failed = true
+                matched = true
+            end
+
+            if cacheIfMatch and matched and not HudCache.seen[obj] then
+                HudCache.seen[obj] = true
+                HudCache.labels[#HudCache.labels + 1] = obj
+            end
+        end
+
+        for i = #HudCache.labels, 1, -1 do
+            local lbl = HudCache.labels[i]
+            if not lbl or not lbl.Parent then
+                table.remove(HudCache.labels, i)
+            else
+                evalHudLabel(lbl, false)
+            end
+        end
 
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        if pg then
-            for _, obj in ipairs(pg:GetDescendants()) do
-                if obj:IsA("TextLabel") and not (StatusGui and obj:IsDescendantOf(StatusGui)) and IsGuiTrulyVisible(obj) then
-                    local clean = tostring(obj.Text or ""):gsub("<[^>]->", "")
-                    local low = string.lower(clean)
-                    if low:find("volcano pressure", 1, true) then
-                        sawHud = true
-                        local n = ExtractPercentNearLabel(obj, clean, "relic")
-                        if n ~= nil then pressure = n end
-                    elseif low:find("relic health", 1, true) then
-                        sawHud = true
-                        local n = ExtractPercentNearLabel(obj, clean, "pressure")
-                        if n ~= nil then relicHp = n end
-                    elseif low:find("will erupt unless", 1, true) then
-                        sawHud = true
-                    elseif low:find("maximum pressure has been reached", 1, true)
-                        or low:find("relic has been destroyed", 1, true)
-                    then
-                        failed = true
-                    end
+        local notifFolder = pg and pg:FindFirstChild("Notifications")
+        if notifFolder then
+            for _, obj in ipairs(notifFolder:GetDescendants()) do
+                if obj:IsA("TextLabel") then
+                    evalHudLabel(obj, false)
                 end
             end
         end
 
-        CachedHudVisible = sawHud
-        CachedEventFailed = failed
+        if pg and not sawHud and not failed and (forceFresh or (now - HudCache.lastFullScanAt >= 2.8)) then
+            HudCache.lastFullScanAt = now
+            for _, obj in ipairs(pg:GetDescendants()) do
+                if obj:IsA("TextLabel") then
+                    evalHudLabel(obj, true)
+                end
+            end
+        end
+
+        HudCache.visible = sawHud
+        HudCache.failed = failed
         if sawHud then
-            CachedPressurePct = pressure
-            CachedRelicHpPct = relicHp
+            HudCache.pressure = pressure
+            HudCache.relicHp = relicHp
         end
         return sawHud, pressure, relicHp, failed
     end
@@ -10348,7 +10453,15 @@ local RunBlackBeltVolcano = (function()
         return false
     end
 
+    -- Cache kết quả Raycast bề mặt từng tảng đá (không bắn lại Raycast mỗi frame)
+    local RockGeoCache = setmetatable({}, { __mode = "k" })
+
     local function ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter)
+        local cached = RockGeoCache[leakPart]
+        if cached and (cached.pos - leakPart.Position).Magnitude < 1.0 then
+            return cached.standCF, cached.outDir, cached.aimPos
+        end
+
         local flatVec = volcanoCenter
             and Vector3.new(leakPart.Position.X - volcanoCenter.X, 0, leakPart.Position.Z - volcanoCenter.Z)
             or Vector3.new(0, 0, 1)
@@ -10371,10 +10484,17 @@ local RunBlackBeltVolcano = (function()
             surfacePos = leakPart.Position + outDir * shellOffset
         end
 
-        -- Ngắm xuyên qua bề mặt vào sâu 45% tâm tảng đá để mọi đòn cầu lửa / kiếm khí găm thẳng vào hitbox
         local rockAimPos = surfacePos:Lerp(leakPart.Position, 0.45)
         local standPos = surfacePos + outDir * 5.2 + Vector3.new(0, 1.2, 0)
-        return SafeLookCFrame(standPos, rockAimPos), outDir, rockAimPos
+        local standCF = SafeLookCFrame(standPos, rockAimPos)
+
+        RockGeoCache[leakPart] = {
+            pos = leakPart.Position,
+            standCF = standCF,
+            outDir = outDir,
+            aimPos = rockAimPos,
+        }
+        return standCF, outDir, rockAimPos
     end
 
     local function MoveVolcanoSafe(targetCF, volcanoCenter, peakY, speed, extraOpts)
@@ -10421,13 +10541,21 @@ local RunBlackBeltVolcano = (function()
         return EquipDragonTalon()
     end
 
+    local CachedBackupTool = { tool = nil, at = 0 }
     local function FindBackupBreakerTool()
+        local now = os.clock()
+        if CachedBackupTool.tool and CachedBackupTool.tool.Parent and (now - CachedBackupTool.at < 3.0) then
+            return CachedBackupTool.tool
+        end
+        CachedBackupTool.at = now
+        CachedBackupTool.tool = nil
         local bp = Backpack()
         local char = LocalPlayer.Character
         for _, container in ipairs({ char, bp }) do
             if container then
                 for _, item in ipairs(container:GetChildren()) do
                     if item:IsA("Tool") and (item.ToolTip == "Sword" or item.ToolTip == "Gun") and mas(item) >= 350 then
+                        CachedBackupTool.tool = item
                         return item
                     end
                 end
@@ -10436,9 +10564,9 @@ local RunBlackBeltVolcano = (function()
         return nil
     end
 
-    -- Khóa đồng thời Camera (sau RenderPriority.Camera), Con trỏ chuột Viewport, HumanoidRootPart & BodyGyro 3 trục vào tâm mục tiêu suốt thời gian gồng và nhả chiêu
+    -- Khóa tâm ném chiêu Zero-Lag: RenderStep chỉ gán CFrame thuần (<0.003ms/frame), chỉ cập nhật vị trí chuột đúng 2 nhịp nhấn/nhả phím
     local function TryCastSafeVolcanoSkills(aimSource, safeReturnCF, isRockTarget, canCastFn)
-        local minCd = isRockTarget and 0.42 or 0.95
+        local minCd = isRockTarget and 0.48 or 0.95
         if isCastingVolcanoSkill or (tick() - lastVolcanoSkillAt < minCd) then return end
         if type(canCastFn) == "function" and not canCastFn() then return end
 
@@ -10449,18 +10577,12 @@ local RunBlackBeltVolcano = (function()
             pcall(function()
                 local allowLungeNow = false
                 local lockedStandPos = (isRockTarget and typeof(safeReturnCF) == "CFrame") and safeReturnCF.Position or nil
+                local currentAimVec = (type(aimSource) == "function") and aimSource() or aimSource
 
-                local function resolveLiveAim()
-                    if type(aimSource) == "function" then
-                        return aimSource()
-                    end
-                    return aimSource
-                end
-
-                local function applyPrecisionAim()
+                local function applyFrameAim()
                     local root = HumanoidRootPart()
                     local cam = Workspace.CurrentCamera
-                    local liveAim = resolveLiveAim()
+                    local liveAim = currentAimVec
                     if not root or typeof(liveAim) ~= "Vector3" then return end
 
                     local basePos = (lockedStandPos and not allowLungeNow and (root.Position - lockedStandPos).Magnitude <= 9.5)
@@ -10471,12 +10593,10 @@ local RunBlackBeltVolcano = (function()
 
                     local aimCF = SafeLookCFrame(basePos, liveAim)
                     root.AssemblyAngularVelocity = Vector3.zero
-                    if not allowLungeNow then
+                    if not allowLungeNow and isRockTarget then
                         root.AssemblyLinearVelocity = Vector3.zero
                         local vel = root:FindFirstChild(K4_MOVE_VELOCITY_NAME)
-                        if vel and isRockTarget then
-                            vel.Velocity = Vector3.zero
-                        end
+                        if vel then vel.Velocity = Vector3.zero end
                     end
                     root.CFrame = aimCF
 
@@ -10488,10 +10608,17 @@ local RunBlackBeltVolcano = (function()
                     end
 
                     if cam then
-                        local dirUnit = diff.Unit
-                        local camOrigin = basePos - dirUnit * 8.5 + Vector3.new(0, 2.2, 0)
+                        local camOrigin = basePos - (diff.Unit * 8.5) + Vector3.new(0, 2.2, 0)
                         cam.CFrame = SafeLookCFrame(camOrigin, liveAim)
-                        local vpPos, onScreen = cam:WorldToViewportPoint(liveAim)
+                    end
+                end
+
+                local function syncAimAndMouseOnce()
+                    currentAimVec = (type(aimSource) == "function") and aimSource() or aimSource
+                    applyFrameAim()
+                    local cam = Workspace.CurrentCamera
+                    if cam and typeof(currentAimVec) == "Vector3" then
+                        local vpPos, onScreen = cam:WorldToViewportPoint(currentAimVec)
                         if onScreen then
                             pcall(function()
                                 VirtualInputManager:SendMouseMoveEvent(math.floor(vpPos.X + 0.5), math.floor(vpPos.Y + 0.5), game)
@@ -10501,36 +10628,29 @@ local RunBlackBeltVolcano = (function()
                 end
 
                 UnbindVolcanoSkillAim()
+                isVolcanoAimBound = true
                 pcall(function()
-                    RunService:BindToRenderStep(VOLCANO_AIM_STEP, Enum.RenderPriority.Camera.Value + 5, applyPrecisionAim)
+                    RunService:BindToRenderStep(VOLCANO_AIM_STEP, Enum.RenderPriority.Camera.Value + 5, applyFrameAim)
                 end)
-                activeAimHeartbeatConn = RunService.Heartbeat:Connect(applyPrecisionAim)
 
                 local function fireSinglePrecisionKey(keyCode, isLungeSkill)
                     if type(canCastFn) == "function" and not canCastFn() then return end
                     allowLungeNow = (isLungeSkill == true)
 
-                    -- Giữ khóa tâm 0.06s trước khi nhấn phím để Mouse.Hit và Camera đồng bộ hoàn toàn
-                    local preEnd = tick() + 0.06
-                    while tick() < preEnd do
-                        applyPrecisionAim()
-                        task.wait(0.016)
-                    end
+                    syncAimAndMouseOnce()
+                    task.wait(0.05)
+                    syncAimAndMouseOnce()
 
                     VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
-                    local holdEnd = tick() + 0.08
-                    while tick() < holdEnd do
-                        applyPrecisionAim()
-                        task.wait(0.016)
-                    end
+                    task.wait(0.08)
+                    syncAimAndMouseOnce()
                     VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
 
-                    -- Tiếp tục giữ khóa tâm suốt 0.18s hoạt ảnh nhả chiêu để đạn bay đúng hướng
-                    local postEnd = tick() + 0.18
-                    while tick() < postEnd do
+                    for _ = 1, 3 do
                         if type(canCastFn) == "function" and not canCastFn() then break end
-                        applyPrecisionAim()
-                        task.wait(0.016)
+                        currentAimVec = (type(aimSource) == "function") and aimSource() or aimSource
+                        applyFrameAim()
+                        task.wait(0.05)
                     end
                     allowLungeNow = false
                 end
@@ -10547,7 +10667,7 @@ local RunBlackBeltVolcano = (function()
                 end
 
                 local tool = EquipDragonTalon()
-                applyPrecisionAim()
+                syncAimAndMouseOnce()
                 if tool then pcall(function() tool:Activate() end) end
 
                 fireSinglePrecisionKey(primaryKey, isRockTarget and primaryKey == Enum.KeyCode.Z)
@@ -10605,6 +10725,9 @@ local RunBlackBeltVolcano = (function()
         return false
     end
 
+    local LastRsGolemScanAt = 0
+    local CachedRsGolem = nil
+
     local function FindPriorityLavaGolem(relicPos)
         local root = HumanoidRootPart()
         if not root then return nil, math.huge, false, 0 end
@@ -10630,20 +10753,28 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        for _, mob in ipairs(ReplicatedStorage:GetChildren()) do
-            if mob:IsA("Model") and IsVolcanoMob(mob, relicPos) then
-                local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
-                if hrp and (not relicPos or (hrp.Position - relicPos).Magnitude <= 1500) then
-                    totalAlive = totalAlive + 1
-                    if not best then
-                        local dRelic = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
-                        if dRelic < bestMetric then
-                            bestMetric = dRelic
-                            bestRelicDist = dRelic
-                            best = mob
-                            bestUnstreamed = true
+        if not best then
+            local now = os.clock()
+            if now - LastRsGolemScanAt >= 0.8 then
+                LastRsGolemScanAt = now
+                CachedRsGolem = nil
+                for _, mob in ipairs(ReplicatedStorage:GetChildren()) do
+                    if mob:IsA("Model") and IsVolcanoMob(mob, relicPos) then
+                        local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
+                        if hrp and (not relicPos or (hrp.Position - relicPos).Magnitude <= 1500) then
+                            CachedRsGolem = mob
+                            break
                         end
                     end
+                end
+            end
+            if CachedRsGolem and CachedRsGolem.Parent == ReplicatedStorage and IsVolcanoMob(CachedRsGolem, relicPos) then
+                local hrp = CachedRsGolem:FindFirstChild("HumanoidRootPart") or CachedRsGolem.PrimaryPart
+                if hrp then
+                    totalAlive = totalAlive + 1
+                    best = CachedRsGolem
+                    bestRelicDist = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
+                    bestUnstreamed = true
                 end
             end
         end
@@ -10651,9 +10782,11 @@ local RunBlackBeltVolcano = (function()
         return best, bestRelicDist, bestUnstreamed, totalAlive
     end
 
-    local RockCooldownUntil = {}
+    local RockCooldownUntil = setmetatable({}, { __mode = "k" })
+    local RockFolderCache = { model = nil, list = {}, at = 0 }
 
     local function CheckSingleVolcanoRock(rock)
+        if not rock or not rock.Parent then return nil, 0 end
         local attrActive = rock:GetAttribute("Active")
         local attrHp = tonumber(rock:GetAttribute("Health"))
         if attrActive == false or (attrHp ~= nil and attrHp <= 0) then
@@ -10675,7 +10808,7 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        local lava = rock:FindFirstChild("Lava", true) or rock:FindFirstChild("Crack", true)
+        local lava = rock:FindFirstChild("Lava") or rock:FindFirstChild("Crack")
         local part = (vRock and vRock:IsA("BasePart") and vRock)
             or (lava and lava:IsA("BasePart") and lava)
             or (rock:IsA("BasePart") and rock)
@@ -10713,18 +10846,22 @@ local RunBlackBeltVolcano = (function()
 
     local function FindActiveLavaLeak(islandModel)
         if not islandModel then return nil, nil, 0 end
-        local core = islandModel:FindFirstChild("Core")
-        local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
-
-        local candidates = {}
-        if rocksFolder then
-            for _, rock in ipairs(rocksFolder:GetChildren()) do
-                table.insert(candidates, rock)
-            end
-        else
-            for _, desc in ipairs(islandModel:GetDescendants()) do
-                if desc:IsA("BasePart") and string.lower(desc.Name) == "volcanorock" then
-                    table.insert(candidates, desc.Parent:IsA("Model") and desc.Parent or desc)
+        local nowClock = os.clock()
+        if RockFolderCache.model ~= islandModel or #RockFolderCache.list == 0 or (nowClock - RockFolderCache.at >= 3.0) then
+            RockFolderCache.model = islandModel
+            RockFolderCache.at = nowClock
+            table.clear(RockFolderCache.list)
+            local core = islandModel:FindFirstChild("Core")
+            local rocksFolder = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
+            if rocksFolder then
+                for _, rock in ipairs(rocksFolder:GetChildren()) do
+                    RockFolderCache.list[#RockFolderCache.list + 1] = rock
+                end
+            else
+                for _, desc in ipairs(islandModel:GetDescendants()) do
+                    if desc:IsA("BasePart") and string.lower(desc.Name) == "volcanorock" then
+                        RockFolderCache.list[#RockFolderCache.list + 1] = (desc.Parent and desc.Parent:IsA("Model")) and desc.Parent or desc
+                    end
                 end
             end
         end
@@ -10735,7 +10872,8 @@ local RunBlackBeltVolcano = (function()
         local fallbackPart, fallbackRock, fallbackDist = nil, nil, math.huge
         local totalLeaking = 0
 
-        for _, rock in ipairs(candidates) do
+        for i = 1, #RockFolderCache.list do
+            local rock = RockFolderCache.list[i]
             local part, tier = CheckSingleVolcanoRock(rock)
             if part and tier > 0 then
                 totalLeaking = totalLeaking + 1
@@ -10755,6 +10893,48 @@ local RunBlackBeltVolcano = (function()
             return fallbackPart, fallbackRock, totalLeaking
         end
         return bestPart, bestRock, totalLeaking
+    end
+
+    -- Kiểm tra nhanh phần thưởng trong lúc đang giao tranh (O(1), không quét GetDescendants trên toàn đảo)
+    local function HasQuickVolcanoRewards(islandModel, centerPos, checkEggs)
+        if islandModel then
+            local core = islandModel:FindFirstChild("Core")
+            local bonesFolder = core and core:FindFirstChild("Bones")
+            if bonesFolder then
+                for _, item in ipairs(bonesFolder:GetChildren()) do
+                    local part = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart", true)
+                    if part and part.Transparency < 1 then
+                        return true
+                    end
+                end
+            end
+            if checkEggs then
+                local eggsFolder = core and core:FindFirstChild("DragonEggs")
+                if eggsFolder then
+                    for _, item in ipairs(eggsFolder:GetChildren()) do
+                        local p = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if p and p.Enabled then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if obj ~= LocalPlayer.Character and (obj:IsA("BasePart") or obj:IsA("Model")) then
+                local low = string.lower(obj.Name)
+                if low == "bone" or low == "bonetemplate" or low:find("dinobone", 1, true) or low:find("dinosaurbone", 1, true)
+                    or (checkEggs and (low == "dragonegg" or low == "dragon egg" or low == "eggtemplate" or low:find("dragonegg", 1, true)))
+                then
+                    local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+                    if part and part.Transparency < 1 and (not centerPos or (part.Position - centerPos).Magnitude <= 650) then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
     end
 
     local function FindDinosaurBones(islandModel, centerPos)
@@ -10951,7 +11131,7 @@ local RunBlackBeltVolcano = (function()
         local char = LocalPlayer.Character
         if char then
             for _, p in ipairs(char:GetDescendants()) do
-                if p:IsA("BasePart") then pcall(function() p.CanTouch = true end) end
+                if p:IsA("BasePart") then p.CanTouch = true end
             end
         end
         pcall(function() eggItem.part.CanTouch = true end)
@@ -11054,8 +11234,7 @@ local RunBlackBeltVolcano = (function()
         local sawHud = ReadVolcanoHudStats(false)
         if sawHud then return true end
         if (FindPriorityLavaGolem(relicPos)) ~= nil then return true end
-        if #FindDinosaurBones(islandModel, relicPos) > 0 then return true end
-        if #FindDragonEggs(islandModel, relicPos, false) > 0 then return true end
+        if HasQuickVolcanoRewards(islandModel, relicPos, true) then return true end
         if currentPrompt and currentPrompt.Parent and currentPrompt.Enabled then
             return false
         end
@@ -11073,7 +11252,7 @@ local RunBlackBeltVolcano = (function()
         local char = LocalPlayer.Character
         if char then
             for _, p in ipairs(char:GetDescendants()) do
-                if p:IsA("BasePart") then pcall(function() p.CanTouch = true end) end
+                if p:IsA("BasePart") then p.CanTouch = true end
             end
         end
         K4CancelMoveTween()
@@ -11155,7 +11334,8 @@ local RunBlackBeltVolcano = (function()
                         while b.part and b.part.Parent and b.part.Transparency < 1 and tick() < grabEnd do
                             local root = HumanoidRootPart()
                             if root then
-                                pcall(function() root.CanTouch = true; b.part.CanTouch = true end)
+                                root.CanTouch = true
+                                pcall(function() b.part.CanTouch = true end)
                                 root.AssemblyLinearVelocity = Vector3.zero
                                 root.CFrame = b.part.CFrame
                                 if type(firetouchinterest) == "function" then
@@ -11347,9 +11527,9 @@ local RunBlackBeltVolcano = (function()
                 end
 
                 local startEggCount = isEggMode and GetMaterialCount("Dragon Egg", true) or 0
-                CachedHudVisible, CachedPressurePct, CachedRelicHpPct, CachedEventFailed = false, 0, 100, false
-                LastHudReadAt = 0
-                RockCooldownUntil = {}
+                ResetVolcanoHudCache()
+                RockCooldownUntil = setmetatable({}, { __mode = "k" })
+                RockFolderCache.model = nil
 
                 local relicTriggeredConfirmed = false
                 local promptTrigConn = ProximityPromptService.PromptTriggered:Connect(function(trigPrompt, playerWhoTriggered)
@@ -11362,13 +11542,13 @@ local RunBlackBeltVolcano = (function()
                     end
                 end)
 
-                local skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
+                local skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel, true)
                 local hadEnabledPrompt = (skullPrompt ~= nil and skullPrompt.Enabled == true)
                 local eventActive = IsVolcanoEventActive(islandModel, anchorCF and anchorCF.Position, hadEnabledPrompt, skullPrompt, relicTriggeredConfirmed)
                 local lockedWorkingStandCF, probeIdx = nil, 1
 
                 local function StepToBestRelicStand(attempt)
-                    skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
+                    skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel, true)
                     if skullPrompt and skullPrompt.Enabled then
                         hadEnabledPrompt = true
                         pcall(function()
@@ -11435,8 +11615,8 @@ local RunBlackBeltVolcano = (function()
                 local evading, evadeStartAt, eventStart, lastIdleCheck, lastBuffAt = false, 0, tick(), tick(), 0
                 local sawHudEver, hudGoneSince, currentRockTarget, rockCloseHitSince = false, nil, nil, nil
                 local retryAttempt, respawnedFarAway, eventFailedErupt, deadStaleIsland = 0, false, false, false
+                local lastRewardCheckAt = 0
 
-                -- Vòng lặp sự kiện Đảo Núi Lửa dùng chung cho cả Đai Đen (isEggMode = false) và Săn Trứng Rồng (isEggMode = true)
                 while islandModel and islandModel.Parent and (isEggMode or not HasDojoItem(belt.itemName)) do
                     local root, curHum = HumanoidRootPart(), Humanoid()
                     if not root or not curHum or curHum.Health <= 0 then
@@ -11446,7 +11626,7 @@ local RunBlackBeltVolcano = (function()
                         getgenv().VolcanoExtraHitTarget = nil
                         task.wait(0.35)
                     else
-                        skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel)
+                        skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel, false)
                         if skullPrompt and skullPrompt.Enabled then hadEnabledPrompt = true end
 
                         if anchorCF and (root.Position - anchorCF.Position).Magnitude > 2500 then
@@ -11455,15 +11635,17 @@ local RunBlackBeltVolcano = (function()
                         end
 
                         local relicPos = anchorCF and anchorCF.Position
-                        local spawnedBones = FindDinosaurBones(islandModel, relicPos)
-                        local spawnedEggs = isEggMode and FindDragonEggs(islandModel, relicPos, false) or {}
-                        if #spawnedBones > 0 or #spawnedEggs > 0 then
-                            SetDojoStatus("Hoàn thành Đảo Núi Lửa! Chuyển sang nhặt phần thưởng...")
-                            break
+                        local hudShown, pressurePct, relicHpPct, hudFailed = ReadVolcanoHudStats(false)
+
+                        if os.clock() - lastRewardCheckAt >= 1.0 then
+                            lastRewardCheckAt = os.clock()
+                            if HasQuickVolcanoRewards(islandModel, relicPos, isEggMode) then
+                                SetDojoStatus("Hoàn thành Đảo Núi Lửa! Chuyển sang nhặt phần thưởng...")
+                                break
+                            end
                         end
 
-                        local hudShown, pressurePct, relicHpPct, hudFailed = ReadVolcanoHudStats(false)
-                        if hudFailed and #spawnedBones == 0 then
+                        if hudFailed and not HasQuickVolcanoRewards(islandModel, relicPos, isEggMode) then
                             eventFailedErupt = true
                             MarkIslandIgnored(islandModel, relicPos)
                             SetDojoStatus("Sự kiện thất bại -> Bỏ đảo cũ, ra Biển 6 tìm Đảo Núi Lửa mới...")
@@ -11481,7 +11663,7 @@ local RunBlackBeltVolcano = (function()
                             end
                         end
 
-                        -- Ngưỡng trễ Volcano Pressure: trên 80% -> ưu tiên vá lỗ núi lửa cho đến khi tụt xuống <= 50% mới đánh Golem tiếp
+                        -- Volcano Pressure > 80% -> ưu tiên vá lỗ cho đến khi xuống <= 50% mới quay lại đánh Golem
                         if pressurePct > highPressurePct then
                             if not prioritizeLeakMode then
                                 prioritizeLeakMode = true
@@ -11562,7 +11744,6 @@ local RunBlackBeltVolcano = (function()
                                 SetDojoStatus(string.format("Hồi máu an toàn (%d%% -> %d%%) | Áp suất: %d%% | Relic: %d%%",
                                     math.floor(hpPct * 100), math.floor(resumeAt * 100), pressurePct, relicHpPct))
 
-                            -- NHÁNH 1: VÁ LỖ NÚI LỬA (Khi Áp suất vượt trên 80% và chưa hạ về <= 50%, HOẶC khi đang 0 Golem)
                             elseif shouldPatchFirst and leakPart then
                                 lastIdleCheck = tick()
                                 if currentRockTarget ~= leakRock then
@@ -11576,7 +11757,6 @@ local RunBlackBeltVolcano = (function()
                                 if distToStand > 26 then
                                     MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, 250)
                                 else
-                                    -- Khóa FollowPart vào leakPart để BodyGyro luôn xoay thẳng mặt vào tảng đá, không bao giờ lật ngược 180 độ
                                     MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, 250, {
                                         Follow = true,
                                         FollowPart = leakPart,
@@ -11589,7 +11769,6 @@ local RunBlackBeltVolcano = (function()
                                     })
                                 end
 
-                                -- Khóa CurrentTargetFilter = false khi vá lỗ để BringMob không kéo Golem lên đỉnh núi
                                 CurrentTargetFilter = function() return false end
                                 getgenv().VolcanoExtraHitTarget = { model = leakRock, part = leakPart, aimPos = rockAimPos }
                                 Farming = true
@@ -11603,19 +11782,15 @@ local RunBlackBeltVolcano = (function()
                                     end
 
                                     if tool then pcall(function() tool:Activate() end) end
-                                    local leakPrompt = leakPart:FindFirstChildWhichIsA("ProximityPrompt", true)
-                                        or (leakRock and leakRock:FindFirstChildWhichIsA("ProximityPrompt", true))
+                                    local leakPrompt = leakPart:FindFirstChildWhichIsA("ProximityPrompt")
+                                        or (leakRock and leakRock:FindFirstChildWhichIsA("ProximityPrompt"))
                                     if leakPrompt and leakPrompt.Enabled and type(fireproximityprompt) == "function" then
                                         pcall(function() leakPrompt.HoldDuration = 0; fireproximityprompt(leakPrompt) end)
                                     end
 
                                     if hpPct >= 0.56 then
                                         TryCastSafeVolcanoSkills(
-                                            function()
-                                                if not leakPart or not leakPart.Parent then return nil end
-                                                local _, _, liveRockAim = ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter)
-                                                return liveRockAim
-                                            end,
+                                            rockAimPos,
                                             safeRockCF,
                                             true,
                                             function()
@@ -11637,7 +11812,6 @@ local RunBlackBeltVolcano = (function()
                                         activeLeakCount, pressurePct, relicHpPct))
                                 end
 
-                            -- NHÁNH 2: TRỰC ĐỈNH NÚI LỬA 2S ĐÓN LỖ KẾ TIẾP KHI ĐANG TRONG CHẾ ĐỘ HẠ ÁP SUẤT VỀ <= 50%
                             elseif holdCraterWatch then
                                 Farming = false
                                 CurrentTargetFilter = nil
@@ -11648,7 +11822,6 @@ local RunBlackBeltVolcano = (function()
                                 SetDojoStatus(string.format("🔥 Chờ hạ Áp suất (%d%% -> <=%d%%) | Trực miệng núi lửa đón lỗ phun...",
                                     pressurePct, lowPressurePct))
 
-                            -- NHÁNH 3: ĐÁNH LAVA GOLEM (Khi Áp suất <= 80% hoặc đã hạ về <= 50%)
                             elseif golem then
                                 lastIdleCheck = tick()
                                 currentRockTarget, rockCloseHitSince = nil, nil
@@ -11712,7 +11885,6 @@ local RunBlackBeltVolcano = (function()
                                     end
                                 end
 
-                            -- NHÁNH 4: TRỰC CHIẾN TẠI RELIC
                             else
                                 currentRockTarget, rockCloseHitSince = nil, nil
                                 Farming = false
@@ -11731,7 +11903,7 @@ local RunBlackBeltVolcano = (function()
 
                         if tick() - eventStart > 420 then break end
                     end
-                    task.wait(0.03)
+                    task.wait(0.07)
                 end
 
                 if promptTrigConn then pcall(function() promptTrigConn:Disconnect() end) end
