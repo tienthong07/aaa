@@ -248,8 +248,45 @@ do
             local charsFolder = Workspace:FindFirstChild("Characters")
             local enemiesFolder = Workspace:FindFirstChild("Enemies")
             local npcsFolder = Workspace:FindFirstChild("NPCs")
+            local fixingLighting = false
 
-            local function isProtectedEntity(obj)
+            local function enforceClearBossSky()
+                if fixingLighting then return end
+                fixingLighting = true
+                pcall(function()
+                    lighting.GlobalShadows = false
+                    if lighting.FogEnd < 1e8 then
+                        lighting.FogEnd = 9e9
+                    end
+                    for _, eff in ipairs(lighting:GetDescendants()) do
+                        if eff:IsA("PostEffect") and eff.Enabled then
+                            eff.Enabled = false
+                        elseif eff:IsA("Atmosphere") then
+                            eff.Density = 0
+                            eff.Haze = 0
+                            eff.Glare = 0
+                        elseif eff:IsA("Clouds") and eff.Enabled then
+                            eff.Cover = 0
+                            eff.Density = 0
+                            eff.Enabled = false
+                        end
+                    end
+                end)
+                fixingLighting = false
+            end
+
+            lighting.DescendantAdded:Connect(function()
+                task.defer(enforceClearBossSky)
+            end)
+            pcall(function()
+                lighting:GetPropertyChangedSignal("FogEnd"):Connect(function()
+                    if not fixingLighting and lighting.FogEnd < 1e8 then
+                        enforceClearBossSky()
+                    end
+                end)
+            end)
+
+            local function isProtectedGeometry(obj)
                 local curChar = plr.Character
                 return (curChar ~= nil and (obj == curChar or obj:IsDescendantOf(curChar)))
                     or (charsFolder ~= nil and obj:IsDescendantOf(charsFolder))
@@ -258,32 +295,61 @@ do
                     or obj:FindFirstAncestorOfClass("Tool") ~= nil
             end
 
-            local function slimInstance(obj)
-                if not obj or not obj.Parent or isProtectedEntity(obj) then return end
+            local function isQuestIndicatorObject(obj)
                 local lowName = string.lower(obj.Name)
                 local pLowName = obj.Parent and string.lower(obj.Parent.Name) or ""
-                if lowName:find("eye", 1, true) or pLowName:find("eye", 1, true) or lowName:find("pot", 1, true) or pLowName:find("pot", 1, true) or lowName:find("vessel", 1, true) or lowName:find("vase", 1, true) then
-                    return
+                return lowName:find("eye", 1, true) ~= nil
+                    or pLowName:find("eye", 1, true) ~= nil
+                    or lowName:find("pot", 1, true) ~= nil
+                    or pLowName:find("pot", 1, true) ~= nil
+                    or lowName:find("vessel", 1, true) ~= nil
+                    or lowName:find("vase", 1, true) ~= nil
+                    or lowName:find("ember", 1, true) ~= nil
+                    or pLowName:find("ember", 1, true) ~= nil
+                    or lowName:find("fireflower", 1, true) ~= nil
+                    or pLowName:find("fireflower", 1, true) ~= nil
+            end
+
+            -- Tắt tức thì O(1) toàn bộ Particle/Beam/Trail/Highlight/Explosion kể cả bên trong Boss (Workspace.Enemies) & đạn kỹ năng
+            local function slimFastFX(obj)
+                if not obj or not obj.Parent or isQuestIndicatorObject(obj) then
+                    return true
                 end
                 if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Smoke") or obj:IsA("Sparkles") or obj:IsA("Fire") then
                     if obj:FindFirstAncestor("VolcanoRocks") then
-                        if obj:IsA("ParticleEmitter") then
-                            obj.Rate = 1
-                        end
+                        if obj:IsA("ParticleEmitter") then obj.Rate = 1 end
                     else
                         obj.Enabled = false
+                        if obj:IsA("ParticleEmitter") then obj.Rate = 0 end
                     end
-                elseif obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") then
-                    obj.Enabled = false
+                    return true
                 elseif obj:IsA("Beam") then
                     if not obj:FindFirstAncestor("VolcanoRocks") then
                         obj.Enabled = false
                     end
+                    return true
+                elseif obj:IsA("Highlight") then
+                    if not obj:FindFirstAncestor("VolcanoRocks") then
+                        obj.Enabled = false
+                    end
+                    return true
+                elseif obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") then
+                    obj.Enabled = false
+                    return true
                 elseif obj:IsA("Explosion") then
-                    obj.BlastPressure = 1
-                    obj.BlastRadius = 1
+                    obj.BlastPressure = 0
+                    obj.BlastRadius = 0
                     obj.Visible = false
-                elseif obj:IsA("BasePart") and not obj:IsA("Terrain") then
+                    return true
+                end
+                return false
+            end
+
+            local function slimGeometry(obj)
+                if not obj or not obj.Parent or isQuestIndicatorObject(obj) or isProtectedGeometry(obj) then
+                    return
+                end
+                if obj:IsA("BasePart") and not obj:IsA("Terrain") then
                     obj.CastShadow = false
                     obj.Reflectance = 0
                     local mat = obj.Material
@@ -293,37 +359,50 @@ do
                             obj.Material = Enum.Material.SmoothPlastic
                         end
                     end
-                elseif obj:IsA("Texture") then
+                elseif obj:IsA("Texture") or obj:IsA("Decal") then
                     obj.Transparency = 1
+                end
+            end
+
+            getgenv().DojoPurgeBossLagFX = function(rootModel)
+                enforceClearBossSky()
+                if rootModel and rootModel.Parent then
+                    for _, d in ipairs(rootModel:GetDescendants()) do
+                        pcall(slimFastFX, d)
+                    end
                 end
             end
 
             local all = Workspace:GetDescendants()
             for i = 1, #all do
-                pcall(slimInstance, all[i])
-                if i % 300 == 0 then
+                local inst = all[i]
+                if not slimFastFX(inst) then
+                    pcall(slimGeometry, inst)
+                end
+                if i % 350 == 0 then
                     task.wait(0.03)
                 end
             end
 
-            local pendingQueue = {}
+            local pendingGeoQueue = {}
             Workspace.DescendantAdded:Connect(function(desc)
                 charsFolder = charsFolder or Workspace:FindFirstChild("Characters")
                 enemiesFolder = enemiesFolder or Workspace:FindFirstChild("Enemies")
-                if not isProtectedEntity(desc) then
-                    if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Beam") or desc:IsA("PointLight") or desc:IsA("SpotLight") or desc:IsA("SurfaceLight") or desc:IsA("Explosion") or desc:IsA("Fire") or desc:IsA("Smoke") or desc:IsA("Sparkles") or desc:IsA("BasePart") or desc:IsA("Texture") then
-                        pendingQueue[#pendingQueue + 1] = desc
-                    end
+                if slimFastFX(desc) then
+                    return
+                end
+                if (desc:IsA("BasePart") or desc:IsA("Texture") or desc:IsA("Decal")) and not isProtectedGeometry(desc) then
+                    pendingGeoQueue[#pendingGeoQueue + 1] = desc
                 end
             end)
 
-            while task.wait(0.4) do
-                if #pendingQueue > 0 then
-                    local batch = pendingQueue
-                    pendingQueue = {}
+            while task.wait(0.35) do
+                if #pendingGeoQueue > 0 then
+                    local batch = pendingGeoQueue
+                    pendingGeoQueue = {}
                     for i = 1, #batch do
-                        pcall(slimInstance, batch[i])
-                        if i % 200 == 0 then
+                        pcall(slimGeometry, batch[i])
+                        if i % 220 == 0 then
                             task.wait(0.03)
                         end
                     end
@@ -19524,18 +19603,372 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             return (FindLiveTyrantBoss() ~= nil or FindStoredTyrantBossCF() ~= nil)
         end
 
-        local function EnableBossBuffs()
-            pcall(function()
-                local char = LocalPlayer.Character
-                if char and not char:FindFirstChild("HasBuso") then
-                    local commf = CommF()
-                    if commf then commf:InvokeServer("Buso") end
+        -- ================== BỘ TỐI ƯU FPS TIKI & ĐÁNH BOSS TYRANT OF THE SKIES KHÔNG TỤT FPS / KHÔNG CHẾT ==================
+        if getgenv().TikiBossEvadeBelowPct == nil or getgenv().TikiBossEvadeBelowPct == 0.45 then
+            getgenv().TikiBossEvadeBelowPct = 0.56
+        end
+        if getgenv().TikiBossResumeAtPct == nil or getgenv().TikiBossResumeAtPct == 0.80 then
+            getgenv().TikiBossResumeAtPct = 0.84
+        end
+
+        -- 1. Chống spam TweenService:Create 20 lần/giây trên thanh tiến độ UI toàn script
+        if not getgenv().__DojoProgressDeduplicated then
+            getgenv().__DojoProgressDeduplicated = true
+            local rawSetDojoProgress = SetDojoProgress
+            local lastQ, lastCur, lastGoal, lastAt = nil, -1, -1, 0
+            SetDojoProgress = function(qName, cur, goal)
+                local now = os.clock()
+                local cNum = math.floor(tonumber(cur) or 0)
+                local gNum = math.floor(tonumber(goal) or 0)
+                if qName == lastQ and cNum == lastCur and gNum == lastGoal and (now - lastAt < 1.5) then
+                    return
                 end
-                local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-                local commE = remotes and remotes:FindFirstChild("CommE")
-                if commE then
-                    commE:FireServer("Ken", true)
-                    commE:FireServer("ActivateAbility")
+                if qName == lastQ and gNum > 35 and lastGoal == gNum then
+                    local oldPct = math.floor((lastCur / gNum) * 100 + 0.5)
+                    local newPct = math.floor((cNum / gNum) * 100 + 0.5)
+                    if oldPct == newPct and (now - lastAt < 0.75) then
+                        return
+                    end
+                end
+                lastQ, lastCur, lastGoal, lastAt = qName, cNum, gNum, now
+                return rawSetDojoProgress(qName, cur, goal)
+            end
+        end
+
+        -- 2. Giảm tải sự kiện chuột ảo VirtualInputManager trên LDPlayer (chỉ gửi khi tâm lệch >= 8px hoặc sau 0.12s)
+        do
+            local lastMouseSendAt = 0
+            local lastSentX, lastSentY = -999, -999
+            AimCharacterAndCameraAt = function(aimPos)
+                local root = HumanoidRootPart()
+                local cam = Workspace.CurrentCamera
+                if not root or typeof(aimPos) ~= "Vector3" then return 640, 360 end
+
+                local diff = aimPos - root.Position
+                if diff.Magnitude >= 0.4 then
+                    if math.abs(diff.X) < 0.2 and math.abs(diff.Z) < 0.2 then
+                        aimPos = aimPos + Vector3.new(0.35, 0, 0.35)
+                    end
+                    root.AssemblyAngularVelocity = Vector3.zero
+                    local lookCF = CFrame.new(root.Position, aimPos)
+                    root.CFrame = lookCF
+                    local gyro = root:FindFirstChild(K4_MOVE_GYRO_NAME)
+                    if gyro then
+                        gyro.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+                        gyro.CFrame = lookCF
+                    end
+                end
+
+                local vpX, vpY = 640, 360
+                if cam then
+                    local backDir = (diff.Magnitude > 0.4) and diff.Unit or Vector3.new(0, -1, 0)
+                    cam.CFrame = CFrame.new(root.Position - backDir * 8.0 + Vector3.new(0, 2.5, 0), aimPos)
+                    local vp, onScr = cam:WorldToViewportPoint(aimPos)
+                    if onScr and vp.X > 30 and vp.Y > 30 then
+                        vpX = math.floor(vp.X + 0.5)
+                        vpY = math.floor(vp.Y + 0.5)
+                    elseif cam.ViewportSize.X > 0 then
+                        vpX = math.floor(cam.ViewportSize.X * 0.5)
+                        vpY = math.floor(cam.ViewportSize.Y * 0.5)
+                    end
+                    local now = os.clock()
+                    if (now - lastMouseSendAt >= 0.12) or (math.abs(vpX - lastSentX) + math.abs(vpY - lastSentY) >= 8) then
+                        lastMouseSendAt = now
+                        lastSentX, lastSentY = vpX, vpY
+                        pcall(function()
+                            VirtualInputManager:SendMouseMoveEvent(vpX, vpY, game)
+                        end)
+                    end
+                end
+                return vpX, vpY
+            end
+        end
+
+        -- 3. Cache O(1) cho Mastery Vũ khí, Boss Tyrant, Mắt Đại Bàng & Vị trí quay lại Boss sau khi hồi sinh
+        local WeaponLevelObjCache = setmetatable({}, { __mode = "k" })
+        ReadWeaponMastery = function(tool)
+            if not tool or not tool.Parent then return 0 end
+            local cachedLv = WeaponLevelObjCache[tool]
+            if cachedLv and cachedLv.Parent then
+                return tonumber(cachedLv.Value) or 0
+            end
+            local lv = tool:FindFirstChild("Level")
+            if not (lv and (lv:IsA("IntValue") or lv:IsA("NumberValue"))) then
+                lv = nil
+                for _, ch in ipairs(tool:GetChildren()) do
+                    if ch:IsA("IntValue") or ch:IsA("NumberValue") then
+                        lv = ch
+                        break
+                    end
+                end
+            end
+            if not lv then
+                for _, d in ipairs(tool:GetDescendants()) do
+                    if (d:IsA("IntValue") or d:IsA("NumberValue")) and string.lower(d.Name) == "level" then
+                        lv = d
+                        break
+                    end
+                end
+            end
+            if lv then
+                WeaponLevelObjCache[tool] = lv
+                return tonumber(lv.Value) or 0
+            end
+            return mas(tool)
+        end
+
+        local cachedTyrantModel = nil
+        local lastTyrantCheckClock = 0
+        local lastActiveTyrantPos = nil
+        local tyrantKnownAliveUntil = 0
+
+        FindLiveTyrantBoss = function(forceFresh)
+            local now = os.clock()
+            if cachedTyrantModel and cachedTyrantModel.Parent then
+                local hum = cachedTyrantModel:FindFirstChildOfClass("Humanoid")
+                local hrp = cachedTyrantModel:FindFirstChild("HumanoidRootPart") or cachedTyrantModel.PrimaryPart
+                if hum and hrp and hum.Health > 0 then
+                    lastActiveTyrantPos = hrp.Position
+                    return cachedTyrantModel
+                end
+                cachedTyrantModel = nil
+            end
+            if not forceFresh and (now - lastTyrantCheckClock < 0.18) then
+                return nil
+            end
+            lastTyrantCheckClock = now
+
+            local enemies = Workspace:FindFirstChild("Enemies")
+            if not enemies then return nil end
+            -- Chỉ duyệt con trực tiếp (và Folder con 1 cấp nếu có), TUYỆT ĐỐI không gọi GetDescendants() lên hàng nghìn khớp xương quái
+            for _, m in ipairs(enemies:GetChildren()) do
+                if m:IsA("Model") and IsTyrantBossModel(m) then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    if hum and hrp and hum.Health > 0 then
+                        cachedTyrantModel = m
+                        lastActiveTyrantPos = hrp.Position
+                        return m
+                    end
+                elseif m:IsA("Folder") then
+                    for _, sub in ipairs(m:GetChildren()) do
+                        if sub:IsA("Model") and IsTyrantBossModel(sub) then
+                            local hum = sub:FindFirstChildOfClass("Humanoid")
+                            local hrp = sub:FindFirstChild("HumanoidRootPart") or sub.PrimaryPart
+                            if hum and hrp and hum.Health > 0 then
+                                cachedTyrantModel = sub
+                                lastActiveTyrantPos = hrp.Position
+                                return sub
+                            end
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+
+        FindStoredTyrantBossCF = function()
+            for _, m in ipairs(ReplicatedStorage:GetChildren()) do
+                if IsTyrantBossModel(m) then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+                    if hrp and (not hum or hum.Health > 0) then
+                        lastActiveTyrantPos = hrp.Position
+                        return CFrame.new(hrp.Position + Vector3.new(0, 36, 0))
+                    end
+                end
+            end
+            -- Nếu vừa bị chết khi đang đánh Boss và hồi sinh ở bến thuyền Tiki (cách đền ~900m chưa kịp stream Boss), bay thẳng lại đền 1 lần
+            if tick() < tyrantKnownAliveUntil and typeof(lastActiveTyrantPos) == "Vector3" then
+                local root = HumanoidRootPart()
+                if root and (root.Position - lastActiveTyrantPos).Magnitude > 210 then
+                    tyrantKnownAliveUntil = 0
+                    return CFrame.new(lastActiveTyrantPos + Vector3.new(0, 42, 0))
+                end
+            end
+            return nil
+        end
+
+        do
+            local cachedEyeTikiMap = nil
+            local cachedEyeParts = {}
+            local lastEyeRescanClock = 0
+
+            InspectTikiEagleEyes = function()
+                local tikiMap = FindTikiMapModel()
+                if not tikiMap then
+                    return false, 0, 0, nil
+                end
+
+                local now = os.clock()
+                if tikiMap ~= cachedEyeTikiMap or #cachedEyeParts < 4 or (now - lastEyeRescanClock >= 40.0) then
+                    cachedEyeTikiMap = tikiMap
+                    lastEyeRescanClock = now
+                    table.clear(cachedEyeParts)
+
+                    for _, desc in ipairs(tikiMap:GetDescendants()) do
+                        if desc:IsA("BasePart") and IsInTikiBounds(desc.Position) and desc.Position.Y >= 15 and desc.Size.Magnitude <= 22 then
+                            local low = string.lower(desc.Name)
+                            local pLow = desc.Parent and string.lower(desc.Parent.Name) or ""
+                            local gpLow = (desc.Parent and desc.Parent.Parent) and string.lower(desc.Parent.Parent.Name) or ""
+                            local cleanCheck = low:gsub("outpost", ""):gsub("pot", ""):gsub("vase", ""):gsub("vessel", "")
+                            local isEye = (cleanCheck == "eye" or cleanCheck:match("^eye%d*$") ~= nil or low:find("eagleeye", 1, true) ~= nil or low:find("statueeye", 1, true) ~= nil or low == "lefteye" or low == "righteye")
+                                or ((pLow == "eyes" or pLow:find("eagleeye", 1, true) ~= nil or gpLow == "eyes" or gpLow:find("eagleeye", 1, true) ~= nil)
+                                    and not low:find("head", 1, true) and not low:find("body", 1, true) and not low:find("wing", 1, true) and not low:find("beak", 1, true))
+                            if isEye then
+                                cachedEyeParts[#cachedEyeParts + 1] = desc
+                            end
+                        end
+                    end
+                end
+
+                local rawEyes = {}
+                for i = 1, #cachedEyeParts do
+                    local desc = cachedEyeParts[i]
+                    if desc and desc.Parent then
+                        local lit = IsEyePartGlowing(desc)
+                        local duplicate = false
+                        for _, prev in ipairs(rawEyes) do
+                            if (prev.pos - desc.Position).Magnitude < 1.35 then
+                                duplicate = true
+                                if lit then prev.lit = true end
+                                break
+                            end
+                        end
+                        if not duplicate then
+                            rawEyes[#rawEyes + 1] = { part = desc, pos = desc.Position, lit = lit }
+                        end
+                    end
+                end
+
+                if #rawEyes == 0 then
+                    return false, 0, 0, nil
+                end
+
+                local templePos = GetTyrantTempleCenterCF().Position
+                local bestCluster, bestScore = nil, -1
+                for _, seed in ipairs(rawEyes) do
+                    local cnt, litCnt = 0, 0
+                    local sumPos = Vector3.zero
+                    for _, other in ipairs(rawEyes) do
+                        if (other.pos - seed.pos).Magnitude <= 115 then
+                            cnt = cnt + 1
+                            sumPos = sumPos + other.pos
+                            if other.lit then litCnt = litCnt + 1 end
+                        end
+                    end
+                    local cCenter = sumPos / cnt
+                    local distPenalty = Vector2.new(cCenter.X - templePos.X, cCenter.Z - templePos.Z).Magnitude * 0.002
+                    local sizeBonus = (cnt >= 4 and cnt <= 8) and 25 or (cnt >= 2 and 5 or 0)
+                    local score = (litCnt * 100) + sizeBonus - distPenalty
+                    if score > bestScore then
+                        bestScore = score
+                        bestCluster = { lit = litCnt, total = cnt, center = cCenter }
+                    end
+                end
+
+                if not bestCluster then
+                    return false, 0, 0, nil
+                end
+                local ready = (bestCluster.lit >= 4) or (bestCluster.total >= 2 and bestCluster.total <= 4 and bestCluster.lit == bestCluster.total and bestCluster.lit >= 3)
+                return ready, bestCluster.lit, bestCluster.total, bestCluster.center
+            end
+        end
+
+        -- 4. Bật Buso + Ken + Tộc Draco V3 (Primordial Reign) bất đồng bộ, không gây khựng luồng bay
+        local isFiringBossBuffs = false
+        local function EnableBossBuffs()
+            if isFiringBossBuffs then return end
+            isFiringBossBuffs = true
+            task.spawn(function()
+                pcall(function()
+                    local char = LocalPlayer.Character
+                    if char and not char:FindFirstChild("HasBuso") then
+                        local commf = CommF()
+                        if commf then commf:InvokeServer("Buso") end
+                    end
+                    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+                    local commE = remotes and remotes:FindFirstChild("CommE")
+                    if commE then
+                        commE:FireServer("Ken", true)
+                        commE:FireServer("ActivateAbility")
+                    end
+                end)
+                isFiringBossBuffs = false
+            end)
+        end
+
+        -- 5. Dọn sạch hiệu ứng đạn lông vũ, tia sáng, viền Highlight & sương mù Boss trong suốt trận đấu
+        local function StripSingleBossLagObject(obj)
+            if not obj or not obj.Parent then return end
+            if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Highlight")
+                or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles")
+                or obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight")
+            then
+                local low = string.lower(obj.Name)
+                local pLow = obj.Parent and string.lower(obj.Parent.Name) or ""
+                if not low:find("eye", 1, true) and not pLow:find("eye", 1, true) and not obj:FindFirstAncestor("VolcanoRocks") then
+                    pcall(function()
+                        obj.Enabled = false
+                        if obj:IsA("ParticleEmitter") then obj.Rate = 0 end
+                    end)
+                end
+            elseif obj:IsA("Explosion") then
+                pcall(function()
+                    obj.BlastPressure = 0
+                    obj.BlastRadius = 0
+                    obj.Visible = false
+                end)
+            end
+        end
+
+        local function ActivateTyrantCombatFpsShield(boss)
+            pcall(function()
+                if type(sethiddenproperty) == "function" then
+                    pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 65)
+                end
+                local lighting = game:GetService("Lighting")
+                lighting.GlobalShadows = false
+                lighting.FogEnd = 9e9
+                for _, eff in ipairs(lighting:GetDescendants()) do
+                    if eff:IsA("PostEffect") then
+                        eff.Enabled = false
+                    elseif eff:IsA("Atmosphere") then
+                        eff.Density = 0
+                        eff.Haze = 0
+                        eff.Glare = 0
+                    elseif eff:IsA("Clouds") then
+                        eff.Enabled = false
+                    end
+                end
+            end)
+
+            if type(getgenv().DojoPurgeBossLagFX) == "function" then
+                pcall(getgenv().DojoPurgeBossLagFX, boss)
+            elseif boss and boss.Parent then
+                for _, d in ipairs(boss:GetDescendants()) do
+                    StripSingleBossLagObject(d)
+                end
+            end
+
+            local wo = Workspace:FindFirstChild("_WorldOrigin")
+            if wo then
+                for _, d in ipairs(wo:GetDescendants()) do
+                    StripSingleBossLagObject(d)
+                end
+            end
+
+            return Workspace.DescendantAdded:Connect(function(desc)
+                StripSingleBossLagObject(desc)
+                if desc:IsA("BasePart") and not desc:IsDescendantOf(LocalPlayer.Character or Workspace) then
+                    local par = desc.Parent
+                    if par == Workspace or (wo and desc:IsDescendantOf(wo)) then
+                        pcall(function()
+                            desc.CastShadow = false
+                            desc.Reflectance = 0
+                            desc.Material = Enum.Material.SmoothPlastic
+                        end)
+                    end
                 end
             end)
         end
@@ -19557,22 +19990,53 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 return false
             end
 
+            local bossFxShieldConn = ActivateTyrantCombatFpsShield(boss)
+            EnableBossBuffs()
+
             local bossCutOffPct = math.clamp(tonumber(getgenv().TikiBossHeartCutOffPct) or 0.18, 0.08, 0.45)
-            local evadeBelow    = math.clamp(tonumber(getgenv().TikiBossEvadeBelowPct) or 0.45, 0.25, 0.70)
-            local resumeAt      = math.clamp(tonumber(getgenv().TikiBossResumeAtPct) or 0.80, evadeBelow + 0.15, 0.96)
+            local evadeBelow    = math.clamp(tonumber(getgenv().TikiBossEvadeBelowPct) or 0.56, 0.40, 0.72)
+            local resumeAt      = math.clamp(tonumber(getgenv().TikiBossResumeAtPct) or 0.84, evadeBelow + 0.16, 0.96)
             local savedAtkDelay = tonumber(getgenv().DojoAttackDelay) or 0.035
             local savedAtkBurst = tonumber(getgenv().DojoAttackBurst) or 2
 
+            local baseSwordR, minSwordR = 29, 17
+            local baseSwordH, minSwordH = 39, 24
+            local dynSwordR, dynSwordH  = baseSwordR, baseSwordH
+
+            local templeAnchorPos = GetTyrantTempleCenterCF().Position
+            local lastKnownBossPos = bossHRP.Position
+            lastActiveTyrantPos = lastKnownBossPos
+            tyrantKnownAliveUntil = tick() + 95
+
             CombatState.CurrentMob = boss
             local liveNeedStorm = (stormTool ~= nil) and (ReadWeaponMastery(stormTool) < stormGoal)
+
             local evading = false
             local evadeStartedAt = 0
+            local evadeMinUntil = 0
+            local evadeLastHp = 0
+            local evadeLastClimbAt = 0
+            local extraEvadeY = 0
+
+            local hpWindowAt = tick()
+            local hpWindowVal = nil
+
             local orbitAngle = 0
-            local lastBuffAt = 0
+            local lastBossHp = bossHum.Health
+            local lowestBossHpRatio = 1.0
+            local noBossDmgSec = 0
+            local lastHitFixAt = 0
+
+            local lastBuffAt = tick()
+            local lastFogCheckAt = tick()
+            local lastUiUpdateAt = 0
             local lastSkillAt = 0
             local skillToggle = 1
             local holdBurstStartedAt = 0
             local lastShootRemoteAt = 0
+            local missingStreamSince = nil
+            local playerDied = false
+            local killedConfirmed = false
             local lastTick = tick()
 
             local steppedBrakeConn = RunService.Stepped:Connect(function()
@@ -19592,35 +20056,105 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 Speed = 250,
                 Follow = true,
                 FollowPart = bossHRP,
-                FollowOffset = Vector3.new(17, 25, 0),
-                FollowDeadZone = 0.9,
-                FollowGain = 11,
+                FollowOffset = Vector3.new(baseSwordR, baseSwordH, 0),
+                FollowDeadZone = 0.85,
+                FollowGain = 11.5,
                 PredictionTime = 0.05,
                 TargetVelocityCap = 145,
                 TargetResponsiveness = 34,
-                Acceleration = 1080,
-                Deceleration = 1120,
+                Acceleration = 1100,
+                Deceleration = 1150,
                 ResetVelocity = true,
             }
 
+            local evadeMoveOpts = {
+                Speed = 250,
+                Follow = false,
+                ArrivalDistance = 4,
+                TargetResponsiveness = 28,
+                Acceleration = 1050,
+                Deceleration = 1100,
+            }
+
             pcall(function()
-                module:topos(CFrame.new(bossHRP.Position + Vector3.new(17, 25, 0)), followOpts)
+                -- Tạm khóa BringMob trên Heartbeat để không ép SimulationRadius = math.huge gây drop FPS
+                CombatState.LastBringAt = tick() + 15
+                module:topos(CFrame.new(bossHRP.Position + Vector3.new(baseSwordR, baseSwordH, 0)), followOpts)
                 followOpts.ResetVelocity = nil
 
-                while boss.Parent and bossHum.Parent and bossHRP.Parent and bossHum.Health > 0 do
+                while true do
                     local now = tick()
                     local dt = math.clamp(now - lastTick, 0.01, 0.20)
                     lastTick = now
+                    CombatState.LastBringAt = now + 15
 
                     local root = HumanoidRootPart()
                     local hum = Humanoid()
                     if not root or not hum or hum.Health <= 0 then
+                        playerDied = true
                         break
                     end
 
-                    if now - lastBuffAt >= 3.5 then
+                    if bossHum and bossHum.Parent then
+                        local curRatioCheck = bossHum.Health / math.max(bossHum.MaxHealth, 1)
+                        if curRatioCheck < lowestBossHpRatio then
+                            lowestBossHpRatio = curRatioCheck
+                        end
+                        if bossHum.Health <= 0 then
+                            killedConfirmed = true
+                            break
+                        end
+                    end
+
+                    -- Giữ kết nối Boss kể cả khi bay lên cao hồi máu làm StreamingEnabled tạm ẩn model
+                    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+                    if not (boss and boss.Parent and bossHRP and bossHRP.Parent and enemiesFolder and boss:IsDescendantOf(enemiesFolder)) then
+                        local reacquired = FindLiveTyrantBoss(true)
+                        if reacquired then
+                            boss = reacquired
+                            bossHum = boss:FindFirstChildOfClass("Humanoid")
+                            bossHRP = boss:FindFirstChild("HumanoidRootPart") or boss.PrimaryPart
+                            pcall(function() boss:SetAttribute("IsBoss", true) end)
+                            if type(getgenv().DojoPurgeBossLagFX) == "function" then
+                                pcall(getgenv().DojoPurgeBossLagFX, boss)
+                            end
+                            missingStreamSince = nil
+                        else
+                            missingStreamSince = missingStreamSince or now
+                            local streamWaitLimit = (lowestBossHpRatio <= 0.12) and 1.2 or 3.5
+                            if (now - missingStreamSince >= streamWaitLimit) or (bossHum and bossHum.Health <= 0) then
+                                break
+                            end
+                            Farming = false
+                            CurrentTargetFilter = nil
+                            local reloadY = evading and math.max(lastKnownBossPos.Y + 185, 310) or math.max(lastKnownBossPos.Y + 115, 225)
+                            module:topos(CFrame.new(lastKnownBossPos.X, reloadY, lastKnownBossPos.Z), evadeMoveOpts)
+                            task.wait(0.08)
+                            continue
+                        end
+                    else
+                        missingStreamSince = nil
+                    end
+
+                    if not bossHRP or not bossHum or bossHum.Health <= 0 then
+                        killedConfirmed = (bossHum ~= nil and bossHum.Health <= 0)
+                        break
+                    end
+
+                    lastKnownBossPos = bossHRP.Position
+                    lastActiveTyrantPos = lastKnownBossPos
+                    tyrantKnownAliveUntil = now + 95
+
+                    if now - lastBuffAt >= 4.5 then
                         lastBuffAt = now
                         EnableBossBuffs()
+                    end
+                    if now - lastFogCheckAt >= 3.0 then
+                        lastFogCheckAt = now
+                        pcall(function()
+                            local lg = game:GetService("Lighting")
+                            if lg.FogEnd < 1e8 then lg.FogEnd = 9e9 end
+                        end)
                     end
 
                     if not heartTool or not heartTool.Parent then heartTool = FindDragonheartTool() end
@@ -19631,64 +20165,135 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     local curFrags    = GetCurrentFragments()
                     liveNeedStorm     = (stormTool ~= nil) and (curStormMas < stormGoal)
 
-                    local myHpPct = hum.Health / math.max(hum.MaxHealth, 1)
-                    if not evading and myHpPct < evadeBelow then
+                    local maxMyHp = math.max(hum.MaxHealth, 1)
+                    local curMyHp = hum.Health
+                    local myHpPct = curMyHp / maxMyHp
+
+                    if hpWindowVal == nil or (now - hpWindowAt >= 0.80) then
+                        hpWindowAt = now
+                        hpWindowVal = curMyHp
+                    end
+                    local burstShock = (((hpWindowVal - curMyHp) / maxMyHp) >= 0.17) and (myHpPct < 0.78)
+
+                    -- Chuyển sang chế độ Né đòn trên vòng trời cao cố định quanh tâm đền (TÁCH KHỎI FollowPart = bossHRP, KHÔNG BAO GIỜ LAO XUỐNG KHI MÁU THẤP)
+                    if not evading and (myHpPct < evadeBelow or burstShock) then
                         evading = true
                         evadeStartedAt = now
+                        evadeMinUntil = now + (burstShock and 3.0 or 2.0)
+                        evadeLastHp = curMyHp
+                        evadeLastClimbAt = now
+                        extraEvadeY = 0
                         ReleaseStormMouseHold(stormTool)
                         Farming = false
                         CurrentTargetFilter = nil
+
+                        orbitAngle = math.atan2(lastKnownBossPos.Z - templeAnchorPos.Z, lastKnownBossPos.X - templeAnchorPos.X) + math.pi
+                        local escapeY = math.clamp(math.max(root.Position.Y + 95, lastKnownBossPos.Y + 150, 360), 340, 560)
+                        local awayPos = Vector3.new(
+                            templeAnchorPos.X + math.cos(orbitAngle) * 165,
+                            escapeY,
+                            templeAnchorPos.Z + math.sin(orbitAngle) * 165
+                        )
                         root.AssemblyLinearVelocity = Vector3.zero
-                        root.CFrame = CFrame.new(root.Position + Vector3.new(0, 75, 0))
-                    elseif evading and (myHpPct >= resumeAt or (now - evadeStartedAt >= 30)) then
-                        evading = false
+                        root.CFrame = CFrame.new(root.Position.X + math.cos(orbitAngle) * 32, escapeY, root.Position.Z + math.sin(orbitAngle) * 32)
+                        module:topos(CFrame.new(awayPos), evadeMoveOpts)
+
+                    elseif evading then
+                        if (root.Position.Y >= 380) and (now - evadeLastClimbAt >= 1.3) and (curMyHp < evadeLastHp - 25) then
+                            extraEvadeY = math.min(extraEvadeY + 45, 120)
+                            evadeLastClimbAt = now
+                        end
+                        evadeLastHp = curMyHp
+
+                        -- Nếu Boss bay đuổi lên gần dưới 210 studs, lập tức đảo góc sang phía đối diện vòng trời 185m
+                        if (root.Position - lastKnownBossPos).Magnitude < 210 then
+                            orbitAngle = (math.atan2(lastKnownBossPos.Z - templeAnchorPos.Z, lastKnownBossPos.X - templeAnchorPos.X) + math.pi) % (math.pi * 2)
+                            extraEvadeY = math.min(extraEvadeY + 35, 120)
+                        end
+
+                        local evadeElapsed = now - evadeStartedAt
+                        if now >= evadeMinUntil and (myHpPct >= resumeAt or (evadeElapsed >= 45 and myHpPct >= 0.70)) then
+                            evading = false
+                            dynSwordR, dynSwordH = baseSwordR, baseSwordH
+                            noBossDmgSec = 0
+                            hpWindowAt = now
+                            hpWindowVal = curMyHp
+                            followOpts.ResetVelocity = true
+                        end
                     end
 
                     if evading then
                         ReleaseStormMouseHold(stormTool)
                         Farming = false
                         CurrentTargetFilter = nil
-                        orbitAngle = (orbitAngle + dt * 1.9) % (math.pi * 2)
-                        local evadeOff = Vector3.new(math.cos(orbitAngle) * 90, 185, math.sin(orbitAngle) * 90)
-                        followOpts.FollowPart = bossHRP
-                        followOpts.FollowOffset = evadeOff
-                        module:topos(CFrame.new(bossHRP.Position + evadeOff), followOpts)
+                        RestoreNormalCameraAndGyro()
 
-                        SetDojoStatus(string.format("🦅 [Tyrant] Bay cao hồi máu (%d%% -> %d%%) | Boss HP: %d | F: %d/%d",
-                            math.floor(myHpPct * 100), math.floor(resumeAt * 100), math.max(0, math.floor(bossHum.Health)), curFrags, fragGoal))
+                        orbitAngle = (orbitAngle + dt * 1.38) % (math.pi * 2)
+                        local evadeRadius = 185
+                        local targetEvadeY = math.clamp(math.max(templeAnchorPos.Y + 320, lastKnownBossPos.Y + 240, 445) + extraEvadeY, 435, 575)
+                        local skyOrbitPos = Vector3.new(
+                            templeAnchorPos.X + math.cos(orbitAngle) * evadeRadius,
+                            targetEvadeY,
+                            templeAnchorPos.Z + math.sin(orbitAngle) * evadeRadius
+                        )
+                        module:topos(CFrame.new(skyOrbitPos), evadeMoveOpts)
+
+                        if now - lastUiUpdateAt >= 0.40 then
+                            lastUiUpdateAt = now
+                            SetDojoStatus(string.format("🦅 [Tyrant] Lượn vòng trời cao %dm hồi máu (%d%% -> %d%%) | Boss HP: %d",
+                                math.floor(root.Position.Y), math.floor(myHpPct * 100), math.floor(resumeAt * 100), math.max(0, math.floor(bossHum.Health))))
+                        end
                     else
-                        local bossHpRatio = bossHum.Health / math.max(bossHum.MaxHealth, 1)
-                        orbitAngle = (orbitAngle + dt * 2.6) % (math.pi * 2)
+                        local curBossHp = bossHum.Health
+                        local bossHpRatio = curBossHp / math.max(bossHum.MaxHealth, 1)
+
+                        if curBossHp < lastBossHp - 1 then
+                            lastBossHp = curBossHp
+                            noBossDmgSec = 0
+                            if dynSwordH < baseSwordH then dynSwordH = math.min(baseSwordH, dynSwordH + 0.5) end
+                            if dynSwordR < baseSwordR then dynSwordR = math.min(baseSwordR, dynSwordR + 0.4) end
+                        elseif curBossHp > lastBossHp then
+                            lastBossHp = curBossHp
+                        elseif (root.Position - lastKnownBossPos).Magnitude <= 80 then
+                            noBossDmgSec = noBossDmgSec + dt
+                        end
 
                         if liveNeedStorm and (bossHpRatio <= bossCutOffPct or not heartTool) then
+                            -- GIAI ĐOẠN KẾT LIỄU <= 18% HP BẰNG DRAGONSTORM (NẾU CHƯA ĐỦ 500 MASTERY SÚNG)
                             Farming = false
                             CurrentTargetFilter = nil
-                            RestoreNormalCameraAndGyro()
 
-                            local gunOff = Vector3.new(math.cos(orbitAngle) * 19, 24, math.sin(orbitAngle) * 19)
+                            orbitAngle = (orbitAngle + dt * 2.95) % (math.pi * 2)
+                            local gunH = (bossHRP.AssemblyLinearVelocity.Y > 15) and 42 or 32
+                            local gunOff = Vector3.new(math.cos(orbitAngle) * 25, gunH, math.sin(orbitAngle) * 25)
                             followOpts.FollowPart = bossHRP
                             followOpts.FollowOffset = gunOff
-                            module:topos(CFrame.new(bossHRP.Position + gunOff), followOpts)
+                            module:topos(CFrame.new(lastKnownBossPos + gunOff), followOpts)
+                            followOpts.ResetVelocity = nil
 
                             local eqStorm = EquipSpecificTool(stormTool)
-                            local aimPos = bossHRP.Position + Vector3.new(0, 1.5, 0)
+                            local aimPos = lastKnownBossPos + Vector3.new(0, 1.5, 0)
                             local vpX, vpY = AimCharacterAndCameraAt(aimPos)
 
                             local canUseZ = (curStormMas >= 125)
                             local canUseX = (curStormMas >= 250)
-                            if eqStorm and (canUseZ or canUseX) and (now - lastSkillAt >= 1.55) and (root.Position - bossHRP.Position).Magnitude <= 46 then
+                            if eqStorm and (canUseZ or canUseX) and (now - lastSkillAt >= 1.65) and (root.Position - lastKnownBossPos).Magnitude <= 46 then
                                 lastSkillAt = now
                                 ReleaseStormMouseHold(eqStorm)
                                 task.wait(0.04)
 
                                 local chosenKey = (canUseX and (skillToggle == 2 or not canUseZ)) and Enum.KeyCode.X or Enum.KeyCode.Z
-                                local holdSec = (chosenKey == Enum.KeyCode.X) and 0.16 or 0.28
+                                local holdSec = (chosenKey == Enum.KeyCode.X) and 0.14 or 0.22
                                 skillToggle = (chosenKey == Enum.KeyCode.Z) and 2 or 1
 
                                 AimCharacterAndCameraAt(aimPos)
                                 VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
                                 local holdEnd = tick() + holdSec
                                 while tick() < holdEnd and boss.Parent and bossHum.Health > 0 do
+                                    local hChk = Humanoid()
+                                    if not hChk or (hChk.Health / math.max(hChk.MaxHealth, 1)) < evadeBelow then
+                                        break
+                                    end
                                     if bossHRP.Parent then
                                         AimCharacterAndCameraAt(bossHRP.Position + Vector3.new(0, 1.5, 0))
                                     end
@@ -19711,9 +20316,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     pcall(function() eqStorm:Activate() end)
                                 else
                                     stormHoldX, stormHoldY = vpX, vpY
-                                    if tick() - holdBurstStartedAt >= 1.25 then
+                                    if tick() - holdBurstStartedAt >= 1.20 then
                                         ReleaseStormMouseHold(eqStorm)
-                                        task.wait(0.06)
+                                        task.wait(0.05)
                                     else
                                         pcall(function() eqStorm:Activate() end)
                                     end
@@ -19730,23 +20335,52 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 end
                             end
 
-                            SetDojoProgress(
-                                string.format("Tiki Mastery [F:%d/%d] | Storm Mas %d/%d", curFrags, fragGoal, curStormMas, stormGoal),
-                                curFrags,
-                                fragGoal
-                            )
-                            SetDojoStatus(string.format("🔫 [Tyrant] Dragonstorm kết liễu (%d%% HP) | Storm %d/%d | F: %d/%d",
-                                math.max(1, math.floor(bossHpRatio * 100)), curStormMas, stormGoal, curFrags, fragGoal))
+                            if now - lastUiUpdateAt >= 0.40 then
+                                lastUiUpdateAt = now
+                                SetDojoProgress(
+                                    string.format("Tiki Mastery [F:%d/%d] | Storm Mas %d/%d", curFrags, fragGoal, curStormMas, stormGoal),
+                                    curFrags,
+                                    fragGoal
+                                )
+                                SetDojoStatus(string.format("🔫 [Tyrant] Dragonstorm kết liễu (%d%% HP) | Storm %d/%d | F: %d/%d",
+                                    math.max(1, math.floor(bossHpRatio * 100)), curStormMas, stormGoal, curFrags, fragGoal))
+                            end
                         else
-                            getgenv().DojoAttackDelay = savedAtkDelay
+                            -- GIAI ĐOẠN CHÉM DRAGONHEART QUỸ ĐẠO RỘNG (BÁN KÍNH 29M, CAO 39M -> NÉ ĐẠN LÔNG VŨ TẦM GẦN & VẪN TRÚNG 100% HITBOX)
+                            getgenv().DojoAttackDelay = math.max(savedAtkDelay, 0.042)
                             getgenv().DojoAttackBurst = savedAtkBurst
                             ReleaseStormMouseHold(stormTool)
                             RestoreNormalCameraAndGyro()
 
-                            local swordOff = Vector3.new(math.cos(orbitAngle) * 16, 25, math.sin(orbitAngle) * 16)
+                            if noBossDmgSec >= 1.25 and (now - lastHitFixAt >= 1.25) then
+                                lastHitFixAt = now
+                                noBossDmgSec = 0
+                                dynSwordH = (dynSwordH > minSwordH) and math.max(minSwordH, dynSwordH - 5) or baseSwordH
+                                dynSwordR = (dynSwordR > minSwordR) and math.max(minSwordR, dynSwordR - 4) or baseSwordR
+                                if type(CombatState.RefreshAttackFn) == "function" then
+                                    pcall(CombatState.RefreshAttackFn)
+                                end
+                                if heartTool then
+                                    pcall(function() heartTool:Activate() end)
+                                end
+                            end
+
+                            orbitAngle = (orbitAngle + dt * 3.35) % (math.pi * 2)
+                            local effH = dynSwordH
+                            if bossHRP.AssemblyLinearVelocity.Y > 14 then
+                                effH = effH + 15
+                            end
+                            local swordOff = Vector3.new(math.cos(orbitAngle) * dynSwordR, effH, math.sin(orbitAngle) * dynSwordR)
+
+                            if (root.Position - lastKnownBossPos).Magnitude < 25 then
+                                root.AssemblyLinearVelocity = Vector3.zero
+                                root.CFrame = CFrame.new(lastKnownBossPos + swordOff + Vector3.new(0, 8, 0))
+                            end
+
                             followOpts.FollowPart = bossHRP
                             followOpts.FollowOffset = swordOff
-                            module:topos(CFrame.new(bossHRP.Position + swordOff), followOpts)
+                            module:topos(CFrame.new(lastKnownBossPos + swordOff), followOpts)
+                            followOpts.ResetVelocity = nil
 
                             if heartTool then
                                 EquipSpecificTool(heartTool)
@@ -19762,14 +20396,16 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             end
                             Farming = true
 
-                            SetDojoProgress(
-                                string.format("Tiki Mastery [F:%d/%d] | Heart %d/%d", curFrags, fragGoal, curHeartMas, heartGoal),
-                                curFrags,
-                                fragGoal
-                            )
-                            SetDojoStatus(string.format("🦅 [Tyrant] Dragonheart chém Boss (%d%% HP | %d) | Heart %d/%d | Storm %d/%d | F: %d/%d",
-                                math.max(1, math.floor(bossHpRatio * 100)), math.max(0, math.floor(bossHum.Health)),
-                                curHeartMas, heartGoal, curStormMas, stormGoal, curFrags, fragGoal))
+                            if now - lastUiUpdateAt >= 0.40 then
+                                lastUiUpdateAt = now
+                                SetDojoProgress(
+                                    string.format("Tiki Mastery [F:%d/%d] | Heart %d/%d", curFrags, fragGoal, curHeartMas, heartGoal),
+                                    curFrags,
+                                    fragGoal
+                                )
+                                SetDojoStatus(string.format("🦅 [Tyrant] Dragonheart chém quỹ đạo %dm (%d%% HP) | Máu: %d%% | F: %d/%d",
+                                    math.floor(effH), math.max(1, math.floor(bossHpRatio * 100)), math.floor(myHpPct * 100), curFrags, fragGoal))
+                            end
                         end
                     end
 
@@ -19777,10 +20413,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 end
             end)
 
+            CombatState.LastBringAt = 0
             getgenv().DojoAttackDelay = savedAtkDelay
             getgenv().DojoAttackBurst = savedAtkBurst
             if steppedBrakeConn then
                 pcall(function() steppedBrakeConn:Disconnect() end)
+            end
+            if bossFxShieldConn then
+                pcall(function() bossFxShieldConn:Disconnect() end)
             end
             ReleaseStormMouseHold(stormTool)
             Farming = false
@@ -19789,7 +20429,13 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             RestoreNormalCameraAndGyro()
             K4CancelMoveTween()
 
-            return (not boss.Parent or not bossHum.Parent or bossHum.Health <= 0)
+            local bossTrulyDead = killedConfirmed
+                or (not playerDied and (not boss or not boss.Parent or not bossHum or not bossHum.Parent or bossHum.Health <= 0) and lowestBossHpRatio <= 0.15)
+            if bossTrulyDead then
+                tyrantKnownAliveUntil = 0
+                lastActiveTyrantPos = nil
+            end
+            return bossTrulyDead
         end
 
         -- ================== HÀM ĐÁNH QUÁI THƯỜNG DÙNG CHUNG CHO TIKI (KHÔNG HOP) & HAUNTED CASTLE (CÓ HOP) ==================
