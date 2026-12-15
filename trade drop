@@ -1,11 +1,9 @@
--- ================= CẤU HÌNH CLIENT (BẢN FIX CHO LDPLAYER) =================
-repeat task.wait() until game:IsLoaded() and game.Players.LocalPlayer
-
+-- ================= TRỌN BỘ AUTO TRADE CLIENT (ĐÃ GHÉP LINK CLOUDFLARE) =================
 getgenv().TRADE_CONFIG = getgenv().TRADE_CONFIG or {
     API_LIST = {
-        "http://192.168.88.194:8000", -- IP LAN máy tính của bạn
-        "http://10.0.2.2:8000",       -- IP cầu nối nội bộ từ LDPlayer sang Windows
-        "http://127.0.0.1:8000",      -- Dự phòng khi chạy trực tiếp trên PC
+        "https://using-correction-flickr-shanghai.trycloudflare.com",
+        "http://192.168.88.194:8000",
+        "http://10.0.2.2:8000",
     },
     HEARTBEAT_SEC = 3,
     TWEEN_SPEED = 280,
@@ -13,9 +11,13 @@ getgenv().TRADE_CONFIG = getgenv().TRADE_CONFIG or {
     MAX_STORAGE_DEFAULT = 1,
 }
 
--- Hủy vòng lặp cũ nếu bấm Execute đè lại nhiều lần
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
 local SESSION_ID = tick()
 getgenv()._AUTO_TRADE_SESSION = SESSION_ID
+print("[AutoTrade] === BẮT ĐẦU KHỞI CHẠY SCRIPT ===")
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -25,10 +27,13 @@ local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
 
 local LocalPlayer = Players.LocalPlayer
-local Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
-local CommF = Remotes and Remotes:WaitForChild("CommF_", 15)
+repeat
+    task.wait(0.5)
+    LocalPlayer = Players.LocalPlayer
+until LocalPlayer
 
 local function notify(title, text)
+    print("[" .. title .. "] " .. text)
     pcall(function()
         StarterGui:SetCore("SendNotification", {
             Title = title,
@@ -36,7 +41,6 @@ local function notify(title, text)
             Duration = 5,
         })
     end)
-    print("[" .. title .. "] " .. text)
 end
 
 local httpRequest = (syn and syn.request)
@@ -50,6 +54,26 @@ if not httpRequest then
     notify("AutoTrade Lỗi", "Executor không hỗ trợ hàm HTTP request!")
     return
 end
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 20)
+local CommF = Remotes and Remotes:WaitForChild("CommF_", 20)
+
+-- Tự động chọn phe Hải Tặc nếu acc vừa nhảy server chưa vào map
+if not LocalPlayer.Team and CommF then
+    print("[AutoTrade] Đang tự động chọn phe Pirates...")
+    pcall(function()
+        CommF:InvokeServer("SetTeam", "Pirates")
+    end)
+    task.wait(1.5)
+end
+
+-- Đợi dữ liệu nhân vật tải xong hoàn toàn mới đọc kho trái để tránh treo
+print("[AutoTrade] Đang đợi dữ liệu nhân vật (Data & Character)...")
+LocalPlayer:WaitForChild("Data", 30)
+repeat
+    task.wait(0.5)
+until LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+print("[AutoTrade] Nhân vật đã sẵn sàng: " .. tostring(LocalPlayer.Name))
 
 local TRADE_ZONES = {
     ["7449423635"] = { -- Sea 3: Mansion
@@ -80,6 +104,7 @@ local function apiPost(path, payload)
                 Body = bodyStr,
             })
         end)
+        local code = (ok and res and res.StatusCode) or "ERR"
         if ok and res and (res.StatusCode == 200 or res.StatusCode == 201) and res.Body then
             local decOk, data = pcall(function()
                 return HttpService:JSONDecode(res.Body)
@@ -87,10 +112,12 @@ local function apiPost(path, payload)
             if decOk and data then
                 if workingApiBase ~= base then
                     workingApiBase = base
-                    notify("AutoTrade OK", "Đã kết nối: " .. base)
+                    notify("AutoTrade OK", "Đã kết nối Server: " .. base)
                 end
                 return data
             end
+        else
+            print("[AutoTrade] Kết nối thất bại tới " .. tostring(base) .. " (Mã: " .. tostring(code) .. ")")
         end
     end
     workingApiBase = nil
@@ -116,18 +143,33 @@ local function formatFruitDisplayName(rawName)
     return rawName
 end
 
+-- Đọc kho trái có giới hạn thời gian 5 giây chống treo luồng
 local function getFruitInventory()
     if not CommF then
         return {}, getgenv().TRADE_CONFIG.MAX_STORAGE_DEFAULT
     end
-    local ok, inv = pcall(function()
-        return CommF:InvokeServer("getInventory")
+    local finished = false
+    local invResult = nil
+    task.spawn(function()
+        local ok, inv = pcall(function()
+            return CommF:InvokeServer("getInventory")
+        end)
+        if ok then
+            invResult = inv
+        end
+        finished = true
     end)
+
+    local t0 = tick()
+    while not finished and (tick() - t0 < 5) do
+        task.wait(0.1)
+    end
+
     local fruits = {}
     local detectedMaxStorage = getgenv().TRADE_CONFIG.MAX_STORAGE_DEFAULT
-    if ok and type(inv) == "table" then
-        for _, item in ipairs(inv) do
-            if type(item) == "table" and item.Type == "Blox Fruit" then
+    if type(invResult) == "table" then
+        for _, item in ipairs(invResult) do
+            if type(item) == "table" and (item.Type == "Blox Fruit" or item.Type == "Fruit") then
                 local cnt = tonumber(item.Count) or 1
                 if cnt > detectedMaxStorage then
                     detectedMaxStorage = cnt
@@ -186,7 +228,6 @@ local function moveToTarget(zone, targetCF, stopDist)
         task.wait(0.25)
     end
 
-    -- Dùng cổng dịch chuyển về thẳng Mansion ở Sea 3 để không bị treo giữa biển
     if zone and zone.portalEntrance and dist > 400 and CommF then
         pcall(function()
             CommF:InvokeServer("requestEntrance", zone.portalEntrance)
@@ -310,11 +351,9 @@ local latestResp = nil
 local atTableReady = false
 local isExecutingTrade = false
 
--- LUỒNG 1: Gửi Heartbeat & Kho trái ngay lập tức (không bị chặn bởi di chuyển)
+-- LUỒNG 1: Đồng bộ kho trái liên tục về Web Server
 task.spawn(function()
     local announcedFirstSync = false
-    local failCount = 0
-
     while getgenv()._AUTO_TRADE_SESSION == SESSION_ID do
         local zone = TRADE_ZONES[tostring(game.PlaceId)]
         local char, hrp, hum = getCharacter()
@@ -323,7 +362,7 @@ task.spawn(function()
             questDone = (_G.AFTER_QUEST_POS == true)
         end
 
-        local atWaitZone = (zone ~= nil and char ~= nil and (hrp.Position - zone.center).Magnitude <= 60)
+        local atWaitZone = (zone ~= nil and char ~= nil and (hrp.Position - zone.center).Magnitude <= 65)
         local fruits, maxStorage = getFruitInventory()
 
         local resp = apiPost("/api/heartbeat", {
@@ -338,7 +377,6 @@ task.spawn(function()
         })
 
         if resp and resp.ok then
-            failCount = 0
             latestResp = resp
             if not announcedFirstSync then
                 announcedFirstSync = true
@@ -350,21 +388,14 @@ task.spawn(function()
                 getgenv()._AUTO_TRADE_SESSION = 0
                 break
             end
-        else
-            failCount = failCount + 1
-            if failCount == 1 or failCount % 5 == 0 then
-                notify("AutoTrade Mạng", "Không kết nối được Server! Kiểm tra Firewall cổng 8000.")
-            end
         end
 
         task.wait(getgenv().TRADE_CONFIG.HEARTBEAT_SEC)
     end
 end)
 
--- LUỒNG 2: Di chuyển về bàn Mansion / Café và thực thi giao dịch
+-- LUỒNG 2: Di chuyển tới bàn Mansion / Café và tự động ngồi ghế Trade
 task.spawn(function()
-    repeat task.wait(1) until LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-
     while getgenv()._AUTO_TRADE_SESSION == SESSION_ID do
         local zone = TRADE_ZONES[tostring(game.PlaceId)]
         local char, hrp, hum = getCharacter()
@@ -483,7 +514,7 @@ task.spawn(function()
             end
         else
             atTableReady = false
-            if zone and char and questDone and (hrp.Position - zone.center).Magnitude > 45 then
+            if zone and char and questDone and (hrp.Position - zone.center).Magnitude > 25 then
                 moveToTarget(zone, zone.waitPos, 6)
             end
         end
