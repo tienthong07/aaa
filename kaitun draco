@@ -18125,6 +18125,652 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         getgenv().CheckHasDracoV3 = HasDracoV3Local
     end
 
+    -- ================== BƯỚC FARM MASTERY TẠI HAUNTED CASTLE & RANDOM BONE (SAU DRACO V3) ==================
+    getgenv().AutoFarmHauntedMastery    = (getgenv().AutoFarmHauntedMastery == nil) and true or getgenv().AutoFarmHauntedMastery
+    getgenv().TargetHauntedStormMastery = tonumber(getgenv().TargetHauntedStormMastery) or 500
+    getgenv().TargetHauntedHeartMastery = tonumber(getgenv().TargetHauntedHeartMastery) or 500
+    getgenv().HauntedHeartCutOffPct     = tonumber(getgenv().HauntedHeartCutOffPct) or 0.40
+    getgenv().AutoRandomBoneHaunted     = (getgenv().AutoRandomBoneHaunted == nil) and true or getgenv().AutoRandomBoneHaunted
+    getgenv().DragonMastery500Completed = getgenv().DragonMastery500Completed or false
+
+    do
+        local HAUNTED_FALLBACK_SPOTS = {
+            farmPosition,                                  -- Sảnh chính Haunted Castle (Demonic Soul & Posessed Mummy)
+            CFrame.new(-10145.0, 160.0, 5960.0),           -- Nghĩa trang tây (Living Zombie)
+            CFrame.new(-8765.0, 160.0, 6055.0),            -- Nghĩa trang trước cổng (Reborn Skeleton)
+        }
+        local cachedHauntedSpots = { list = HAUNTED_FALLBACK_SPOTS, at = 0 }
+        local triedCastlePortalOnce = false
+        local lastBoneRollAt = 0
+
+        local function ReadWeaponMastery(tool)
+            if not tool or not tool.Parent then return 0 end
+            local lv = tool:FindFirstChild("Level")
+            if lv and (lv:IsA("IntValue") or lv:IsA("NumberValue")) then
+                return tonumber(lv.Value) or 0
+            end
+            for _, ch in ipairs(tool:GetChildren()) do
+                if ch:IsA("IntValue") or ch:IsA("NumberValue") then
+                    return tonumber(ch.Value) or 0
+                end
+            end
+            for _, d in ipairs(tool:GetDescendants()) do
+                if (d:IsA("IntValue") or d:IsA("NumberValue")) and string.lower(d.Name) == "level" then
+                    return tonumber(d.Value) or 0
+                end
+            end
+            return mas(tool)
+        end
+
+        local function EnsureDragonWeaponsReadyWithLevel()
+            local heart, storm = EnsureDragonWeaponsLoaded()
+            if not heart or not storm then
+                local hum = Humanoid()
+                if hum then
+                    pcall(function() hum:UnequipTools() end)
+                end
+                task.wait(0.25)
+                heart, storm = EnsureDragonWeaponsLoaded()
+            end
+
+            local waitLvEnd = tick() + 1.2
+            while tick() < waitLvEnd do
+                local hOk = (not heart) or (heart:FindFirstChild("Level") ~= nil)
+                local sOk = (not storm) or (storm:FindFirstChild("Level") ~= nil)
+                if hOk and sOk then break end
+                task.wait(0.08)
+            end
+            return heart, storm
+        end
+
+        local function TryRandomBoneAtHaunted()
+            if getgenv().AutoRandomBoneHaunted == false then return end
+            getgenv().AutoTradeBones = true
+            local now = tick()
+            if now - lastBoneRollAt < 1.5 then return end
+            lastBoneRollAt = now
+            local commf = CommF()
+            if commf then
+                task.spawn(function()
+                    pcall(function()
+                        commf:InvokeServer("Bones", "Buy", 1, 1)
+                    end)
+                end)
+            end
+        end
+
+        local function IsHauntedBoneMob(mob)
+            if not mob or not mob.Parent or not IsBoneMonster(mob) then
+                return false
+            end
+            local hum = mob:FindFirstChildOfClass("Humanoid")
+            local hrp = mob:FindFirstChild("HumanoidRootPart")
+            return hum ~= nil and hrp ~= nil and hum.Health > 0
+        end
+
+        local function GetHauntedPatrolCFrames()
+            local now = os.clock()
+            if now - cachedHauntedSpots.at < 6.0 and #cachedHauntedSpots.list > 0 then
+                return cachedHauntedSpots.list
+            end
+            cachedHauntedSpots.at = now
+
+            local raw = GetMobSpawnCFrames({ "demonic soul", "posessed mummy", "living zombie", "reborn skeleton" })
+            local spots = { farmPosition }
+            for _, cf in ipairs(raw) do
+                local p = cf.Position
+                if p.X < -8200 and p.X > -10800 and p.Z > 5200 and p.Z < 6900 then
+                    spots[#spots + 1] = cf
+                end
+            end
+            if #spots < 2 then
+                for i = 2, #HAUNTED_FALLBACK_SPOTS do
+                    spots[#spots + 1] = HAUNTED_FALLBACK_SPOTS[i]
+                end
+            end
+            cachedHauntedSpots.list = spots
+            return spots
+        end
+
+        local function FindUnstreamedHauntedMobCF()
+            for _, m in ipairs(ReplicatedStorage:GetChildren()) do
+                if m:IsA("Model") and IsBoneMonster(m) then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local hrp = m:FindFirstChild("HumanoidRootPart")
+                    if hrp and (not hum or hum.Health > 0) then
+                        return CFrame.new(hrp.Position + Vector3.new(0, 18, 0))
+                    end
+                end
+            end
+            return nil
+        end
+
+        local function GoToHauntedCastleSpot(spotIdx, stormMas, stormGoal, heartMas, heartGoal)
+            local root = HumanoidRootPart()
+            if not root then return false end
+
+            local spots = GetHauntedPatrolCFrames()
+            local targetCF = FindUnstreamedHauntedMobCF()
+                or spots[((spotIdx - 1) % #spots) + 1]
+                or farmPosition
+
+            local dist = (root.Position - targetCF.Position).Magnitude
+            if dist > 2800 then
+                ReleaseStormMouseHold()
+                K4CancelMoveTween()
+                if not triedCastlePortalOnce then
+                    triedCastlePortalOnce = true
+                    local commf = CommF()
+                    if commf and (CASTLE_PORTAL_VEC - targetCF.Position).Magnitude + 1500 < dist then
+                        pcall(function()
+                            commf:InvokeServer("requestEntrance", CASTLE_PORTAL_VEC)
+                        end)
+                        task.wait(0.45)
+                    end
+                end
+                root = HumanoidRootPart()
+                if root then
+                    SetDojoStatus(string.format("🏰 Đang bay tới Haunted Castle farm Mastery (Storm %d/%d | Heart %d/%d)...",
+                        stormMas, stormGoal, heartMas, heartGoal))
+                    SafeFlyTo(targetCF, 430)
+                    K4CancelMoveTween()
+                end
+            elseif dist > 240 then
+                SafeFlyTo(targetCF, 340)
+                K4CancelMoveTween()
+            elseif dist > 12 then
+                TweenTo(targetCF, 240)
+                K4CancelMoveTween()
+            end
+            return true
+        end
+
+        local function ClusterHauntedBoneMobs(anchorMob, anchorPos)
+            local enemies = Workspace:FindFirstChild("Enemies")
+            local aHRP = anchorMob and anchorMob:FindFirstChild("HumanoidRootPart")
+            if not enemies then
+                return aHRP and { aHRP } or {}
+            end
+
+            pcall(function()
+                sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
+            end)
+
+            local hitParts = {}
+            local aHum = anchorMob:FindFirstChildOfClass("Humanoid")
+            local anchorOrigin = CombatState.TrackOrigin(anchorMob) or anchorPos
+
+            if aHRP and aHum then
+                hitParts[#hitParts + 1] = aHRP
+                if CombatState.IsOwner(aHRP) then
+                    pcall(function()
+                        aHRP.CanCollide = false
+                        aHRP.AssemblyLinearVelocity = Vector3.zero
+                        aHRP.AssemblyAngularVelocity = Vector3.zero
+                        aHum.WalkSpeed = 0
+                        aHum.JumpPower = 0
+                    end)
+                end
+            end
+
+            for _, v in ipairs(enemies:GetChildren()) do
+                if v ~= anchorMob and IsHauntedBoneMob(v) and not CombatState.NoBring[v] then
+                    local hum = v:FindFirstChildOfClass("Humanoid")
+                    local hrp = v:FindFirstChild("HumanoidRootPart")
+                    if hum and hrp and hum.Health > 0 then
+                        local vOrig = CombatState.TrackOrigin(v) or hrp.Position
+                        local origDist = (vOrig - anchorOrigin).Magnitude
+                        local liveDist = (hrp.Position - anchorPos).Magnitude
+                        if origDist <= 140 and liveDist <= 150 and CombatState.IsOwner(hrp) then
+                            pcall(function()
+                                hrp.CanCollide = false
+                                hrp.AssemblyLinearVelocity = Vector3.zero
+                                hrp.AssemblyAngularVelocity = Vector3.zero
+                                hum.WalkSpeed = 0
+                                hum.JumpPower = 0
+                                if liveDist > 3.5 then
+                                    hrp.CFrame = CFrame.new(anchorPos)
+                                end
+                            end)
+                            hitParts[#hitParts + 1] = hrp
+                        end
+                    end
+                end
+            end
+            return hitParts
+        end
+
+        local function RestoreNormalCameraAndGyro()
+            local root = HumanoidRootPart()
+            local gyro = root and root:FindFirstChild(K4_MOVE_GYRO_NAME)
+            if gyro then
+                gyro.MaxTorque = Vector3.new(0, 1e9, 0)
+            end
+            local cam = Workspace.CurrentCamera
+            if cam and cam.CameraType == Enum.CameraType.Scriptable then
+                cam.CameraType = Enum.CameraType.Custom
+            end
+        end
+
+        local function FightHauntedBoneMob(mob, stormGoal, heartGoal)
+            local mobHum = mob and mob:FindFirstChildOfClass("Humanoid")
+            local mobHRP = mob and mob:FindFirstChild("HumanoidRootPart")
+            if not mob or not mobHum or not mobHRP or mobHum.Health <= 0 then
+                return false
+            end
+
+            LoadAttack()
+            local heartTool, stormTool = EnsureDragonWeaponsReadyWithLevel()
+            if not heartTool and not stormTool then
+                return false
+            end
+
+            local cutOffPct = math.clamp(tonumber(getgenv().HauntedHeartCutOffPct) or 0.40, 0.15, 0.75)
+            local savedAtkDelay = tonumber(getgenv().DojoAttackDelay) or 0.035
+            local savedAtkBurst = tonumber(getgenv().DojoAttackBurst) or 2
+
+            CombatState.CurrentMob = mob
+            CombatState.TrackOrigin(mob)
+
+            local liveNeedStorm = (stormTool ~= nil) and (ReadWeaponMastery(stormTool) < stormGoal)
+
+            -- Phanh Stepped: CHỈ ngắt chém ở 40% máu khi đang cần cày Dragonstorm (< 500 Mastery)
+            local steppedBrakeConn = RunService.Stepped:Connect(function()
+                if not mob or not mob.Parent or not mobHum or not mobHum.Parent then
+                    Farming = false
+                    return
+                end
+                if liveNeedStorm then
+                    local maxHp = math.max(mobHum.MaxHealth, 1)
+                    if (mobHum.Health / maxHp) <= cutOffPct then
+                        Farming = false
+                    end
+                end
+            end)
+
+            local killed = false
+            local switchedToHeartOnly = not liveNeedStorm
+            local lastSkillAt = 0
+            local skillToggle = 1
+            local holdBurstStartedAt = 0
+            local lastShootRemoteAt = 0
+            local lastHp = mobHum.Health
+            local noDmgSec = 0
+            local triedQuickFix = false
+            local swordHoverY = 14
+            local lastTick = tick()
+
+            local swordOffset = Vector3.new(0, swordHoverY, 0)
+            local gunOffset   = Vector3.new(5.5, 14, 0)
+
+            local followOpts = {
+                Speed = 250,
+                Follow = true,
+                FollowPart = mobHRP,
+                FollowOffset = swordOffset,
+                FollowDeadZone = 0.85,
+                FollowGain = 11,
+                PredictionTime = 0.05,
+                TargetVelocityCap = 140,
+                TargetResponsiveness = 34,
+                Acceleration = 1050,
+                Deceleration = 1100,
+                ResetVelocity = true,
+            }
+
+            pcall(function()
+                pcall(function()
+                    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+                    local main = pg and pg:FindFirstChild("Main")
+                    if main and main:FindFirstChild("Skills") then
+                        main.Skills.Visible = true
+                    end
+                end)
+
+                module:topos(mobHRP.CFrame * CFrame.new(swordOffset), followOpts)
+                followOpts.ResetVelocity = nil
+
+                while mob.Parent and mobHum.Parent and mobHRP.Parent and mobHum.Health > 0 do
+                    local now = tick()
+                    local dt = math.clamp(now - lastTick, 0, 0.25)
+                    lastTick = now
+
+                    local root = HumanoidRootPart()
+                    local hum = Humanoid()
+                    if not root or not hum or hum.Health <= 0 then
+                        break
+                    end
+
+                    TryRandomBoneAtHaunted()
+
+                    if not heartTool or not heartTool.Parent then heartTool = FindDragonheartTool() end
+                    if not stormTool or not stormTool.Parent then stormTool = FindDragonstormTool() end
+                    if not heartTool and not stormTool then
+                        heartTool, stormTool = EnsureDragonWeaponsReadyWithLevel()
+                        if not heartTool and not stormTool then break end
+                    end
+
+                    local curStormMas = stormTool and ReadWeaponMastery(stormTool) or stormGoal
+                    local curHeartMas = heartTool and ReadWeaponMastery(heartTool) or heartGoal
+
+                    if curStormMas >= stormGoal and curHeartMas >= heartGoal then
+                        break
+                    end
+
+                    liveNeedStorm = (stormTool ~= nil) and (curStormMas < stormGoal)
+
+                    local curHp = mobHum.Health
+                    local maxHp = math.max(mobHum.MaxHealth, 1)
+                    local hpRatio = curHp / maxHp
+
+                    if curHp < lastHp - 0.5 then
+                        lastHp = curHp
+                        noDmgSec = 0
+                        triedQuickFix = false
+                    elseif (root.Position - mobHRP.Position).Magnitude <= 36 then
+                        noDmgSec = noDmgSec + dt
+                        if not liveNeedStorm and noDmgSec >= 1.8 and not triedQuickFix then
+                            triedQuickFix = true
+                            CombatState.NoBring[mob] = true
+                            if type(CombatState.RefreshAttackFn) == "function" then
+                                pcall(CombatState.RefreshAttackFn)
+                            end
+                            local orig = CombatState.OrigPos[mob]
+                            if orig and (mobHRP.Position - orig).Magnitude > 8 then
+                                pcall(function()
+                                    mobHRP.AssemblyLinearVelocity = Vector3.zero
+                                    mobHRP.CFrame = CFrame.new(orig)
+                                end)
+                            end
+                            swordHoverY = 11
+                            swordOffset = Vector3.new(0, swordHoverY, 0)
+                        elseif noDmgSec >= 8.0 then
+                            CombatState.IgnoreUntil[mob] = tick() + 12.0
+                            break
+                        end
+                    end
+
+                    if liveNeedStorm then
+                        -- ================== GIAI ĐOẠN 1: DRAGONSTORM CHƯA ĐỦ 500 MASTERY ==================
+                        if hpRatio > cutOffPct and heartTool then
+                            -- Dùng Dragonheart kéo máu quái xuống <= 40% (hãm nhịp 0.15s để không chém chết lố quái)
+                            getgenv().DojoAttackDelay = 0.15
+                            getgenv().DojoAttackBurst = 1
+                            ReleaseStormMouseHold(stormTool)
+
+                            followOpts.FollowOffset = swordOffset
+                            if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
+                                module:topos(mobHRP.CFrame * CFrame.new(swordOffset), followOpts)
+                            end
+
+                            EquipSpecificTool(heartTool)
+                            ClusterHauntedBoneMobs(mob, mobHRP.Position)
+                            CurrentTargetFilter = function(enemy)
+                                if not IsHauntedBoneMob(enemy) then return false end
+                                local eh = enemy:FindFirstChildOfClass("Humanoid")
+                                return eh ~= nil and (eh.Health / math.max(eh.MaxHealth, 1)) > cutOffPct
+                            end
+                            Farming = true
+
+                            SetDojoProgress(
+                                string.format("Haunted Storm Mas (%d/%d) | Heart %d", curStormMas, stormGoal, curHeartMas),
+                                curStormMas,
+                                stormGoal
+                            )
+                            SetDojoStatus(string.format("🏰 [Haunted] Dragonheart kéo máu (%d%% -> 40%%) | Storm: %d/%d | Random Bone",
+                                math.floor(hpRatio * 100), curStormMas, stormGoal))
+                        else
+                            -- Máu quái <= 40% -> Đổi sang Dragonstorm bắn thường (M1) + dùng Skill Z, X kết liễu!
+                            Farming = false
+                            CurrentTargetFilter = nil
+
+                            followOpts.FollowOffset = gunOffset
+                            if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
+                                module:topos(CFrame.new(mobHRP.Position + gunOffset), followOpts)
+                            end
+
+                            local hitParts = ClusterHauntedBoneMobs(mob, mobHRP.Position)
+                            local eqStorm = EquipSpecificTool(stormTool)
+                            local aimPos = mobHRP.Position + Vector3.new(0, 1.0, 0)
+                            local vpX, vpY = AimCharacterAndCameraAt(aimPos)
+
+                            local canUseZ = (curStormMas >= 125)
+                            local canUseX = (curStormMas >= 250)
+                            if eqStorm and (canUseZ or canUseX) and (now - lastSkillAt >= 1.55) and (root.Position - mobHRP.Position).Magnitude <= 38 then
+                                lastSkillAt = now
+                                ReleaseStormMouseHold(eqStorm)
+                                task.wait(0.04)
+
+                                local chosenKey = Enum.KeyCode.Z
+                                local holdKeySec = 0.28
+                                if canUseX and (skillToggle == 2 or not canUseZ) then
+                                    chosenKey = Enum.KeyCode.X
+                                    holdKeySec = 0.16
+                                    skillToggle = 1
+                                else
+                                    chosenKey = Enum.KeyCode.Z
+                                    holdKeySec = 0.28
+                                    skillToggle = 2
+                                end
+
+                                AimCharacterAndCameraAt(aimPos)
+                                VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
+                                local skillHoldEnd = tick() + holdKeySec
+                                while tick() < skillHoldEnd and mob.Parent and mobHum.Health > 0 do
+                                    if mobHRP.Parent then
+                                        AimCharacterAndCameraAt(mobHRP.Position + Vector3.new(0, 1.0, 0))
+                                    end
+                                    task.wait(0.05)
+                                end
+                                VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
+                                holdBurstStartedAt = 0
+                            end
+
+                            if eqStorm and mob.Parent and mobHum.Health > 0 and mobHRP.Parent then
+                                aimPos = mobHRP.Position + Vector3.new(0, 1.0, 0)
+                                vpX, vpY = AimCharacterAndCameraAt(aimPos)
+                                if not stormMouseHeld then
+                                    stormMouseHeld = true
+                                    stormHoldX, stormHoldY = vpX, vpY
+                                    holdBurstStartedAt = tick()
+                                    pcall(function()
+                                        VirtualInputManager:SendMouseButtonEvent(vpX, vpY, 0, true, game, 1)
+                                    end)
+                                    pcall(function() eqStorm:Activate() end)
+                                else
+                                    stormHoldX, stormHoldY = vpX, vpY
+                                    if tick() - holdBurstStartedAt >= 1.25 then
+                                        ReleaseStormMouseHold(eqStorm)
+                                        task.wait(0.06)
+                                    else
+                                        pcall(function() eqStorm:Activate() end)
+                                    end
+                                end
+
+                                if tick() - lastShootRemoteAt >= 0.12 then
+                                    lastShootRemoteAt = tick()
+                                    local shootRE = GetShootGunEvent()
+                                    if shootRE then
+                                        pcall(function()
+                                            shootRE:FireServer(aimPos, hitParts)
+                                        end)
+                                    end
+                                end
+                            end
+
+                            SetDojoProgress(
+                                string.format("Haunted Storm Mas (%d/%d) | Heart %d", curStormMas, stormGoal, curHeartMas),
+                                curStormMas,
+                                stormGoal
+                            )
+                            SetDojoStatus(string.format("🔫 [Haunted] Dragonstorm M1+Z,X kết liễu (%d%% HP) | Storm: %d/%d | Random Bone",
+                                math.max(1, math.floor(hpRatio * 100)), curStormMas, stormGoal))
+                        end
+                    else
+                        -- ================== GIAI ĐOẠN 2: DRAGONSTORM ĐÃ ĐỦ 500 -> CHỈ CÀY DRAGONHEART LÊN 500 ==================
+                        if not switchedToHeartOnly then
+                            switchedToHeartOnly = true
+                            ReleaseStormMouseHold(stormTool)
+                            RestoreNormalCameraAndGyro()
+                        end
+
+                        getgenv().DojoAttackDelay = savedAtkDelay
+                        getgenv().DojoAttackBurst = savedAtkBurst
+                        ReleaseStormMouseHold(stormTool)
+
+                        followOpts.FollowOffset = swordOffset
+                        if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
+                            module:topos(mobHRP.CFrame * CFrame.new(swordOffset), followOpts)
+                        end
+
+                        if heartTool then
+                            local eqHeart = EquipSpecificTool(heartTool)
+                            if eqHeart and triedQuickFix then
+                                pcall(function() eqHeart:Activate() end)
+                            end
+                        end
+
+                        ClusterHauntedBoneMobs(mob, mobHRP.Position)
+                        CurrentTargetFilter = IsHauntedBoneMob
+                        Farming = true
+
+                        SetDojoProgress(
+                            string.format("Haunted Heart %d/%d (Storm Mas 500)", curHeartMas, heartGoal),
+                            curHeartMas,
+                            heartGoal
+                        )
+                        SetDojoStatus(string.format("⚔️ [Haunted] Cày Dragonheart (%d%% HP) | Heart: %d/%d (Storm 500 OK) | Random Bone",
+                            math.max(0, math.floor(hpRatio * 100)), curHeartMas, heartGoal))
+                    end
+
+                    task.wait(0.05)
+                end
+            end)
+
+            getgenv().DojoAttackDelay = savedAtkDelay
+            getgenv().DojoAttackBurst = savedAtkBurst
+            if steppedBrakeConn then
+                pcall(function() steppedBrakeConn:Disconnect() end)
+            end
+            ReleaseStormMouseHold(stormTool)
+            Farming = false
+            CurrentTargetFilter = nil
+            CombatState.CurrentMob = nil
+            CombatState.ReleaseBrought(false)
+            RestoreNormalCameraAndGyro()
+            K4CancelMoveTween()
+
+            if not mob.Parent or not mobHum.Parent or mobHum.Health <= 0 then
+                killed = true
+            end
+            return killed
+        end
+
+        local function RunHauntedMasteryStep()
+            local stormGoal = math.max(tonumber(getgenv().TargetHauntedStormMastery) or 500, 1)
+            local heartGoal = math.max(tonumber(getgenv().TargetHauntedHeartMastery) or 500, 1)
+
+            ReleaseStormMouseHold()
+            Farming = false
+            CurrentTargetFilter = nil
+            K4CancelMoveTween()
+
+            pcall(function()
+                local pg = LocalPlayer:FindFirstChild("PlayerGui")
+                local main = pg and pg:FindFirstChild("Main")
+                if main and main:FindFirstChild("Skills") then
+                    main.Skills.Visible = true
+                end
+            end)
+
+            local heartTool, stormTool = EnsureDragonWeaponsReadyWithLevel()
+            local initStormMas = stormTool and ReadWeaponMastery(stormTool) or 0
+            local initHeartMas = heartTool and ReadWeaponMastery(heartTool) or 0
+
+            if (not stormTool or initStormMas >= stormGoal) and (not heartTool or initHeartMas >= heartGoal) then
+                getgenv().DragonMastery500Completed = true
+                RefreshAllBeltsUI(true)
+                SetDojoProgress(string.format("Haunted Heart %d/%d (Storm Mas %d)", initHeartMas, heartGoal, initStormMas), heartGoal, heartGoal)
+                SetDojoStatus(string.format("✅ Đã đủ 500 Mastery cả Dragonstorm (%d) & Dragonheart (%d)!", initStormMas, initHeartMas))
+                return true
+            end
+
+            if getgenv().AutoRandomBoneHaunted ~= false then
+                getgenv().AutoTradeBones = true
+            end
+
+            local spotIdx = 1
+
+            while true do
+                local _, hum, root = WaitCharacterReady(15)
+                if not hum or not root or hum.Health <= 0 then
+                    ReleaseStormMouseHold()
+                    task.wait(1.0)
+                else
+                    TryRandomBoneAtHaunted()
+
+                    heartTool, stormTool = EnsureDragonWeaponsReadyWithLevel()
+                    local stormMas = stormTool and ReadWeaponMastery(stormTool) or 0
+                    local heartMas = heartTool and ReadWeaponMastery(heartTool) or 0
+                    local stormDone = (not stormTool) or (stormMas >= stormGoal)
+                    local heartDone = (not heartTool) or (heartMas >= heartGoal)
+
+                    if stormDone and heartDone then
+                        ReleaseStormMouseHold(stormTool)
+                        Farming = false
+                        CurrentTargetFilter = nil
+                        K4CancelMoveTween()
+                        getgenv().DragonMastery500Completed = true
+                        RefreshAllBeltsUI(true)
+                        SetDojoProgress(string.format("Haunted Heart %d/%d (Storm Mas %d)", heartMas, heartGoal, stormMas), heartGoal, heartGoal)
+                        SetDojoStatus(string.format("✅ Hoàn tất 500 Mastery Dragonstorm (%d) & Dragonheart (%d) tại Haunted Castle!", stormMas, heartMas))
+                        return true
+                    end
+
+                    if not stormDone then
+                        SetDojoProgress(
+                            string.format("Haunted Storm Mas (%d/%d) | Heart %d", stormMas, stormGoal, heartMas),
+                            stormMas,
+                            stormGoal
+                        )
+                    else
+                        ReleaseStormMouseHold(stormTool)
+                        SetDojoProgress(
+                            string.format("Haunted Heart %d/%d (Storm Mas 500)", heartMas, heartGoal),
+                            heartMas,
+                            heartGoal
+                        )
+                    end
+
+                    -- Nếu đang ở ngoài đảo khác (ví dụ vừa trả NV Draco V3 ở Hydra Island) -> bay về Haunted Castle trước
+                    if (root.Position - farmPosition.Position).Magnitude > 1400 then
+                        GoToHauntedCastleSpot(1, stormMas, stormGoal, heartMas, heartGoal)
+                    end
+
+                    local mob = GetNearestMob(IsHauntedBoneMob)
+                    if mob then
+                        FightHauntedBoneMob(mob, stormGoal, heartGoal)
+                    else
+                        GoToHauntedCastleSpot(spotIdx, stormMas, stormGoal, heartMas, heartGoal)
+                        local spots = GetHauntedPatrolCFrames()
+                        spotIdx = (spotIdx % math.max(#spots, 1)) + 1
+                        local waitSpawn = tick() + 0.8
+                        while tick() < waitSpawn do
+                            TryRandomBoneAtHaunted()
+                            if GetNearestMob(IsHauntedBoneMob) ~= nil then
+                                break
+                            end
+                            task.wait(0.15)
+                        end
+                    end
+                end
+                task.wait(0.08)
+            end
+        end
+
+        getgenv().RunHauntedCastleDragonMastery = RunHauntedMasteryStep
+    end
+
     return RunTetherStep, RunDracoRaceStep, RunStatsStep, RunDracoV2AndMasteryStep, HasDracoV1Local, HasDracoV2Local
 end)()
 
@@ -18380,11 +19026,20 @@ local function DoDojoTrainer()
             getgenv().DracoV3Completed = true
         end
 
+        if getgenv().AutoFarmHauntedMastery ~= false then
+            if type(getgenv().RunHauntedCastleDragonMastery) == "function" and not getgenv().RunHauntedCastleDragonMastery() then
+                return
+            end
+        else
+            getgenv().DragonMastery500Completed = true
+        end
+
+        getgenv().AutoTradeBones = false
         getgenv().DragonEggCompleted = true
         WriteCompletedDracuFile()
         RefreshAllBeltsUI(true)
         SetDojoProgress("Dojo Belt (Black) - DONE", 8, 8)
-        SetDojoStatus("✅ Đủ 8 Đai + Vũ khí Rồng + Haki Rainbow + Draco V3 + Stats -> Sẵn sàng Change Acc!")
+        SetDojoStatus("✅ Đủ 8 Đai + Storm & Heart 500 Mas + Haki Rainbow + Draco V3 + Stats -> Sẵn sàng Change Acc!")
     end
 end
 
