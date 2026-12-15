@@ -1,1342 +1,417 @@
--- ============================================================================
--- BLOX FRUITS MULTI-ACCOUNT AUTO TRADE SCANNER & DUPLICATE RESET RESOLVER
--- Tương thích: Luau & Lua 5.1+ (Hỗ trợ cấu hình qua getgenv() từ Loader)
--- ============================================================================
+-- ================= CẤU HÌNH CLIENT =================
+repeat task.wait() until game:IsLoaded() and game.Players.LocalPlayer
 
-local env = (getgenv and getgenv()) or _G
-local userCfg = (type(env.TradeConfig) == "table" and env.TradeConfig) or {}
-
-local TradeCoordinator = {}
-
--- Shim tương thích đa môi trường (Luau task API / Lua coroutine chuẩn)
-local spawnTask = (task and task.spawn) or function(fn, ...)
-    local co = coroutine.create(fn)
-    local ok, err = coroutine.resume(co, ...)
-    if not ok then
-        print("[ERROR] Coroutine failed: " .. tostring(err))
-    end
-    return co
-end
-
-local waitTask = (task and task.wait) or function(sec)
-    return sec or 0
-end
-
--- Cấu hình an toàn (ưu tiên giá trị truyền từ getgenv().TradeConfig)
-local CONFIG = {
-    MaxTradeSlots = userCfg.MaxTradeSlots or 4,
-    MaxComboCandidates = userCfg.MaxComboCandidates or 12,
-    MaxResetValue = userCfg.MaxResetValue or 1000000,
-    ResetBlacklist = userCfg.ResetBlacklist or {
-        ["buddha-buddha"] = true,
-        ["portal-portal"] = true,
-        ["dough-dough"] = true,
-        ["leopard-leopard"] = true,
-        ["kitsune-kitsune"] = true,
-        ["dragon-dragon"] = true,
-        ["gas-gas"] = true,
-        ["yeti-yeti"] = true,
-    }
+getgenv().TRADE_CONFIG = getgenv().TRADE_CONFIG or {
+    API_BASE = "http://192.168.88.194:8000", -- Đổi thành IP LAN / VPS nếu chạy khác máy
+    HEARTBEAT_SEC = 3,
+    TWEEN_SPEED = 250,
+    WAIT_FOR_KAITUN_FLAG = false,       -- Đặt true nếu muốn chờ _G.AFTER_QUEST_POS = true từ script Kaitun
+    MAX_STORAGE_DEFAULT = 1,            -- Số slot chứa tối đa mặc định của acc phụ
 }
 
--- Danh mục trái sắp xếp tuần tự từ thấp đến cao (chuẩn tên nội bộ "name-name")
-local FRUIT_CATALOG = {
-    { name = "rocket-rocket",   value = 5000 },
-    { name = "spin-spin",       value = 7500 },
-    { name = "blade-blade",     value = 30000 },
-    { name = "chop-chop",       value = 30000 },
-    { name = "spring-spring",   value = 60000 },
-    { name = "bomb-bomb",       value = 80000 },
-    { name = "smoke-smoke",     value = 100000 },
-    { name = "spike-spike",     value = 180000 },
-    { name = "flame-flame",     value = 250000 },
-    { name = "falcon-falcon",   value = 300000 },
-    { name = "ice-ice",         value = 350000 },
-    { name = "sand-sand",       value = 420000 },
-    { name = "dark-dark",       value = 500000 },
-    { name = "diamond-diamond", value = 600000 },
-    { name = "light-light",     value = 650000 },
-    { name = "rubber-rubber",   value = 750000 },
-    { name = "barrier-barrier", value = 800000 },
-    { name = "ghost-ghost",     value = 940000 },
-    { name = "magma-magma",     value = 960000 },
-    { name = "quake-quake",     value = 1000000 },
-    { name = "buddha-buddha",   value = 1200000 },
-    { name = "love-love",       value = 1300000 },
-    { name = "spider-spider",   value = 1500000 },
-    { name = "sound-sound",     value = 1700000 },
-    { name = "phoenix-phoenix", value = 1800000 },
-    { name = "portal-portal",   value = 1900000 },
-    { name = "rumble-rumble",   value = 2100000 },
-    { name = "pain-pain",       value = 2300000 },
-    { name = "blizzard-blizzard", value = 2400000 },
-    { name = "gravity-gravity", value = 2500000 },
-    { name = "mammoth-mammoth", value = 2700000 },
-    { name = "t-rex-t-rex",     value = 2700000 },
-    { name = "dough-dough",     value = 2800000 },
-    { name = "shadow-shadow",   value = 2900000 },
-    { name = "venom-venom",     value = 3000000 },
-    { name = "control-control", value = 3200000 },
-    { name = "gas-gas",         value = 3200000 },
-    { name = "spirit-spirit",   value = 3400000 },
-    { name = "leopard-leopard", value = 5000000 },
-    { name = "yeti-yeti",       value = 5000000 },
-    { name = "kitsune-kitsune", value = 8000000 },
-    { name = "dragon-dragon",   value = 15000000 },
-}
-
-local FRUIT_VALUES = {}
-local FRUIT_ORDER = {}
-for idx, entry in ipairs(FRUIT_CATALOG) do
-    FRUIT_VALUES[entry.name] = entry.value
-    FRUIT_ORDER[entry.name] = idx
+if getgenv()._AUTO_TRADE_RUNNING then
+    warn("[AutoTrade] Script đã đang chạy!")
+    return
 end
+getgenv()._AUTO_TRADE_RUNNING = true
 
-local function normalizeName(rawName)
-    return string.lower(tostring(rawName or ""))
-end
-
-local function getFruitValue(fruitName)
-    return FRUIT_VALUES[normalizeName(fruitName)] or 0
-end
-
--- Kiểm tra luật chênh lệch <= 40% bằng số nguyên chính xác (tránh sai số dấu phẩy động)
--- |A - B| / max(A, B) <= 0.40  <=>  min(A, B) * 100 >= max(A, B) * 60
-local function isWithin40Percent(valA, valB)
-    if valA <= 0 or valB <= 0 then
-        return false
-    end
-    local maxVal = math.max(valA, valB)
-    local minVal = math.min(valA, valB)
-    return (minVal * 100) >= (maxVal * 60)
-end
-
-local function calcDiffPercent(valA, valB)
-    local maxVal = math.max(valA, valB)
-    local minVal = math.min(valA, valB)
-    if maxVal <= 0 then
-        return 100
-    end
-    return ((maxVal - minVal) / maxVal) * 100
-end
-
-local function canResetFruit(fruitName)
-    local norm = normalizeName(fruitName)
-    if CONFIG.ResetBlacklist[norm] then
-        return false
-    end
-    local val = getFruitValue(norm)
-    return val > 0 and val <= CONFIG.MaxResetValue
-end
-
--- ============================================================================
--- TẦNG GIAO TIẾP GAME THẬT (BLOX FRUITS REAL GAME BRIDGE)
--- Đọc kho thật qua CommF_, tự động Unstore (LoadFruit) và Reset nhân vật
--- ============================================================================
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local LocalPlayer = Players.LocalPlayer
-
-local function getCommF()
-    local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
-    if not remotes then
-        return nil, "Không tìm thấy ReplicatedStorage.Remotes"
-    end
-    local commF = remotes:WaitForChild("CommF_", 15)
-    if not commF then
-        return nil, "Không tìm thấy Remote CommF_"
-    end
-    return commF
-end
-
--- Chuyển tên chuẩn nội bộ ("ice-ice", "t-rex-t-rex") sang định dạng Blox Fruits ("Ice-Ice", "T-Rex-T-Rex")
-local ORIGINAL_FRUIT_NAMES = {}
-
-local function toGameFruitName(fruitName)
-    local norm = normalizeName(fruitName)
-    if ORIGINAL_FRUIT_NAMES[norm] then
-        return ORIGINAL_FRUIT_NAMES[norm]
-    end
-    -- Tự động viết hoa chữ cái đầu sau mỗi dấu gạch ngang
-    return (norm:gsub("(^%a)", string.upper):gsub("(%-%a)", string.upper))
-end
-
--- Tìm Tool trái ác quỷ đang nằm trong Balo hoặc trên tay nhân vật
-local function findFruitToolInBackpack(fruitName)
-    local shortName = normalizeName(fruitName):match("^([^-]+)") or normalizeName(fruitName)
-    local containers = { LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }
-
-    for _, container in ipairs(containers) do
-        if container then
-            for _, item in ipairs(container:GetChildren()) do
-                if item:IsA("Tool") then
-                    local lowerTool = string.lower(item.Name)
-                    if lowerTool:find("fruit", 1, true) and lowerTool:find(shortName, 1, true) then
-                        return item
-                    end
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local GameBridge = {}
-
--- 1. ĐỌC KHO TRÁI THẬT TRỰC TIẾP TỪ BỘ NHỚ CLIENT (getgc)
-function GameBridge.getRealInventory()
-    local fruits = {}
-    local maxCountSeen = 1
-
-    -- Ưu tiên đọc qua getgc(true) (không cần mở UI, tránh lỗi getInventory trả về nil)
-    if type(getgc) == "function" then
-        local ok, gcList = pcall(getgc, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" then
-                    local t = rawget(v, "Type")
-                    local n = rawget(v, "Name")
-                    local c = rawget(v, "Count")
-                    if t == "Blox Fruit" and type(n) == "string" and type(c) == "number" and c > 0 then
-                        local norm = normalizeName(n)
-                        ORIGINAL_FRUIT_NAMES[norm] = n
-                        if not fruits[norm] or c > fruits[norm] then
-                            fruits[norm] = c
-                        end
-                        if c > maxCountSeen then
-                            maxCountSeen = c
-                        end
-                    end
-                end
-            end
-        end
-    else
-        warn("[INVENTORY] Executor không hỗ trợ getgc(true).")
-    end
-
-    local maxStorage = userCfg.MaxStorage or maxCountSeen
-    return fruits, maxStorage
-end
-
--- Tạo object tài khoản thật cho LocalPlayer hiện tại
-function GameBridge.buildLocalAccount()
-    local fruits, maxStorage = GameBridge.getRealInventory()
-    return {
-        id = LocalPlayer.Name,
-        userId = LocalPlayer.UserId,
-        maxStorage = maxStorage,
-        tradesLeft = userCfg.TradesLeft or 5,
-        fruits = fruits,
-        busy = false,
-        isLocal = true,
-    }
-end
-
--- 2. TỰ ĐỘNG UNSTORE (LẤY TRÁI TỪ KHO RA BALO)
-function GameBridge.unstoreFruit(account, fruitName)
-    local norm = normalizeName(fruitName)
-    if account and account.id and account.id ~= LocalPlayer.Name then
-        warn(string.format("[UNSTORE] Bỏ qua vì %s không phải LocalPlayer (%s)", tostring(account.id), LocalPlayer.Name))
-        return false
-    end
-
-    local commF, err = getCommF()
-    if not commF then
-        warn("[UNSTORE] " .. tostring(err))
-        return false
-    end
-
-    local gameName = toGameFruitName(norm)
-    print(string.format("  [UNSTORE] %s đang lấy trái '%s' từ kho ra balo...", LocalPlayer.Name, gameName))
-
-    local ok, res = pcall(function()
-        return commF:InvokeServer("LoadFruit", gameName)
-    end)
-
-    if not ok then
-        warn("  [UNSTORE] Lỗi Remote LoadFruit: " .. tostring(res))
-        return false
-    end
-
-    -- Chờ tối đa 4 giây để xác nhận trái đã xuất hiện trong Balo
-    local deadline = os.clock() + 4
-    local tool = nil
-    while os.clock() < deadline do
-        tool = findFruitToolInBackpack(norm)
-        if tool then
-            break
-        end
-        waitTask(0.2)
-    end
-
-    if not tool then
-        warn(string.format("  [UNSTORE] Không thấy trái '%s' trong Balo sau khi LoadFruit (có thể kho trống hoặc đang có sẵn trái trong balo).", gameName))
-        return false
-    end
-
-    -- Cập nhật lại dữ liệu kho trong bộ nhớ
-    if account and account.fruits then
-        local cur = account.fruits[norm] or 0
-        if cur > 1 then
-            account.fruits[norm] = cur - 1
-        else
-            account.fruits[norm] = nil
-        end
-        account.backpackFruit = norm
-    end
-
-    print(string.format("  [UNSTORE] Thành công! Đã lấy '%s' ra Balo.", tool.Name))
-    return true
-end
-
--- 3. TỰ ĐỘNG RESET NHÂN VẬT ĐỂ HỦY TRÁI TRONG BALO
-function GameBridge.resetCharacter(account)
-    if account and account.id and account.id ~= LocalPlayer.Name then
-        warn(string.format("[RESET] Bỏ qua vì %s không phải LocalPlayer (%s)", tostring(account.id), LocalPlayer.Name))
-        return false
-    end
-
-    local lost = (account and account.backpackFruit) or "unknown"
-    local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-
-    if not humanoid then
-        warn("  [RESET] Không tìm thấy Humanoid để Reset.")
-        return false
-    end
-
-    print(string.format("  [RESET]   %s đang Reset nhân vật để hủy trái '%s'...", LocalPlayer.Name, tostring(lost)))
-
-    -- Ghi nhận sự kiện hồi sinh trước khi đặt Health = 0
-    local respawned = false
-    local conn
-    conn = LocalPlayer.CharacterAdded:Connect(function()
-        respawned = true
-        if conn then
-            conn:Disconnect()
-        end
-    end)
-
-    -- Thực hiện Reset nhân vật
-    humanoid.Health = 0
-
-    -- Chờ nhân vật hồi sinh (tối đa 12 giây)
-    local deadline = os.clock() + 12
-    while not respawned and os.clock() < deadline do
-        waitTask(0.25)
-    end
-    if conn then
-        conn:Disconnect()
-    end
-
-    -- Chờ Humanoid và HumanoidRootPart sẵn sàng sau khi hồi sinh
-    local newChar = LocalPlayer.Character
-    if newChar then
-        newChar:WaitForChild("Humanoid", 5)
-        newChar:WaitForChild("HumanoidRootPart", 5)
-    end
-    waitTask(0.5)
-
-    if account then
-        account.backpackFruit = nil
-    end
-
-    print(string.format("  [RESET]   %s đã hồi sinh -> hủy thành công trái '%s'", LocalPlayer.Name, tostring(lost)))
-    return true
-end
-
--- Hàm tiện ích: Unstore + Reset 1 trái bất kỳ (có kiểm tra an toàn Blacklist & MaxResetValue)
-function GameBridge.unstoreAndReset(fruitName, forceIgnoreSafety)
-    local norm = normalizeName(fruitName)
-    if not forceIgnoreSafety and not canResetFruit(norm) then
-        warn(string.format("[SAFEGUARD] Từ chối Reset trái '%s' (nằm trong ResetBlacklist hoặc giá > %d$).", norm, CONFIG.MaxResetValue))
-        return false
-    end
-
-    local localAcc = GameBridge.buildLocalAccount()
-    if (localAcc.fruits[norm] or 0) < 1 then
-        warn(string.format("[SAFEGUARD] Kho của %s không có trái '%s'.", LocalPlayer.Name, norm))
-        return false
-    end
-
-    if GameBridge.unstoreFruit(localAcc, norm) then
-        return GameBridge.resetCharacter(localAcc)
-    end
-    return false
-end
-
--- ============================================================================
--- 4. TỰ ĐỘNG TÌM BÀN TRADE, DI CHUYỂN, NGỒI GHẾ, ĐẶT TRÁI & ACCEPT
--- ============================================================================
-local HttpService = game:GetService("HttpService")
 local TweenService = game:GetService("TweenService")
-local Workspace = game:GetService("Workspace")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
 
-local function getTradeRemote()
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    if not remotes then return nil end
-    return remotes:FindFirstChild("TradeFunction")
+local LocalPlayer = Players.LocalPlayer
+local CommF = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
+local TradeFunction = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("TradeFunction")
+
+local httpRequest = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
+if not httpRequest then
+    warn("[AutoTrade] Executor không hỗ trợ hàm HTTP request!")
+    return
 end
 
--- Tìm danh sách các bàn Trade trong Map (Cafe Sea 2 / Mansion Sea 3)
-function GameBridge.findTradeTables()
-    local tables = {}
-    local map = Workspace:FindFirstChild("Map")
-    if not map then return tables end
+-- Tọa độ khu vực bàn Trade theo Sea
+local TRADE_ZONES = {
+    ["7449423635"] = { -- Sea 3: Mansion (Floating Turtle)
+        center = Vector3.new(-12595, 337, -7555),
+        waitPos = CFrame.new(-12595, 337, -7542),
+        scanRadius = 130,
+    },
+    ["4442272183"] = { -- Sea 2: Café
+        center = Vector3.new(-380, 73, 298),
+        waitPos = CFrame.new(-380, 73, 285),
+        scanRadius = 110,
+    },
+}
 
-    local searchRoots = {
-        map:FindFirstChild("Dressrosa"), -- Sea 2 (Cafe)
-        map:FindFirstChild("Turtle"),    -- Sea 3 (Mansion)
-        map,                             -- Fallback toàn Map
-    }
+-- ================= HÀM BỔ TRỢ =================
 
-    local seen = {}
-    for _, root in ipairs(searchRoots) do
-        if root then
-            for _, obj in ipairs(root:GetDescendants()) do
-                if obj.Name == "TradeTable" and not seen[obj] then
-                    seen[obj] = true
-                    local p1 = obj:FindFirstChild("P1")
-                    local p2 = obj:FindFirstChild("P2")
-                    -- Nếu không đặt tên P1/P2, tìm 2 Seat bất kỳ bên trong TradeTable
-                    if not (p1 and p2) then
-                        local seats = {}
-                        for _, d in ipairs(obj:GetDescendants()) do
-                            if d:IsA("Seat") then
-                                table.insert(seats, d)
-                            end
-                        end
-                        p1 = p1 or seats[1]
-                        p2 = p2 or seats[2]
-                    end
-                    if p1 and p2 and p1:IsA("Seat") and p2:IsA("Seat") then
-                        table.insert(tables, { model = obj, p1 = p1, p2 = p2 })
-                    end
-                end
+local function apiPost(path, payload)
+    local ok, res = pcall(function()
+        return httpRequest({
+            Url = getgenv().TRADE_CONFIG.API_BASE .. path,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode(payload),
+        })
+    end)
+    if not ok or not res or not res.Body then
+        return nil
+    end
+    local decOk, data = pcall(function()
+        return HttpService:JSONDecode(res.Body)
+    end)
+    return decOk and data or nil
+end
+
+-- Chuyển mã trái nội bộ (vd: "Buddha-Buddha", "T-Rex-T-Rex") sang tên chuẩn hiển thị trên Dashboard
+local function formatFruitDisplayName(rawName)
+    rawName = tostring(rawName or "")
+    local len = #rawName
+    if len % 2 == 1 then
+        local mid = (len + 1) / 2
+        if rawName:sub(mid, mid) == "-" then
+            local left = rawName:sub(1, mid - 1)
+            local right = rawName:sub(mid + 1)
+            if left == right then
+                return left .. " Fruit"
             end
         end
-        if #tables > 0 then break end
     end
-
-    -- Sắp xếp cố định theo tọa độ X, Z để mọi tab đều đánh số bàn giống hệt nhau
-    table.sort(tables, function(a, b)
-        local pa, pb = a.p1.Position, b.p1.Position
-        if math.abs(pa.X - pb.X) > 1 then
-            return pa.X < pb.X
-        end
-        return pa.Z < pb.Z
-    end)
-
-    return tables
+    if not rawName:find("Fruit") then
+        return rawName .. " Fruit"
+    end
+    return rawName
 end
 
--- Di chuyển mượt (Tween) hoặc dịch chuyển tới vị trí đích
-function GameBridge.moveToCFrame(targetCFrame)
-    local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-    local hrp = char:WaitForChild("HumanoidRootPart", 10)
-    local hum = char:WaitForChild("Humanoid", 10)
-    if not (hrp and hum) then return false end
-
-    if hum.Sit then
-        hum.Sit = false
-        waitTask(0.2)
+local function getFruitInventory()
+    local ok, inv = pcall(function()
+        return CommF:InvokeServer("getInventory")
+    end)
+    local fruits = {}
+    local detectedMaxStorage = getgenv().TRADE_CONFIG.MAX_STORAGE_DEFAULT
+    if ok and type(inv) == "table" then
+        for _, item in ipairs(inv) do
+            if type(item) == "table" and item.Type == "Blox Fruit" then
+                local cnt = tonumber(item.Count) or 1
+                if cnt > detectedMaxStorage then
+                    detectedMaxStorage = cnt
+                end
+                table.insert(fruits, {
+                    id = item.Name, -- Tên gốc để truyền vào TradeFunction("addItem", id)
+                    name = formatFruitDisplayName(item.Name),
+                    price = tonumber(item.Value) or 0,
+                    count = cnt,
+                })
+            end
+        end
     end
+    return fruits, detectedMaxStorage
+end
 
-    local dist = (hrp.Position - targetCFrame.Position).Magnitude
-    local speed = userCfg.TweenSpeed or 300
-    if dist <= 15 or userCfg.InstantTeleport then
-        hrp.CFrame = targetCFrame
+local function getCharacter()
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChild("HumanoidRootPart") and char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0 then
+        return char, char.HumanoidRootPart, char.Humanoid
+    end
+    return nil, nil, nil
+end
+
+local activeTween = nil
+local function tweenTo(targetCF, stopDist)
+    stopDist = stopDist or 3
+    local char, hrp, hum = getCharacter()
+    if not char then return false end
+
+    local dist = (hrp.Position - targetCF.Position).Magnitude
+    if dist <= stopDist then
         return true
     end
 
-    local duration = math.clamp(dist / speed, 0.2, 15)
-    local tween = TweenService:Create(
-        hrp,
-        TweenInfo.new(duration, Enum.EasingStyle.Linear),
-        { CFrame = targetCFrame }
-    )
-    tween:Play()
-    tween.Completed:Wait()
-    return true
-end
-
--- Tọa độ khu vực bàn Trade mặc định theo từng Sea
-local SEA_TRADE_HUBS = {
-    [4442272183] = { -- Sea 2 (Cafe - Kingdom of Rose)
-        name = "Cafe (Sea 2)",
-        cframe = CFrame.new(-380, 73, 290),
-    },
-    [7449423635] = { -- Sea 3 (Mansion - Floating Turtle)
-        name = "Mansion (Sea 3)",
-        cframe = CFrame.new(-12550, 337, -7480),
-        portalVec = Vector3.new(-12471.169921875, 374.94024658203125, -7551.677734375),
-    },
-}
-
--- Tự động dịch chuyển / bay về Cafe (Sea 2) hoặc Mansion (Sea 3) để game nạp các TradeTable
-function GameBridge.travelToTradeHub()
-    local placeId = game.PlaceId
-    if placeId == 2753915549 then
-        warn("[TRAVEL] Tài khoản đang ở Sea 1 — không có bàn Trade!")
-        return false
-    end
-
-    local hub = SEA_TRADE_HUBS[placeId]
-    if not hub then
-        -- Fallback nhận diện Sea qua tên thư mục trong Workspace.Map
-        local map = Workspace:FindFirstChild("Map")
-        if map and map:FindFirstChild("Turtle") then
-            hub = SEA_TRADE_HUBS[7449423635]
-        elseif map and map:FindFirstChild("Dressrosa") then
-            hub = SEA_TRADE_HUBS[4442272183]
-        end
-    end
-
-    if not hub then
-        warn("[TRAVEL] Không xác định được Sea hiện tại (PlaceId: " .. tostring(placeId) .. ").")
-        return false
-    end
-
-    local targetCF = userCfg.TradeHubCFrame or hub.cframe
-    print(string.format("  [TRAVEL]  Chưa thấy TradeTable -> Đang tự động di chuyển về %s...", hub.name))
-
-    -- Nếu ở Sea 3 và cách xa Mansion > 1000 studs, thử dùng cổng dịch chuyển requestEntrance trước cho nhanh
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if hub.portalVec and hrp and (hrp.Position - targetCF.Position).Magnitude > 1000 then
-        local commF = getCommF()
-        if commF then
-            pcall(function()
-                commF:InvokeServer("requestEntrance", hub.portalVec)
-            end)
-            waitTask(1.0)
-        end
-    end
-
-    -- Di chuyển tới chính giữa khu vực bàn Trade
-    GameBridge.moveToCFrame(targetCF)
-
-    -- Chờ game nạp vật thể (Streaming) tối đa 6 giây cho đến khi thấy TradeTable
-    local deadline = os.clock() + 6
-    while os.clock() < deadline do
-        local tables = GameBridge.findTradeTables()
-        if #tables > 0 then
-            print(string.format("  [TRAVEL]  Đã tới %s và tìm thấy %d bàn Trade!", hub.name, #tables))
-            return true
-        end
-        waitTask(0.5)
-    end
-
-    return #GameBridge.findTradeTables() > 0
-end
-
--- Ngồi vào ghế bàn Trade theo số thứ tự bàn và vị trí (1 = P1, 2 = P2)
-function GameBridge.sitAtTradeTable(tableIndex, seatSlot)
-    local tables = GameBridge.findTradeTables()
-    if #tables == 0 then
-        -- Tự động dịch chuyển về Mansion (Sea 3) hoặc Cafe (Sea 2) rồi quét lại
-        GameBridge.travelToTradeHub()
-        tables = GameBridge.findTradeTables()
-    end
-
-    if #tables == 0 then
-        warn("[TRADE-TABLE] Vẫn không tìm thấy TradeTable nào sau khi đã di chuyển về khu vực Trade.")
-        return false
-    end
-
-    local idx = ((tableIndex - 1) % #tables) + 1
-    local tbl = tables[idx]
-    local seat = (seatSlot == 1) and tbl.p1 or tbl.p2
-
-    print(string.format("  [SEAT]    %s đang di chuyển tới Bàn #%d (Ghế P%d)...", LocalPlayer.Name, idx, seatSlot))
-    GameBridge.moveToCFrame(seat.CFrame * CFrame.new(0, 2, 0))
-    waitTask(0.3)
-
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if hum then
-        pcall(function()
-            seat:Sit(hum)
-        end)
-    end
-
-    -- Chờ xác nhận đã ngồi lên ghế
-    local deadline = os.clock() + 6
-    while os.clock() < deadline do
-        char = LocalPlayer.Character
-        hum = char and char:FindFirstChildOfClass("Humanoid")
-        if hum and hum.Sit then
-            return true
-        end
-        if char and char:FindFirstChild("HumanoidRootPart") then
-            char.HumanoidRootPart.CFrame = seat.CFrame
-        end
-        waitTask(0.3)
-    end
-
-    warn("  [SEAT]    Không thể ngồi vào ghế P" .. tostring(seatSlot))
-    return false
-end
-
-function GameBridge.standUp()
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if hum and hum.Sit then
-        hum.Jump = true
+    if hum.Sit then
         hum.Sit = false
-        waitTask(0.3)
+        hum.Jump = true
+        task.wait(0.25)
+    end
+
+    if activeTween then
+        pcall(function() activeTween:Cancel() end)
+    end
+
+    local duration = math.max(0.15, dist / getgenv().TRADE_CONFIG.TWEEN_SPEED)
+    activeTween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = targetCF })
+    activeTween:Play()
+    activeTween.Completed:Wait()
+    return (hrp.Position - targetCF.Position).Magnitude <= (stopDist + 4)
+end
+
+-- Quét và đánh số cố định 6 ghế giao dịch (1-2, 3-4, 5-6) theo tọa độ để mọi tab khớp 100%
+local function getTradeSeats()
+    local zone = TRADE_ZONES[tostring(game.PlaceId)]
+    if not zone then return {} end
+
+    local rawSeats = {}
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("Seat") and (inst.Position - zone.center).Magnitude <= zone.scanRadius then
+            table.insert(rawSeats, inst)
+        end
+    end
+
+    -- Ghép các cặp ghế đối diện nhau (khoảng cách giữa 2 ghế cùng bàn thường từ 4 - 14 studs)
+    local used = {}
+    local tables = {}
+    for i = 1, #rawSeats do
+        if not used[i] then
+            local bestJ, bestD = nil, 15
+            for j = i + 1, #rawSeats do
+                if not used[j] then
+                    local d = (rawSeats[i].Position - rawSeats[j].Position).Magnitude
+                    if d >= 2.5 and d < bestD then
+                        bestD = d
+                        bestJ = j
+                    end
+                end
+            end
+            if bestJ then
+                used[i] = true
+                used[bestJ] = true
+                local s1, s2 = rawSeats[i], rawSeats[bestJ]
+                -- Sắp xếp 2 ghế trong cùng 1 bàn theo X rồi Z
+                if (math.floor(s1.Position.X) > math.floor(s2.Position.X))
+                    or (math.floor(s1.Position.X) == math.floor(s2.Position.X) and s1.Position.Z > s2.Position.Z) then
+                    s1, s2 = s2, s1
+                end
+                local mid = (s1.Position + s2.Position) / 2
+                table.insert(tables, { mid = mid, seats = { s1, s2 } })
+            end
+        end
+    end
+
+    -- Sắp xếp 3 bàn theo tọa độ trung tâm X rồi Z
+    table.sort(tables, function(a, b)
+        local ax, bx = math.floor(a.mid.X / 5), math.floor(b.mid.X / 5)
+        if ax ~= bx then return ax < bx end
+        return a.mid.Z < b.mid.Z
+    end)
+
+    local orderedSeats = {}
+    for idx = 1, math.min(3, #tables) do
+        table.insert(orderedSeats, tables[idx].seats[1]) -- Ghế lẻ: 1, 3, 5
+        table.insert(orderedSeats, tables[idx].seats[2]) -- Ghế chẵn: 2, 4, 6
+    end
+    return orderedSeats
+end
+
+-- Thực thi lệnh phụ từ bảng Actions (xóa trái trùng hoặc random trái)
+local function handlePendingAction(act)
+    if act.action == "random_fruit" then
+        pcall(function() CommF:InvokeServer("Cousin", "Buy") end)
+        task.wait(1)
+        apiPost("/api/action/done", { action_id = act.id, success = true })
+    elseif act.action == "delete_fruit" and act.fruit_id ~= "" then
+        -- Lấy trái cần xóa ra túi đồ rồi Reset nhân vật để hủy trái an toàn, không làm mất trái đang ăn
+        local _, _, hum = getCharacter()
+        if hum then
+            if hum.Sit then hum.Sit = false end
+            pcall(function() CommF:InvokeServer("LoadFruit", act.fruit_id) end)
+            task.wait(0.8)
+            hum.Health = 0
+            LocalPlayer.CharacterAdded:Wait()
+            task.wait(2)
+            apiPost("/api/action/done", { action_id = act.id, success = true })
+        end
     end
 end
 
 local function isTradeGuiOpen()
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     local main = pg and pg:FindFirstChild("Main")
-    local tradeGui = main and main:FindFirstChild("Trade")
-    return tradeGui ~= nil and tradeGui.Visible == true
+    local tradeFrame = main and main:FindFirstChild("Trade")
+    return tradeFrame and tradeFrame.Visible == true
 end
 
--- Thực hiện 1 phiên Trade thật trên bàn cho LocalPlayer
-function GameBridge.executeLocalTrade(myGiveFruits, tableIndex, seatSlot, partnerName)
-    local tradeRemote = getTradeRemote()
-    if not tradeRemote then
-        warn("  [TRADE]   Không tìm thấy Remote TradeFunction!")
-        return false, "Thiếu TradeFunction"
-    end
+local function hasMovedFruitsOut(beforeInv, giveList)
+    local afterInv = getFruitInventory()
+    local beforeMap, afterMap = {}, {}
+    for _, f in ipairs(beforeInv) do beforeMap[f.id] = f.count end
+    for _, f in ipairs(afterInv) do afterMap[f.id] = f.count end
 
-    if not GameBridge.sitAtTradeTable(tableIndex, seatSlot) then
-        return false, "Không ngồi được vào ghế bàn Trade"
-    end
-
-    -- Chờ đối tác ngồi đối diện và giao diện Trade mở lên (tối đa 35 giây)
-    print(string.format("  [TRADE]   %s đã ngồi ghế, đang chờ %s ngồi vào bàn...", LocalPlayer.Name, tostring(partnerName)))
-    local openDeadline = os.clock() + 35
-    while not isTradeGuiOpen() and os.clock() < openDeadline do
-        waitTask(0.4)
-    end
-
-    if not isTradeGuiOpen() then
-        GameBridge.standUp()
-        return false, "Hết thời gian chờ giao diện Trade mở"
-    end
-
-    waitTask(1.0)
-
-    -- Đặt từng trái lên bàn Trade
-    for _, fruitName in ipairs(myGiveFruits) do
-        local gameName = toGameFruitName(fruitName)
-        print(string.format("  [TRADE]   %s đặt trái '%s' lên bàn...", LocalPlayer.Name, gameName))
-        local ok, res = pcall(function()
-            return tradeRemote:InvokeServer("addItem", gameName)
-        end)
-        if not ok then
-            warn("  [TRADE]   Lỗi khi addItem " .. tostring(gameName) .. ": " .. tostring(res))
+    for _, g in ipairs(giveList) do
+        local bCount = beforeMap[g.id] or 0
+        local aCount = afterMap[g.id] or 0
+        if aCount >= bCount then
+            return false
         end
-        waitTask(0.5)
-    end
-
-    -- Chờ đối tác đặt xong trái rồi bấm Accept
-    waitTask(2.0)
-    print(string.format("  [TRADE]   %s đang bấm Accept...", LocalPlayer.Name))
-    pcall(function()
-        tradeRemote:InvokeServer("accept")
-    end)
-
-    -- Chờ giao dịch đếm ngược hoàn tất (UI Trade tự đóng) trong tối đa 25 giây
-    local finishDeadline = os.clock() + 25
-    while isTradeGuiOpen() and os.clock() < finishDeadline do
-        waitTask(0.5)
-    end
-
-    GameBridge.standUp()
-    waitTask(1.0)
-    return true
-end
-
--- Giữ tương thích với TradeCoordinator cũ
-function GameBridge.executeTradeOnTable(accA, accB, giveA, giveB)
-    print(string.format(
-        "  [TRADE]   %s đưa [%s] <---> %s đưa [%s]",
-        accA.id, table.concat(giveA, ", "),
-        accB.id, table.concat(giveB, ", ")
-    ))
-    return true
-end
-
--- ============================================================================
--- 5. ĐỒNG BỘ NHIỀU TAB LDPLAYER QUA HTTP SERVER TRÊN WINDOWS (v6)
--- Không cần dùng chung thư mục workspace; hoạt động cho mọi số lượng LDPlayer
--- ============================================================================
-local SyncManager = {}
-local SERVER_ID = (game.JobId ~= "" and game.JobId) or "LOCAL_STUDIO"
-local SYNC_SERVER_URL = tostring(userCfg.ServerUrl or "http://10.0.2.2:5000"):gsub("/+$", "")
-
--- Tự động tìm hàm HTTP request của Executor (Delta, Codex, Fluxus, Arceus X, Synapse, v.v.)
-local httpRequestFn = (type(request) == "function" and request)
-    or (type(http_request) == "function" and http_request)
-    or (type(http) == "table" and type(http.request) == "function" and http.request)
-    or (type(syn) == "table" and type(syn.request) == "function" and syn.request)
-    or (type(fluxus) == "table" and type(fluxus.request) == "function" and fluxus.request)
-    or nil
-
-local function httpRequestJson(method, endpoint, payloadTable)
-    if not httpRequestFn then
-        return nil, "Executor không hỗ trợ hàm request / http_request"
-    end
-
-    local url = SYNC_SERVER_URL .. endpoint
-    local reqOptions = {
-        Url = url,
-        Method = method,
-        Headers = {
-            ["Content-Type"] = "application/json",
-        },
-    }
-
-    if payloadTable ~= nil then
-        local okEnc, encoded = pcall(function()
-            return HttpService:JSONEncode(payloadTable)
-        end)
-        if not okEnc then
-            return nil, "Lỗi JSONEncode: " .. tostring(encoded)
-        end
-        reqOptions.Body = encoded
-    end
-
-    local okReq, response = pcall(httpRequestFn, reqOptions)
-    if not okReq or type(response) ~= "table" then
-        return nil, "Không kết nối được tới " .. url .. " (" .. tostring(response) .. ")"
-    end
-
-    local statusCode = tonumber(response.StatusCode or response.Status or 0)
-    if statusCode < 200 or statusCode >= 300 then
-        return nil, string.format("HTTP %d từ %s", statusCode, url)
-    end
-
-    local body = response.Body or ""
-    if body == "" then
-        return {}, nil
-    end
-
-    local okDec, decoded = pcall(function()
-        return HttpService:JSONDecode(body)
-    end)
-    if not okDec or type(decoded) ~= "table" then
-        return nil, "Lỗi JSONDecode từ server"
-    end
-
-    return decoded, nil
-end
-
-function SyncManager.pingServer()
-    local res, err = httpRequestJson("GET", "/ping", nil)
-    if res and res.ok then
-        return true, res.serverTime
-    end
-    return false, err
-end
-
--- Gửi kho trái thật + trạng thái của tab hiện tại lên Python Server và nhận lại danh sách peers + jobData
-function SyncManager.syncMyStatus(busyState, currentJobId)
-    local acc = GameBridge.buildLocalAccount()
-    acc.jobId = SERVER_ID
-    acc.placeId = game.PlaceId
-    acc.busy = busyState or false
-    acc.currentJobId = currentJobId or ""
-
-    local res, err = httpRequestJson("POST", "/sync", acc)
-    if not res or not res.ok then
-        return nil, nil, err
-    end
-
-    return res.peers or {}, res.jobData, nil
-end
-
-function SyncManager.publishJobsToServer(publishedJobs)
-    local payload = {
-        jobId = SERVER_ID,
-        leader = LocalPlayer.Name,
-        jobs = publishedJobs,
-    }
-    local res, err = httpRequestJson("POST", "/jobs", payload)
-    if not res or not res.ok then
-        warn("[LEADER] Gửi Job lên server thất bại: " .. tostring(err))
-        return false
     end
     return true
 end
 
--- ============================================================================
--- THUẬT TOÁN QUÉT TRÁI & TÌM PHƯƠNG ÁN TRADE TỐI ƯU
--- ============================================================================
+-- ================= VÒNG LẶP ĐIỀU PHỐI CHÍNH =================
 
--- Lấy danh sách các trái mà giver đang có và receiver CÒN CHỖ TRỐNG (theo thứ tự từ rẻ -> đắt)
-local function getEmptySlotCandidates(giver, receiver)
-    local list = {}
-    for _, entry in ipairs(FRUIT_CATALOG) do
-        local fName = entry.name
-        local giverCount = giver.fruits[fName] or 0
-        if giverCount > 0 then
-            local receiverCount = receiver.fruits[fName] or 0
-            local freeSlots = math.max(0, receiver.maxStorage - receiverCount)
-            local canSend = math.min(giverCount, freeSlots, CONFIG.MaxTradeSlots)
-            for _ = 1, canSend do
-                table.insert(list, { name = fName, value = entry.value })
-            end
-        end
-    end
-    return list
-end
+local atTableReady = false
+local isExecutingTrade = false
 
--- Sinh các tổ hợp từ 1..MaxTradeSlots trái không trùng lặp để ghép giá trị <= 40%
-local function generateSubsets(candidates, maxPick)
-    local results = {}
-    local n = math.min(#candidates, CONFIG.MaxComboCandidates)
-    local limit = math.min(maxPick, n)
+task.spawn(function()
+    -- Đợi nhân vật vào đội (Pirates/Marines)
+    repeat task.wait(1) until LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 
-    local function backtrack(startIdx, currentFruits, currentSum, nameSet)
-        if #currentFruits > 0 then
-            local copyFruits = {}
-            local copySet = {}
-            for i = 1, #currentFruits do
-                copyFruits[i] = currentFruits[i]
-            end
-            for k, v in pairs(nameSet) do
-                copySet[k] = v
-            end
-            table.insert(results, {
-                fruits = copyFruits,
-                totalValue = currentSum,
-                nameSet = copySet,
-            })
+    while getgenv()._AUTO_TRADE_RUNNING do
+        local zone = TRADE_ZONES[tostring(game.PlaceId)]
+        local char, hrp, hum = getCharacter()
+
+        -- Kiểm tra điều kiện hoàn thành nhiệm vụ AFTER_QUEST_POS
+        local questDone = true
+        if getgenv().TRADE_CONFIG.WAIT_FOR_KAITUN_FLAG then
+            questDone = (_G.AFTER_QUEST_POS == true)
         end
 
-        if #currentFruits >= limit then
-            return
+        -- Nếu đã xong nhiệm vụ và chưa bận trade, tự động di chuyển về phòng chờ Mansion / Café
+        local atWaitZone = false
+        if zone and char and questDone then
+            if (hrp.Position - zone.center).Magnitude > 45 and not isExecutingTrade then
+                tweenTo(zone.waitPos, 6)
+            end
+            atWaitZone = (hrp.Position - zone.center).Magnitude <= 55
         end
 
-        for i = startIdx, n do
-            if not (i > startIdx and candidates[i].name == candidates[i - 1].name) then
-                local item = candidates[i]
-                table.insert(currentFruits, item.name)
-                local prev = nameSet[item.name] or 0
-                nameSet[item.name] = prev + 1
+        local fruits, maxStorage = getFruitInventory()
+        local resp = apiPost("/api/heartbeat", {
+            account = LocalPlayer.Name,
+            place_id = tostring(game.PlaceId),
+            job_id = game.JobId,
+            player_count = #Players:GetPlayers(),
+            after_quest_pos = (questDone and atWaitZone),
+            at_table_pos = atTableReady,
+            max_storage = maxStorage,
+            fruits = fruits,
+        })
 
-                backtrack(i + 1, currentFruits, currentSum + item.value, nameSet)
-
-                table.remove(currentFruits)
-                if prev == 0 then
-                    nameSet[item.name] = nil
-                else
-                    nameSet[item.name] = prev
+        if resp and resp.ok then
+            -- 1. Nếu tài khoản đã LOCKED thì dừng hẳn
+            if resp.locked then
+                if hum and hum.Sit then
+                    hum.Sit = false
+                    hum.Jump = true
                 end
-            end
-        end
-    end
-
-    backtrack(1, {}, 0, {})
-
-    table.sort(results, function(a, b)
-        if #a.fruits ~= #b.fruits then
-            return #a.fruits < #b.fruits
-        end
-        return a.totalValue < b.totalValue
-    end)
-
-    return results
-end
-
-local function hasOverlap(setA, setB)
-    for fruitName, _ in pairs(setA) do
-        if setB[fruitName] then
-            return true
-        end
-    end
-    return false
-end
-
--- TẦNG 1: Tìm cặp 1-1 hoặc combo 2-4 trái CÒN TRỐNG mà không cần Reset
-local function findZeroResetPlan(accA, accB)
-    local candA = getEmptySlotCandidates(accA, accB)
-    local candB = getEmptySlotCandidates(accB, accA)
-    if #candA == 0 or #candB == 0 then
-        return nil
-    end
-
-    -- 1A. Quét nhanh 1-1 tuần tự
-    for _, itemA in ipairs(candA) do
-        for _, itemB in ipairs(candB) do
-            if itemA.name ~= itemB.name and isWithin40Percent(itemA.value, itemB.value) then
-                return {
-                    tier = 1,
-                    mode = "DIRECT_1V1",
-                    accA = accA,
-                    accB = accB,
-                    resets = {},
-                    giveA = { itemA.name },
-                    giveB = { itemB.name },
-                    valA = itemA.value,
-                    valB = itemB.value,
-                }
-            end
-        end
-    end
-
-    -- 1B. Nếu 1-1 lệch quá 40%, thử gộp combo 2..4 trái còn trống
-    local subsetsA = generateSubsets(candA, CONFIG.MaxTradeSlots)
-    local subsetsB = generateSubsets(candB, CONFIG.MaxTradeSlots)
-
-    for _, subA in ipairs(subsetsA) do
-        for _, subB in ipairs(subsetsB) do
-            if not (#subA.fruits == 1 and #subB.fruits == 1) then
-                if not hasOverlap(subA.nameSet, subB.nameSet)
-                    and isWithin40Percent(subA.totalValue, subB.totalValue)
-                then
-                    return {
-                        tier = 1,
-                        mode = "COMBO_EMPTY_SLOTS",
-                        accA = accA,
-                        accB = accB,
-                        resets = {},
-                        giveA = subA.fruits,
-                        giveB = subB.fruits,
-                        valA = subA.totalValue,
-                        valB = subB.totalValue,
-                    }
-                end
-            end
-        end
-    end
-
-    return nil
-end
-
--- TẦNG 2: Chỉ cần 1 bên Reset trái bị trùng (tiết kiệm 1 trái so với Reset cả 2 bên)
-local function findSingleResetPlan(accA, accB)
-    for _, entry1 in ipairs(FRUIT_CATALOG) do
-        local f1 = entry1.name
-        local v1 = entry1.value
-        for _, entry2 in ipairs(FRUIT_CATALOG) do
-            local f2 = entry2.name
-            local v2 = entry2.value
-
-            if f1 ~= f2 and isWithin40Percent(v1, v2) then
-                -- Trường hợp A đưa f1 (B đang đầy f1 -> B reset f1), B đưa f2 (A ĐÃ trống f2)
-                if (accA.fruits[f1] or 0) >= 1
-                    and (accB.fruits[f1] or 0) >= accB.maxStorage
-                    and canResetFruit(f1)
-                    and (accB.fruits[f2] or 0) >= 1
-                    and (accA.fruits[f2] or 0) < accA.maxStorage
-                then
-                    return {
-                        tier = 2,
-                        mode = "SINGLE_RESET",
-                        accA = accA,
-                        accB = accB,
-                        resets = {
-                            { account = accB, fruit = f1 }
-                        },
-                        giveA = { f1 },
-                        giveB = { f2 },
-                        valA = v1,
-                        valB = v2,
-                    }
-                end
-
-                -- Trường hợp ngược lại: A đang đầy f2 -> A reset f2, B ĐÃ trống f1
-                if (accA.fruits[f1] or 0) >= 1
-                    and (accB.fruits[f1] or 0) < accB.maxStorage
-                    and (accB.fruits[f2] or 0) >= 1
-                    and (accA.fruits[f2] or 0) >= accA.maxStorage
-                    and canResetFruit(f2)
-                then
-                    return {
-                        tier = 2,
-                        mode = "SINGLE_RESET",
-                        accA = accA,
-                        accB = accB,
-                        resets = {
-                            { account = accA, fruit = f2 }
-                        },
-                        giveA = { f1 },
-                        giveB = { f2 },
-                        valA = v1,
-                        valB = v2,
-                    }
-                end
-            end
-        end
-    end
-    return nil
-end
-
--- TẦNG 3: Cả 2 acc đều trùng trái -> AccA reset trái 1, AccB reset trái 2 rồi trade chéo
-local function findMutualResetPlan(accA, accB)
-    for i = 1, #FRUIT_CATALOG do
-        local f1 = FRUIT_CATALOG[i].name
-        local v1 = FRUIT_CATALOG[i].value
-
-        if canResetFruit(f1) then
-            for j = i + 1, #FRUIT_CATALOG do
-                local f2 = FRUIT_CATALOG[j].name
-                local v2 = FRUIT_CATALOG[j].value
-
-                if canResetFruit(f2) and isWithin40Percent(v1, v2) then
-                    -- AccA đầy f1 và đang có f2; AccB đầy f2 và đang có f1
-                    local aHasF1Full = (accA.fruits[f1] or 0) >= accA.maxStorage and (accA.fruits[f1] or 0) >= 1
-                    local aHasF2     = (accA.fruits[f2] or 0) >= 1
-                    local bHasF2Full = (accB.fruits[f2] or 0) >= accB.maxStorage and (accB.fruits[f2] or 0) >= 1
-                    local bHasF1     = (accB.fruits[f1] or 0) >= 1
-
-                    if aHasF1Full and aHasF2 and bHasF2Full and bHasF1 then
-                        return {
-                            tier = 3,
-                            mode = "MUTUAL_RESET",
-                            accA = accA,
-                            accB = accB,
-                            resets = {
-                                { account = accA, fruit = f1 }, -- VD: Acc 1 reset mất ice-ice
-                                { account = accB, fruit = f2 }, -- VD: Acc 2 reset mất sand-sand
-                            },
-                            giveA = { f2 }, -- Acc 1 còn sand-sand đưa cho Acc 2
-                            giveB = { f1 }, -- Acc 2 còn ice-ice đưa cho Acc 1
-                            valA = v2,
-                            valB = v1,
-                        }
-                    end
-                end
-            end
-        end
-    end
-    return nil
-end
-
--- Quét toàn bộ danh sách tài khoản cùng lúc và phân luồng chạy song song
-function TradeCoordinator.scanAndDispatchAll(accounts)
-    -- Chuẩn hóa tên trái và sắp xếp tài khoản theo ID cố định để chống xung đột vai trò
-    local activeAccounts = {}
-    for _, acc in ipairs(accounts) do
-        local normalizedFruits = {}
-        for k, count in pairs(acc.fruits or {}) do
-            if count and count > 0 then
-                normalizedFruits[normalizeName(k)] = count
-            end
-        end
-        acc.fruits = normalizedFruits
-        acc.maxStorage = acc.maxStorage or 1
-        acc.tradesLeft = acc.tradesLeft or 5
-
-        if not acc.busy and acc.tradesLeft > 0 then
-            table.insert(activeAccounts, acc)
-        end
-    end
-
-    table.sort(activeAccounts, function(a, b)
-        return tostring(a.id) < tostring(b.id)
-    end)
-
-    -- Báo cáo nhanh ma trận quét trái trên tất cả các acc cùng lúc
-    print("=== BẮT ĐẦU QUÉT ĐỒNG THỜI TRÊN " .. tostring(#activeAccounts) .. " TÀI KHOẢN ===")
-    for _, entry in ipairs(FRUIT_CATALOG) do
-        local holders = {}
-        for _, acc in ipairs(activeAccounts) do
-            local c = acc.fruits[entry.name] or 0
-            if c > 0 then
-                table.insert(holders, string.format("%s(x%d/%d)", acc.id, c, acc.maxStorage))
-            end
-        end
-        if #holders > 0 then
-            print(string.format("  • %-16s [%8d$] -> %s", entry.name, entry.value, table.concat(holders, ", ")))
-        end
-    end
-
-    -- Tìm tất cả phương án khả thi giữa các cặp tài khoản, ưu tiên Tầng 1 -> Tầng 2 -> Tầng 3
-    local candidatePlans = {}
-    for i = 1, #activeAccounts do
-        for j = i + 1, #activeAccounts do
-            local accA = activeAccounts[i]
-            local accB = activeAccounts[j]
-            local plan = findZeroResetPlan(accA, accB)
-                or findSingleResetPlan(accA, accB)
-                or findMutualResetPlan(accA, accB)
-
-            if plan then
-                table.insert(candidatePlans, plan)
-            end
-        end
-    end
-
-    table.sort(candidatePlans, function(p1, p2)
-        if p1.tier ~= p2.tier then
-            return p1.tier < p2.tier
-        end
-        return (p1.valA + p1.valB) < (p2.valA + p2.valB)
-    end)
-
-    -- Khóa tài khoản theo cặp rời nhau để thực thi song song cùng lúc
-    local locked = {}
-    local selectedPlans = {}
-    for _, plan in ipairs(candidatePlans) do
-        if not locked[plan.accA.id] and not locked[plan.accB.id] then
-            locked[plan.accA.id] = true
-            locked[plan.accB.id] = true
-            plan.accA.busy = true
-            plan.accB.busy = true
-            table.insert(selectedPlans, plan)
-        end
-    end
-
-    if #selectedPlans == 0 then
-        print("=> Không tìm thấy cặp tài khoản nào đủ điều kiện trade hoặc Reset an toàn.")
-        return 0
-    end
-
-    -- Thực thi song song từng cặp tài khoản
-    for idx, plan in ipairs(selectedPlans) do
-        spawnTask(function()
-            local diff = calcDiffPercent(plan.valA, plan.valB)
-            print(string.format(
-                "\n[JOB #%d | %s] %s <-> %s (Chênh lệch: %.2f%% <= 40%%)",
-                idx, plan.mode, plan.accA.id, plan.accB.id, diff
-            ))
-
-            -- Bước 1: Thực hiện Unstore + Reset nếu rơi vào Tầng 2 hoặc Tầng 3
-            local resetOk = true
-            for _, action in ipairs(plan.resets) do
-                local unstored = GameBridge.unstoreFruit(action.account, action.fruit)
-                if not unstored or not GameBridge.resetCharacter(action.account) then
-                    resetOk = false
-                    break
-                end
-            end
-
-            -- Bước 2: Ngồi vào bàn trade và trao đổi trái
-            if resetOk then
-                local ok, err = GameBridge.executeTradeOnTable(
-                    plan.accA, plan.accB, plan.giveA, plan.giveB
-                )
-                if ok then
-                    print(string.format("  [DONE]    Hoàn tất giao dịch giữa %s và %s!", plan.accA.id, plan.accB.id))
-                else
-                    print(string.format("  [ABORT]   Hủy giao dịch: %s", tostring(err)))
-                end
-            end
-
-            plan.accA.busy = false
-            plan.accB.busy = false
-        end)
-    end
-
-    return #selectedPlans
-end
-
--- ============================================================================
--- 6. VÒNG LẶP ĐIỀU PHỐI & THỰC THI ĐA TAB LDPLAYER TỰ ĐỘNG (v6 HTTP ENGINE)
--- ============================================================================
-local runningLoop = false
-local completedJobIds = {}
-
--- Leader (tab có tên nhỏ nhất theo bảng chữ cái trong cùng server) tính toán và gửi Job lên PC Server
-function SyncManager.computeAndPublishJobs(peers)
-    local activeAccounts = {}
-    for _, acc in ipairs(peers) do
-        if not acc.busy and (acc.tradesLeft or 5) > 0 then
-            table.insert(activeAccounts, acc)
-        end
-    end
-
-    if #activeAccounts < 2 then
-        return
-    end
-
-    local candidatePlans = {}
-    for i = 1, #activeAccounts do
-        for j = i + 1, #activeAccounts do
-            local accA = activeAccounts[i]
-            local accB = activeAccounts[j]
-            local plan = findZeroResetPlan(accA, accB)
-                or findSingleResetPlan(accA, accB)
-                or findMutualResetPlan(accA, accB)
-            if plan then
-                table.insert(candidatePlans, plan)
-            end
-        end
-    end
-
-    table.sort(candidatePlans, function(p1, p2)
-        if p1.tier ~= p2.tier then return p1.tier < p2.tier end
-        return (p1.valA + p1.valB) < (p2.valA + p2.valB)
-    end)
-
-    local locked = {}
-    local publishedJobs = {}
-    local tableIdx = 1
-
-    for _, plan in ipairs(candidatePlans) do
-        if not locked[plan.accA.id] and not locked[plan.accB.id] then
-            locked[plan.accA.id] = true
-            locked[plan.accB.id] = true
-
-            local simpleResets = {}
-            for _, r in ipairs(plan.resets) do
-                table.insert(simpleResets, { accountId = r.account.id, fruit = r.fruit })
-            end
-
-            table.insert(publishedJobs, {
-                jobUid = string.format("%s_%s_%d", plan.accA.id, plan.accB.id, os.time()),
-                mode = plan.mode,
-                tableIndex = tableIdx,
-                accA = plan.accA.id,
-                accB = plan.accB.id,
-                giveA = plan.giveA,
-                giveB = plan.giveB,
-                resets = simpleResets,
-                createdAt = os.time(),
-            })
-            tableIdx = tableIdx + 1
-        end
-    end
-
-    if #publishedJobs > 0 then
-        if SyncManager.publishJobsToServer(publishedJobs) then
-            print(string.format("[LEADER] Đã phân bổ %d cặp trade lên Server %s", #publishedJobs, SYNC_SERVER_URL))
-        end
-    end
-end
-
--- Thực thi 1 Job được giao cho LocalPlayer
-function SyncManager.executeAssignedJob(job)
-    local isA = (job.accA == LocalPlayer.Name)
-    local partner = isA and job.accB or job.accA
-    local myGive = isA and job.giveA or job.giveB
-    local mySeat = isA and 1 or 2
-
-    print(string.format(
-        "\n[JOB %s | %s] %s (P%d) <-> %s | Bàn #%d | Đưa: [%s]",
-        job.jobUid, job.mode, LocalPlayer.Name, mySeat, partner, job.tableIndex, table.concat(myGive, ", ")
-    ))
-
-    SyncManager.syncMyStatus(true, job.jobUid)
-
-    -- Bước 1: Kiểm tra xem acc của mình có cần Unstore + Reset trước khi trade không
-    local resetOk = true
-    local localAcc = GameBridge.buildLocalAccount()
-    for _, r in ipairs(job.resets or {}) do
-        if r.accountId == LocalPlayer.Name then
-            local okU = GameBridge.unstoreFruit(localAcc, r.fruit)
-            if not okU or not GameBridge.resetCharacter(localAcc) then
-                resetOk = false
+                print("[AutoTrade] Account đã LOCKED (" .. tostring(resp.locked_reason) .. "). Dừng auto trade.")
+                getgenv()._AUTO_TRADE_RUNNING = false
                 break
             end
-        end
-    end
 
-    -- Bước 2: Chờ 1.5s cho cả 2 bên đồng bộ sau Reset rồi ra bàn Trade
-    if resetOk then
-        waitTask(1.5)
-        local ok, err = GameBridge.executeLocalTrade(myGive, job.tableIndex, mySeat, partner)
-        if ok then
-            print(string.format("  [DONE]    Hoàn tất giao dịch giữa %s và %s!", LocalPlayer.Name, partner))
-        else
-            warn(string.format("  [ABORT]   Hủy giao dịch (%s): %s", LocalPlayer.Name, tostring(err)))
-        end
-    else
-        warn("  [ABORT]   Reset thất bại, hủy giao dịch " .. job.jobUid)
-    end
+            -- 2. Xử lý Action phụ (nếu có)
+            if resp.action and not isExecutingTrade then
+                handlePendingAction(resp.action)
 
-    completedJobIds[job.jobUid] = true
-    SyncManager.syncMyStatus(false, "")
-end
+            -- 3. Xử lý Trade Job được phân công
+            elseif resp.job and zone and char then
+                local job = resp.job
 
-function SyncManager.startAutoLoop()
-    if runningLoop then
-        print("[SYNC-HTTP] Vòng lặp Auto Trade đã đang chạy.")
-        return
-    end
-    if not httpRequestFn then
-        warn("[SYNC-HTTP] Executor của bạn không hỗ trợ request / http_request!")
-        return
-    end
+                -- Bước A: Nếu khác server điểm hẹn -> Teleport sang đúng JobId của đối tác
+                if tostring(game.PlaceId) ~= tostring(job.target_place_id) or game.JobId ~= job.target_job_id then
+                    atTableReady = false
+                    print("[AutoTrade] Đang nhảy sang server điểm hẹn: " .. tostring(job.target_job_id))
+                    pcall(function()
+                        TeleportService:TeleportToPlaceInstance(tonumber(job.target_place_id), job.target_job_id, LocalPlayer)
+                    end)
+                    task.wait(8)
+                else
+                    -- Bước B: Tìm đúng ghế được chỉ định (1..6)
+                    local seats = getTradeSeats()
+                    local mySeat = seats[tonumber(job.seat)]
+                    local partnerSeat = seats[tonumber(job.partner_seat)]
 
-    local okPing, pingErr = SyncManager.pingServer()
-    if okPing then
-        print("=== ĐÃ KẾT NỐI PC SYNC SERVER: " .. SYNC_SERVER_URL .. " (Game Server: " .. SERVER_ID .. ") ===")
-    else
-        warn("[SYNC-HTTP] Không kết nối được tới " .. SYNC_SERVER_URL .. " -> " .. tostring(pingErr))
-        warn("  -> Hãy kiểm tra xem đã chạy 'python trade_sync_server.py' trên Windows chưa, hoặc đổi ServerUrl sang IP mạng LAN (VD: http://192.168.1.x:5000).")
-    end
+                    if not mySeat or not partnerSeat then
+                        warn("[AutoTrade] Không tìm thấy đủ 6 ghế trade, đang thử lại...")
+                    else
+                        -- Kiểm tra xem ghế có bị người lạ ngồi chiếm không
+                        local myOcc = mySeat.Occupant
+                        local partOcc = partnerSeat.Occupant
+                        local strangerOnMySeat = myOcc and myOcc.Parent and myOcc.Parent.Name ~= LocalPlayer.Name
+                        local strangerOnPartnerSeat = partOcc and partOcc.Parent and partOcc.Parent.Name ~= job.partner
 
-    runningLoop = true
-    local lastPeerCount = -1
+                        if strangerOnMySeat or strangerOnPartnerSeat then
+                            atTableReady = false
+                            if hum.Sit then hum.Sit = false; hum.Jump = true end
+                            apiPost("/api/job/fail", { job_id = job.job_id, reason = "seat_occupied" })
+                        else
+                            -- Đứng sát cạnh ghế (cao hơn 4.5 studs để chưa chạm vào Seat khi can_sit == false)
+                            local standPos = CFrame.new(mySeat.Position + Vector3.new(0, 4.5, 3.5))
+                            if not job.can_sit then
+                                if hum.Sit then hum.Sit = false; hum.Jump = true end
+                                tweenTo(standPos, 3)
+                                atTableReady = true
+                            else
+                                -- Bước C: Cả 2 đã sẵn sàng (can_sit == true) -> Ngồi vào ghế và mở giao dịch
+                                atTableReady = true
+                                isExecutingTrade = true
 
-    spawnTask(function()
-        while runningLoop do
-            local peers, jobData, syncErr = SyncManager.syncMyStatus(false, "")
-            if syncErr then
-                warn("[SYNC-HTTP] Lỗi đồng bộ: " .. tostring(syncErr))
-            else
-                if #peers ~= lastPeerCount then
-                    lastPeerCount = #peers
-                    print(string.format("[SYNC-HTTP] Số tab LDPlayer cùng server hiện tại: %d", #peers))
-                end
+                                if not hum.Sit or mySeat.Occupant ~= hum then
+                                    hrp.CFrame = mySeat.CFrame * CFrame.new(0, 1.2, 0)
+                                    task.wait(0.2)
+                                    pcall(function() mySeat:Sit(hum) end)
+                                end
 
-                local myJob = nil
-                if type(jobData) == "table" and type(jobData.jobs) == "table" then
-                    for _, job in ipairs(jobData.jobs) do
-                        if not completedJobIds[job.jobUid] and (job.accA == LocalPlayer.Name or job.accB == LocalPlayer.Name) then
-                            myJob = job
-                            break
+                                -- Đợi bảng Trade hiện lên tối đa 10 giây
+                                local t0 = tick()
+                                repeat task.wait(0.3) until isTradeGuiOpen() or (tick() - t0 > 10)
+
+                                if isTradeGuiOpen() then
+                                    -- Xác minh người ngồi ghế đối diện đúng là đối tác được Server ghép
+                                    local oppHum = partnerSeat.Occupant
+                                    local oppName = oppHum and oppHum.Parent and oppHum.Parent.Name or ""
+                                    if oppName ~= job.partner then
+                                        warn("[AutoTrade] Cảnh báo sai đối tác (" .. oppName .. " ~= " .. job.partner .. ")! Hủy ngay.")
+                                        hum.Sit = false
+                                        hum.Jump = true
+                                    else
+                                        local snapshotBefore = fruits
+                                        -- Bỏ từng trái trong danh sách Give vào bàn
+                                        for _, gFruit in ipairs(job.give) do
+                                            if not isTradeGuiOpen() then break end
+                                            pcall(function()
+                                                TradeFunction:InvokeServer("addItem", gFruit.id)
+                                            end)
+                                            task.wait(0.45)
+                                        end
+
+                                        -- Lặp bấm Accept cho tới khi đếm ngược hoàn tất và bảng Trade tự đóng
+                                        local acceptStart = tick()
+                                        while isTradeGuiOpen() and (tick() - acceptStart < 35) do
+                                            local curOpp = partnerSeat.Occupant
+                                            if not curOpp or curOpp.Parent.Name ~= job.partner then
+                                                hum.Sit = false
+                                                hum.Jump = true
+                                                break
+                                            end
+                                            pcall(function()
+                                                TradeFunction:InvokeServer("accept")
+                                            end)
+                                            task.wait(1.2)
+                                        end
+
+                                        task.wait(1.5)
+                                        -- Đối chiếu lại kho trái để chắc chắn giao dịch đã thành công thực sự
+                                        if hasMovedFruitsOut(snapshotBefore, job.give) then
+                                            print("[AutoTrade] Trade hoàn tất với " .. job.partner .. "!")
+                                            if hum.Sit then hum.Sit = false; hum.Jump = true end
+                                            apiPost("/api/job/complete", {
+                                                job_id = job.job_id,
+                                                account = LocalPlayer.Name,
+                                            })
+                                        end
+                                    end
+                                end
+                                isExecutingTrade = false
+                            end
                         end
                     end
                 end
-
-                if myJob then
-                    SyncManager.executeAssignedJob(myJob)
-                elseif #peers >= 2 and peers[1].id == LocalPlayer.Name then
-                    SyncManager.computeAndPublishJobs(peers)
-                end
+            else
+                atTableReady = false
             end
-
-            waitTask(userCfg.PollInterval or 3)
         end
-    end)
-end
 
-function SyncManager.stopAutoLoop()
-    runningLoop = false
-    print("[SYNC-HTTP] Đã dừng vòng lặp Auto Trade.")
-end
-
--- ============================================================================
--- KHỞI CHẠY THẬT TRÊN TÀI KHOẢN HIỆN TẠI
--- ============================================================================
-env.TradeCoordinator = TradeCoordinator
-env.GameBridge = GameBridge
-env.SyncManager = SyncManager
-
-local localAccount = GameBridge.buildLocalAccount()
-
-print("=== KHO TRÁI THẬT CỦA " .. tostring(localAccount.id) .. " (MaxStorage: " .. tostring(localAccount.maxStorage) .. ") ===")
-local totalTypes = 0
-for _, entry in ipairs(FRUIT_CATALOG) do
-    local c = localAccount.fruits[entry.name]
-    if c and c > 0 then
-        totalTypes = totalTypes + 1
-        local resetFlag = canResetFruit(entry.name) and "Có thể Reset" or "Bảo vệ (Không Reset)"
-        print(string.format("  • %-18s x%d  [%9d$]  (%s)", entry.name, c, entry.value, resetFlag))
+        task.wait(getgenv().TRADE_CONFIG.HEARTBEAT_SEC)
     end
-end
-
-if totalTypes == 0 then
-    print("  (Kho hiện không có trái nào hoặc chưa tải xong dữ liệu)")
-end
-
-if userCfg.AutoStart ~= false then
-    SyncManager.startAutoLoop()
-end
-
-return {
-    TradeCoordinator = TradeCoordinator,
-    GameBridge = GameBridge,
-    SyncManager = SyncManager,
-    LocalAccount = localAccount,
-}
+end)
