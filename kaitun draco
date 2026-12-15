@@ -20075,6 +20075,45 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             end)
         end
 
+        local tyrantReturnTries = 0
+        local ensuredTikiSpawnForTyrant = false
+
+        FindStoredTyrantBossCF = function()
+            for _, m in ipairs(ReplicatedStorage:GetChildren()) do
+                if IsTyrantBossModel(m) then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+                    if hrp and (not hum or hum.Health > 0) then
+                        lastActiveTyrantPos = hrp.Position
+                        return CFrame.new(hrp.Position + Vector3.new(0, 36, 0))
+                    end
+                end
+            end
+            -- Khi đánh đến chết rồi hồi sinh ở bến Tiki, bay thẳng lại vị trí Boss / sân đền để nạp <Liberation of Tiki Outpost>
+            if tick() < tyrantKnownAliveUntil and typeof(lastActiveTyrantPos) == "Vector3" then
+                local templePos = GetTyrantTempleCenterCF().Position
+                local targetPos = (tyrantReturnTries == 0) and lastActiveTyrantPos or templePos
+                local root = HumanoidRootPart()
+                if root and (root.Position - targetPos).Magnitude > 160 then
+                    tyrantReturnTries = tyrantReturnTries + 1
+                    if tyrantReturnTries >= 2 then
+                        tyrantKnownAliveUntil = 0
+                    end
+                    return CFrame.new(targetPos + Vector3.new(0, 38, 0))
+                else
+                    local waitStreamEnd = tick() + 1.1
+                    while tick() < waitStreamEnd do
+                        if FindLiveTyrantBoss(true) ~= nil then
+                            return nil
+                        end
+                        task.wait(0.15)
+                    end
+                    tyrantKnownAliveUntil = 0
+                end
+            end
+            return nil
+        end
+
         local function FightTyrantOfTheSkies(boss, stormGoal, heartGoal, fragGoal)
             local bossHum = boss and boss:FindFirstChildOfClass("Humanoid")
             local bossHRP = boss and (boss:FindFirstChild("HumanoidRootPart") or boss.PrimaryPart)
@@ -20082,75 +20121,72 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 return false
             end
 
+            -- Đảm bảo lưu SetSpawnPoint ở Tiki 1 lần để nếu tử trận sẽ hồi sinh ngay bến Tiki (cách Boss ~4 giây bay)
+            if not ensuredTikiSpawnForTyrant then
+                ensuredTikiSpawnForTyrant = true
+                pcall(function()
+                    local spObj = LocalPlayer:FindFirstChild("Data") and LocalPlayer.Data:FindFirstChild("SpawnPoint")
+                    local spVal = string.lower(tostring(spObj and spObj.Value or ""))
+                    if not spVal:find("tiki", 1, true) then
+                        local commf = CommF()
+                        if commf then
+                            task.spawn(function()
+                                pcall(function() commf:InvokeServer("SetSpawnPoint") end)
+                            end)
+                        end
+                    end
+                end)
+            end
+
             LoadAttack()
             ReleaseStormMouseHold()
+            RestoreNormalCameraAndGyro()
             getgenv().VolcanoExtraHitTarget = nil
             pcall(function() boss:SetAttribute("IsBoss", true) end)
 
-            local heartTool, stormTool = EnsureDragonWeaponsReadyWithLevel()
-            if not heartTool and not stormTool then
+            local heartTool = FindDragonheartTool()
+            if not heartTool then
+                heartTool = select(1, EnsureDragonWeaponsReadyWithLevel()) or FindDragonheartTool()
+            end
+            if not heartTool then
                 return false
             end
 
             local bossFxShieldConn = ActivateTyrantCombatFpsShield(boss)
             EnableBossBuffs()
 
-            local bossCutOffPct = math.clamp(tonumber(getgenv().TikiBossHeartCutOffPct) or 0.18, 0.08, 0.45)
-            local evadeBelow    = math.clamp(tonumber(getgenv().TikiBossEvadeBelowPct) or 0.56, 0.40, 0.72)
-            local resumeAt      = math.clamp(tonumber(getgenv().TikiBossResumeAtPct) or 0.84, evadeBelow + 0.16, 0.96)
             local savedAtkDelay = tonumber(getgenv().DojoAttackDelay) or 0.035
             local savedAtkBurst = tonumber(getgenv().DojoAttackBurst) or 2
 
-            local baseSwordR, minSwordR = 29, 17
-            local baseSwordH, minSwordH = 39, 24
+            local baseSwordR, minSwordR = 27, 15
+            local baseSwordH, minSwordH = 36, 21
             local dynSwordR, dynSwordH  = baseSwordR, baseSwordH
 
-            local templeAnchorPos = GetTyrantTempleCenterCF().Position
             local lastKnownBossPos = bossHRP.Position
             lastActiveTyrantPos = lastKnownBossPos
             tyrantKnownAliveUntil = tick() + 95
+            tyrantReturnTries = 0
 
             CombatState.CurrentMob = boss
-            local liveNeedStorm = (stormTool ~= nil) and (ReadWeaponMastery(stormTool) < stormGoal)
-
-            local evading = false
-            local evadeStartedAt = 0
-            local evadeMinUntil = 0
-            local evadeLastHp = 0
-            local evadeLastClimbAt = 0
-            local extraEvadeY = 0
-
-            local hpWindowAt = tick()
-            local hpWindowVal = nil
 
             local orbitAngle = 0
             local lastBossHp = bossHum.Health
             local lowestBossHpRatio = 1.0
             local noBossDmgSec = 0
             local lastHitFixAt = 0
+            local lastHeartReloadAt = 0
 
             local lastBuffAt = tick()
             local lastFogCheckAt = tick()
             local lastUiUpdateAt = 0
-            local lastSkillAt = 0
-            local skillToggle = 1
-            local holdBurstStartedAt = 0
-            local lastShootRemoteAt = 0
             local missingStreamSince = nil
             local playerDied = false
             local killedConfirmed = false
             local lastTick = tick()
 
             local steppedBrakeConn = RunService.Stepped:Connect(function()
-                if not boss or not boss.Parent or not bossHum or not bossHum.Parent then
+                if not boss or not boss.Parent or not bossHum or not bossHum.Parent or bossHum.Health <= 0 then
                     Farming = false
-                    return
-                end
-                if liveNeedStorm then
-                    local maxHp = math.max(bossHum.MaxHealth, 1)
-                    if (bossHum.Health / maxHp) <= bossCutOffPct then
-                        Farming = false
-                    end
                 end
             end)
 
@@ -20169,7 +20205,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 ResetVelocity = true,
             }
 
-            local evadeMoveOpts = {
+            local reloadMoveOpts = {
                 Speed = 250,
                 Follow = false,
                 ArrivalDistance = 4,
@@ -20179,8 +20215,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             }
 
             pcall(function()
-                -- Tạm khóa BringMob trên Heartbeat để không ép SimulationRadius = math.huge gây drop FPS
+                -- Khóa BringMob trên Heartbeat để không ép SimulationRadius = math.huge gây drop FPS
                 CombatState.LastBringAt = tick() + 15
+                EquipSpecificTool(heartTool)
                 module:topos(CFrame.new(bossHRP.Position + Vector3.new(baseSwordR, baseSwordH, 0)), followOpts)
                 followOpts.ResetVelocity = nil
 
@@ -20208,7 +20245,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         end
                     end
 
-                    -- Giữ kết nối Boss kể cả khi bay lên cao hồi máu làm StreamingEnabled tạm ẩn model
                     local enemiesFolder = Workspace:FindFirstChild("Enemies")
                     if not (boss and boss.Parent and bossHRP and bossHRP.Parent and enemiesFolder and boss:IsDescendantOf(enemiesFolder)) then
                         local reacquired = FindLiveTyrantBoss(true)
@@ -20229,8 +20265,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             end
                             Farming = false
                             CurrentTargetFilter = nil
-                            local reloadY = evading and math.max(lastKnownBossPos.Y + 185, 310) or math.max(lastKnownBossPos.Y + 115, 225)
-                            module:topos(CFrame.new(lastKnownBossPos.X, reloadY, lastKnownBossPos.Z), evadeMoveOpts)
+                            module:topos(CFrame.new(lastKnownBossPos.X, math.max(lastKnownBossPos.Y + 42, 165), lastKnownBossPos.Z), reloadMoveOpts)
                             task.wait(0.08)
                             continue
                         end
@@ -20246,8 +20281,10 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     lastKnownBossPos = bossHRP.Position
                     lastActiveTyrantPos = lastKnownBossPos
                     tyrantKnownAliveUntil = now + 95
+                    tyrantReturnTries = 0
 
-                    if now - lastBuffAt >= 4.5 then
+                    -- Bật liên tục Buso + Ken + Tộc Draco V3 (Primordial Reign) để tối đa sát thương & giáp khi khô máu đến chết
+                    if now - lastBuffAt >= 3.5 then
                         lastBuffAt = now
                         EnableBossBuffs()
                     end
@@ -20259,256 +20296,83 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         end)
                     end
 
-                    if not heartTool or not heartTool.Parent then heartTool = FindDragonheartTool() end
-                    if not stormTool or not stormTool.Parent then stormTool = FindDragonstormTool() end
-
-                    local curStormMas = stormTool and ReadWeaponMastery(stormTool) or stormGoal
-                    local curHeartMas = heartTool and ReadWeaponMastery(heartTool) or heartGoal
-                    local curFrags    = GetCurrentFragments()
-                    liveNeedStorm     = (stormTool ~= nil) and (curStormMas < stormGoal)
-
-                    local maxMyHp = math.max(hum.MaxHealth, 1)
-                    local curMyHp = hum.Health
-                    local myHpPct = curMyHp / maxMyHp
-
-                    if hpWindowVal == nil or (now - hpWindowAt >= 0.80) then
-                        hpWindowAt = now
-                        hpWindowVal = curMyHp
+                    if not heartTool or not heartTool.Parent then
+                        heartTool = FindDragonheartTool()
+                        if not heartTool and (now - lastHeartReloadAt >= 2.5) then
+                            lastHeartReloadAt = now
+                            heartTool = select(1, EnsureDragonWeaponsReadyWithLevel()) or FindDragonheartTool()
+                        end
+                        if not heartTool then
+                            break
+                        end
                     end
-                    local burstShock = (((hpWindowVal - curMyHp) / maxMyHp) >= 0.17) and (myHpPct < 0.78)
 
-                    -- Chuyển sang chế độ Né đòn trên vòng trời cao cố định quanh tâm đền (TÁCH KHỎI FollowPart = bossHRP, KHÔNG BAO GIỜ LAO XUỐNG KHI MÁU THẤP)
-                    if not evading and (myHpPct < evadeBelow or burstShock) then
-                        evading = true
-                        evadeStartedAt = now
-                        evadeMinUntil = now + (burstShock and 3.0 or 2.0)
-                        evadeLastHp = curMyHp
-                        evadeLastClimbAt = now
-                        extraEvadeY = 0
-                        ReleaseStormMouseHold(stormTool)
-                        Farming = false
-                        CurrentTargetFilter = nil
+                    local curBossHp = bossHum.Health
+                    local bossHpRatio = curBossHp / math.max(bossHum.MaxHealth, 1)
+                    local myHpPct = hum.Health / math.max(hum.MaxHealth, 1)
 
-                        orbitAngle = math.atan2(lastKnownBossPos.Z - templeAnchorPos.Z, lastKnownBossPos.X - templeAnchorPos.X) + math.pi
-                        local escapeY = math.clamp(math.max(root.Position.Y + 95, lastKnownBossPos.Y + 150, 360), 340, 560)
-                        local awayPos = Vector3.new(
-                            templeAnchorPos.X + math.cos(orbitAngle) * 165,
-                            escapeY,
-                            templeAnchorPos.Z + math.sin(orbitAngle) * 165
-                        )
+                    if curBossHp < lastBossHp - 1 then
+                        lastBossHp = curBossHp
+                        noBossDmgSec = 0
+                        if dynSwordH < baseSwordH then dynSwordH = math.min(baseSwordH, dynSwordH + 0.45) end
+                        if dynSwordR < baseSwordR then dynSwordR = math.min(baseSwordR, dynSwordR + 0.35) end
+                    elseif curBossHp > lastBossHp then
+                        lastBossHp = curBossHp
+                    elseif (root.Position - lastKnownBossPos).Magnitude <= 80 then
+                        noBossDmgSec = noBossDmgSec + dt
+                    end
+
+                    -- CHỈ DÙNG DRAGONHEART CHÉM LIÊN TỤC 100% -> 0% HP, KHÔNG ĐỔI SÚNG, KHÔNG BAY CHỜ HỒI MÁU
+                    getgenv().DojoAttackDelay = savedAtkDelay
+                    getgenv().DojoAttackBurst = savedAtkBurst
+
+                    if noBossDmgSec >= 1.10 and (now - lastHitFixAt >= 1.10) then
+                        lastHitFixAt = now
+                        noBossDmgSec = 0
+                        dynSwordH = (dynSwordH > minSwordH) and math.max(minSwordH, dynSwordH - 5) or baseSwordH
+                        dynSwordR = (dynSwordR > minSwordR) and math.max(minSwordR, dynSwordR - 4) or baseSwordR
+                        if type(CombatState.RefreshAttackFn) == "function" then
+                            pcall(CombatState.RefreshAttackFn)
+                        end
+                        pcall(function() heartTool:Activate() end)
+                    end
+
+                    orbitAngle = (orbitAngle + dt * 3.45) % (math.pi * 2)
+                    local effH = dynSwordH
+                    if bossHRP.AssemblyLinearVelocity.Y > 14 then
+                        effH = effH + 14
+                    end
+                    local swordOff = Vector3.new(math.cos(orbitAngle) * dynSwordR, effH, math.sin(orbitAngle) * dynSwordR)
+
+                    if (root.Position - lastKnownBossPos).Magnitude < 22 then
                         root.AssemblyLinearVelocity = Vector3.zero
-                        root.CFrame = CFrame.new(root.Position.X + math.cos(orbitAngle) * 32, escapeY, root.Position.Z + math.sin(orbitAngle) * 32)
-                        module:topos(CFrame.new(awayPos), evadeMoveOpts)
-
-                    elseif evading then
-                        if (root.Position.Y >= 380) and (now - evadeLastClimbAt >= 1.3) and (curMyHp < evadeLastHp - 25) then
-                            extraEvadeY = math.min(extraEvadeY + 45, 120)
-                            evadeLastClimbAt = now
-                        end
-                        evadeLastHp = curMyHp
-
-                        -- Nếu Boss bay đuổi lên gần dưới 210 studs, lập tức đảo góc sang phía đối diện vòng trời 185m
-                        if (root.Position - lastKnownBossPos).Magnitude < 210 then
-                            orbitAngle = (math.atan2(lastKnownBossPos.Z - templeAnchorPos.Z, lastKnownBossPos.X - templeAnchorPos.X) + math.pi) % (math.pi * 2)
-                            extraEvadeY = math.min(extraEvadeY + 35, 120)
-                        end
-
-                        local evadeElapsed = now - evadeStartedAt
-                        if now >= evadeMinUntil and (myHpPct >= resumeAt or (evadeElapsed >= 45 and myHpPct >= 0.70)) then
-                            evading = false
-                            dynSwordR, dynSwordH = baseSwordR, baseSwordH
-                            noBossDmgSec = 0
-                            hpWindowAt = now
-                            hpWindowVal = curMyHp
-                            followOpts.ResetVelocity = true
-                        end
+                        root.CFrame = CFrame.new(lastKnownBossPos + swordOff + Vector3.new(0, 6, 0))
                     end
 
-                    if evading then
-                        ReleaseStormMouseHold(stormTool)
-                        Farming = false
-                        CurrentTargetFilter = nil
-                        RestoreNormalCameraAndGyro()
+                    followOpts.FollowPart = bossHRP
+                    followOpts.FollowOffset = swordOff
+                    module:topos(CFrame.new(lastKnownBossPos + swordOff), followOpts)
+                    followOpts.ResetVelocity = nil
 
-                        orbitAngle = (orbitAngle + dt * 1.38) % (math.pi * 2)
-                        local evadeRadius = 185
-                        local targetEvadeY = math.clamp(math.max(templeAnchorPos.Y + 320, lastKnownBossPos.Y + 240, 445) + extraEvadeY, 435, 575)
-                        local skyOrbitPos = Vector3.new(
-                            templeAnchorPos.X + math.cos(orbitAngle) * evadeRadius,
-                            targetEvadeY,
-                            templeAnchorPos.Z + math.sin(orbitAngle) * evadeRadius
+                    EquipSpecificTool(heartTool)
+                    CombatState.CurrentMob = boss
+                    CurrentTargetFilter = function(enemy)
+                        return enemy == boss or IsTyrantBossModel(enemy)
+                    end
+                    Farming = true
+
+                    if now - lastUiUpdateAt >= 0.40 then
+                        lastUiUpdateAt = now
+                        local curHeartMas = ReadWeaponMastery(heartTool)
+                        local curFrags    = GetCurrentFragments()
+                        SetDojoProgress(
+                            string.format("Tiki Mastery [F:%d/%d] | Heart %d/%d", curFrags, fragGoal, curHeartMas, heartGoal),
+                            curFrags,
+                            fragGoal
                         )
-                        module:topos(CFrame.new(skyOrbitPos), evadeMoveOpts)
-
-                        if now - lastUiUpdateAt >= 0.40 then
-                            lastUiUpdateAt = now
-                            SetDojoStatus(string.format("🦅 [Tyrant] Lượn vòng trời cao %dm hồi máu (%d%% -> %d%%) | Boss HP: %d",
-                                math.floor(root.Position.Y), math.floor(myHpPct * 100), math.floor(resumeAt * 100), math.max(0, math.floor(bossHum.Health))))
-                        end
-                    else
-                        local curBossHp = bossHum.Health
-                        local bossHpRatio = curBossHp / math.max(bossHum.MaxHealth, 1)
-
-                        if curBossHp < lastBossHp - 1 then
-                            lastBossHp = curBossHp
-                            noBossDmgSec = 0
-                            if dynSwordH < baseSwordH then dynSwordH = math.min(baseSwordH, dynSwordH + 0.5) end
-                            if dynSwordR < baseSwordR then dynSwordR = math.min(baseSwordR, dynSwordR + 0.4) end
-                        elseif curBossHp > lastBossHp then
-                            lastBossHp = curBossHp
-                        elseif (root.Position - lastKnownBossPos).Magnitude <= 80 then
-                            noBossDmgSec = noBossDmgSec + dt
-                        end
-
-                        if liveNeedStorm and (bossHpRatio <= bossCutOffPct or not heartTool) then
-                            -- GIAI ĐOẠN KẾT LIỄU <= 18% HP BẰNG DRAGONSTORM (NẾU CHƯA ĐỦ 500 MASTERY SÚNG)
-                            Farming = false
-                            CurrentTargetFilter = nil
-
-                            orbitAngle = (orbitAngle + dt * 2.95) % (math.pi * 2)
-                            local gunH = (bossHRP.AssemblyLinearVelocity.Y > 15) and 42 or 32
-                            local gunOff = Vector3.new(math.cos(orbitAngle) * 25, gunH, math.sin(orbitAngle) * 25)
-                            followOpts.FollowPart = bossHRP
-                            followOpts.FollowOffset = gunOff
-                            module:topos(CFrame.new(lastKnownBossPos + gunOff), followOpts)
-                            followOpts.ResetVelocity = nil
-
-                            local eqStorm = EquipSpecificTool(stormTool)
-                            local aimPos = lastKnownBossPos + Vector3.new(0, 1.5, 0)
-                            local vpX, vpY = AimCharacterAndCameraAt(aimPos)
-
-                            local canUseZ = (curStormMas >= 125)
-                            local canUseX = (curStormMas >= 250)
-                            if eqStorm and (canUseZ or canUseX) and (now - lastSkillAt >= 1.65) and (root.Position - lastKnownBossPos).Magnitude <= 46 then
-                                lastSkillAt = now
-                                ReleaseStormMouseHold(eqStorm)
-                                task.wait(0.04)
-
-                                local chosenKey = (canUseX and (skillToggle == 2 or not canUseZ)) and Enum.KeyCode.X or Enum.KeyCode.Z
-                                local holdSec = (chosenKey == Enum.KeyCode.X) and 0.14 or 0.22
-                                skillToggle = (chosenKey == Enum.KeyCode.Z) and 2 or 1
-
-                                AimCharacterAndCameraAt(aimPos)
-                                VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
-                                local holdEnd = tick() + holdSec
-                                while tick() < holdEnd and boss.Parent and bossHum.Health > 0 do
-                                    local hChk = Humanoid()
-                                    if not hChk or (hChk.Health / math.max(hChk.MaxHealth, 1)) < evadeBelow then
-                                        break
-                                    end
-                                    if bossHRP.Parent then
-                                        AimCharacterAndCameraAt(bossHRP.Position + Vector3.new(0, 1.5, 0))
-                                    end
-                                    task.wait(0.05)
-                                end
-                                VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
-                                holdBurstStartedAt = 0
-                            end
-
-                            if eqStorm and boss.Parent and bossHum.Health > 0 and bossHRP.Parent then
-                                aimPos = bossHRP.Position + Vector3.new(0, 1.5, 0)
-                                vpX, vpY = AimCharacterAndCameraAt(aimPos)
-                                if not stormMouseHeld then
-                                    stormMouseHeld = true
-                                    stormHoldX, stormHoldY = vpX, vpY
-                                    holdBurstStartedAt = tick()
-                                    pcall(function()
-                                        VirtualInputManager:SendMouseButtonEvent(vpX, vpY, 0, true, game, 1)
-                                    end)
-                                    pcall(function() eqStorm:Activate() end)
-                                else
-                                    stormHoldX, stormHoldY = vpX, vpY
-                                    if tick() - holdBurstStartedAt >= 1.20 then
-                                        ReleaseStormMouseHold(eqStorm)
-                                        task.wait(0.05)
-                                    else
-                                        pcall(function() eqStorm:Activate() end)
-                                    end
-                                end
-
-                                if tick() - lastShootRemoteAt >= 0.12 then
-                                    lastShootRemoteAt = tick()
-                                    local shootRE = GetShootGunEvent()
-                                    if shootRE then
-                                        pcall(function()
-                                            shootRE:FireServer(aimPos, { bossHRP })
-                                        end)
-                                    end
-                                end
-                            end
-
-                            if now - lastUiUpdateAt >= 0.40 then
-                                lastUiUpdateAt = now
-                                SetDojoProgress(
-                                    string.format("Tiki Mastery [F:%d/%d] | Storm Mas %d/%d", curFrags, fragGoal, curStormMas, stormGoal),
-                                    curFrags,
-                                    fragGoal
-                                )
-                                SetDojoStatus(string.format("🔫 [Tyrant] Dragonstorm kết liễu (%d%% HP) | Storm %d/%d | F: %d/%d",
-                                    math.max(1, math.floor(bossHpRatio * 100)), curStormMas, stormGoal, curFrags, fragGoal))
-                            end
-                        else
-                            -- GIAI ĐOẠN CHÉM DRAGONHEART QUỸ ĐẠO RỘNG (BÁN KÍNH 29M, CAO 39M -> NÉ ĐẠN LÔNG VŨ TẦM GẦN & VẪN TRÚNG 100% HITBOX)
-                            getgenv().DojoAttackDelay = math.max(savedAtkDelay, 0.042)
-                            getgenv().DojoAttackBurst = savedAtkBurst
-                            ReleaseStormMouseHold(stormTool)
-                            RestoreNormalCameraAndGyro()
-
-                            if noBossDmgSec >= 1.25 and (now - lastHitFixAt >= 1.25) then
-                                lastHitFixAt = now
-                                noBossDmgSec = 0
-                                dynSwordH = (dynSwordH > minSwordH) and math.max(minSwordH, dynSwordH - 5) or baseSwordH
-                                dynSwordR = (dynSwordR > minSwordR) and math.max(minSwordR, dynSwordR - 4) or baseSwordR
-                                if type(CombatState.RefreshAttackFn) == "function" then
-                                    pcall(CombatState.RefreshAttackFn)
-                                end
-                                if heartTool then
-                                    pcall(function() heartTool:Activate() end)
-                                end
-                            end
-
-                            orbitAngle = (orbitAngle + dt * 3.35) % (math.pi * 2)
-                            local effH = dynSwordH
-                            if bossHRP.AssemblyLinearVelocity.Y > 14 then
-                                effH = effH + 15
-                            end
-                            local swordOff = Vector3.new(math.cos(orbitAngle) * dynSwordR, effH, math.sin(orbitAngle) * dynSwordR)
-
-                            if (root.Position - lastKnownBossPos).Magnitude < 25 then
-                                root.AssemblyLinearVelocity = Vector3.zero
-                                root.CFrame = CFrame.new(lastKnownBossPos + swordOff + Vector3.new(0, 8, 0))
-                            end
-
-                            followOpts.FollowPart = bossHRP
-                            followOpts.FollowOffset = swordOff
-                            module:topos(CFrame.new(lastKnownBossPos + swordOff), followOpts)
-                            followOpts.ResetVelocity = nil
-
-                            if heartTool then
-                                EquipSpecificTool(heartTool)
-                            end
-                            CombatState.CurrentMob = boss
-                            CurrentTargetFilter = function(enemy)
-                                if enemy ~= boss and not IsTyrantBossModel(enemy) then return false end
-                                if liveNeedStorm then
-                                    local eh = enemy:FindFirstChildOfClass("Humanoid")
-                                    return eh ~= nil and (eh.Health / math.max(eh.MaxHealth, 1)) > bossCutOffPct
-                                end
-                                return true
-                            end
-                            Farming = true
-
-                            if now - lastUiUpdateAt >= 0.40 then
-                                lastUiUpdateAt = now
-                                SetDojoProgress(
-                                    string.format("Tiki Mastery [F:%d/%d] | Heart %d/%d", curFrags, fragGoal, curHeartMas, heartGoal),
-                                    curFrags,
-                                    fragGoal
-                                )
-                                SetDojoStatus(string.format("🦅 [Tyrant] Dragonheart chém quỹ đạo %dm (%d%% HP) | Máu: %d%% | F: %d/%d",
-                                    math.floor(effH), math.max(1, math.floor(bossHpRatio * 100)), math.floor(myHpPct * 100), curFrags, fragGoal))
-                            end
-                        end
+                        SetDojoStatus(string.format("🦅 [Tyrant - Khô máu] Dragonheart chém Boss (%d%% HP | %d) | Máu: %d%% | F: %d/%d",
+                            math.max(1, math.floor(bossHpRatio * 100)), math.max(0, math.floor(curBossHp)),
+                            math.floor(myHpPct * 100), curFrags, fragGoal))
                     end
 
                     task.wait(0.05)
@@ -20524,7 +20388,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if bossFxShieldConn then
                 pcall(function() bossFxShieldConn:Disconnect() end)
             end
-            ReleaseStormMouseHold(stormTool)
             Farming = false
             CurrentTargetFilter = nil
             CombatState.CurrentMob = nil
@@ -20536,6 +20399,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if bossTrulyDead then
                 tyrantKnownAliveUntil = 0
                 lastActiveTyrantPos = nil
+                tyrantReturnTries = 0
             end
             return bossTrulyDead
         end
