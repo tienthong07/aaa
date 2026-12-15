@@ -16199,6 +16199,13 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
     getgenv().DracoV3Completed = getgenv().DracoV3Completed or false
 
     do
+        pcall(function()
+            local ocrTxt = StatusGui and StatusGui:FindFirstChild("OcrText", true)
+            if ocrTxt and ocrTxt:IsA("TextLabel") then
+                ocrTxt.TextWrapped = true
+            end
+        end)
+
         local HORNED_MAN_POS = CFrame.new(-11892.07, 930.58, -8760.16)
         local RAINBOW_QUEST_BOSS_NAMES = {
             "Stone",
@@ -16263,6 +16270,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         local ReplicatedBossModels = setmetatable({}, { __mode = "k" })
         local replicatedHooked = false
         local pendingRainbowDefinition = nil
+        local portalShortcutUnsupported = false
+        local preferAltRainbowWeapon = false
         local lastQuestRequestAt = 0
         local lastUnknownQuestText = nil
         local lastUnknownQuestWarnAt = 0
@@ -16486,6 +16495,17 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 local commf = CommF()
                 if commf then pcall(function() commf:InvokeServer("Buso") end) end
             end
+
+            local st = ReadLivePlayerStats()
+            local useSwordFirst = (st.sword > st.melee + 400) and (not preferAltRainbowWeapon)
+            if useSwordFirst then
+                local heart = FindDragonheartTool()
+                if heart then
+                    local eqHeart = EquipSpecificTool(heart)
+                    if eqHeart then return eqHeart end
+                end
+            end
+
             local talon = EquipDragonTalon()
             if talon then return talon end
 
@@ -16493,136 +16513,148 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             local bp = Backpack()
             if not char or not hum or hum.Health <= 0 then return nil end
             local eq = char:FindFirstChildOfClass("Tool")
-            if eq and eq.ToolTip == "Melee" then
+            if eq and (eq.ToolTip == "Melee" or eq.ToolTip == "Sword") then
                 return eq
             end
             if bp then
-                for _, item in ipairs(bp:GetChildren()) do
-                    if item:IsA("Tool") and item.ToolTip == "Melee" then
-                        pcall(function() hum:EquipTool(item) end)
-                        return item
-                    end
-                end
-                for _, item in ipairs(bp:GetChildren()) do
-                    if item:IsA("Tool") and item.ToolTip == "Sword" then
-                        pcall(function() hum:EquipTool(item) end)
-                        return item
+                for _, tip in ipairs({ "Sword", "Melee" }) do
+                    for _, item in ipairs(bp:GetChildren()) do
+                        if item:IsA("Tool") and item.ToolTip == tip then
+                            pcall(function() hum:EquipTool(item) end)
+                            return item
+                        end
                     end
                 end
             end
             return eq
         end
 
-        local function tryBossPortalShortcut(definition, targetPos)
+        -- Chỉ thử cổng dịch chuyển ĐÚNG 1 LẦN trước khi bay; nếu acc chưa mở cổng Rip_Indra thì ghi nhớ bỏ qua luôn (KHÔNG gọi trong vòng lặp bay!)
+        local function tryBossPortalOnce(definition, targetPos)
+            if portalShortcutUnsupported or not definition or not definition.Portal then
+                return false
+            end
             local root = HumanoidRootPart()
             local commf = CommF()
-            if not root or not commf or typeof(targetPos) ~= "Vector3" then return end
-            local curDist = (root.Position - targetPos).Magnitude
-            if curDist <= 2200 then return end
-
-            if definition and definition.Portal == "Hydra" then
-                K4CancelMoveTween()
-                for _, pVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
-                    pcall(function() commf:InvokeServer("requestEntrance", pVec) end)
-                    task.wait(0.5)
-                    root = HumanoidRootPart()
-                    if root and (root.Position - targetPos).Magnitude < curDist - 1000 then
-                        break
-                    end
-                end
-            elseif definition and definition.Portal == "Mansion" then
-                K4CancelMoveTween()
-                pcall(function() commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC) end)
-                task.wait(0.55)
+            if not root or not commf or typeof(targetPos) ~= "Vector3" then
+                return false
             end
+
+            local beforePos = root.Position
+            local curDist = (beforePos - targetPos).Magnitude
+            if curDist <= 2400 then
+                return false
+            end
+
+            K4CancelMoveTween()
+            local portals = (definition.Portal == "Hydra")
+                and { HYDRA_PORTAL_1, HYDRA_PORTAL_2 }
+                or { MANSION_PORTAL_VEC }
+
+            local teleported = false
+            for _, pVec in ipairs(portals) do
+                pcall(function()
+                    commf:InvokeServer("requestEntrance", pVec)
+                end)
+                task.wait(0.35)
+                root = HumanoidRootPart()
+                if root and (root.Position - beforePos).Magnitude > 500 then
+                    teleported = true
+                    break
+                end
+            end
+
+            if not teleported then
+                portalShortcutUnsupported = true
+            end
+            return teleported
         end
 
-        local function moveVerticalApproach(definition, targetPosition)
-            if not definition or typeof(targetPosition) ~= "Vector3" then return false end
-            tryBossPortalShortcut(definition, targetPosition)
-            local root = HumanoidRootPart()
-            if not root then return false end
+        local function createBossFlightStepper(definition)
+            local verticalPhase = "overhead"
+            local lockedOverheadY = nil
 
-            local approachHeight = math.max(tonumber(definition.ApproachHeight) or 180, 60)
-            local approachRadius = math.max(tonumber(definition.ApproachRadius) or 18, 8)
-            local safeY = math.max(targetPosition.Y + approachHeight, root.Position.Y, 360)
-            local aboveTarget = CFrame.new(targetPosition.X, safeY, targetPosition.Z)
-            local horizDist = Vector2.new(root.Position.X - targetPosition.X, root.Position.Z - targetPosition.Z).Magnitude
-            local speed = tonumber(getgenv().DojoMoveSpeed) or 240
-            local deadline = os.clock() + (horizDist / math.max(speed, 1)) + 5
-
-            if horizDist > 120 and root.Position.Y < safeY - 35 then
-                TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), speed)
-            end
-
-            module:topos(aboveTarget, {
-                Speed = speed,
-                ArrivalDistance = 6,
-                TargetResponsiveness = 24,
-                Acceleration = 820,
-                Deceleration = 980,
-            })
-
-            repeat
-                local curRoot = HumanoidRootPart()
-                local curHum = Humanoid()
-                if not curRoot or not curHum or curHum.Health <= 0 then
+            return function(targetPosition)
+                if not definition or typeof(targetPosition) ~= "Vector3" then
                     return false
                 end
-                if findLiveRainbowEnemy(definition.Names) ~= nil then
-                    break
+                Farming = false
+                CurrentTargetFilter = nil
+                getgenv().VolcanoExtraHitTarget = nil
+
+                local root = HumanoidRootPart()
+                if not root then return false end
+
+                local speed = math.max(tonumber(getgenv().DojoMoveSpeed) or 250, 1)
+                local horizDist = Vector2.new(root.Position.X - targetPosition.X, root.Position.Z - targetPosition.Z).Magnitude
+
+                if definition.VerticalApproach then
+                    local approachHeight = math.max(tonumber(definition.ApproachHeight) or 180, 60)
+                    local approachRadius = math.max(tonumber(definition.ApproachRadius) or 18, 10)
+                    local descendHeight = math.max((tonumber(definition.FightHeight) or 18) + 8, 24)
+
+                    if verticalPhase == "overhead" then
+                        if horizDist <= approachRadius then
+                            verticalPhase = "descend"
+                            return module:topos(CFrame.new(targetPosition + Vector3.new(0, descendHeight, 0)), {
+                                Speed = speed,
+                                ArrivalDistance = 5,
+                                TargetResponsiveness = 28,
+                                Acceleration = 760,
+                                Deceleration = 980,
+                                ResetVelocity = true,
+                            })
+                        else
+                            lockedOverheadY = lockedOverheadY or math.max(targetPosition.Y + approachHeight, root.Position.Y)
+                            return module:topos(CFrame.new(targetPosition.X, lockedOverheadY, targetPosition.Z), {
+                                Speed = speed,
+                                ArrivalDistance = 6,
+                                TargetResponsiveness = 24,
+                                Acceleration = 820,
+                                Deceleration = 980,
+                            })
+                        end
+                    else
+                        if horizDist > 55 then
+                            verticalPhase = "overhead"
+                            lockedOverheadY = math.max(targetPosition.Y + approachHeight, root.Position.Y)
+                            return module:topos(CFrame.new(targetPosition.X, lockedOverheadY, targetPosition.Z), {
+                                Speed = speed,
+                                ArrivalDistance = 6,
+                                TargetResponsiveness = 24,
+                                Acceleration = 820,
+                                Deceleration = 980,
+                            })
+                        end
+                        return module:topos(CFrame.new(targetPosition + Vector3.new(0, descendHeight, 0)), {
+                            Speed = speed,
+                            ArrivalDistance = 5,
+                            TargetResponsiveness = 28,
+                            Acceleration = 760,
+                            Deceleration = 980,
+                        })
+                    end
                 end
-                local hNow = Vector2.new(curRoot.Position.X - targetPosition.X, curRoot.Position.Z - targetPosition.Z).Magnitude
-                if hNow <= approachRadius then
-                    break
+
+                -- 4 Boss thường: bay thẳng mượt liên tục tốc 250 không phanh giữa chừng; giữ độ cao >= 165 nếu bay ngang qua mặt biển thấp
+                if horizDist > 180 and root.Position.Y < 130 and targetPosition.Y < 130 then
+                    return module:topos(CFrame.new(targetPosition.X, 165, targetPosition.Z), {
+                        Speed = speed,
+                        ArrivalDistance = 10,
+                    })
                 end
-                task.wait(0.06)
-            until os.clock() >= deadline
 
-            local descendHeight = math.max((tonumber(definition.FightHeight) or 18) + 8, 24)
-            return module:topos(CFrame.new(targetPosition + Vector3.new(0, descendHeight, 0)), {
-                Speed = speed,
-                ArrivalDistance = 5,
-                TargetResponsiveness = 28,
-                Acceleration = 760,
-                Deceleration = 980,
-                ResetVelocity = true,
-            })
-        end
-
-        local function moveToRainbowBossPos(definition, targetPosition)
-            if not definition or typeof(targetPosition) ~= "Vector3" then return false end
-            Farming = false
-            CurrentTargetFilter = nil
-            getgenv().VolcanoExtraHitTarget = nil
-
-            if definition.VerticalApproach then
-                return moveVerticalApproach(definition, targetPosition)
-            end
-
-            tryBossPortalShortcut(definition, targetPosition)
-            local root = HumanoidRootPart()
-            if not root then return false end
-
-            local speed = tonumber(getgenv().DojoMoveSpeed) or 240
-            local horizDist = Vector2.new(root.Position.X - targetPosition.X, root.Position.Z - targetPosition.Z).Magnitude
-            local minCruise = (definition.Portal == "Hydra") and 1280 or 460
-            local safeY = math.max(minCruise, root.Position.Y, targetPosition.Y + 110)
-
-            if horizDist > 135 then
-                if root.Position.Y < safeY - 45 then
-                    module:topos(CFrame.new(root.Position.X, safeY, root.Position.Z), { Speed = speed, ArrivalDistance = 10 })
-                else
-                    module:topos(CFrame.new(targetPosition.X, safeY, targetPosition.Z), { Speed = speed, ArrivalDistance = 12 })
-                end
-                return true
-            else
-                return module:topos(CFrame.new(targetPosition + Vector3.new(0, 20, 0)), { Speed = speed, ArrivalDistance = 6 })
+                return module:topos(CFrame.new(targetPosition + Vector3.new(0, 22, 0)), {
+                    Speed = speed,
+                    ArrivalDistance = 6,
+                })
             end
         end
 
         local function fightRainbowBoss(definition, initialBoss)
             LoadAttack()
+            EnsureDragonWeaponsLoaded()
+            preferAltRainbowWeapon = false
             local boss = initialBoss
             local lastHealth = nil
             local lastDamageAt = os.clock()
@@ -16726,6 +16758,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         lastRecoveryAt = os.clock()
                         lastDamageAt = os.clock()
                         closeMode = not closeMode
+                        preferAltRainbowWeapon = not preferAltRainbowWeapon
                         Farming = false
                         K4CancelMoveTween()
                         pcall(function() hum:UnequipTools() end)
@@ -16818,11 +16851,15 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         RainbowServerCache.Attempted[srv.JobId] = true
                         tries = tries + 1
                         SetDojoStatus(string.format("🌈 Đang Hop sang Server (%dp) [%d]...", srv.Players, tries))
-                        pcall(function()
-                            browser:InvokeServer("teleport", srv.JobId)
+                        local okTp, tpRes = pcall(function()
+                            return browser:InvokeServer("teleport", srv.JobId)
                         end)
-                        task.wait(3.0)
-                        if tries >= 6 then break end
+                        if okTp and tpRes ~= false then
+                            task.wait(5.5)
+                            return true
+                        end
+                        task.wait(0.12)
+                        if tries >= 10 then break end
                     end
                 end
                 RainbowServerCache.Servers = {}
@@ -16867,9 +16904,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if not okState or (state ~= 1 and type(state) ~= "string") then
                 SetDojoStatus("🌈 Bay tới gần Horned Man (Floating Turtle) nhận nhiệm vụ Haki 7 màu...")
                 local root = HumanoidRootPart()
-                if root and (root.Position - HORNED_MAN_POS.Position).Magnitude > 2200 then
+                if not portalShortcutUnsupported and root and (root.Position - HORNED_MAN_POS.Position).Magnitude > 2400 then
+                    local beforeP = root.Position
                     pcall(function() commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC) end)
-                    task.wait(0.55)
+                    task.wait(0.4)
+                    local afterRoot = HumanoidRootPart()
+                    if not afterRoot or (afterRoot.Position - beforeP).Magnitude <= 500 then
+                        portalShortcutUnsupported = true
+                    end
                 end
                 SafeFlyTo(HORNED_MAN_POS, 980)
                 K4CancelMoveTween()
@@ -16985,12 +17027,21 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         else
                             local storedBoss, storedRoot = findReplicatedBoss(definition)
                             local targetPos = (storedBoss and storedRoot) and storedRoot.Position or definition.Spawn.Position
-                            local startDist = (targetPos - root.Position).Magnitude
-                            local speed = math.max(tonumber(getgenv().DojoMoveSpeed) or 240, 1)
-                            local waitBudget = math.max(tonumber(getgenv().RainbowBossSpawnWait) or 4.5, (startDist / speed) + 5.0)
-                            local deadline = os.clock() + waitBudget
 
-                            moveToRainbowBossPos(definition, targetPos)
+                            -- Thử cổng dịch chuyển tối đa 1 lần trước khi bay (nếu acc chưa mở cổng sẽ bỏ qua luôn không gọi lại)
+                            tryBossPortalOnce(definition, targetPos)
+
+                            local rootAfterPortal = HumanoidRootPart() or root
+                            local startDist = (targetPos - rootAfterPortal.Position).Magnitude
+                            local speed = math.max(tonumber(getgenv().DojoMoveSpeed) or 250, 1)
+                            local spawnWaitSec = math.max(tonumber(getgenv().RainbowBossSpawnWait) or 4.5, 3.5)
+                            local extraVertical = definition.VerticalApproach and 4.5 or 0
+                            local waitBudget = math.max(spawnWaitSec, (startDist / speed) + 8.0 + extraVertical)
+                            local deadline = os.clock() + waitBudget
+                            local arrivedAtSpawnSince = nil
+
+                            local stepFlight = createBossFlightStepper(definition)
+                            stepFlight(targetPos)
 
                             repeat
                                 if not questStillMatches(definition) then
@@ -17015,12 +17066,26 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 end
 
                                 local curRoot = HumanoidRootPart()
-                                if curRoot and (curRoot.Position - targetPos).Magnitude > 30 then
-                                    SetDojoStatus(string.format("🌈 Đang bay tới Boss %s (%d/5) | Cách %dm...",
-                                        definition.QuestText, definition.Index, math.floor((curRoot.Position - targetPos).Magnitude)))
-                                    moveToRainbowBossPos(definition, targetPos)
+                                local curHum = Humanoid()
+                                if not curRoot or not curHum or curHum.Health <= 0 then
+                                    break
                                 end
-                                task.wait(0.2)
+
+                                local distNow = (curRoot.Position - targetPos).Magnitude
+                                if distNow <= 42 then
+                                    arrivedAtSpawnSince = arrivedAtSpawnSince or os.clock()
+                                    SetDojoStatus(string.format("🌈 Đã tới bãi Boss %s (%d/5) | Chờ Boss nạp (%.1fs)...",
+                                        definition.QuestText, definition.Index, math.max(0, spawnWaitSec - (os.clock() - arrivedAtSpawnSince))))
+                                    if os.clock() - arrivedAtSpawnSince >= spawnWaitSec then
+                                        break
+                                    end
+                                else
+                                    SetDojoStatus(string.format("🌈 Đang bay tới Boss %s (%d/5) | Cách %dm...",
+                                        definition.QuestText, definition.Index, math.floor(distNow)))
+                                    stepFlight(targetPos)
+                                end
+
+                                task.wait(0.15)
                             until os.clock() >= deadline
 
                             if pendingRainbowDefinition == definition or questStillMatches(definition) then
@@ -17031,9 +17096,11 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                         pendingRainbowDefinition = nil
                                     end
                                 else
+                                    local curRoot = HumanoidRootPart()
                                     local finalStored, finalStoredRoot = findReplicatedBoss(definition)
-                                    if finalStored and finalStoredRoot and questStillMatches(definition) then
-                                        moveToRainbowBossPos(definition, finalStoredRoot.Position)
+                                    -- Chỉ bay tiếp nếu Boss trong ReplicatedStorage nằm cách xa trên 90m chưa bay tới; nếu đã đứng tại chỗ mà chưa spawn thì Hop ngay!
+                                    if finalStored and finalStoredRoot and curRoot and (curRoot.Position - finalStoredRoot.Position).Magnitude > 90 and questStillMatches(definition) then
+                                        stepFlight(finalStoredRoot.Position)
                                     else
                                         K4CancelMoveTween()
                                         hopServerForRainbow(string.format("Boss %s (%d/5) chưa spawn", definition.QuestText, definition.Index))
