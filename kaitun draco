@@ -3406,6 +3406,137 @@ FetchServerInventory = function(forceFresh)
     end
     return CachedServerInv, CachedServerInvReady
 end
+
+do
+    local requireStarted = false
+    local requireFinished = false
+
+    local function markInventoryReadyNow()
+        if not InventoryReady then
+            InventoryReady = true
+            InventoryReadyAt = os.clock()
+        end
+    end
+
+    InitInventoryModules = function(timeout)
+        if InventoryReady and InventoryController and ItemConfig then
+            return true
+        end
+        if not requireStarted then
+            requireStarted = true
+            task.spawn(function()
+                pcall(function()
+                    InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
+                end)
+                pcall(function()
+                    ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
+                end)
+                pcall(function()
+                    ItemService = ItemService or require(ReplicatedStorage.ItemReplicationService)
+                end)
+                requireFinished = true
+            end)
+        end
+
+        local isFirstAttempt = not InventoryInitAttempted
+        local waitBudget = isFirstAttempt and math.max(tonumber(timeout) or 0.6, 2.5) or (tonumber(timeout) or 0.4)
+        local waitMod = tick() + waitBudget
+        while not requireFinished and tick() < waitMod do
+            task.wait(0.05)
+        end
+        if not InventoryController or not ItemConfig then
+            return false
+        end
+
+        local initWait = tonumber(timeout) or (isFirstAttempt and 3.0 or 0)
+        InventoryInitAttempted = true
+        if not InventoryReady then
+            if initWait and initWait > 0 then
+                local deadline = tick() + initWait
+                repeat
+                    local ready = false
+                    pcall(function()
+                        ready = InventoryController:GetIfInitialized() == true
+                    end)
+                    if ready then
+                        markInventoryReadyNow()
+                        return true
+                    end
+                    task.wait(0.08)
+                until tick() >= deadline
+            else
+                pcall(function()
+                    if InventoryController:GetIfInitialized() == true then
+                        markInventoryReadyNow()
+                    end
+                end)
+            end
+        end
+        return InventoryController ~= nil and ItemConfig ~= nil
+    end
+
+    WaitInventoryReady = function(maxWaitSec)
+        if getgenv().DojoInventoryAuthoritative == true and (InventoryReady or CachedServerInvReady) then
+            return true
+        end
+
+        local budget = math.max(tonumber(maxWaitSec) or 10.0, 1.5)
+        local started = tick()
+        local deadline = started + budget
+
+        while not LocalPlayer:FindFirstChild("DataLoaded") and tick() < math.min(deadline, started + 6.0) do
+            task.wait(0.10)
+        end
+
+        task.spawn(function()
+            FetchServerInventory(true)
+        end)
+
+        InitInventoryModules(math.min(3.5, math.max(deadline - tick(), 0.5)))
+
+        while tick() < deadline do
+            if InventoryController and not InventoryReady then
+                pcall(function()
+                    if InventoryController:GetIfInitialized() == true then
+                        markInventoryReadyNow()
+                    end
+                end)
+            end
+
+            if InventoryReady and InventoryController then
+                local okT, tiles = pcall(function()
+                    return InventoryController:GetTiles()
+                end)
+                if okT and type(tiles) == "table" then
+                    if next(tiles) ~= nil then
+                        getgenv().DojoInventoryAuthoritative = true
+                        TilesSnapshotClock = -999
+                        return true
+                    elseif InventoryReadyAt and (os.clock() - InventoryReadyAt >= 2.5) then
+                        EmptyTilesConfirmed = true
+                        getgenv().DojoInventoryAuthoritative = true
+                        TilesSnapshotClock = -999
+                        return true
+                    end
+                end
+            end
+
+            if CachedServerInvReady then
+                getgenv().DojoInventoryAuthoritative = true
+                return true
+            end
+
+            task.wait(0.10)
+        end
+
+        if InventoryReady then
+            EmptyTilesConfirmed = true
+            getgenv().DojoInventoryAuthoritative = true
+            TilesSnapshotClock = -999
+            return true
+        end
+        return CachedServerInvReady
+    end
 end
 
 local CachedServiceTables = nil
