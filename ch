@@ -1,89 +1,9 @@
--- Blox Fruits: xem toàn bộ kho đồ + số lượng
--- Script chỉ ĐỌC dữ liệu, không mua/bán/trade gì cả.
-repeat task.wait() until game:IsLoaded() and game.Players.LocalPlayer
+-- Blox Fruits: đọc kho đồ từ bảng Items đang hiện trên màn hình
+-- Không gọi lệnh nào lên server, chỉ đọc chữ trong giao diện.
 
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
 
-local player = Players.LocalPlayer
-local CommF = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
-
-local TYPE_NAMES = {
-    ["Blox Fruit"] = "TRÁI ÁC QUỶ",
-    ["Sword"] = "KIẾM",
-    ["Gun"] = "SÚNG",
-    ["Wear"] = "PHỤ KIỆN",
-    ["Material"] = "NGUYÊN LIỆU",
-}
-local ORDER = { "Blox Fruit", "Sword", "Gun", "Wear", "Material" }
-
-local function getData(command)
-    local ok, result = pcall(function()
-        return CommF:InvokeServer(command)
-    end)
-    if ok and type(result) == "table" then
-        return result
-    end
-    warn("Không lấy được dữ liệu:", command, result)
-    return {}
-end
-
--- Gom đồ theo loại, cộng dồn số lượng theo tên
-local function scan()
-    local groups = {}
-
-    local function add(item, forcedType)
-        if type(item) ~= "table" or not item.Name then return end
-        local t = forcedType or item.Type or "Khác"
-        groups[t] = groups[t] or {}
-        groups[t][item.Name] = (groups[t][item.Name] or 0) + (item.Count or 1)
-    end
-
-    for _, item in pairs(getData("getInventory")) do
-        add(item)
-    end
-
-    -- Nếu kho chung không trả về trái nào thì đọc riêng kho trái
-    if not groups["Blox Fruit"] then
-        for _, fruit in pairs(getData("getInventoryFruits")) do
-            add(fruit, "Blox Fruit")
-        end
-    end
-
-    return groups
-end
-
-local function buildLines(groups)
-    local lines, done = {}, {}
-
-    local function addGroup(t)
-        local items = groups[t]
-        if not items or done[t] then return end
-        done[t] = true
-
-        local names = {}
-        for name in pairs(items) do
-            table.insert(names, name)
-        end
-        table.sort(names)
-
-        table.insert(lines, "== " .. (TYPE_NAMES[t] or tostring(t)) .. " (" .. #names .. " loại) ==")
-        for _, name in ipairs(names) do
-            table.insert(lines, name .. "  x" .. tostring(items[name]))
-        end
-    end
-
-    for _, t in ipairs(ORDER) do addGroup(t) end
-    for t in pairs(groups) do addGroup(t) end -- các loại khác nếu có
-
-    if #lines == 0 then
-        table.insert(lines, "Không đọc được đồ nào, xem lỗi ở F9")
-    end
-    return lines
-end
-
--- ===== Giao diện =====
-local playerGui = player:WaitForChild("PlayerGui")
 local old = playerGui:FindFirstChild("KhoDoGui")
 if old then old:Destroy() end
 
@@ -93,89 +13,107 @@ gui.ResetOnSpawn = false
 gui.DisplayOrder = 999
 gui.Parent = playerGui
 
-local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 320, 0.7, 0)
-frame.Position = UDim2.new(0.5, -160, 0.15, 0)
-frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
-frame.Active = true
-frame.Draggable = true
-frame.Parent = gui
+local button = Instance.new("TextButton")
+button.Size = UDim2.new(0, 300, 0, 36)
+button.Position = UDim2.new(0.5, -150, 0, 4)
+button.BackgroundColor3 = Color3.fromRGB(60, 150, 90)
+button.TextColor3 = Color3.new(1, 1, 1)
+button.Font = Enum.Font.GothamBold
+button.TextSize = 14
+button.Text = "Mở Items rồi cuộn hết kho"
+button.Parent = gui
 
-local function make(class, props)
-    local obj = Instance.new(class)
-    obj.Font = Enum.Font.GothamBold
-    obj.TextSize = 14
-    obj.TextColor3 = Color3.new(1, 1, 1)
-    for key, value in pairs(props) do
-        obj[key] = value
+local found = {} -- found[tên khung cuộn][chữ trong 1 ô] = true
+local total = 0
+
+local function isShown(obj)
+    while obj and obj ~= playerGui do
+        if obj:IsA("GuiObject") and not obj.Visible then return false end
+        if obj:IsA("ScreenGui") and not obj.Enabled then return false end
+        obj = obj.Parent
     end
-    return obj
+    return true
 end
 
-make("TextLabel", {
-    Text = "KHO ĐỒ BLOX FRUIT", BackgroundTransparency = 1,
-    Size = UDim2.new(1, -40, 0, 36), Parent = frame,
-})
-local closeBtn = make("TextButton", {
-    Text = "X", BackgroundColor3 = Color3.fromRGB(190, 60, 60),
-    Size = UDim2.new(0, 30, 0, 28), Position = UDim2.new(1, -34, 0, 4), Parent = frame,
-})
-local reloadBtn = make("TextButton", {
-    Text = "Tải lại", BackgroundColor3 = Color3.fromRGB(50, 110, 200),
-    Size = UDim2.new(0.5, -9, 0, 30), Position = UDim2.new(0, 6, 1, -36), Parent = frame,
-})
-local copyBtn = make("TextButton", {
-    Text = "Copy", BackgroundColor3 = Color3.fromRGB(60, 150, 90),
-    Size = UDim2.new(0.5, -9, 0, 30), Position = UDim2.new(0.5, 3, 1, -36), Parent = frame,
-})
+local function isNumber(s)
+    return s:match("^[xX]?%s*[%d%.,]+%s*$") ~= nil
+end
 
-local scroll = Instance.new("ScrollingFrame")
-scroll.Size = UDim2.new(1, -12, 1, -78)
-scroll.Position = UDim2.new(0, 6, 0, 36)
-scroll.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
-scroll.BorderSizePixel = 0
-scroll.ScrollBarThickness = 6
-scroll.CanvasSize = UDim2.new()
-scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-scroll.Parent = frame
+local function scan()
+    local tiles = {} -- gom chữ theo từng ô đồ
 
-local layout = Instance.new("UIListLayout")
-layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Parent = scroll
-
-local currentText = ""
-
-local function refresh()
-    local lines = buildLines(scan())
-    currentText = table.concat(lines, "\n")
-
-    for _, child in ipairs(scroll:GetChildren()) do
-        if child:IsA("TextLabel") then child:Destroy() end
+    for _, obj in ipairs(playerGui:GetDescendants()) do
+        if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and not obj:IsDescendantOf(gui) then
+            local scroll = obj:FindFirstAncestorWhichIsA("ScrollingFrame")
+            local text = obj.ContentText
+            if scroll and text ~= "" and isShown(obj) then
+                local key = obj.Parent == scroll and obj or obj.Parent
+                tiles[key] = tiles[key] or { scroll = scroll, texts = {} }
+                if not table.find(tiles[key].texts, text) then
+                    table.insert(tiles[key].texts, text)
+                end
+            end
+        end
     end
 
-    for i, line in ipairs(lines) do
+    for _, tile in pairs(tiles) do
+        -- tên đứng trước, số lượng đứng sau
+        table.sort(tile.texts, function(a, b)
+            local na, nb = isNumber(a), isNumber(b)
+            if na ~= nb then return nb end
+            return a < b
+        end)
+
+        local path = tile.scroll:GetFullName():match("PlayerGui%.(.*)") or tile.scroll.Name
+        local line = table.concat(tile.texts, " | ")
+        found[path] = found[path] or {}
+        if not found[path][line] then
+            found[path][line] = true
+            total = total + 1
+        end
+    end
+end
+
+local running = true
+
+button.MouseButton1Click:Connect(function()
+    if not running then
+        gui:Destroy()
+        return
+    end
+    running = false
+
+    local out = {}
+    for path, lines in pairs(found) do
+        table.insert(out, "== " .. path .. " ==")
+        local sorted = {}
+        for line in pairs(lines) do
+            table.insert(sorted, line)
+        end
+        table.sort(sorted)
+        for _, line in ipairs(sorted) do
+            table.insert(out, line)
+        end
+    end
+
+    for _, line in ipairs(out) do
         print(line)
-        make("TextLabel", {
-            Text = "  " .. line, LayoutOrder = i, BackgroundTransparency = 1,
-            Font = Enum.Font.Gotham, Size = UDim2.new(1, -8, 0, 20),
-            TextXAlignment = Enum.TextXAlignment.Left,
-            TextColor3 = line:sub(1, 2) == "==" and Color3.fromRGB(255, 210, 80) or Color3.new(1, 1, 1),
-            Parent = scroll,
-        })
     end
-end
 
-closeBtn.MouseButton1Click:Connect(function() gui:Destroy() end)
-reloadBtn.MouseButton1Click:Connect(refresh)
-copyBtn.MouseButton1Click:Connect(function()
-    if setclipboard then
-        setclipboard(currentText)
-        copyBtn.Text = "Đã copy!"
+    if total == 0 then
+        button.Text = "Không đọc được ô nào, bấm để đóng"
+    elseif setclipboard then
+        setclipboard(table.concat(out, "\n"))
+        button.Text = "Đã copy! Bấm để đóng"
     else
-        copyBtn.Text = "Không hỗ trợ"
+        button.Text = "Xem kết quả ở F9, bấm để đóng"
     end
-    task.wait(1.5)
-    copyBtn.Text = "Copy"
 end)
 
-refresh()
+while running and gui.Parent do
+    scan()
+    if running then
+        button.Text = "Cuộn hết kho rồi bấm đây (" .. total .. " ô)"
+    end
+    task.wait(0.3)
+end
