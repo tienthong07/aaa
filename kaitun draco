@@ -3140,1229 +3140,970 @@ end
 local InventoryController, ItemConfig, CachedServiceTables, LastGcMatScanAt = nil, nil, nil, 0
 local InitInventoryModules, WaitInventoryReady, FetchServerInventory
 local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
-local ItemService
-local InventoryReady = false
-local InventoryReadyAt = nil
-local EmptyTilesConfirmed = false
-local InventoryInitAttempted = false
-local OwnedTileItemIds = {}
+    local ItemService
+    local ExtraControllerModules = {}
+    local InventoryReady = false
+    local InventoryReadyAt = nil
+    local EmptyTilesConfirmed = false
+    local InventoryInitAttempted = false
+    local OwnedTileItemIds = {}
 
-local CachedServerInv = {}
-local CachedServerExplicit = {}
-local CachedServerInvReady = false
-local ServerInvEmptyInBFNew = false
-local ServerInvEmptyConfirmedAt = -999
-local LastServerInvFetchTick = 0
-local ServerInvInFlight = false
-local TilesSnapshotClock = -999
-local ServiceTablesClock = -999
-local PlayerGuiCountClock = -999
-local CachedServiceTablesAt = 0
+    local CachedServerInv = {}
+    local CachedServerExplicit = {}
+    local CachedServerHasStackCounts = false
+    local CachedServerInvReady = false
+    local ServerInvEmptyInBFNew = false
+    local ServerInvEmptyConfirmedAt = -999
+    local LastServerInvFetchTick = 0
+    local ServerInvInFlight = false
+    local TilesSnapshotClock = -999
+    local ServiceTablesClock = -999
+    local PlayerGuiCountClock = -999
 
-local FastReadDirectCount, ExtractExplicitCount
+    local FastReadDirectCount, ExtractExplicitCount
 
-local function SafeIndex(obj, key)
-    local t = type(obj)
-    if t == "table" then
-        local v = rawget(obj, key)
-        if v ~= nil or getmetatable(obj) == nil then
-            return v
+    local function SafeIndex(obj, key)
+        local t = type(obj)
+        if t == "table" then
+            local v = rawget(obj, key)
+            if v ~= nil or getmetatable(obj) == nil then
+                return v
+            end
+            local ok, res = pcall(function() return obj[key] end)
+            return ok and res or nil
+        elseif t == "userdata" then
+            local ok, res = pcall(function() return obj[key] end)
+            return ok and res or nil
         end
-        local ok, res = pcall(function() return obj[key] end)
-        return ok and res or nil
-    elseif t == "userdata" then
-        local ok, res = pcall(function() return obj[key] end)
-        return ok and res or nil
+        return nil
     end
-    return nil
-end
 
-local EXPLICIT_ZERO_KEYS = {
-    "Count", "count", "Quantity", "quantity", "Amount", "amount", "Qty", "qty"
-}
-
-local function HasExplicitZeroCount(tbl)
-    if type(tbl) ~= "table" then return false end
-    if rawget(tbl, "Owned") == false or rawget(tbl, "owned") == false then
+    -- Đồng bộ tự động cả tên số ít <-> số nhiều (Dragon Scale <-> Dragon Scales, Bone <-> Bones...)
+    local function AddNameVariants(targetSet, rawStr)
+        if type(rawStr) ~= "string" or rawStr == "" then return false end
+        local low = string.lower(rawStr):gsub("^%s+", ""):gsub("%s+$", "")
+        if low == "" then return false end
+        local function put(s)
+            if s ~= "" then
+                targetSet[s] = true
+                targetSet[s:gsub("%s+", "")] = true
+                targetSet[s:gsub("[^%w]", "")] = true
+            end
+        end
+        put(low)
+        if low:sub(-1) == "s" and low:sub(-2) ~= "ss" and #low > 3 then
+            put(low:sub(1, -2))
+        else
+            put(low .. "s")
+        end
         return true
     end
-    for i = 1, #EXPLICIT_ZERO_KEYS do
-        local v = rawget(tbl, EXPLICIT_ZERO_KEYS[i])
-        if type(v) == "number" and v <= 0 then
-            return true
-        elseif type(v) == "table" then
-            local sv = rawget(v, "_value") or rawget(v, "Value") or rawget(v, "value")
-            if type(sv) == "number" and sv <= 0 then
-                return true
+
+    local function RegisterNormalizedCount(mapTbl, rawName, countVal)
+        if type(mapTbl) ~= "table" or type(countVal) ~= "number" or countVal <= 0 then return end
+        local keys = {}
+        if not AddNameVariants(keys, rawName) then return end
+        local n = math.floor(countVal)
+        for k in pairs(keys) do
+            if n > (mapTbl[k] or 0) then
+                mapTbl[k] = n
             end
         end
     end
-    return false
-end
 
-local function IsStaticItemDefinition(v)
-    if type(v) ~= "table" then return false end
-    if rawget(v, "Display") ~= nil and rawget(v, "Index") ~= nil then
-        return true
+    local function LookupNormalizedCount(mapTbl, hit, rawName)
+        if type(mapTbl) ~= "table" then return 0 end
+        local keys = {}
+        AddNameVariants(keys, rawName)
+        if hit and hit.meta and type(hit.meta.names) == "table" then
+            for k in pairs(hit.meta.names) do
+                AddNameVariants(keys, k)
+            end
+        end
+        local best = 0
+        for k in pairs(keys) do
+            local v = mapTbl[k]
+            if type(v) == "number" and v > best then
+                best = v
+            end
+        end
+        return best
     end
-    if rawget(v, "UID") ~= nil or rawget(v, "Uid") ~= nil then
+
+    local EXPLICIT_ZERO_KEYS = {
+        "Count", "count", "Quantity", "quantity", "Amount", "amount", "Qty", "qty"
+    }
+
+    local function HasExplicitZeroCount(tbl)
+        if type(tbl) ~= "table" then return false end
+        if rawget(tbl, "Owned") == false or rawget(tbl, "owned") == false then
+            return true
+        end
+        for i = 1, #EXPLICIT_ZERO_KEYS do
+            local v = rawget(tbl, EXPLICIT_ZERO_KEYS[i])
+            if type(v) == "number" and v <= 0 then
+                return true
+            elseif type(v) == "table" then
+                local sv = rawget(v, "_value") or rawget(v, "Value") or rawget(v, "value")
+                if type(sv) == "number" and sv <= 0 then
+                    return true
+                end
+            end
+        end
         return false
     end
-    for i = 1, #EXPLICIT_ZERO_KEYS do
-        local cv = rawget(v, EXPLICIT_ZERO_KEYS[i])
-        if type(cv) == "number" then
+
+    local function IsStaticItemDefinition(v)
+        if type(v) ~= "table" then return false end
+        if rawget(v, "Display") ~= nil and rawget(v, "Index") ~= nil then
+            return true
+        end
+        if rawget(v, "UID") ~= nil or rawget(v, "Uid") ~= nil then
             return false
         end
-    end
-    if rawget(v, "Recipe") ~= nil or rawget(v, "Ingredients") ~= nil
-        or rawget(v, "MaxStack") ~= nil or rawget(v, "StackSize") ~= nil
-        or rawget(v, "Stack") ~= nil or rawget(v, "stack") ~= nil
-    then
-        return true
-    end
-    return false
-end
-
-local UNWRAP_FIELDS = { "_value", "Value", "value", "_state", "current", "_current" }
-local UNWRAP_METHODS = { "unwrap", "get", "Get", "peek", "Peek", "getValue", "GetValue", "read", "Read" }
-
-local function UnwrapNumericValue(val, depth, ownerSelf)
-    depth = (depth or 0) + 1
-    if depth > 5 or val == nil or type(val) == "boolean" then return 0 end
-    local tv = type(val)
-    if tv == "number" then
-        return (val > 0 and val <= 999999) and math.floor(val) or 0
-    elseif tv == "string" then
-        local clean = val:gsub("<[^>]->", ""):gsub(",", "")
-        return tonumber(clean:match("^%s*[xX]?(%d+)[xX]?%s*$")) or 0
-    elseif typeof(val) == "Instance" then
-        if val:IsA("IntValue") or val:IsA("NumberValue") or val:IsA("StringValue") then
-            return UnwrapNumericValue(val.Value, depth)
-        end
-        return 0
-    elseif tv == "function" then
-        if ownerSelf ~= nil then
-            local okS, resS = pcall(val, ownerSelf)
-            if okS and resS ~= nil and resS ~= val then
-                local nS = UnwrapNumericValue(resS, depth)
-                if nS > 0 then return nS end
+        for i = 1, #EXPLICIT_ZERO_KEYS do
+            if type(rawget(v, EXPLICIT_ZERO_KEYS[i])) == "number" then
+                return false
             end
         end
-        local ok, res = pcall(val)
-        return ok and UnwrapNumericValue(res, depth) or 0
-    elseif tv == "table" or tv == "userdata" then
-        if tv == "table" and (IsStaticItemDefinition(val) or HasExplicitZeroCount(val)) then
-            return 0
+        if rawget(v, "Recipe") ~= nil or rawget(v, "Ingredients") ~= nil
+            or rawget(v, "MaxStack") ~= nil or rawget(v, "StackSize") ~= nil
+            or rawget(v, "Stack") ~= nil or rawget(v, "stack") ~= nil
+            or rawget(v, "StackLimit") ~= nil or rawget(v, "MaxCount") ~= nil
+        then
+            return true
         end
-        if tv == "table" and (rawget(val, "Name") ~= nil or rawget(val, "Rarity") ~= nil or rawget(val, "Price") ~= nil or rawget(val, "ItemId") ~= nil or rawget(val, "itemId") ~= nil) then
-            return FastReadDirectCount and FastReadDirectCount(val) or 0
-        end
-        for i = 1, #UNWRAP_FIELDS do
-            local sub = SafeIndex(val, UNWRAP_FIELDS[i])
-            if sub ~= nil and sub ~= val then
-                local n = UnwrapNumericValue(sub, depth, val)
-                if n > 0 then return n end
-            end
-        end
-        for i = 1, #UNWRAP_METHODS do
-            local fn = SafeIndex(val, UNWRAP_METHODS[i])
-            if type(fn) == "function" then
-                local ok, res = pcall(fn, val)
-                if not ok or res == nil then
-                    ok, res = pcall(fn)
-                end
-                if ok and res ~= nil and res ~= val then
-                    local n = UnwrapNumericValue(res, depth, val)
-                    if n > 0 then return n end
-                end
-            end
-        end
-        if tv == "table" and depth >= 2 and FastReadDirectCount then
-            local dc = FastReadDirectCount(val)
-            if dc > 0 then return dc end
-        end
-    end
-    return 0
-end
-
-local DIRECT_COUNT_KEYS = {
-    "Count", "count", "_count", "Quantity", "quantity", "_quantity",
-    "Amount", "amount", "_amount", "ItemCount", "itemCount",
-    "OwnedCount", "ownedCount", "Qty", "qty"
-}
-
-FastReadDirectCount = function(tbl)
-    local tv = type(tbl)
-    if tv ~= "table" and tv ~= "userdata" then return 0 end
-    if tv == "table" and (IsStaticItemDefinition(tbl) or HasExplicitZeroCount(tbl)) then
-        return 0
-    end
-    for i = 1, #DIRECT_COUNT_KEYS do
-        local v = SafeIndex(tbl, DIRECT_COUNT_KEYS[i])
-        if v ~= nil and type(v) ~= "boolean" then
-            if type(v) == "number" then
-                if v > 0 and v <= 999999 then return math.floor(v) end
-            else
-                local n = UnwrapNumericValue(v, 0, tbl)
-                if n > 0 then return n end
-            end
-        end
-    end
-    return 0
-end
-
-local function IsCountKeyName(k)
-    if type(k) ~= "string" then return false end
-    local low = string.lower(k)
-    if low == "itemid" or low == "id" or low == "layoutorder" or low == "rarity" or low == "value"
-        or low == "price" or low == "cost" or low == "sortorder" or low == "stacksize"
-        or low == "maxstack" or low == "maxcount" or low == "maxamount" or low == "maxquantity"
-        or low == "stacklimit" or low == "capacity" or low == "level"
-        or low == "mastery" or low == "tier" or low == "grade" or low == "star" or low == "stars"
-        or low == "owned" or low == "total"
-        or low:sub(1, 3) == "max"
-        or low:find("stack", 1, true) ~= nil
-        or low:find("limit", 1, true) ~= nil
-        or low:find("size", 1, true) ~= nil
-        or low:find("cap", 1, true) ~= nil
-        or low:find("price", 1, true) ~= nil
-        or low:find("cost", 1, true) ~= nil
-        or low:find("order", 1, true) ~= nil
-    then
         return false
     end
-    return low == "count" or low == "_count" or low == "amount" or low == "_amount"
-        or low == "quantity" or low == "_quantity" or low == "itemcount"
-        or low == "ownedcount" or low == "qty"
-        or low:find("count", 1, true) ~= nil
-        or low:find("quant", 1, true) ~= nil
-        or low:find("amount", 1, true) ~= nil
-end
 
-local function IsNonCountLabelName(nm)
-    if nm == "" then return false end
-    return nm:find("mastery", 1, true) ~= nil
-        or nm:find("level", 1, true) ~= nil
-        or nm == "lv"
-        or nm:find("price", 1, true) ~= nil
-        or nm:find("cost", 1, true) ~= nil
-        or nm:find("beli", 1, true) ~= nil
-        or nm:find("rarity", 1, true) ~= nil
-        or nm:find("tier", 1, true) ~= nil
-        or nm:find("star", 1, true) ~= nil
-        or nm:find("grade", 1, true) ~= nil
-        or nm:find("upgrade", 1, true) ~= nil
-        or nm:find("order", 1, true) ~= nil
-        or nm:find("cooldown", 1, true) ~= nil
-        or nm:find("timer", 1, true) ~= nil
-        or nm:find("hotkey", 1, true) ~= nil
-        or nm:find("title", 1, true) ~= nil
-        or nm:find("name", 1, true) ~= nil
-end
-
-local function ExtractGuiStackCount(guiRoot, allowPlainDigits)
-    if typeof(guiRoot) ~= "Instance" or not guiRoot:IsA("GuiObject") then return 0 end
-    if guiRoot:IsA("ScrollingFrame")
-        or guiRoot:FindFirstChildWhichIsA("UIGridLayout", true) ~= nil
-        or guiRoot:FindFirstChildWhichIsA("ScrollingFrame", true) ~= nil
-    then
-        return 0
-    end
-    if guiRoot.AbsoluteSize.X > 185 or guiRoot.AbsoluteSize.Y > 185 then
-        return 0
+    local function IsGuiChainVisible(node, stopAt)
+        local cur = node
+        while cur and cur ~= game do
+            if cur:IsA("GuiObject") and not cur.Visible then
+                return false
+            elseif cur:IsA("ScreenGui") and not cur.Enabled then
+                return false
+            end
+            if cur == stopAt then
+                break
+            end
+            cur = cur.Parent
+        end
+        return true
     end
 
-    local best = 0
-    local list = guiRoot:GetDescendants()
-    if guiRoot:IsA("TextLabel") or guiRoot:IsA("TextButton") then
-        list[#list + 1] = guiRoot
+    local function IsNonCountLabelName(nm)
+        if nm == "" then return false end
+        return nm:find("mastery", 1, true) ~= nil
+            or nm:find("level", 1, true) ~= nil
+            or nm == "lv"
+            or nm:find("price", 1, true) ~= nil
+            or nm:find("cost", 1, true) ~= nil
+            or nm:find("beli", 1, true) ~= nil
+            or nm:find("rarity", 1, true) ~= nil
+            or nm:find("tier", 1, true) ~= nil
+            or nm:find("star", 1, true) ~= nil
+            or nm:find("grade", 1, true) ~= nil
+            or nm:find("upgrade", 1, true) ~= nil
+            or nm:find("order", 1, true) ~= nil
+            or nm:find("cooldown", 1, true) ~= nil
+            or nm:find("timer", 1, true) ~= nil
+            or nm:find("hotkey", 1, true) ~= nil
+            or nm:find("title", 1, true) ~= nil
+            or nm:find("name", 1, true) ~= nil
+            or nm:find("max", 1, true) ~= nil
+            or nm:find("limit", 1, true) ~= nil
     end
 
-    for i = 1, #list do
-        local sub = list[i]
-        if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and sub.Visible then
-            local sLow = string.lower(sub.Name)
-            local pLow = string.lower(tostring(sub.Parent and sub.Parent.Name or ""))
-            if not IsNonCountLabelName(sLow) and not IsNonCountLabelName(pLow) then
-                local txt = tostring(sub.Text or ""):gsub("<[^>]->", ""):gsub(",", "")
-                local num = tonumber(txt:match("^%s*[xX](%d+)%s*$")) or tonumber(txt:match("^%s*(%d+)[xX]%s*$"))
-                if not num then
-                    local hasCountHint = sLow:find("count", 1, true) ~= nil or sLow:find("amount", 1, true) ~= nil
-                        or sLow:find("quant", 1, true) ~= nil or sLow:find("stack", 1, true) ~= nil
-                        or sLow:find("num", 1, true) ~= nil or sLow:find("qty", 1, true) ~= nil
-                        or pLow:find("count", 1, true) ~= nil or pLow:find("stack", 1, true) ~= nil
-                        or pLow:find("quant", 1, true) ~= nil or pLow:find("amount", 1, true) ~= nil
-                        or pLow:find("corner", 1, true) ~= nil or pLow:find("bottom", 1, true) ~= nil
-                    if allowPlainDigits or hasCountHint then
-                        num = tonumber(txt:match("^%s*(%d+)%s*$"))
+    local function ExtractGuiStackCount(guiRoot, allowPlainDigits)
+        if typeof(guiRoot) ~= "Instance" or not guiRoot:IsA("GuiObject") then return 0 end
+        if not guiRoot.Visible
+            or guiRoot:IsA("ScrollingFrame")
+            or guiRoot:FindFirstChildWhichIsA("UIGridLayout", true) ~= nil
+            or guiRoot:FindFirstChildWhichIsA("ScrollingFrame", true) ~= nil
+        then
+            return 0
+        end
+        if guiRoot.AbsoluteSize.X > 180 or guiRoot.AbsoluteSize.Y > 180 then
+            return 0
+        end
+
+        local best = 0
+        local list = guiRoot:GetDescendants()
+        if guiRoot:IsA("TextLabel") or guiRoot:IsA("TextButton") then
+            list[#list + 1] = guiRoot
+        end
+
+        for i = 1, #list do
+            local sub = list[i]
+            if (sub:IsA("TextLabel") or sub:IsA("TextButton"))
+                and sub.TextTransparency < 0.95
+                and IsGuiChainVisible(sub, guiRoot)
+            then
+                local sLow = string.lower(sub.Name)
+                local pLow = string.lower(tostring(sub.Parent and sub.Parent.Name or ""))
+                if not IsNonCountLabelName(sLow) and not IsNonCountLabelName(pLow) then
+                    local txt = tostring(sub.Text or ""):gsub("<[^>]->", ""):gsub(",", "")
+                    if not txt:find("/", 1, true) and not string.lower(txt):find("max", 1, true) then
+                        local num = tonumber(txt:match("^%s*[xX](%d+)%s*$")) or tonumber(txt:match("^%s*(%d+)[xX]%s*$"))
+                        if not num then
+                            local hasCountHint = sLow:find("count", 1, true) ~= nil or sLow:find("amount", 1, true) ~= nil
+                                or sLow:find("quant", 1, true) ~= nil or sLow:find("num", 1, true) ~= nil
+                                or sLow:find("qty", 1, true) ~= nil or pLow:find("count", 1, true) ~= nil
+                                or pLow:find("quant", 1, true) ~= nil or pLow:find("amount", 1, true) ~= nil
+                            if allowPlainDigits or hasCountHint then
+                                num = tonumber(txt:match("^%s*(%d+)%s*$"))
+                            end
+                        end
+                        if num and num > best and num <= 99999 then
+                            best = num
+                        end
                     end
-                end
-                if num and num > best and num <= 99999 then
-                    best = num
                 end
             end
         end
+        return best
     end
-    return best
-end
 
-local TILE_GETTER_METHODS = {
-    "GetCount", "getCount", "GetQuantity", "getQuantity",
-    "GetAmount", "getAmount", "GetStack", "getStack",
-    "GetStacks", "getStacks", "GetItemCount", "getItemCount",
-    "GetOwnedCount", "getOwnedCount"
-}
+    local UNWRAP_FIELDS = { "_value", "Value", "value", "_state", "current", "_current" }
+    local UNWRAP_METHODS = { "unwrap", "get", "Get", "peek", "Peek", "getValue", "GetValue", "read", "Read" }
 
-local GET_UPVALUES_FN = (type(getupvalues) == "function" and getupvalues)
-    or (type(debug) == "table" and type(debug.getupvalues) == "function" and debug.getupvalues)
-    or nil
-
-ExtractExplicitCount = function(tbl, depth, visited, allowPlainGuiDigits, expectedId)
-    depth = (depth or 0) + 1
-    if depth > 4 then return 0 end
-    local tv = type(tbl)
-    if tv == "number" or tv == "string" or tv == "userdata" or typeof(tbl) == "Instance" then
-        if typeof(tbl) == "Instance" and tbl:IsA("GuiObject") then
-            return ExtractGuiStackCount(tbl, allowPlainGuiDigits == true)
+    local function UnwrapNumericValue(val, depth, ownerSelf)
+        depth = (depth or 0) + 1
+        if depth > 5 or val == nil or type(val) == "boolean" then return 0 end
+        local tv = type(val)
+        if tv == "number" then
+            return (val > 0 and val <= 999999) and math.floor(val) or 0
+        elseif tv == "string" then
+            local clean = val:gsub("<[^>]->", ""):gsub(",", "")
+            return tonumber(clean:match("^%s*[xX]?(%d+)[xX]?%s*$")) or 0
+        elseif typeof(val) == "Instance" then
+            if val:IsA("IntValue") or val:IsA("NumberValue") or val:IsA("StringValue") then
+                return UnwrapNumericValue(val.Value, depth)
+            end
+            return 0
+        elseif tv == "function" then
+            if ownerSelf ~= nil then
+                local okS, resS = pcall(val, ownerSelf)
+                if okS and resS ~= nil and resS ~= val then
+                    local nS = UnwrapNumericValue(resS, depth)
+                    if nS > 0 then return nS end
+                end
+            end
+            local ok, res = pcall(val)
+            return ok and UnwrapNumericValue(res, depth) or 0
+        elseif tv == "table" or tv == "userdata" then
+            if tv == "table" and (IsStaticItemDefinition(val) or HasExplicitZeroCount(val)) then
+                return 0
+            end
+            if tv == "table" and (rawget(val, "Name") ~= nil or rawget(val, "Rarity") ~= nil or rawget(val, "Price") ~= nil or rawget(val, "ItemId") ~= nil or rawget(val, "itemId") ~= nil) then
+                return FastReadDirectCount and FastReadDirectCount(val) or 0
+            end
+            for i = 1, #UNWRAP_FIELDS do
+                local sub = SafeIndex(val, UNWRAP_FIELDS[i])
+                if sub ~= nil and sub ~= val then
+                    local n = UnwrapNumericValue(sub, depth, val)
+                    if n > 0 then return n end
+                end
+            end
+            for i = 1, #UNWRAP_METHODS do
+                local fn = SafeIndex(val, UNWRAP_METHODS[i])
+                if type(fn) == "function" then
+                    local ok, res = pcall(fn, val)
+                    if not ok or res == nil then
+                        ok, res = pcall(fn)
+                    end
+                    if ok and res ~= nil and res ~= val then
+                        local n = UnwrapNumericValue(res, depth, val)
+                        if n > 0 then return n end
+                    end
+                end
+            end
         end
-        return UnwrapNumericValue(tbl, 0)
+        return 0
     end
-    if tv ~= "table" then return 0 end
-    if IsStaticItemDefinition(tbl) or HasExplicitZeroCount(tbl) then return 0 end
 
-    if expectedId ~= nil and depth > 1 then
-        local subId = rawget(tbl, "ItemId") or rawget(tbl, "itemId")
-        if subId ~= nil and subId ~= expectedId and tostring(subId) ~= tostring(expectedId) then
+    local DIRECT_COUNT_KEYS = {
+        "Count", "count", "_count", "Quantity", "quantity", "_quantity",
+        "Amount", "amount", "_amount", "ItemCount", "itemCount",
+        "OwnedCount", "ownedCount", "Qty", "qty"
+    }
+
+    FastReadDirectCount = function(tbl)
+        local tv = type(tbl)
+        if tv ~= "table" and tv ~= "userdata" then return 0 end
+        if tv == "table" and (IsStaticItemDefinition(tbl) or HasExplicitZeroCount(tbl)) then
             return 0
         end
-    end
-
-    local direct = FastReadDirectCount(tbl)
-    if direct > 0 then return direct end
-
-    if depth == 1 then
-        for i = 1, #TILE_GETTER_METHODS do
-            local fn = SafeIndex(tbl, TILE_GETTER_METHODS[i])
-            if type(fn) == "function" then
-                local ok, res = pcall(fn, tbl)
-                if not ok or res == nil then
-                    ok, res = pcall(fn)
-                end
-                if ok and res ~= nil then
-                    local n = UnwrapNumericValue(res, 0, tbl)
+        for i = 1, #DIRECT_COUNT_KEYS do
+            local v = SafeIndex(tbl, DIRECT_COUNT_KEYS[i])
+            if v ~= nil and type(v) ~= "boolean" then
+                if type(v) == "number" then
+                    if v > 0 and v <= 999999 then return math.floor(v) end
+                else
+                    local n = UnwrapNumericValue(v, 0, tbl)
                     if n > 0 then return n end
                 end
             end
         end
+        return 0
     end
 
-    visited = visited or {}
-    if visited[tbl] then return 0 end
-    visited[tbl] = true
+    local function IsCountKeyName(k)
+        if type(k) ~= "string" then return false end
+        local low = string.lower(k)
+        if low:find("stack", 1, true) ~= nil or low:find("max", 1, true) ~= nil
+            or low:find("limit", 1, true) ~= nil or low:find("size", 1, true) ~= nil
+            or low:find("cap", 1, true) ~= nil or low:find("price", 1, true) ~= nil
+            or low:find("cost", 1, true) ~= nil or low:find("order", 1, true) ~= nil
+            or low == "itemid" or low == "id" or low == "rarity" or low == "value"
+            or low == "level" or low == "mastery" or low == "owned" or low == "total"
+        then
+            return false
+        end
+        return low == "count" or low == "_count" or low == "amount" or low == "_amount"
+            or low == "quantity" or low == "_quantity" or low == "itemcount"
+            or low == "ownedcount" or low == "qty"
+            or low:find("count", 1, true) ~= nil
+            or low:find("quant", 1, true) ~= nil
+            or low:find("amount", 1, true) ~= nil
+    end
 
-    local bestGui = 0
-    local fnList = nil
+    local function IsBlockedSubTableKey(k)
+        if type(k) ~= "string" then return false end
+        local low = string.lower(k)
+        return low == "__index"
+            or low:find("config", 1, true) ~= nil
+            or low:find("def", 1, true) ~= nil
+            or low:find("static", 1, true) ~= nil
+            or low:find("stack", 1, true) ~= nil
+            or low:find("max", 1, true) ~= nil
+            or low:find("limit", 1, true) ~= nil
+            or low:find("cap", 1, true) ~= nil
+            or low:find("recipe", 1, true) ~= nil
+            or low:find("display", 1, true) ~= nil
+            or low:find("index", 1, true) ~= nil
+            or low:find("price", 1, true) ~= nil
+            or low:find("cost", 1, true) ~= nil
+    end
 
-    for k, v in pairs(tbl) do
-        if IsCountKeyName(k) then
-            local n = UnwrapNumericValue(v, 0, tbl)
-            if n > 0 then return n end
-        elseif typeof(v) == "Instance" then
-            if v:IsA("GuiObject") then
-                local gn = ExtractGuiStackCount(v, allowPlainGuiDigits == true)
-                if gn > bestGui then bestGui = gn end
-            elseif v:IsA("IntValue") or v:IsA("NumberValue") or v:IsA("StringValue") then
-                local vn = UnwrapNumericValue(v, 0)
-                if vn > bestGui then bestGui = vn end
+    -- Đã loại bỏ hoàn toàn GetStack / getStack / GetStacks / getStacks (trả về MaxStack = 99)
+    local TILE_GETTER_METHODS = {
+        "GetCount", "getCount", "GetQuantity", "getQuantity",
+        "GetAmount", "getAmount", "GetItemCount", "getItemCount",
+        "GetOwnedCount", "getOwnedCount"
+    }
+
+    ExtractExplicitCount = function(tbl, depth, visited, allowPlainGuiDigits, expectedId)
+        depth = (depth or 0) + 1
+        if depth > 3 then return 0 end
+        local tv = type(tbl)
+        if tv == "number" or tv == "string" or tv == "userdata" or typeof(tbl) == "Instance" then
+            if typeof(tbl) == "Instance" and tbl:IsA("GuiObject") then
+                return ExtractGuiStackCount(tbl, allowPlainGuiDigits == true)
             end
-        elseif depth == 1 and type(v) == "function" and GET_UPVALUES_FN then
-            fnList = fnList or {}
-            if #fnList < 12 then
-                fnList[#fnList + 1] = v
+            return UnwrapNumericValue(tbl, 0)
+        end
+        if tv ~= "table" then return 0 end
+        if IsStaticItemDefinition(tbl) or HasExplicitZeroCount(tbl) then return 0 end
+
+        if expectedId ~= nil and depth > 1 then
+            local subId = rawget(tbl, "ItemId") or rawget(tbl, "itemId")
+            if subId ~= nil and subId ~= expectedId and tostring(subId) ~= tostring(expectedId) then
+                return 0
             end
         end
-    end
-    if bestGui > 0 then return bestGui end
 
-    if depth == 1 and fnList then
-        for i = 1, #fnList do
-            local okU, ups = pcall(GET_UPVALUES_FN, fnList[i])
-            if okU and type(ups) == "table" then
-                for _, uv in pairs(ups) do
-                    if typeof(uv) == "Instance" then
-                        if uv:IsA("IntValue") or uv:IsA("NumberValue") then
-                            local vn = UnwrapNumericValue(uv, 0)
-                            if vn > 0 then return vn end
-                        end
-                    elseif type(uv) == "table" and not visited[uv] and not IsStaticItemDefinition(uv)
-                        and uv ~= InventoryController and uv ~= ItemConfig and uv ~= ItemService
-                    then
-                        local uvId = rawget(uv, "ItemId") or rawget(uv, "itemId")
-                        if expectedId == nil or uvId == nil or uvId == expectedId or tostring(uvId) == tostring(expectedId) then
-                            local uc = FastReadDirectCount(uv)
-                            if uc == 0 and uvId == nil and rawget(uv, "Name") == nil and rawget(uv, "Rarity") == nil then
-                                uc = UnwrapNumericValue(uv, 1)
-                            end
-                            if uc > 0 then return uc end
-                        end
+        local direct = FastReadDirectCount(tbl)
+        if direct > 0 then return direct end
+
+        if depth == 1 then
+            for i = 1, #TILE_GETTER_METHODS do
+                local fn = SafeIndex(tbl, TILE_GETTER_METHODS[i])
+                if type(fn) == "function" then
+                    local ok, res = pcall(fn, tbl)
+                    if not ok or res == nil then
+                        ok, res = pcall(fn)
+                    end
+                    if ok and res ~= nil then
+                        local n = UnwrapNumericValue(res, 0, tbl)
+                        if n > 0 then return n end
                     end
                 end
             end
         end
-    end
 
-    local mt = getmetatable(tbl)
-    if type(mt) == "table" and type(mt.__index) == "table"
-        and mt.__index ~= InventoryController and mt.__index ~= ItemConfig and mt.__index ~= ItemService
-        and not visited[mt.__index]
-    then
-        local mc = ExtractExplicitCount(mt.__index, depth, visited, allowPlainGuiDigits, expectedId)
-        if mc > 0 then return mc end
-    end
+        visited = visited or {}
+        if visited[tbl] then return 0 end
+        visited[tbl] = true
 
-    for k, sub in pairs(tbl) do
-        if type(sub) == "table" and k ~= "__index" and not visited[sub]
-            and sub ~= InventoryController and sub ~= ItemConfig and sub ~= ItemService
-        then
-            local c = ExtractExplicitCount(sub, depth, visited, allowPlainGuiDigits, expectedId)
-            if c > 0 then return c end
+        local bestGui = 0
+        for k, v in pairs(tbl) do
+            if IsCountKeyName(k) then
+                local n = UnwrapNumericValue(v, 0, tbl)
+                if n > 0 then return n end
+            elseif typeof(v) == "Instance" then
+                if v:IsA("GuiObject") then
+                    local gn = ExtractGuiStackCount(v, allowPlainGuiDigits == true)
+                    if gn > bestGui then bestGui = gn end
+                elseif v:IsA("IntValue") or v:IsA("NumberValue") or v:IsA("StringValue") then
+                    local vn = UnwrapNumericValue(v, 0)
+                    if vn > bestGui then bestGui = vn end
+                end
+            end
         end
-    end
-    return 0
-end
+        if bestGui > 0 then return bestGui end
 
-local function InvalidateInventoryCache()
-    LastServerInvFetchTick = 0
-    TilesSnapshotClock = -999
-    ServiceTablesClock = -999
-    PlayerGuiCountClock = -999
-    CachedServiceTables = nil
-    LastGcMatScanAt = 0
-end
-
-FetchServerInventory = function(forceFresh)
-    if not forceFresh and ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < 15) then
-        return CachedServerInv, false
-    end
-    if not forceFresh and CachedServerInvReady and (LastServerInvFetchTick > 0) and (tick() - LastServerInvFetchTick < 2.5) then
-        return CachedServerInv, true
+        for k, sub in pairs(tbl) do
+            if type(sub) == "table"
+                and not IsBlockedSubTableKey(k)
+                and not visited[sub]
+                and sub ~= InventoryController and sub ~= ItemConfig and sub ~= ItemService
+            then
+                local c = ExtractExplicitCount(sub, depth, visited, allowPlainGuiDigits, expectedId)
+                if c > 0 then return c end
+            end
+        end
+        return 0
     end
 
-    local commf = CommF()
-    if not commf then
-        return CachedServerInv, CachedServerInvReady
+    InvalidateInventoryCache = function()
+        LastServerInvFetchTick = 0
+        TilesSnapshotClock = -999
+        ServiceTablesClock = -999
+        PlayerGuiCountClock = -999
+        CachedServiceTables = nil
+        LastGcMatScanAt = 0
     end
 
-    if not ServerInvInFlight then
-        ServerInvInFlight = true
-        LastServerInvFetchTick = tick()
-        task.spawn(function()
-            local ok, inv = pcall(function()
-                return commf:InvokeServer("getInventory")
-            end)
-            if ok and type(inv) == "table" and next(inv) ~= nil then
-                local newMap = {}
-                local newExplicit = {}
-                for k, item in pairs(inv) do
-                    if type(item) == "table" and not HasExplicitZeroCount(item) then
-                        local nm = rawget(item, "Name") or rawget(item, "DisplayName") or rawget(item, "StorageKey")
-                            or item.Name or item.DisplayName or item.StorageKey
-                            or (type(k) == "string" and k or nil)
-                        if type(nm) == "string" and nm ~= "" then
-                            local explicitC = tonumber(
-                                rawget(item, "Count") or rawget(item, "count")
-                                or rawget(item, "Quantity") or rawget(item, "quantity")
-                                or rawget(item, "Amount") or rawget(item, "amount")
-                                or rawget(item, "Qty") or rawget(item, "qty")
-                                or SafeIndex(item, "Count") or SafeIndex(item, "count")
-                                or SafeIndex(item, "Quantity") or SafeIndex(item, "Amount")
-                            ) or 0
-                            explicitC = (explicitC > 0) and math.floor(explicitC) or 0
-                            local c = (explicitC > 0) and explicitC or 1
-                            local k1 = string.lower(nm)
-                            local k2 = k1:gsub("%s+", "")
-                            local k3 = k1:gsub("[^%w]", "")
-                            newMap[k1] = math.max(newMap[k1] or 0, c)
-                            newMap[k2] = math.max(newMap[k2] or 0, c)
-                            newMap[k3] = math.max(newMap[k3] or 0, c)
-                            if explicitC > 0 then
-                                newExplicit[k1] = math.max(newExplicit[k1] or 0, explicitC)
-                                newExplicit[k2] = math.max(newExplicit[k2] or 0, explicitC)
-                                newExplicit[k3] = math.max(newExplicit[k3] or 0, explicitC)
-                            end
-                            local itemMas = tonumber(item.Mastery or item.Level or 0) or 0
-                            if itemMas > 0 then
-                                if k3 == "dragonheart" then
-                                    getgenv().CurrentDragonheartMastery = math.max(tonumber(getgenv().CurrentDragonheartMastery) or 0, itemMas)
-                                elseif k3 == "dragonstorm" then
-                                    getgenv().CurrentDragonstormMastery = math.max(tonumber(getgenv().CurrentDragonstormMastery) or 0, itemMas)
+    FetchServerInventory = function(forceFresh)
+        if not forceFresh and ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < 15) then
+            return CachedServerInv, false
+        end
+        if not forceFresh and CachedServerInvReady and (LastServerInvFetchTick > 0) and (tick() - LastServerInvFetchTick < 2.2) then
+            return CachedServerInv, true
+        end
+
+        local commf = CommF()
+        if not commf then
+            return CachedServerInv, CachedServerInvReady
+        end
+
+        if not ServerInvInFlight then
+            ServerInvInFlight = true
+            LastServerInvFetchTick = tick()
+            task.spawn(function()
+                local ok, inv = pcall(function()
+                    return commf:InvokeServer("getInventory")
+                end)
+                if ok and type(inv) == "table" and next(inv) ~= nil then
+                    local newMap = {}
+                    local newExplicit = {}
+                    local sawMatOrStack = false
+                    for k, item in pairs(inv) do
+                        if type(item) == "table" and not HasExplicitZeroCount(item) then
+                            local nm = rawget(item, "Name") or rawget(item, "DisplayName") or rawget(item, "StorageKey")
+                                or item.Name or item.DisplayName or item.StorageKey
+                                or (type(k) == "string" and k or nil)
+                            if type(nm) == "string" and nm ~= "" then
+                                local explicitC = tonumber(
+                                    rawget(item, "Count") or rawget(item, "count")
+                                    or rawget(item, "Quantity") or rawget(item, "quantity")
+                                    or rawget(item, "Amount") or rawget(item, "amount")
+                                    or rawget(item, "Qty") or rawget(item, "qty")
+                                    or SafeIndex(item, "Count") or SafeIndex(item, "count")
+                                    or SafeIndex(item, "Quantity") or SafeIndex(item, "Amount")
+                                ) or 0
+                                explicitC = (explicitC > 0) and math.floor(explicitC) or 0
+                                local c = (explicitC > 0) and explicitC or 1
+                                local itemType = tostring(rawget(item, "Type") or item.Type or "")
+                                if itemType == "Material" or explicitC > 1 then
+                                    sawMatOrStack = true
+                                end
+                                RegisterNormalizedCount(newMap, nm, c)
+                                if explicitC > 0 then
+                                    RegisterNormalizedCount(newExplicit, nm, explicitC)
+                                end
+                                local k3 = string.lower(nm):gsub("[^%w]", "")
+                                local itemMas = tonumber(item.Mastery or item.Level or 0) or 0
+                                if itemMas > 0 then
+                                    if k3 == "dragonheart" then
+                                        getgenv().CurrentDragonheartMastery = math.max(tonumber(getgenv().CurrentDragonheartMastery) or 0, itemMas)
+                                    elseif k3 == "dragonstorm" then
+                                        getgenv().CurrentDragonstormMastery = math.max(tonumber(getgenv().CurrentDragonstormMastery) or 0, itemMas)
+                                    end
                                 end
                             end
+                        elseif type(k) == "string" and type(item) == "number" and item > 0 then
+                            sawMatOrStack = true
+                            RegisterNormalizedCount(newMap, k, item)
+                            RegisterNormalizedCount(newExplicit, k, item)
                         end
-                    elseif type(k) == "string" and type(item) == "number" and item > 0 then
-                        local nVal = math.floor(item)
-                        local k1 = string.lower(k)
-                        local k2 = k1:gsub("%s+", "")
-                        local k3 = k1:gsub("[^%w]", "")
-                        newMap[k1] = math.max(newMap[k1] or 0, nVal)
-                        newMap[k2] = math.max(newMap[k2] or 0, nVal)
-                        newMap[k3] = math.max(newMap[k3] or 0, nVal)
-                        newExplicit[k1] = math.max(newExplicit[k1] or 0, nVal)
-                        newExplicit[k2] = math.max(newExplicit[k2] or 0, nVal)
-                        newExplicit[k3] = math.max(newExplicit[k3] or 0, nVal)
                     end
-                end
-                if next(newMap) ~= nil then
-                    CachedServerInv = newMap
-                    CachedServerExplicit = newExplicit
-                    CachedServerInvReady = true
-                    ServerInvEmptyInBFNew = false
-                    getgenv().DojoInventoryAuthoritative = true
-                elseif LocalPlayer:FindFirstChild("DataLoaded") then
+                    if next(newMap) ~= nil then
+                        CachedServerInv = newMap
+                        CachedServerExplicit = newExplicit
+                        CachedServerHasStackCounts = sawMatOrStack
+                        CachedServerInvReady = true
+                        ServerInvEmptyInBFNew = false
+                        getgenv().DojoInventoryAuthoritative = true
+                    elseif LocalPlayer:FindFirstChild("DataLoaded") then
+                        ServerInvEmptyInBFNew = true
+                        ServerInvEmptyConfirmedAt = os.clock()
+                    end
+                elseif ok and LocalPlayer:FindFirstChild("DataLoaded") then
                     ServerInvEmptyInBFNew = true
                     ServerInvEmptyConfirmedAt = os.clock()
                 end
-            elseif ok and LocalPlayer:FindFirstChild("DataLoaded") then
-                ServerInvEmptyInBFNew = true
-                ServerInvEmptyConfirmedAt = os.clock()
-            end
-            LastServerInvFetchTick = tick()
-            ServerInvInFlight = false
-        end)
-    end
-
-    local waitEnd = tick() + (forceFresh and 2.5 or 1.6)
-    while ServerInvInFlight and tick() < waitEnd do
-        task.wait(0.05)
-    end
-    return CachedServerInv, CachedServerInvReady
-end
-
-local ExtraControllerModules = {}
-do
-    local requireStarted = false
-    local requireFinished = false
-    local scannedExtraControllers = false
-
-    local function markInventoryReadyNow()
-        if not InventoryReady then
-            InventoryReady = true
-            InventoryReadyAt = os.clock()
-        end
-    end
-
-    local function tryLoadReplicationModule()
-        local candNames = {
-            "ItemReplicationService",
-            "ItemReplicationController",
-            "ItemReplicationClient",
-            "InventoryService",
-            "InventoryReplica",
-            "InventoryController",
-            "ItemController",
-            "ReplicaController"
-        }
-        for i = 1, #candNames do
-            local mod = ReplicatedStorage:FindFirstChild(candNames[i])
-                or ReplicatedStorage:FindFirstChild(candNames[i], true)
-            if mod and mod:IsA("ModuleScript") then
-                local ok, res = pcall(require, mod)
-                if ok and res ~= nil then
-                    ItemService = ItemService or res
-                    ExtraControllerModules[mod] = res
-                end
-            end
-        end
-
-        if not scannedExtraControllers then
-            scannedExtraControllers = true
-            local ctrls = ReplicatedStorage:FindFirstChild("Controllers")
-            if ctrls then
-                for _, mod in ipairs(ctrls:GetChildren()) do
-                    if mod:IsA("ModuleScript") and not ExtraControllerModules[mod] then
-                        local low = string.lower(mod.Name)
-                        if low:find("item", 1, true) or low:find("invent", 1, true) or low:find("replica", 1, true) or low:find("data", 1, true) then
-                            task.spawn(function()
-                                local ok, res = pcall(require, mod)
-                                if ok and type(res) == "table" then
-                                    ExtraControllerModules[mod] = res
-                                    ItemService = ItemService or res
-                                end
-                            end)
-                        end
-                    end
-                end
-            end
-        end
-        return ItemService
-    end
-
-    InitInventoryModules = function(timeout)
-        if InventoryReady and InventoryController and ItemConfig then
-            if not ItemService then pcall(tryLoadReplicationModule) end
-            return true
-        end
-        if not requireStarted then
-            requireStarted = true
-            task.spawn(function()
-                pcall(function()
-                    InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
-                end)
-                pcall(function()
-                    ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig)
-                end)
-                pcall(tryLoadReplicationModule)
-                requireFinished = true
+                LastServerInvFetchTick = tick()
+                ServerInvInFlight = false
             end)
         end
 
-        local isFirstAttempt = not InventoryInitAttempted
-        local waitBudget = isFirstAttempt and math.max(tonumber(timeout) or 0.6, 2.5) or (tonumber(timeout) or 0.4)
-        local waitMod = tick() + waitBudget
-        while not requireFinished and tick() < waitMod do
+        local waitEnd = tick() + (forceFresh and 2.8 or 1.8)
+        while ServerInvInFlight and tick() < waitEnd do
             task.wait(0.05)
         end
-        if not InventoryController or not ItemConfig then
-            return false
-        end
-
-        local initWait = tonumber(timeout) or (isFirstAttempt and 3.0 or 0)
-        InventoryInitAttempted = true
-        if not InventoryReady then
-            if initWait and initWait > 0 then
-                local deadline = tick() + initWait
-                repeat
-                    local ready = false
-                    pcall(function()
-                        ready = InventoryController:GetIfInitialized() == true
-                    end)
-                    if ready then
-                        markInventoryReadyNow()
-                        return true
-                    end
-                    task.wait(0.08)
-                until tick() >= deadline
-            else
-                pcall(function()
-                    if InventoryController:GetIfInitialized() == true then
-                        markInventoryReadyNow()
-                    end
-                end)
-            end
-        end
-        return InventoryController ~= nil and ItemConfig ~= nil
+        return CachedServerInv, CachedServerInvReady
     end
 
-    WaitInventoryReady = function(maxWaitSec)
-        if getgenv().DojoInventoryAuthoritative == true and (InventoryReady or CachedServerInvReady) then
-            return true
-        end
+    do
+        local requireStarted = false
+        local requireFinished = false
+        local scannedExtraControllers = false
 
-        local budget = math.max(tonumber(maxWaitSec) or 10.0, 1.5)
-        local started = tick()
-        local deadline = started + budget
-
-        while not LocalPlayer:FindFirstChild("DataLoaded") and tick() < math.min(deadline, started + 6.0) do
-            task.wait(0.10)
-        end
-
-        task.spawn(function()
-            FetchServerInventory(true)
-        end)
-
-        InitInventoryModules(math.min(3.5, math.max(deadline - tick(), 0.5)))
-
-        while tick() < deadline do
-            if InventoryController and not InventoryReady then
-                pcall(function()
-                    if InventoryController:GetIfInitialized() == true then
-                        markInventoryReadyNow()
-                    end
-                end)
+        local function markInventoryReadyNow()
+            if not InventoryReady then
+                InventoryReady = true
+                InventoryReadyAt = os.clock()
             end
+        end
 
-            if InventoryReady and InventoryController then
-                local okT, tiles = pcall(function()
-                    return InventoryController:GetTiles()
-                end)
-                if okT and type(tiles) == "table" then
-                    if next(tiles) ~= nil then
-                        local srvWait = math.min(deadline, tick() + 1.0)
-                        while ServerInvInFlight and tick() < srvWait do
-                            task.wait(0.05)
-                        end
-                        getgenv().DojoInventoryAuthoritative = true
-                        TilesSnapshotClock = -999
-                        return true
-                    elseif InventoryReadyAt and (os.clock() - InventoryReadyAt >= 2.5) then
-                        EmptyTilesConfirmed = true
-                        getgenv().DojoInventoryAuthoritative = true
-                        TilesSnapshotClock = -999
-                        return true
+        local function tryLoadReplicationModule()
+            local candNames = {
+                "ItemReplicationService", "ItemReplicationController", "ItemReplicationClient",
+                "InventoryService", "InventoryReplica", "ItemController", "ReplicaController"
+            }
+            for i = 1, #candNames do
+                local mod = ReplicatedStorage:FindFirstChild(candNames[i]) or ReplicatedStorage:FindFirstChild(candNames[i], true)
+                if mod and mod:IsA("ModuleScript") then
+                    local ok, res = pcall(require, mod)
+                    if ok and res ~= nil then
+                        ItemService = ItemService or res
+                        ExtraControllerModules[mod] = res
                     end
                 end
             end
+            if not scannedExtraControllers then
+                scannedExtraControllers = true
+                local ctrls = ReplicatedStorage:FindFirstChild("Controllers")
+                if ctrls then
+                    for _, mod in ipairs(ctrls:GetChildren()) do
+                        if mod:IsA("ModuleScript") and not ExtraControllerModules[mod] then
+                            local low = string.lower(mod.Name)
+                            if low:find("item", 1, true) or low:find("invent", 1, true) or low:find("replica", 1, true) then
+                                task.spawn(function()
+                                    local ok, res = pcall(require, mod)
+                                    if ok and type(res) == "table" then
+                                        ExtraControllerModules[mod] = res
+                                        ItemService = ItemService or res
+                                    end
+                                end)
+                            end
+                        end
+                    end
+                end
+            end
+            return ItemService
+        end
 
-            if CachedServerInvReady then
-                getgenv().DojoInventoryAuthoritative = true
+        InitInventoryModules = function(timeout)
+            if InventoryReady and InventoryController and ItemConfig then
+                if not ItemService then pcall(tryLoadReplicationModule) end
                 return true
             end
-            task.wait(0.10)
-        end
-
-        if InventoryReady then
-            EmptyTilesConfirmed = true
-            getgenv().DojoInventoryAuthoritative = true
-            TilesSnapshotClock = -999
-            return true
-        end
-        return CachedServerInvReady
-    end
-end
-
-local QueryServiceCountById
-do
-  local liveServiceList = {}
-  local cachedGetters = nil
-  local lastSvcCount = -1
-
-  local function getLiveServiceTables()
-    local now = os.clock()
-    if #liveServiceList > 0 and (now - ServiceTablesClock < 0.45) then
-      return liveServiceList
-    end
-    ServiceTablesClock = now
-    table.clear(liveServiceList)
-
-    local seen = {}
-    local function addValue(val, depth)
-      if depth > 5 or val == nil or val == ItemConfig then return end
-      local tv = type(val)
-      if tv == "table" then
-        if seen[val] or (rawget(val, "Display") ~= nil and rawget(val, "Index") ~= nil) then
-          return
-        end
-        seen[val] = true
-        liveServiceList[#liveServiceList + 1] = val
-        if depth < 5 then
-          local n = 0
-          for _, sub in pairs(val) do
-            n = n + 1
-            if n > 450 then break end
-            local ts = type(sub)
-            if ts == "table" or (ts == "function" and depth < 4) then
-              addValue(sub, depth + 1)
+            if not requireStarted then
+                requireStarted = true
+                task.spawn(function()
+                    pcall(function() InventoryController = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory) end)
+                    pcall(function() ItemConfig = ItemConfig or require(ReplicatedStorage.ItemConfig) end)
+                    pcall(tryLoadReplicationModule)
+                    requireFinished = true
+                end)
             end
-          end
-          local mt = getmetatable(val)
-          if type(mt) == "table" and type(mt.__index) == "table" then
-            addValue(mt.__index, depth + 1)
-          end
-        end
-      elseif tv == "function" and GET_UPVALUES_FN and depth < 5 and not seen[val] then
-        seen[val] = true
-        local okU, ups = pcall(GET_UPVALUES_FN, val)
-        if okU and type(ups) == "table" then
-          for _, uv in pairs(ups) do
-            if type(uv) == "table" or type(uv) == "function" then
-              addValue(uv, depth + 1)
+
+            local isFirstAttempt = not InventoryInitAttempted
+            local waitBudget = isFirstAttempt and math.max(tonumber(timeout) or 0.6, 2.5) or (tonumber(timeout) or 0.4)
+            local waitMod = tick() + waitBudget
+            while not requireFinished and tick() < waitMod do
+                task.wait(0.05)
             end
-          end
-        end
-      end
-    end
-
-    addValue(ItemService, 0)
-    addValue(InventoryController, 0)
-    for _, modTbl in pairs(ExtraControllerModules) do
-      addValue(modTbl, 0)
-    end
-    return liveServiceList
-  end
-
-  local function readCountFromTable(tbl, id, idStr, targetLow, targetCompact)
-    local direct = (id ~= nil and rawget(tbl, id))
-      or (idStr ~= nil and rawget(tbl, idStr))
-      or (targetLow ~= "" and rawget(tbl, targetLow))
-      or (targetCompact ~= "" and rawget(tbl, targetCompact))
-
-    if direct ~= nil then
-      local td = type(direct)
-      if td == "table" or td == "userdata" or td == "function" then
-        local c = (td == "table") and ExtractExplicitCount(direct, 0, nil, false, id) or 0
-        if c > 0 then return c end
-        local u = UnwrapNumericValue(direct, 0)
-        if u > 0 then return u end
-      elseif td == "number" and direct >= 1 and direct <= 99999 and math.floor(direct) == direct then
-        local hasOwned = (next(OwnedTileItemIds) ~= nil)
-        local keys, ownedHits, unownedHits, hasDup = 0, 0, 0, false
-        local seenV, okMap, isSeq = {}, true, true
-        for k, v in pairs(tbl) do
-          keys = keys + 1
-          if keys > 400 or type(v) ~= "number" or v < 0 or math.floor(v) ~= v then
-            okMap = false
-            break
-          end
-          if type(k) ~= "number" or k < 1 or k > 400 or v == k then
-            isSeq = false
-          end
-          if hasOwned then
-            if OwnedTileItemIds[k] or OwnedTileItemIds[tostring(k)] then
-              ownedHits = ownedHits + 1
-            elseif v > 0 then
-              unownedHits = unownedHits + 1
+            if not InventoryController or not ItemConfig then
+                return false
             end
-          end
-          if seenV[v] then hasDup = true else seenV[v] = true end
-        end
-        if okMap and keys >= 1 and not (isSeq and not hasDup and ownedHits == 0) then
-          if (hasOwned and ownedHits >= 1 and unownedHits <= math.max(15, ownedHits * 2)) or (not hasOwned and hasDup) then
-            return direct
-          end
-        end
-      end
-    end
 
-    local scanned = 0
-    for _, entry in pairs(tbl) do
-      scanned = scanned + 1
-      if scanned > 1000 then break end
-      if type(entry) == "table" and not IsStaticItemDefinition(entry) then
-        if id ~= nil and rawget(entry, 1) == id and type(rawget(entry, 2)) == "number" and rawget(entry, 3) == nil then
-          local tup = math.floor(rawget(entry, 2))
-          if tup >= 1 and tup <= 99999 then return tup end
-        end
-        local inner = entry
-        local eId = SafeIndex(inner, "ItemId") or SafeIndex(inner, "Id") or SafeIndex(inner, "itemId")
-        if not eId then
-          local sub = rawget(inner, "_value") or rawget(inner, "Value") or rawget(inner, "Data")
-          if type(sub) == "table" and not IsStaticItemDefinition(sub) then
-            inner = sub
-            eId = SafeIndex(inner, "ItemId") or SafeIndex(inner, "Id") or SafeIndex(inner, "itemId")
-          end
-        end
-        local matched = (id ~= nil and eId ~= nil and (eId == id or tostring(eId) == idStr))
-        if not matched and targetLow ~= "" then
-          local nm = SafeIndex(inner, "Name") or SafeIndex(inner, "DisplayName") or SafeIndex(inner, "StorageKey")
-          if type(nm) == "string" and nm ~= "" then
-            local low = string.lower(nm)
-            matched = (low == targetLow or low:gsub("%s+", "") == targetCompact)
-          end
-        end
-        if matched then
-          local c = ExtractExplicitCount(inner, 0, nil, false, id)
-          if c > 0 then return c end
-        end
-      end
-    end
-    return 0
-  end
-
-  QueryServiceCountById = function(id, targetLow, targetCompact)
-    targetLow = targetLow or ""
-    targetCompact = targetCompact or ""
-    if not id and targetLow == "" then return 0 end
-    local idStr = id ~= nil and tostring(id) or nil
-
-    local svcList = {}
-    if ItemService then svcList[#svcList + 1] = ItemService end
-    if InventoryController then svcList[#svcList + 1] = InventoryController end
-    for _, m in pairs(ExtraControllerModules) do
-      if m ~= ItemService and m ~= InventoryController then
-        svcList[#svcList + 1] = m
-      end
-    end
-
-    if not cachedGetters or #svcList ~= lastSvcCount then
-      lastSvcCount = #svcList
-      cachedGetters = {}
-      for _, svc in ipairs(svcList) do
-        if type(svc) == "table" then
-          local sources = { svc }
-          local mt = getmetatable(svc)
-          if type(mt) == "table" and type(mt.__index) == "table" then
-            sources[#sources + 1] = mt.__index
-          end
-          for _, src in ipairs(sources) do
-            for k, fn in pairs(src) do
-              if type(k) == "string" and type(fn) == "function" then
-                local low = string.lower(k)
-                if (low == "count" or low == "get" or low:sub(1, 3) == "get" or low:sub(1, 4) == "read" or low:sub(1, 4) == "find")
-                  and low ~= "gettiles" and low ~= "getifinitialized"
-                  and not low:find("config", 1, true) and not low:find("max", 1, true)
-                  and not low:find("limit", 1, true) and not low:find("cap", 1, true)
-                  and not low:find("price", 1, true) and not low:find("cost", 1, true)
-                  and not low:find("rarity", 1, true) and not low:find("order", 1, true)
-                  and not low:find("stacksize", 1, true)
-                  and (low == "count" or low == "get" or low:find("count", 1, true) ~= nil
-                    or low:find("quant", 1, true) ~= nil or low:find("amount", 1, true) ~= nil
-                    or low:find("owned", 1, true) ~= nil or low:find("stack", 1, true) ~= nil
-                    or low:find("item", 1, true) ~= nil or low:find("entry", 1, true) ~= nil)
-                then
-                  cachedGetters[#cachedGetters + 1] = { svc = svc, fn = fn }
+            local initWait = tonumber(timeout) or (isFirstAttempt and 3.0 or 0)
+            InventoryInitAttempted = true
+            if not InventoryReady then
+                if initWait and initWait > 0 then
+                    local deadline = tick() + initWait
+                    repeat
+                        local ready = false
+                        pcall(function() ready = InventoryController:GetIfInitialized() == true end)
+                        if ready then
+                            markInventoryReadyNow()
+                            return true
+                        end
+                        task.wait(0.08)
+                    until tick() >= deadline
+                else
+                    pcall(function()
+                        if InventoryController:GetIfInitialized() == true then
+                            markInventoryReadyNow()
+                        end
+                    end)
                 end
-              end
             end
-          end
+            return InventoryController ~= nil and ItemConfig ~= nil
         end
-      end
-    end
 
-    local best = 0
-    if id ~= nil and cachedGetters then
-      for i = 1, #cachedGetters do
-        local g = cachedGetters[i]
-        for _, withSelf in ipairs({ true, false }) do
-          local ok, res = pcall(function()
-            if withSelf then return g.fn(g.svc, id) end
-            return g.fn(id)
-          end)
-          if ok and res ~= nil then
-            local n = (type(res) == "table") and ExtractExplicitCount(res, 0, nil, true, id) or UnwrapNumericValue(res, 0)
-            if n > best then best = n end
-          end
-        end
-        if best > 0 then return best end
-      end
-    end
-
-    local tables = getLiveServiceTables()
-    for i = 1, #tables do
-      local tbl = tables[i]
-      if tbl ~= ItemService and tbl ~= InventoryController then
-        local c = readCountFromTable(tbl, id, idStr, targetLow, targetCompact)
-        if c > best then best = c end
-      end
-    end
-    return best
-  end
-end
-
-local ScanPlayerGuiItemCount
-do
-  local guiById, guiByName, guiByIcon, guiIconOcc = {}, {}, {}, {}
-  local SKIP_GUIS = { Chat = true, BubbleChat = true, Backpack = true, TouchGui = true, Freecam = true }
-
-  local function findSlotRoot(inst)
-    local cur = inst
-    for _ = 1, 5 do
-      if not cur or not cur:IsA("GuiObject") then break end
-      local par = cur.Parent
-      if not par then break end
-      if par:IsA("ScrollingFrame") or par:FindFirstChildWhichIsA("UIGridLayout") ~= nil then
-        return cur
-      end
-      cur = par
-    end
-    return nil
-  end
-
-  local function refreshGuiCounts()
-    local now = os.clock()
-    if now - PlayerGuiCountClock < 0.45 then return end
-    PlayerGuiCountClock = now
-    table.clear(guiById); table.clear(guiByName); table.clear(guiByIcon); table.clear(guiIconOcc)
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return end
-    local seenSlotIcons = {}
-    for _, sGui in ipairs(pg:GetChildren()) do
-      if sGui ~= StatusGui and sGui:IsA("ScreenGui") and sGui.Enabled and not SKIP_GUIS[sGui.Name] then
-        for _, d in ipairs(sGui:GetDescendants()) do
-          if d:IsA("GuiObject") then
-            local aId = d:GetAttribute("ItemId") or d:GetAttribute("Id") or d:GetAttribute("itemId")
-            if aId ~= nil then
-              guiById[tostring(aId)] = math.max(guiById[tostring(aId)] or 0, ExtractGuiStackCount(d, true))
+        WaitInventoryReady = function(maxWaitSec)
+            if getgenv().DojoInventoryAuthoritative == true and (InventoryReady or CachedServerInvReady) then
+                return true
             end
-            local aNm = d:GetAttribute("ItemName") or d:GetAttribute("StorageKey") or d:GetAttribute("Name")
-            if type(aNm) == "string" and aNm ~= "" then
-              local low, c = string.lower(aNm), ExtractGuiStackCount(d, true)
-              if c > 0 then
-                guiByName[low] = math.max(guiByName[low] or 0, c)
-                guiByName[low:gsub("%s+", "")] = math.max(guiByName[low:gsub("%s+", "")] or 0, c)
-              end
+            local budget = math.max(tonumber(maxWaitSec) or 10.0, 1.5)
+            local started = tick()
+            local deadline = started + budget
+
+            while not LocalPlayer:FindFirstChild("DataLoaded") and tick() < math.min(deadline, started + 6.0) do
+                task.wait(0.10)
             end
-            if d:IsA("ImageLabel") or d:IsA("ImageButton") then
-              local dig = tostring(d.Image or ""):match("(%d%d%d%d%d+)")
-              local slot = dig and findSlotRoot(d)
-              if slot then
-                local slotMap = seenSlotIcons[slot]
-                if not slotMap then
-                  slotMap = {}
-                  seenSlotIcons[slot] = slotMap
+            task.spawn(function() FetchServerInventory(true) end)
+            InitInventoryModules(math.min(3.5, math.max(deadline - tick(), 0.5)))
+
+            while tick() < deadline do
+                if InventoryController and not InventoryReady then
+                    pcall(function()
+                        if InventoryController:GetIfInitialized() == true then
+                            markInventoryReadyNow()
+                        end
+                    end)
                 end
-                if not slotMap[dig] then
-                  local c = ExtractGuiStackCount(slot, true)
-                  if c > 0 then
-                    slotMap[dig] = true
-                    guiIconOcc[dig] = (guiIconOcc[dig] or 0) + 1
-                    guiByIcon[dig] = math.max(guiByIcon[dig] or 0, c)
-                  end
+                if InventoryReady and InventoryController then
+                    local okT, tiles = pcall(function() return InventoryController:GetTiles() end)
+                    if okT and type(tiles) == "table" then
+                        if next(tiles) ~= nil then
+                            local srvWait = math.min(deadline, tick() + 1.2)
+                            while ServerInvInFlight and tick() < srvWait do
+                                task.wait(0.05)
+                            end
+                            getgenv().DojoInventoryAuthoritative = true
+                            TilesSnapshotClock = -999
+                            return true
+                        elseif InventoryReadyAt and (os.clock() - InventoryReadyAt >= 2.5) then
+                            EmptyTilesConfirmed = true
+                            getgenv().DojoInventoryAuthoritative = true
+                            TilesSnapshotClock = -999
+                            return true
+                        end
+                    end
                 end
-              end
+                if CachedServerInvReady then
+                    getgenv().DojoInventoryAuthoritative = true
+                    return true
+                end
+                task.wait(0.10)
             end
-          end
-        end
-      end
-    end
-  end
 
-  ScanPlayerGuiItemCount = function(id, namesMap, iconList, uniqueIconsMap)
-    refreshGuiCounts()
-    local best = (id ~= nil) and (guiById[tostring(id)] or 0) or 0
-    if type(namesMap) == "table" then
-      for k in pairs(namesMap) do best = math.max(best, guiByName[k] or 0) end
-    end
-    if best == 0 and type(iconList) == "table" then
-      for i = 1, #iconList do
-        local dig = iconList[i]
-        if ((not uniqueIconsMap) or ((uniqueIconsMap[dig] or 0) <= 1)) and (guiIconOcc[dig] == 1) then
-          best = math.max(best, guiByIcon[dig] or 0)
-        end
-      end
-    end
-    return best
-  end
-end
-
-local GetVerifiedGcCount
-do
-  local cachedByName, cachedById = {}, {}
-  local gcFirstDone, gcRunning, lastGcClock = false, false, -999
-
-  local function startGcScan()
-    if gcRunning or type(getgc) ~= "function" then return end
-    gcRunning = true
-    task.spawn(function()
-      local byName, byId = {}, {}
-      local ok, gcList = pcall(getgc, true)
-      if ok and type(gcList) == "table" then
-        for i = 1, #gcList do
-          local v = gcList[i]
-          if type(v) == "table" and not IsStaticItemDefinition(v) and not HasExplicitZeroCount(v) then
-            local iType = rawget(v, "Type")
-            local vId = rawget(v, "ItemId") or rawget(v, "itemId")
-            if (type(iType) == "string" and iType ~= "") or rawget(v, "UID") ~= nil or rawget(v, "Uid") ~= nil or vId ~= nil then
-              local c = FastReadDirectCount(v)
-              if c == 0 then
-                local sub = rawget(v, "Data") or rawget(v, "_value") or rawget(v, "Value")
-                if type(sub) == "table" and not IsStaticItemDefinition(sub) then
-                  c = FastReadDirectCount(sub)
-                end
-              end
-              if c > 0 and c <= 99999 then
-                local nm = rawget(v, "Name") or rawget(v, "DisplayName") or rawget(v, "StorageKey")
-                if type(nm) == "string" and nm ~= "" then
-                  local k1 = string.lower(nm)
-                  byName[k1] = math.max(byName[k1] or 0, c)
-                  byName[k1:gsub("%s+", "")] = math.max(byName[k1:gsub("%s+", "")] or 0, c)
-                  byName[k1:gsub("[^%w]", "")] = math.max(byName[k1:gsub("[^%w]", "")] or 0, c)
-                end
-                if vId ~= nil then
-                  local sId = tostring(vId)
-                  byId[sId] = math.max(byId[sId] or 0, c)
-                end
-              end
+            if InventoryReady then
+                EmptyTilesConfirmed = true
+                getgenv().DojoInventoryAuthoritative = true
+                TilesSnapshotClock = -999
+                return true
             end
-          end
-          if i % 9000 == 0 then task.wait() end
+            return CachedServerInvReady
         end
-      end
-      cachedByName, cachedById = byName, byId
-      lastGcClock = os.clock()
-      LastGcMatScanAt = tick()
-      gcFirstDone = true
-      gcRunning = false
-    end)
-  end
-
-  GetVerifiedGcCount = function(targetLow, targetCompact, matchedId)
-    if type(getgc) ~= "function" then return 0 end
-    local minInt = (LastGcMatScanAt == 0) and 0.4 or 2.0
-    if not gcFirstDone or LastGcMatScanAt == 0 or (os.clock() - lastGcClock >= minInt) then
-      startGcScan()
     end
-    if not gcFirstDone then
-      local w = tick() + 1.4
-      while not gcFirstDone and tick() < w do task.wait(0.05) end
-    end
-    local alpha = targetLow and targetLow:gsub("[^%w]", "") or ""
-    local c1 = cachedByName[targetLow] or cachedByName[targetCompact] or cachedByName[alpha] or 0
-    local c2 = matchedId and (cachedById[tostring(matchedId)] or 0) or 0
-    return math.max(c1, c2)
-  end
-end
 
-local ScanControllerItem
-do
-  local itemIdMetaCache, snapshotByKey, iconUsage = {}, {}, {}
-  local snapshotPopulated, triedSilentMount = false, false
+    -- Quét dự phòng Client Service (chỉ nhận bảng vật phẩm sở hữu thật có unownedHits == 0, chặn 100% bảng MaxStack = 99)
+    local QueryServiceCountById
+    do
+        local liveServiceList = {}
 
-  local function extractIcons(cfg)
-    local icons, seen = {}, {}
-    local function walk(t, d)
-      if d > 3 or type(t) ~= "table" then return end
-      for k, v in pairs(t) do
-        local kl = type(k) == "string" and string.lower(k) or ""
-        if kl ~= "price" and kl ~= "value" and kl ~= "cost" and kl ~= "itemid" and kl ~= "id" then
-          if type(v) == "string" or type(v) == "number" then
-            local dig = tostring(v):match("(%d%d%d%d%d+)")
-            if dig and not seen[dig] then
-              seen[dig] = true
-              icons[#icons + 1] = dig
+        local function getLiveServiceTables()
+            local now = os.clock()
+            if #liveServiceList > 0 and (now - ServiceTablesClock < 0.45) then
+                return liveServiceList
             end
-          elseif type(v) == "table" then
-            walk(v, d + 1)
-          end
-        end
-      end
-    end
-    walk(cfg, 1)
-    return icons
-  end
-
-  local function getMetaForId(id)
-    if itemIdMetaCache[id] ~= nil then return itemIdMetaCache[id] end
-    local okCfg, cfg = pcall(function()
-      local m = ItemConfig.match(id)
-      if (type(m) == "table" or type(m) == "userdata") and type(m.unwrap) == "function" then
-        return m:unwrap()
-      end
-      return m
-    end)
-    if okCfg and type(cfg) == "table" then
-      local names, hasAny = {}, false
-      local function addNm(s)
-        if type(s) == "string" and s ~= "" then
-          local low = string.lower(s)
-          names[low] = true
-          names[low:gsub("%s+", "")] = true
-          names[low:gsub("[^%w]", "")] = true
-          hasAny = true
-        end
-      end
-      if type(cfg.Display) == "table" then addNm(cfg.Display.Name); addNm(cfg.Display.DisplayName) end
-      if type(cfg.Index) == "table" then addNm(cfg.Index.StorageKey); addNm(cfg.Index.Name) end
-      addNm(cfg.Name); addNm(cfg.DisplayName); addNm(cfg.StorageKey)
-      if hasAny then
-        local meta = { names = names, icons = extractIcons(cfg) }
-        itemIdMetaCache[id] = meta
-        return meta
-      end
-    end
-    return nil
-  end
-
-  local function refreshTilesSnapshot()
-    local now = os.clock()
-    if now - TilesSnapshotClock < (snapshotPopulated and 0.40 or 0.12) then return end
-    TilesSnapshotClock = now
-    table.clear(snapshotByKey); table.clear(OwnedTileItemIds); table.clear(iconUsage)
-    snapshotPopulated = false
-
-    if InitInventoryModules(0.5) and InventoryController and ItemConfig then
-      if not InventoryReady then
-        pcall(function()
-          if InventoryController:GetIfInitialized() == true then
-            InventoryReady = true
-            InventoryReadyAt = InventoryReadyAt or os.clock()
-          end
-        end)
-      end
-      local okTiles, tiles = pcall(function() return InventoryController:GetTiles() or {} end)
-      if okTiles and type(tiles) == "table" then
-        local resolvedCount = 0
-        local seenTiles, seenMeta = {}, {}
-        for _, tile in pairs(tiles) do
-          if type(tile) == "table" and not seenTiles[tile] and not HasExplicitZeroCount(tile) then
-            seenTiles[tile] = true
-            local id = SafeIndex(tile, "ItemId") or SafeIndex(tile, "Id") or SafeIndex(tile, "itemId")
-            if id ~= nil then
-              OwnedTileItemIds[id] = true
-              OwnedTileItemIds[tostring(id)] = true
-              local meta = getMetaForId(id)
-              if meta then
-                resolvedCount = resolvedCount + 1
-                if not seenMeta[meta] then
-                  seenMeta[meta] = true
-                  for i = 1, #meta.icons do
-                    local ic = meta.icons[i]
-                    iconUsage[ic] = (iconUsage[ic] or 0) + 1
-                  end
+            ServiceTablesClock = now
+            table.clear(liveServiceList)
+            local seen = {}
+            local function addValue(val, depth)
+                if depth > 4 or type(val) ~= "table" or val == ItemConfig or seen[val] then return end
+                if IsStaticItemDefinition(val) then return end
+                seen[val] = true
+                liveServiceList[#liveServiceList + 1] = val
+                if depth < 4 then
+                    local n = 0
+                    for k, sub in pairs(val) do
+                        n = n + 1
+                        if n > 300 then break end
+                        if type(sub) == "table" and not IsBlockedSubTableKey(k) then
+                            addValue(sub, depth + 1)
+                        end
+                    end
                 end
-                local c = ExtractExplicitCount(tile, 0, nil, true, id)
-                for key in pairs(meta.names) do
-                  local prev = snapshotByKey[key]
-                  if not prev then
-                    snapshotByKey[key] = { id = id, meta = meta, explicitSum = c, instances = 1, tileCount = c }
-                  else
-                    prev.explicitSum = prev.explicitSum + c
-                    prev.instances = prev.instances + 1
-                    prev.tileCount = (prev.explicitSum > 0) and prev.explicitSum or ((prev.instances > 1) and prev.instances or 0)
-                  end
-                end
-              end
             end
-          end
+            addValue(ItemService, 0)
+            addValue(InventoryController, 0)
+            for _, modTbl in pairs(ExtraControllerModules) do
+                addValue(modTbl, 0)
+            end
+            return liveServiceList
         end
-        if InventoryReady and resolvedCount == 0 and next(tiles) == nil and InventoryReadyAt and (os.clock() - InventoryReadyAt >= 2.5) then
-          EmptyTilesConfirmed = true
+
+        QueryServiceCountById = function(id, namesSet)
+            if id == nil then return 0 end
+            local idStr = tostring(id)
+            local best = 0
+            local hasOwned = (next(OwnedTileItemIds) ~= nil)
+            local tables = getLiveServiceTables()
+
+            for i = 1, #tables do
+                local tbl = tables[i]
+                if tbl ~= ItemService and tbl ~= InventoryController then
+                    local direct = rawget(tbl, id) or rawget(tbl, idStr)
+                    if type(direct) == "table" then
+                        local c = ExtractExplicitCount(direct, 0, nil, false, id)
+                        if c > best then best = c end
+                    elseif type(direct) == "number" and hasOwned and direct >= 1 and direct <= 99999 and math.floor(direct) == direct then
+                        local keys, ownedHits, unownedHits, okMap = 0, 0, 0, true
+                        for k, v in pairs(tbl) do
+                            keys = keys + 1
+                            if keys > 350 or type(v) ~= "number" or v < 0 or math.floor(v) ~= v then
+                                okMap = false
+                                break
+                            end
+                            if OwnedTileItemIds[k] or OwnedTileItemIds[tostring(k)] then
+                                ownedHits = ownedHits + 1
+                            elseif v > 0 then
+                                unownedHits = unownedHits + 1
+                                break
+                            end
+                        end
+                        if okMap and ownedHits >= 1 and unownedHits == 0 and direct > best then
+                            best = direct
+                        end
+                    end
+                end
+            end
+            return best
         end
-        snapshotPopulated = InventoryReady and ((resolvedCount > 0) or (EmptyTilesConfirmed and next(tiles) == nil))
-        if snapshotPopulated then getgenv().DojoInventoryAuthoritative = true end
-      end
     end
-  end
 
-  ScanControllerItem = function(itemName, needCount)
-    local targetLow = string.lower(tostring(itemName or ""))
-    local targetCompact, targetAlpha = targetLow:gsub("%s+", ""), targetLow:gsub("[^%w]", "")
-    if targetLow == "" then return false, 0, nil, false end
+    local ScanPlayerGuiItemCount
+    do
+        local guiById, guiByName = {}, {}
+        local SKIP_GUIS = { Chat = true, BubbleChat = true, Backpack = true, TouchGui = true, Freecam = true }
 
-    refreshTilesSnapshot()
-    local hit = snapshotByKey[targetLow] or snapshotByKey[targetCompact] or snapshotByKey[targetAlpha]
-    if hit then
-      local best = 0
-      if needCount ~= false then
-        if LastServerInvFetchTick == 0 or (tick() - LastServerInvFetchTick >= 2.5) then
-          FetchServerInventory(LastServerInvFetchTick == 0)
+        local function refreshGuiCounts()
+            local now = os.clock()
+            if now - PlayerGuiCountClock < 0.45 then return end
+            PlayerGuiCountClock = now
+            table.clear(guiById)
+            table.clear(guiByName)
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            if not pg then return end
+            for _, sGui in ipairs(pg:GetChildren()) do
+                if sGui ~= StatusGui and sGui:IsA("ScreenGui") and sGui.Enabled and not SKIP_GUIS[sGui.Name] then
+                    for _, d in ipairs(sGui:GetDescendants()) do
+                        if d:IsA("GuiObject") and d.Visible and IsGuiChainVisible(d, sGui) then
+                            local aId = d:GetAttribute("ItemId") or d:GetAttribute("Id") or d:GetAttribute("itemId")
+                            if aId ~= nil then
+                                local c = ExtractGuiStackCount(d, true)
+                                if c > 0 then
+                                    guiById[tostring(aId)] = math.max(guiById[tostring(aId)] or 0, c)
+                                end
+                            end
+                            local aNm = d:GetAttribute("ItemName") or d:GetAttribute("StorageKey") or d:GetAttribute("Name")
+                            if type(aNm) == "string" and aNm ~= "" then
+                                local c = ExtractGuiStackCount(d, true)
+                                if c > 0 then
+                                    RegisterNormalizedCount(guiByName, aNm, c)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
         end
-        if CachedServerInvReady then
-          best = CachedServerExplicit[targetLow] or CachedServerExplicit[targetCompact] or CachedServerExplicit[targetAlpha] or 0
+
+        ScanPlayerGuiItemCount = function(id, hit, rawName)
+            refreshGuiCounts()
+            local best = (id ~= nil) and (guiById[tostring(id)] or 0) or 0
+            local byNm = LookupNormalizedCount(guiByName, hit, rawName)
+            return math.max(best, byNm)
         end
-        if best == 0 then
-          best = hit.resolvedCount or hit.tileCount or 0
-        end
-        if best == 0 then
-          best = QueryServiceCountById(hit.id, targetLow, targetCompact)
-        end
-        if best == 0 then
-          best = ScanPlayerGuiItemCount(hit.id, hit.meta and hit.meta.names, hit.meta and hit.meta.icons, iconUsage)
-        end
-        if best == 0 then
-          best = GetVerifiedGcCount(targetLow, targetCompact, hit.id)
-        end
-        if best > 0 then hit.resolvedCount = best end
-      end
-      return true, best, hit.id, snapshotPopulated
     end
-    return false, 0, nil, snapshotPopulated
-  end
-end
 
-local function HasDojoItem(itemName)
-  if type(itemName) ~= "string" or itemName == "" then return false end
-  if getgenv().DojoInventoryAuthoritative ~= true then WaitInventoryReady(12.0) end
-  local targetLow = string.lower(itemName)
-  local targetCompact, targetAlpha = targetLow:gsub("%s+", ""), targetLow:gsub("[^%w]", "")
-  local ctrlExists, _, _, tilesPopulated = ScanControllerItem(itemName, false)
-  if ctrlExists then return true end
-  if tilesPopulated then
-    return CachedServerInvReady and ((CachedServerInv[targetLow] or CachedServerInv[targetCompact] or CachedServerInv[targetAlpha] or 0) >= 1) or false
-  end
-  local invMap, serverReady = FetchServerInventory(false)
-  return serverReady and ((invMap[targetLow] or invMap[targetCompact] or invMap[targetAlpha] or 0) >= 1) or false
-end
-return InvalidateInventoryCache, ScanControllerItem, HasDojoItem end)() -- ====== END INVENTORY CHECK FIX ======
+    do
+        local itemIdMetaCache, snapshotByKey = {}, {}
+        local snapshotPopulated = false
+
+        local function getMetaForId(id)
+            if itemIdMetaCache[id] ~= nil then return itemIdMetaCache[id] end
+            local okCfg, cfg = pcall(function()
+                local m = ItemConfig.match(id)
+                if (type(m) == "table" or type(m) == "userdata") and type(m.unwrap) == "function" then
+                    return m:unwrap()
+                end
+                return m
+            end)
+            if okCfg and type(cfg) == "table" then
+                local names, hasAny = {}, false
+                local function addNm(s)
+                    if AddNameVariants(names, s) then
+                        hasAny = true
+                    end
+                end
+                if type(cfg.Display) == "table" then
+                    addNm(cfg.Display.Name)
+                    addNm(cfg.Display.DisplayName)
+                end
+                if type(cfg.Index) == "table" then
+                    addNm(cfg.Index.StorageKey)
+                    addNm(cfg.Index.Name)
+                end
+                addNm(cfg.Name)
+                addNm(cfg.DisplayName)
+                addNm(cfg.StorageKey)
+                if hasAny then
+                    local meta = { names = names }
+                    itemIdMetaCache[id] = meta
+                    return meta
+                end
+            end
+            return nil
+        end
+
+        local function refreshTilesSnapshot()
+            local now = os.clock()
+            if now - TilesSnapshotClock < (snapshotPopulated and 0.40 or 0.12) then return end
+            TilesSnapshotClock = now
+            table.clear(snapshotByKey)
+            table.clear(OwnedTileItemIds)
+            snapshotPopulated = false
+
+            if InitInventoryModules(0.5) and InventoryController and ItemConfig then
+                if not InventoryReady then
+                    pcall(function()
+                        if InventoryController:GetIfInitialized() == true then
+                            InventoryReady = true
+                            InventoryReadyAt = InventoryReadyAt or os.clock()
+                        end
+                    end)
+                end
+                local okTiles, tiles = pcall(function() return InventoryController:GetTiles() or {} end)
+                if okTiles and type(tiles) == "table" then
+                    local resolvedCount = 0
+                    local seenTiles = {}
+                    for _, tile in pairs(tiles) do
+                        if type(tile) == "table" and not seenTiles[tile] and not HasExplicitZeroCount(tile) then
+                            seenTiles[tile] = true
+                            local id = SafeIndex(tile, "ItemId") or SafeIndex(tile, "Id") or SafeIndex(tile, "itemId")
+                            if id ~= nil then
+                                OwnedTileItemIds[id] = true
+                                OwnedTileItemIds[tostring(id)] = true
+                                local meta = getMetaForId(id)
+                                if meta then
+                                    resolvedCount = resolvedCount + 1
+                                    local c = ExtractExplicitCount(tile, 0, nil, true, id)
+                                    for key in pairs(meta.names) do
+                                        local prev = snapshotByKey[key]
+                                        if not prev then
+                                            snapshotByKey[key] = { id = id, meta = meta, explicitSum = c, instances = 1, tileCount = c }
+                                        else
+                                            prev.explicitSum = prev.explicitSum + c
+                                            prev.instances = prev.instances + 1
+                                            prev.tileCount = (prev.explicitSum > 0) and prev.explicitSum or ((prev.instances > 1) and prev.instances or 0)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if InventoryReady and resolvedCount == 0 and next(tiles) == nil and InventoryReadyAt and (os.clock() - InventoryReadyAt >= 2.5) then
+                        EmptyTilesConfirmed = true
+                    end
+                    snapshotPopulated = InventoryReady and ((resolvedCount > 0) or (EmptyTilesConfirmed and next(tiles) == nil))
+                    if snapshotPopulated then
+                        getgenv().DojoInventoryAuthoritative = true
+                    end
+                end
+            end
+        end
+
+        ScanControllerItem = function(itemName, needCount)
+            local keys = {}
+            if not AddNameVariants(keys, itemName) then
+                return false, 0, nil, false
+            end
+
+            refreshTilesSnapshot()
+            local hit = nil
+            for k in pairs(keys) do
+                hit = snapshotByKey[k]
+                if hit then break end
+            end
+
+            if hit then
+                local best = 0
+                if needCount ~= false then
+                    if not CachedServerInvReady or LastServerInvFetchTick == 0 or (tick() - LastServerInvFetchTick >= 2.2) then
+                        FetchServerInventory(LastServerInvFetchTick == 0)
+                    end
+                    if CachedServerInvReady then
+                        best = LookupNormalizedCount(CachedServerExplicit, hit, itemName)
+                        if best == 0 then
+                            best = LookupNormalizedCount(CachedServerInv, hit, itemName)
+                        end
+                    end
+                    -- Chỉ dùng bộ đếm dự phòng phía Client khi getInventory không trả về dữ liệu stack nguyên liệu
+                    if best == 0 and not (CachedServerInvReady and CachedServerHasStackCounts) then
+                        best = hit.resolvedCount or hit.tileCount or 0
+                        if best == 0 then
+                            best = QueryServiceCountById(hit.id, hit.meta and hit.meta.names)
+                        end
+                        if best == 0 then
+                            best = ScanPlayerGuiItemCount(hit.id, hit, itemName)
+                        end
+                    end
+                    if best > 0 then
+                        hit.resolvedCount = best
+                    end
+                end
+                return true, best, hit.id, snapshotPopulated
+            end
+            return false, 0, nil, snapshotPopulated
+        end
+    end
+
+    HasDojoItem = function(itemName)
+        if type(itemName) ~= "string" or itemName == "" then return false end
+        if getgenv().DojoInventoryAuthoritative ~= true then
+            WaitInventoryReady(12.0)
+        end
+        local ctrlExists, _, _, tilesPopulated = ScanControllerItem(itemName, false)
+        if ctrlExists then return true end
+        if tilesPopulated then
+            return CachedServerInvReady and (LookupNormalizedCount(CachedServerInv, nil, itemName) >= 1) or false
+        end
+        local invMap, serverReady = FetchServerInventory(false)
+        return serverReady and (LookupNormalizedCount(invMap, nil, itemName) >= 1) or false
+    end
+
+    return InvalidateInventoryCache, ScanControllerItem, HasDojoItem
+end)() -- ====== END INVENTORY CHECK FIX ======
 
 local function GetMobLevel(mob)
     local hum = mob:FindFirstChild("Humanoid")
