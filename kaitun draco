@@ -11113,667 +11113,1142 @@ end
 
 CollectBlazeEmbersNow = CollectNearbyBlazeEmbers
 
-local function EnsureVolcanicMagnet(customEmberTargetOnly)
-    local emberOnlyGoal = tonumber(customEmberTargetOnly)
-    if not emberOnlyGoal then
-        SetDojoStatus("Đang đồng bộ kho đồ & nguyên liệu Volcanic Magnet...")
-        RefreshAllBeltsUI(true)
-        if GetMaterialCount("Volcanic Magnet") >= 1 then
-            SetDojoStatus("Đã có sẵn Volcanic Magnet -> Chuẩn bị tìm Đảo Núi Lửa!")
+getgenv().DontHopSameServer          = (getgenv().DontHopSameServer == nil) and true or getgenv().DontHopSameServer
+getgenv().CacheSeconds               = tonumber(getgenv().CacheSeconds) or 60
+getgenv().HopMaxPlayers              = tonumber(getgenv().HopMaxPlayers) or 5
+getgenv().AutoHopNearPlayers         = (getgenv().AutoHopNearPlayers == nil) and true or getgenv().AutoHopNearPlayers
+getgenv().CraftMatAutoHopNearPlayers = (getgenv().CraftMatAutoHopNearPlayers == nil) and true or getgenv().CraftMatAutoHopNearPlayers
+getgenv().CraftMatNearDistance       = tonumber(getgenv().CraftMatNearDistance) or tonumber(getgenv().NearDistance) or 150
+getgenv().CraftMatNearCheckEvery     = tonumber(getgenv().CraftMatNearCheckEvery) or tonumber(getgenv().NearCheckEvery) or 0.5
+getgenv().CraftMatAutoHopCooldown    = tonumber(getgenv().CraftMatAutoHopCooldown) or tonumber(getgenv().AutoHopCooldown) or 8
+
+local EnsureVolcanicMagnet
+do
+    local CraftHopLastPulledAt  = 0
+    local CraftHopCachedServers = nil
+    local CraftHopTriedJobIds   = {}
+    local lastCraftHopClock     = 0
+
+    local HYDRA_ARENA_CENTER    = Vector3.new(5285, 1005, 395)
+    local DRAGON_CREW_FALLBACK_1 = CFrame.new(6709.76, 92.0, -1139.03)
+    local DRAGON_CREW_FALLBACK_2 = CFrame.new(7014.84, 215.0, -1024.29)
+
+    local function HasAnyServerEntry(tbl)
+        if type(tbl) ~= "table" then return false end
+        for _ in pairs(tbl) do
             return true
         end
+        return false
+    end
 
-        local scrapNeed = 10
-        if GetMaterialCount("Scrap Metal") < scrapNeed then
-            SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet...")
-            local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
-            local sIdx = 1
-            SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
-            FarmUntil(
-                function(mob)
-                    local n = string.lower(mob.Name)
-                    return n:find("pirate millionaire", 1, true) or n:find("pistol billionaire", 1, true)
-                end,
-                function()
-                    local cur = GetMaterialCount("Scrap Metal")
-                    SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
-                    return cur >= scrapNeed
-                end,
-                function()
-                    if #scrapSpawns > 0 then
-                        TweenTo(scrapSpawns[sIdx], 220)
-                        sIdx = (sIdx % #scrapSpawns) + 1
-                    else
-                        TweenTo(SCRAP_FARM_POS, 220)
-                    end
-                    task.wait(0.8)
+    local function ClearCraftHopTeleportPopup()
+        pcall(function()
+            GuiService:ClearError()
+        end)
+        pcall(function()
+            local coreGui = game:GetService("CoreGui")
+            local promptGui = coreGui:FindFirstChild("RobloxPromptGui")
+            local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
+            local errPrompt = overlay and overlay:FindFirstChild("ErrorPrompt")
+            if errPrompt and errPrompt.Visible then
+                local okArea = errPrompt:FindFirstChild("ButtonArea", true)
+                local btn = okArea and okArea:FindFirstChildWhichIsA("GuiButton", true)
+                if btn then ClickGuiButton(btn) end
+            end
+        end)
+    end
+
+    local function GetCraftBrowserServers(maxPlayers)
+        local cacheTtl = tonumber(getgenv().CacheSeconds) or 60
+        local cap = tonumber(maxPlayers) or tonumber(getgenv().HopMaxPlayers) or 5
+
+        if CraftHopLastPulledAt > 0 and CraftHopCachedServers and (os.time() - CraftHopLastPulledAt < cacheTtl) then
+            for jobId, info in pairs(CraftHopCachedServers) do
+                local cnt = type(info) == "table" and (tonumber(info.Count) or 99) or 99
+                if (not getgenv().DontHopSameServer or jobId ~= game.JobId)
+                    and not CraftHopTriedJobIds[jobId]
+                    and cnt >= 1 and cnt <= cap
+                then
+                    return CraftHopCachedServers
                 end
-            )
-        end
-    end
-
-    local emberNeed = emberOnlyGoal or 15
-    local rfHunter = GetDragonHunterRF()
-    local hydraSpawns = GetMobSpawnCFrames({ "hydra enforcer", "venomous assailant" })
-    local HYDRA_ARENA_POS = Vector3.new(5285, 1005, 395)
-
-    local hunterTaskCompleted = false
-    local questAcceptedAt = 0
-    local roundTargetEmber = emberNeed
-    local preExistingDoneLabels = {}
-    local notifConns = {}
-
-    local function IsHunterDoneText(rawText)
-        if type(rawText) ~= "string" or rawText == "" then return false end
-        local clean = string.lower(rawText):gsub("<[^>]->", "")
-        return clean:find("task completed", 1, true) ~= nil
-            or clean:find("head back to the dojo", 1, true) ~= nil
-            or clean:find("complete more tasks", 1, true) ~= nil
-    end
-
-    -- Ghi nhận các thông báo cũ đang mờ dần lúc vừa nhận Quest mới để không bắt nhầm
-    local function SnapshotOldDoneNotifications()
-        preExistingDoneLabels = {}
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        if not pg then return end
-        for _, obj in ipairs(pg:GetDescendants()) do
-            if (obj:IsA("TextLabel") or obj:IsA("TextButton"))
-                and not (StatusGui and obj:IsDescendantOf(StatusGui))
-                and obj.Visible
-                and IsHunterDoneText(obj.Text)
-            then
-                preExistingDoneLabels[obj] = true
             end
         end
+
+        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser") or ReplicatedStorage:WaitForChild("__ServerBrowser", 8)
+        if not browser then
+            return nil
+        end
+
+        local merged = {}
+        local suitableCount = 0
+
+        for page = 1, 100 do
+            local ok, data = pcall(function()
+                return browser:InvokeServer(page)
+            end)
+            if ok and HasAnyServerEntry(data) then
+                for jobId, v in pairs(data) do
+                    if type(jobId) == "string" and type(v) == "table" and not merged[jobId] then
+                        merged[jobId] = v
+                        local pCnt = tonumber(v.Count) or 99
+                        if (not getgenv().DontHopSameServer or jobId ~= game.JobId)
+                            and not CraftHopTriedJobIds[jobId]
+                            and pCnt >= 1 and pCnt <= cap
+                        then
+                            suitableCount = suitableCount + 1
+                        end
+                    end
+                end
+                if suitableCount >= 10 then
+                    break
+                end
+            end
+            task.wait(0.05)
+        end
+
+        if HasAnyServerEntry(merged) then
+            CraftHopLastPulledAt = os.time()
+            CraftHopCachedServers = merged
+            return merged
+        end
+        return nil
     end
 
-    -- Quét trực tiếp thông báo "Task completed! Head back to the Dojo..." đang hiện trên màn hình
-    local lastScreenPollAt = 0
-    local function CheckHunterScreenCompleted(throttled)
-        if hunterTaskCompleted then return true end
-        if throttled and (tick() - lastScreenPollAt < 0.25) then
-            return hunterTaskCompleted
+    local function IsInHydraSafeArea(pos)
+        if pos.Y >= 1175 and (pos - DRAGON_HUNTER_POS.Position).Magnitude <= 175 then
+            return true
         end
-        lastScreenPollAt = tick()
+        if (pos - HYDRA_PORTAL_1).Magnitude <= 55 or (pos - HYDRA_PORTAL_2).Magnitude <= 55 then
+            return true
+        end
+        return false
+    end
 
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        if not pg then return false end
+    local function IsNearAnySpawnCF(pos, spawnList, maxDist)
+        if type(spawnList) ~= "table" then return false end
+        for i = 1, #spawnList do
+            local cf = spawnList[i]
+            if typeof(cf) == "CFrame" and (pos - cf.Position).Magnitude <= maxDist then
+                return true
+            end
+        end
+        return false
+    end
 
-        local notifRoot = pg:FindFirstChild("Notifications") or pg
-        for _, obj in ipairs(notifRoot:GetDescendants()) do
-            if (obj:IsA("TextLabel") or obj:IsA("TextButton"))
-                and not (StatusGui and obj:IsDescendantOf(StatusGui))
-            then
-                local matched = obj.Visible and IsHunterDoneText(obj.Text)
-                if preExistingDoneLabels[obj] then
-                    if not matched then
-                        preExistingDoneLabels[obj] = nil
+    local function IsMyCharInCraftFarmZone(myPos, zoneKind, spawnList)
+        if zoneKind == "scrap" then
+            local flatDist = Vector2.new(myPos.X - SCRAP_FARM_POS.Position.X, myPos.Z - SCRAP_FARM_POS.Position.Z).Magnitude
+            return flatDist <= 1350 or IsNearAnySpawnCF(myPos, spawnList, 850)
+        elseif zoneKind == "hydra_tree" then
+            if IsInHydraSafeArea(myPos) then return false end
+            local flatDist = Vector2.new(myPos.X - HYDRA_ARENA_CENTER.X, myPos.Z - HYDRA_ARENA_CENTER.Z).Magnitude
+            return myPos.Y < 1175 and flatDist <= 1850
+        elseif zoneKind == "hydra_ember" then
+            if IsInHydraSafeArea(myPos) then return false end
+            local flatDist = Vector2.new(myPos.X - HYDRA_MOB_POS.Position.X, myPos.Z - HYDRA_MOB_POS.Position.Z).Magnitude
+            return myPos.Y < 1175 and (flatDist <= 1500 or IsNearAnySpawnCF(myPos, spawnList, 850))
+        elseif zoneKind == "dragon_scale" then
+            if myPos.Y >= 750 or IsInHydraSafeArea(myPos) then return false end
+            local d1 = (myPos - DRAGON_CREW_FALLBACK_1.Position).Magnitude
+            local d2 = (myPos - DRAGON_CREW_FALLBACK_2.Position).Magnitude
+            return d1 <= 1150 or d2 <= 1150 or IsNearAnySpawnCF(myPos, spawnList, 850)
+        end
+        return false
+    end
+
+    local function FindNearbyPlayerAtCraftZone(focusPart, zoneKind, spawnList)
+        if getgenv().CraftMatAutoHopNearPlayers == false or getgenv().AutoHopNearPlayers == false then
+            return nil, nil
+        end
+        local myRoot = HumanoidRootPart()
+        if not myRoot then
+            return nil, nil
+        end
+        if not IsMyCharInCraftFarmZone(myRoot.Position, zoneKind, spawnList) then
+            return nil, nil
+        end
+
+        local nearLimit = math.max(tonumber(getgenv().CraftMatNearDistance) or tonumber(getgenv().NearDistance) or 150, 60)
+        local bestPlr, bestDist = nil, math.huge
+        local checkHydraSafe = (zoneKind ~= "scrap")
+
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                local oChar = p.Character
+                local oHRP = oChar and oChar:FindFirstChild("HumanoidRootPart")
+                local oHum = oChar and oChar:FindFirstChildOfClass("Humanoid")
+                if oHRP and (not oHum or oHum.Health > 0) then
+                    local oPos = oHRP.Position
+                    if not (checkHydraSafe and IsInHydraSafeArea(oPos)) then
+                        local dMe = (oPos - myRoot.Position).Magnitude
+                        local dFocus = (focusPart and focusPart.Parent) and (oPos - focusPart.Position).Magnitude or math.huge
+                        local d = math.min(dMe, dFocus)
+                        if d <= nearLimit and d < bestDist then
+                            bestPlr = p
+                            bestDist = d
+                        end
                     end
-                elseif matched and (tick() - questAcceptedAt >= 0.8) then
-                    hunterTaskCompleted = true
+                end
+            end
+        end
+
+        if bestPlr then
+            return bestPlr, math.floor(bestDist)
+        end
+        return nil, nil
+    end
+
+    local function HopServerFromCraftMaterial(tagLabel, reason, forceBypassCooldown)
+        if getgenv().CraftMatAutoHopNearPlayers == false or getgenv().AutoHopNearPlayers == false then
+            return false
+        end
+        local cd = math.max(tonumber(getgenv().CraftMatAutoHopCooldown) or tonumber(getgenv().AutoHopCooldown) or 8, 3)
+        if not forceBypassCooldown and lastCraftHopClock > 0 and (os.clock() - lastCraftHopClock < cd) then
+            return false
+        end
+        if lastCraftHopClock > 0 and (os.clock() - lastCraftHopClock < 2.5) then
+            return false
+        end
+        lastCraftHopClock = os.clock()
+
+        Farming = false
+        CurrentTargetFilter = nil
+        getgenv().VolcanoExtraHitTarget = nil
+        CombatState.CurrentMob = nil
+        CombatState.ReleaseBrought(false)
+        K4CancelMoveTween()
+        ClearCraftHopTeleportPopup()
+
+        local root = HumanoidRootPart()
+        if root then
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.new(root.Position.X, math.max(root.Position.Y + 145, 360), root.Position.Z)
+            end)
+        end
+
+        local maxP = math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2)
+        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser") or ReplicatedStorage:WaitForChild("__ServerBrowser", 8)
+        local tagStr = tostring(tagLabel or "Craft Mat")
+
+        SetDojoStatus(string.format("⚠️ [%s] %s -> Đang tìm Server vắng (<=%dp) để Hop...", tagStr, tostring(reason or "NearPlayer"), maxP))
+
+        if browser then
+            local servers = GetCraftBrowserServers(maxP)
+            if type(servers) == "table" then
+                local preferred, backup = {}, {}
+                for jobId, v in pairs(servers) do
+                    if type(jobId) == "string" and type(v) == "table" then
+                        if (not getgenv().DontHopSameServer or jobId ~= game.JobId) and not CraftHopTriedJobIds[jobId] then
+                            local pCnt = tonumber(v.Count) or 0
+                            local entry = {
+                                JobId = jobId,
+                                Players = pCnt,
+                                Region = v.Region,
+                            }
+                            if pCnt >= 1 and pCnt <= maxP then
+                                table.insert(preferred, entry)
+                            elseif pCnt >= 1 and pCnt <= 9 then
+                                table.insert(backup, entry)
+                            end
+                        end
+                    end
+                end
+
+                local pool = (#preferred > 0) and preferred or backup
+                for i = #pool, 2, -1 do
+                    local j = math.random(1, i)
+                    pool[i], pool[j] = pool[j], pool[i]
+                end
+
+                for idx = 1, math.min(#pool, 6) do
+                    local chosen = pool[idx]
+                    CraftHopTriedJobIds[chosen.JobId] = true
+                    ClearCraftHopTeleportPopup()
+                    SetDojoStatus(string.format("🚀 [%s Hop SV] %s -> Teleport sang SV (%dp) [%d/%d]...",
+                        tagStr, tostring(reason or "NearPlayer"), chosen.Players, idx, math.min(#pool, 6)))
+                    pcall(function()
+                        browser:InvokeServer("teleport", chosen.JobId)
+                    end)
+                    task.wait(2.8)
+                end
+            end
+        end
+
+        CraftHopLastPulledAt = 0
+        CraftHopCachedServers = nil
+        if HasAnyServerEntry(CraftHopTriedJobIds) then
+            CraftHopTriedJobIds = {}
+        end
+        ClearCraftHopTeleportPopup()
+
+        local hopFn = getgenv().DojoHopServerSea3
+        if type(hopFn) == "function" then
+            return hopFn(tagStr .. ": " .. tostring(reason or "NearPlayer"), maxP)
+        end
+        return false
+    end
+
+    local function RunZoneMobFarmWithAutoHop(opts)
+        LoadAttack()
+        local prevInterruptFn = ShouldInterruptForBlazeEmber
+        local prevCollectFn   = CollectBlazeEmbersNow
+        local spottedMidPlr, spottedMidDist = nil, nil
+        local lastNearPollAt  = 0
+        local sIdx            = 1
+        local spawnList       = (type(opts.spawns) == "table" and #opts.spawns > 0) and opts.spawns or { opts.fallbackCF }
+
+        CollectBlazeEmbersNow = opts.collectFn
+        ShouldInterruptForBlazeEmber = function()
+            if type(opts.extraInterruptCheck) == "function" and opts.extraInterruptCheck() then
+                return true
+            end
+            if opts.isDone() == true then
+                return true
+            end
+            local now = os.clock()
+            local checkInterval = math.clamp(tonumber(getgenv().CraftMatNearCheckEvery) or tonumber(getgenv().NearCheckEvery) or 0.5, 0.2, 2.0)
+            if now - lastNearPollAt >= checkInterval then
+                lastNearPollAt = now
+                local curMob = CombatState.CurrentMob
+                local mobHRP = curMob and curMob.Parent and curMob:FindFirstChild("HumanoidRootPart") or nil
+                local nearP, nearD = FindNearbyPlayerAtCraftZone(mobHRP, opts.zoneKind, spawnList)
+                if nearP then
+                    spottedMidPlr, spottedMidDist = nearP, nearD
                     return true
                 end
             end
-        end
-        return hunterTaskCompleted
-    end
-
-    -- Hook cả DescendantAdded LẪN GetPropertyChangedSignal("Text") để bắt ngay giây 0.01 khi chữ Task completed! vừa hiện
-    pcall(function()
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        if not pg then return end
-
-        local function hookLabel(obj)
-            if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return end
-            if StatusGui and obj:IsDescendantOf(StatusGui) then return end
-
-            local function evaluate()
-                if (tick() - questAcceptedAt >= 0.8) and not preExistingDoneLabels[obj] and IsHunterDoneText(obj.Text) then
-                    hunterTaskCompleted = true
-                end
-            end
-
-            task.defer(evaluate)
-            task.delay(0.15, evaluate)
-            local okSig, conn = pcall(function()
-                return obj:GetPropertyChangedSignal("Text"):Connect(evaluate)
-            end)
-            if okSig and conn then
-                table.insert(notifConns, conn)
-            end
-        end
-
-        for _, existing in ipairs(pg:GetDescendants()) do
-            if existing:IsA("TextLabel") or existing:IsA("TextButton") then
-                local pName = string.lower(existing:GetFullName())
-                if pName:find("notif", 1, true) then
-                    hookLabel(existing)
-                end
-            end
-        end
-
-        table.insert(notifConns, pg.DescendantAdded:Connect(hookLabel))
-    end)
-
-    ShouldInterruptForBlazeEmber = function()
-        if HasCollectibleBlazeEmber() then return true end
-        if CheckHunterScreenCompleted(true) then return true end
-        local cachedEmber = tonumber(MaterialCountCache["blaze ember"]) or 0
-        if cachedEmber >= roundTargetEmber then return true end
-        return false
-    end
-
-    local function ExtractHunterResponseInfo(res, depth)
-        depth = (depth or 0) + 1
-        if res == nil or depth > 4 then return "", nil, nil, false end
-        if type(res) == "string" then
-            return string.lower(res), nil, nil, false
-        end
-        if type(res) ~= "table" then
-            return "", nil, nil, false
-        end
-
-        local doneFlag = (res.Completed == true or res.Done == true or res.Finished == true)
-        local prog = tonumber(res.Progress or res.Current or res.Count)
-        local goal = tonumber(res.Goal or res.Target or res.Max or res.Required)
-        local parts = {}
-
-        for _, v in pairs(res) do
-            if type(v) == "string" then
-                table.insert(parts, string.lower(v))
-            elseif type(v) == "table" then
-                local subTxt, subP, subG, subDone = ExtractHunterResponseInfo(v, depth)
-                if subTxt ~= "" then table.insert(parts, subTxt) end
-                prog = prog or subP
-                goal = goal or subG
-                if subDone then doneFlag = true end
-            end
-        end
-
-        return table.concat(parts, " "), prog, goal, doneFlag
-    end
-
-    local function IsHunterQuestFinished(chk)
-        if hunterTaskCompleted then return true end
-        if chk == false or chk == nil then return true end
-
-        local txt, prog, goal, doneFlag = ExtractHunterResponseInfo(chk)
-        if doneFlag then return true end
-        if prog and goal and goal > 0 then
-            return prog >= goal
-        end
-        if txt == "" then return true end
-
-        if txt:find("task completed", 1, true)
-            or txt:find("head back", 1, true)
-            or txt:find("don't have", 1, true)
-            or txt:find("no quest", 1, true)
-            or txt:find("come back", 1, true)
-            or txt:find("already completed", 1, true)
-        then
-            return true
-        end
-
-        if txt:find("venomous", 1, true)
-            or txt:find("enforcer", 1, true)
-            or txt:find("tree", 1, true)
-            or txt:find("destroy", 1, true)
-            or txt:find("defeat", 1, true)
-        then
             return false
         end
-        return false
-    end
 
-    local BrokenTreeCooldown = {}
-    local function IsRealTreeModel(obj)
-        local low = string.lower(obj.Name)
-        if low:find("street", 1, true) or low:find("light", 1, true) or low:find("lamp", 1, true) or low:find("pole", 1, true) or low:find("lantern", 1, true) then
-            return false
-        end
-        if low == "tree" or low == "trees" or low:match("^tree[%d_%s]*$") or low:find("pinetree", 1, true) or low:find("palmtree", 1, true) or low:match("%f[%a]tree%f[%A]") then
-            return true
-        end
-        if obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Leaves", true) or obj:FindFirstChild("Foliage", true) then
-            return true
-        end
-        return false
-    end
-
-    local function GetHydraDestroyableTrees()
-        local dojoPos = DRAGON_HUNTER_POS.Position
-        local now = tick()
-        local list = {}
-        local map = Workspace:FindFirstChild("Map")
-        if not map then return list end
-
-        for _, obj in ipairs(map:GetDescendants()) do
-            if obj:IsA("Model")
-                and (not BrokenTreeCooldown[obj] or now >= BrokenTreeCooldown[obj])
-                and not string.lower(obj:GetFullName()):find("dojo", 1, true)
-                and IsRealTreeModel(obj)
-            then
-                local trunk = obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Wood", true)
-                local part = (trunk and trunk:IsA("BasePart") and trunk)
-                    or (trunk and trunk:FindFirstChildWhichIsA("BasePart", true))
-                    or obj.PrimaryPart
-                    or obj:FindFirstChildWhichIsA("BasePart", true)
-
-                if part and part:IsA("BasePart") and part.Transparency < 0.5 and part.CanCollide then
-                    local distDojo = (part.Position - dojoPos).Magnitude
-                    if distDojo >= 150 and distDojo <= 2800 and part.Position.Y > 820 and part.Position.Y < 1165 then
-                        local distArena = (part.Position - HYDRA_ARENA_POS).Magnitude
-                        table.insert(list, { model = obj, part = part, score = distArena })
-                    end
-                end
-            end
-        end
-
-        table.sort(list, function(a, b) return a.score < b.score end)
-        return list
-    end
-
-    local function SweepFinalEmbersAfterQuest()
-        for _ = 1, 4 do
-            task.wait(0.35)
-            CollectNearbyBlazeEmbers()
-            local c = GetMaterialCount("Blaze Ember", true)
-            SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", c, emberNeed)
-            if c >= emberNeed then break end
-        end
-    end
-
-    while GetMaterialCount("Blaze Ember", true) < emberNeed do
-        WaitCharacterReady(15)
-        CollectNearbyBlazeEmbers()
-        local curEmber = GetMaterialCount("Blaze Ember", true)
-        if curEmber >= emberNeed then break end
-
-        SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", curEmber, emberNeed)
-        SetDojoStatus(string.format("Đang về Dragon Hunter nhận Quest (%d/%d Blaze Ember)...", curEmber, emberNeed))
-
-        if not GoToDragonHunter() then
-            task.wait(1)
-            continue
-        end
-        task.wait(0.25)
-
-        -- Nhận & xác nhận rõ tên nhiệm vụ tại Dragon Hunter (tuyệt đối không đi đánh quái mù khi questText rỗng)
-        local questText = ""
-        local wantTrees, wantEnforcer, wantVenomous = false, false, false
-
-        for _ = 1, 3 do
-            SnapshotOldDoneNotifications()
-            hunterTaskCompleted = false
-            questText = ""
-
-            if rfHunter then
-                local okChk, checkRes = pcall(function()
-                    return rfHunter:InvokeServer({ Context = "Check" })
-                end)
-                if okChk then
-                    questText = select(1, ExtractHunterResponseInfo(checkRes))
-                end
-
-                local hasActiveTask = questText:find("venomous", 1, true)
-                    or questText:find("enforcer", 1, true)
-                    or questText:find("tree", 1, true)
-                    or questText:find("destroy", 1, true)
-                    or questText:find("defeat", 1, true)
-
-                if not hasActiveTask or IsHunterQuestFinished(checkRes) then
-                    task.wait(0.2)
-                    local okReq, reqRes = pcall(function()
-                        return rfHunter:InvokeServer({ Context = "RequestQuest" })
-                    end)
-                    if okReq then
-                        local reqTxt = select(1, ExtractHunterResponseInfo(reqRes))
-                        if reqTxt ~= "" then questText = reqTxt end
-                    end
-                    if not (questText:find("tree", 1, true) or questText:find("enforcer", 1, true) or questText:find("venomous", 1, true)) then
-                        task.wait(0.25)
-                        local okChk2, chk2 = pcall(function()
-                            return rfHunter:InvokeServer({ Context = "Check" })
-                        end)
-                        if okChk2 then
-                            local t2 = select(1, ExtractHunterResponseInfo(chk2))
-                            if t2 ~= "" then questText = t2 end
-                        end
-                    end
-                end
-            end
-
-            wantTrees    = questText:find("tree", 1, true) ~= nil or questText:find("destructible", 1, true) ~= nil or questText:find("destroy", 1, true) ~= nil
-            wantEnforcer = questText:find("enforcer", 1, true) ~= nil
-            wantVenomous = questText:find("venomous", 1, true) ~= nil
-
-            if wantTrees or wantEnforcer or wantVenomous then
-                break
-            end
-            GoToDragonHunter()
-            task.wait(0.5)
-        end
-
-        print("[DragonHunter] Quest hiện tại:", questText)
-        if not wantTrees and not wantEnforcer and not wantVenomous then
-            SetDojoStatus("Chưa nhận được Quest từ Dragon Hunter -> Đang thử nhận lại...")
-            task.wait(1.2)
-            continue
-        end
-
-        -- Mỗi nhiệm vụ Dragon Hunter cố định thưởng tối đa +3 Blaze Ember (10 Cây / 3 Venomous / 3 Enforcer)
-        local startEmber = GetMaterialCount("Blaze Ember", true)
-        roundTargetEmber = math.min(emberNeed, startEmber + 3)
-        questAcceptedAt = tick()
-
-        if wantTrees then
-            SetDojoStatus("NV Phá 10 Cây -> Kiểm tra Skill & bay xuống rừng cây Hydra...")
-            if type(getgenv().EnsureWorkingDragonTalon) == "function" then
-                getgenv().EnsureWorkingDragonTalon(true)
-            end
-            TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 18, 0)), 240)
-            task.wait(0.35)
-
-            local questStart = tick()
-            local treesDestroyed = 0
-
-            while not hunterTaskCompleted and (tick() - questStart < 55) do
-                CollectNearbyBlazeEmbers()
-                local newC = GetMaterialCount("Blaze Ember", true)
-                SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", newC, emberNeed)
-                if newC >= emberNeed
-                    or CheckHunterScreenCompleted(false)
-                    or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber())
-                    or treesDestroyed >= 10
-                then
-                    break
-                end
-
-                local treeList = GetHydraDestroyableTrees()
-                if #treeList == 0 then
-                    BrokenTreeCooldown = {}
-                    TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 15, 0)), 240)
-                    task.wait(0.8)
+        local okRun, errRun = pcall(function()
+            while true do
+                local _, hum, root = WaitCharacterReady(15)
+                if not hum or not root or hum.Health <= 0 then
+                    task.wait(1.0)
                 else
-                    for _, item in ipairs(treeList) do
-                        if hunterTaskCompleted or (tick() - questStart >= 55) then break end
-                        local tModel, tPart = item.model, item.part
-                        if tPart and tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide then
-                            SetDojoStatus(string.format("Đang phá cây Hydra (%d/10 cây)...", treesDestroyed))
-                            if type(getgenv().EnsureWorkingDragonTalon) == "function" then
-                                getgenv().EnsureWorkingDragonTalon(true)
-                            end
+                    if type(opts.onTick) == "function" then
+                        opts.onTick()
+                    end
+                    if opts.isDone() == true then
+                        break
+                    end
 
-                            local aimTarget = tPart.Position
-                            local standPos = aimTarget + Vector3.new(0, 2.5, 6.2)
-                            TweenTo(CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z)), 250)
+                    local nearPlr, nearDist = FindNearbyPlayerAtCraftZone(nil, opts.zoneKind, spawnList)
+                    if nearPlr then
+                        Farming = false
+                        K4CancelMoveTween()
+                        if type(opts.beforeHop) == "function" then
+                            opts.beforeHop()
+                        end
+                        if opts.isDone() == true then
+                            break
+                        end
+                        HopServerFromCraftMaterial(opts.hopTag, string.format("Có người ở gần (%s - %dm)", tostring(nearPlr.Name), nearDist or 0), false)
+                        task.wait(0.4)
+                        continue
+                    end
+
+                    EquipDragonTalon()
+                    CurrentTargetFilter = opts.filter
+                    local mob = GetNearestMob(opts.filter)
+                    if mob then
+                        spottedMidPlr, spottedMidDist = nil, nil
+                        Farming = true
+                        local killed = goo(mob)
+                        if killed and type(opts.onKill) == "function" then
+                            opts.onKill(mob)
+                        end
+                        if opts.isDone() == true then
+                            break
+                        end
+                        if spottedMidPlr then
+                            local pName = tostring(spottedMidPlr.Name)
+                            local pDist = spottedMidDist or 0
+                            spottedMidPlr, spottedMidDist = nil, nil
+                            Farming = false
                             K4CancelMoveTween()
-
-                            for _ = 1, 2 do
-                                if CheckHunterScreenCompleted(true) or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
-                                    break
-                                end
-                                local tool = EquipDragonTalon(true)
-                                local root = HumanoidRootPart()
-                                if root then
-                                    root.AssemblyLinearVelocity = Vector3.zero
-                                    root.CFrame = CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z))
-                                end
-                                if tool then pcall(function() tool:Activate() end) end
-
-                                for _, key in ipairs({ Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.Z }) do
-                                    if CheckHunterScreenCompleted(true) or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
-                                        break
-                                    end
-                                    local rNow = HumanoidRootPart()
-                                    local cam = Workspace.CurrentCamera
-                                    if rNow then
-                                        rNow.AssemblyLinearVelocity = Vector3.zero
-                                        if (rNow.Position - standPos).Magnitude > 8 then
-                                            rNow.CFrame = CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z))
-                                        else
-                                            rNow.CFrame = CFrame.new(rNow.Position, Vector3.new(aimTarget.X, rNow.Position.Y, aimTarget.Z))
-                                        end
-                                        if cam then
-                                            local flatDiff = Vector3.new(aimTarget.X - rNow.Position.X, 0, aimTarget.Z - rNow.Position.Z)
-                                            local backUnit = (flatDiff.Magnitude > 0.2) and flatDiff.Unit or Vector3.new(0, 0, -1)
-                                            cam.CFrame = CFrame.new(rNow.Position - backUnit * 8 + Vector3.new(0, 2.5, 0), aimTarget)
-                                            local vpPos, onScr = cam:WorldToViewportPoint(aimTarget)
-                                            if onScr then
-                                                pcall(function()
-                                                    VirtualInputManager:SendMouseMoveEvent(math.floor(vpPos.X + 0.5), math.floor(vpPos.Y + 0.5), game)
-                                                end)
-                                            end
-                                        end
-                                    end
-                                    VirtualInputManager:SendKeyEvent(true, key, false, game)
-                                    task.wait(0.12)
-                                    VirtualInputManager:SendKeyEvent(false, key, false, game)
-                                    task.wait(0.28)
-                                end
+                            if type(opts.beforeHop) == "function" then
+                                opts.beforeHop()
                             end
-
-                            if not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
-                                treesDestroyed = treesDestroyed + 1
-                            end
-                            BrokenTreeCooldown[tModel] = tick() + 18
-
-                            task.wait(0.55)
-                            CollectNearbyBlazeEmbers()
-                            local curC = GetMaterialCount("Blaze Ember", true)
-                            SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", curC, emberNeed)
-                            if curC >= emberNeed
-                                or CheckHunterScreenCompleted(false)
-                                or (curC >= roundTargetEmber and not HasCollectibleBlazeEmber())
-                                or treesDestroyed >= 10
-                            then
-                                hunterTaskCompleted = true
+                            if opts.isDone() == true then
                                 break
                             end
+                            HopServerFromCraftMaterial(opts.hopTag, string.format("Có người ở gần (%s - %dm)", pName, pDist), true)
+                            task.wait(0.4)
+                            continue
                         end
-                    end
-                end
-            end
-
-            SweepFinalEmbersAfterQuest()
-        else
-            local targetSpawns = hydraSpawns
-            local mobLabel = "Hydra Enforcer"
-            if wantEnforcer and not wantVenomous then
-                local enf = GetMobSpawnCFrames({ "hydra enforcer" })
-                if #enf > 0 then targetSpawns = enf end
-                mobLabel = "Hydra Enforcer"
-            elseif wantVenomous and not wantEnforcer then
-                local ven = GetMobSpawnCFrames({ "venomous assailant" })
-                if #ven > 0 then targetSpawns = ven end
-                mobLabel = "Venomous Assailant"
-            end
-
-            local function IsTargetHunterMob(mob)
-                local n = string.lower(tostring(mob and mob.Name or ""))
-                if wantEnforcer and not wantVenomous then
-                    return n:find("hydra enforcer", 1, true) ~= nil
-                elseif wantVenomous and not wantEnforcer then
-                    return n:find("venomous assailant", 1, true) ~= nil
-                end
-                return n:find("hydra enforcer", 1, true) ~= nil or n:find("venomous assailant", 1, true) ~= nil
-            end
-
-            -- Đếm chính xác từng con quái mục tiêu đã chết (kể cả khi BringMob gom chết 2-3 con cùng lúc)
-            local countedDeadMobs = {}
-            local deadTargetCount = 0
-            local function ScanDeadTargetMobs()
-                local enemies = Workspace:FindFirstChild("Enemies")
-                if not enemies then return end
-                for _, m in ipairs(enemies:GetChildren()) do
-                    if not countedDeadMobs[m] and IsTargetHunterMob(m) then
-                        local h = m:FindFirstChildOfClass("Humanoid")
-                        if h and h.Health <= 0 then
-                            countedDeadMobs[m] = true
-                            deadTargetCount = deadTargetCount + 1
-                        end
-                    end
-                end
-            end
-
-            SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái...")
-            TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240)
-            local questStart = tick()
-            local localIdx = 1
-
-            FarmUntil(
-                IsTargetHunterMob,
-                function()
-                    ScanDeadTargetMobs()
-                    CollectNearbyBlazeEmbers()
-                    local c = GetMaterialCount("Blaze Ember", true)
-                    SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", c, emberNeed)
-
-                    if c >= emberNeed then
-                        return true
-                    end
-                    if CheckHunterScreenCompleted(false) then
-                        return true
-                    end
-                    if c >= roundTargetEmber and not HasCollectibleBlazeEmber() then
-                        return true
-                    end
-                    -- Đã hạ đủ >= 3 con quái của nhiệm vụ -> chờ quét nốt đốm lửa cuối rồi về Dragon Hunter nhận Quest mới!
-                    if deadTargetCount >= 3 then
-                        for _ = 1, 3 do
-                            task.wait(0.3)
-                            CollectNearbyBlazeEmbers()
-                        end
-                        c = GetMaterialCount("Blaze Ember", true)
-                        SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", c, emberNeed)
-                        if c >= emberNeed or CheckHunterScreenCompleted(false) or c >= roundTargetEmber or deadTargetCount >= 4 then
-                            return true
-                        end
-                    end
-                    return (tick() - questStart >= 45)
-                end,
-                function()
-                    ScanDeadTargetMobs()
-                    CollectNearbyBlazeEmbers()
-                    if CheckHunterScreenCompleted(false) or deadTargetCount >= 3 then
-                        return
-                    end
-                    if #targetSpawns > 0 then
-                        TweenTo(targetSpawns[localIdx], 230)
-                        localIdx = (localIdx % #targetSpawns) + 1
                     else
-                        TweenTo(HYDRA_MOB_POS, 230)
+                        Farming = false
+                        if type(opts.shouldSkipRoam) == "function" and opts.shouldSkipRoam() then
+                            if opts.isDone() == true then
+                                break
+                            end
+                        else
+                            local cf = spawnList[sIdx] or opts.fallbackCF
+                            sIdx = (sIdx % #spawnList) + 1
+                            local rNow = HumanoidRootPart()
+                            if opts.useSafeFly and rNow and (rNow.Position - cf.Position).Magnitude > 450 then
+                                SafeFlyTo(cf, math.max(cf.Position.Y + 180, tonumber(opts.safeCruiseY) or 680))
+                            else
+                                TweenTo(cf, tonumber(opts.roamSpeed) or 230)
+                            end
+                            K4CancelMoveTween()
+
+                            local waitSpawn = tick() + (tonumber(opts.roamWaitSec) or 0.75)
+                            while tick() < waitSpawn do
+                                if type(opts.onTick) == "function" then
+                                    opts.onTick()
+                                end
+                                if opts.isDone() == true then
+                                    break
+                                end
+                                local nearWaitPlr, nearWaitDist = FindNearbyPlayerAtCraftZone(nil, opts.zoneKind, spawnList)
+                                if nearWaitPlr then
+                                    if type(opts.beforeHop) == "function" then
+                                        opts.beforeHop()
+                                    end
+                                    if opts.isDone() ~= true then
+                                        HopServerFromCraftMaterial(opts.hopTag, string.format("Có người ở gần (%s - %dm)", tostring(nearWaitPlr.Name), nearWaitDist or 0), false)
+                                    end
+                                    break
+                                end
+                                if GetNearestMob(opts.filter) ~= nil then
+                                    break
+                                end
+                                task.wait(0.15)
+                            end
+                        end
                     end
-                    task.wait(0.5)
-                end,
-                function(killedMob)
-                    if killedMob and not countedDeadMobs[killedMob] then
-                        countedDeadMobs[killedMob] = true
-                        deadTargetCount = deadTargetCount + 1
+                end
+                task.wait(0.08)
+            end
+        end)
+
+        Farming = false
+        CurrentTargetFilter = nil
+        CombatState.CurrentMob = nil
+        CombatState.ReleaseBrought(true)
+        K4CancelMoveTween()
+        ShouldInterruptForBlazeEmber = prevInterruptFn
+        CollectBlazeEmbersNow        = prevCollectFn
+
+        if not okRun then
+            error(errRun)
+        end
+    end
+
+    EnsureVolcanicMagnet = function(customEmberTargetOnly)
+        local emberOnlyGoal = tonumber(customEmberTargetOnly)
+        if not emberOnlyGoal then
+            SetDojoStatus("Đang đồng bộ kho đồ & nguyên liệu Volcanic Magnet...")
+            RefreshAllBeltsUI(true)
+            if GetMaterialCount("Volcanic Magnet") >= 1 then
+                SetDojoStatus("Đã có sẵn Volcanic Magnet -> Chuẩn bị tìm Đảo Núi Lửa!")
+                return true
+            end
+
+            local scrapNeed = 10
+            if GetMaterialCount("Scrap Metal") < scrapNeed then
+                SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet (Auto Hop Near)...")
+                local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
+                local lastScrapFreshAt = 0
+                SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
+
+                RunZoneMobFarmWithAutoHop({
+                    zoneKind    = "scrap",
+                    hopTag      = "Scrap Metal",
+                    spawns      = scrapSpawns,
+                    fallbackCF  = SCRAP_FARM_POS,
+                    roamSpeed   = 220,
+                    roamWaitSec = 0.8,
+                    filter = function(mob)
+                        local n = string.lower(tostring(mob and mob.Name or ""))
+                        return n:find("pirate millionaire", 1, true) ~= nil or n:find("pistol billionaire", 1, true) ~= nil
+                    end,
+                    isDone = function()
+                        local forceNow = (os.clock() - lastScrapFreshAt >= 2.5)
+                        if forceNow then lastScrapFreshAt = os.clock() end
+                        local cur = GetMaterialCount("Scrap Metal", forceNow)
+                        SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
+                        return cur >= scrapNeed
+                    end,
+                    onKill = function()
+                        lastScrapFreshAt = os.clock()
+                        local cur = GetMaterialCount("Scrap Metal", true)
+                        SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
+                        SetDojoStatus(string.format("🔩 [Auto Hop] Đang cày Scrap Metal: %d/%d...", cur, scrapNeed))
+                    end,
+                })
+            end
+        end
+
+        local emberNeed = emberOnlyGoal or 15
+        local emberQuestTitle = emberOnlyGoal and "Cày Blaze Ember (Dragonheart & Dragonstorm)" or "Cày Blaze Ember (Volcanic Magnet)"
+        local emberHopTag     = emberOnlyGoal and "Blaze Ember (Vũ khí Rồng)" or "Blaze Ember (Magnet)"
+        local rfHunter = GetDragonHunterRF()
+        local hydraSpawns = GetMobSpawnCFrames({ "hydra enforcer", "venomous assailant" })
+        local HYDRA_ARENA_POS = HYDRA_ARENA_CENTER
+
+        local hunterTaskCompleted = false
+        local questAcceptedAt = 0
+        local roundTargetEmber = emberNeed
+        local preExistingDoneLabels = {}
+        local notifConns = {}
+
+        local function IsHunterDoneText(rawText)
+            if type(rawText) ~= "string" or rawText == "" then return false end
+            local clean = string.lower(rawText):gsub("<[^>]->", "")
+            return clean:find("task completed", 1, true) ~= nil
+                or clean:find("head back to the dojo", 1, true) ~= nil
+                or clean:find("complete more tasks", 1, true) ~= nil
+        end
+
+        local function SnapshotOldDoneNotifications()
+            preExistingDoneLabels = {}
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            if not pg then return end
+            for _, obj in ipairs(pg:GetDescendants()) do
+                if (obj:IsA("TextLabel") or obj:IsA("TextButton"))
+                    and not (StatusGui and obj:IsDescendantOf(StatusGui))
+                    and obj.Visible
+                    and IsHunterDoneText(obj.Text)
+                then
+                    preExistingDoneLabels[obj] = true
+                end
+            end
+        end
+
+        local lastScreenPollAt = 0
+        local function CheckHunterScreenCompleted(throttled)
+            if hunterTaskCompleted then return true end
+            if throttled and (tick() - lastScreenPollAt < 0.25) then
+                return hunterTaskCompleted
+            end
+            lastScreenPollAt = tick()
+
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            if not pg then return false end
+
+            local notifRoot = pg:FindFirstChild("Notifications") or pg
+            for _, obj in ipairs(notifRoot:GetDescendants()) do
+                if (obj:IsA("TextLabel") or obj:IsA("TextButton"))
+                    and not (StatusGui and obj:IsDescendantOf(StatusGui))
+                then
+                    local matched = obj.Visible and IsHunterDoneText(obj.Text)
+                    if preExistingDoneLabels[obj] then
+                        if not matched then
+                            preExistingDoneLabels[obj] = nil
+                        end
+                    elseif matched and (tick() - questAcceptedAt >= 0.8) then
+                        hunterTaskCompleted = true
+                        return true
                     end
-                    ScanDeadTargetMobs()
-                    SetDojoStatus(string.format("Đã hạ %d/3 %s -> Chờ nhặt Blaze Ember...", math.min(deadTargetCount, 3), mobLabel))
-                    for _ = 1, 3 do
-                        task.wait(0.3)
+                end
+            end
+            return hunterTaskCompleted
+        end
+
+        pcall(function()
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            if not pg then return end
+
+            local function hookLabel(obj)
+                if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return end
+                if StatusGui and obj:IsDescendantOf(StatusGui) then return end
+
+                local function evaluate()
+                    if (tick() - questAcceptedAt >= 0.8) and not preExistingDoneLabels[obj] and IsHunterDoneText(obj.Text) then
+                        hunterTaskCompleted = true
+                    end
+                end
+
+                task.defer(evaluate)
+                task.delay(0.15, evaluate)
+                local okSig, conn = pcall(function()
+                    return obj:GetPropertyChangedSignal("Text"):Connect(evaluate)
+                end)
+                if okSig and conn then
+                    table.insert(notifConns, conn)
+                end
+            end
+
+            for _, existing in ipairs(pg:GetDescendants()) do
+                if existing:IsA("TextLabel") or existing:IsA("TextButton") then
+                    local pName = string.lower(existing:GetFullName())
+                    if pName:find("notif", 1, true) then
+                        hookLabel(existing)
+                    end
+                end
+            end
+
+            table.insert(notifConns, pg.DescendantAdded:Connect(hookLabel))
+        end)
+
+        local function BaseEmberInterruptCheck()
+            if HasCollectibleBlazeEmber() then return true end
+            if CheckHunterScreenCompleted(true) then return true end
+            local cachedEmber = tonumber(MaterialCountCache["blaze ember"]) or 0
+            if cachedEmber >= roundTargetEmber then return true end
+            return false
+        end
+
+        ShouldInterruptForBlazeEmber = BaseEmberInterruptCheck
+
+        local function ExtractHunterResponseInfo(res, depth)
+            depth = (depth or 0) + 1
+            if res == nil or depth > 4 then return "", nil, nil, false end
+            if type(res) == "string" then
+                return string.lower(res), nil, nil, false
+            end
+            if type(res) ~= "table" then
+                return "", nil, nil, false
+            end
+
+            local doneFlag = (res.Completed == true or res.Done == true or res.Finished == true)
+            local prog = tonumber(res.Progress or res.Current or res.Count)
+            local goal = tonumber(res.Goal or res.Target or res.Max or res.Required)
+            local parts = {}
+
+            for _, v in pairs(res) do
+                if type(v) == "string" then
+                    table.insert(parts, string.lower(v))
+                elseif type(v) == "table" then
+                    local subTxt, subP, subG, subDone = ExtractHunterResponseInfo(v, depth)
+                    if subTxt ~= "" then table.insert(parts, subTxt) end
+                    prog = prog or subP
+                    goal = goal or subG
+                    if subDone then doneFlag = true end
+                end
+            end
+
+            return table.concat(parts, " "), prog, goal, doneFlag
+        end
+
+        local function IsHunterQuestFinished(chk)
+            if hunterTaskCompleted then return true end
+            if chk == false or chk == nil then return true end
+
+            local txt, prog, goal, doneFlag = ExtractHunterResponseInfo(chk)
+            if doneFlag then return true end
+            if prog and goal and goal > 0 then
+                return prog >= goal
+            end
+            if txt == "" then return true end
+
+            if txt:find("task completed", 1, true)
+                or txt:find("head back", 1, true)
+                or txt:find("don't have", 1, true)
+                or txt:find("no quest", 1, true)
+                or txt:find("come back", 1, true)
+                or txt:find("already completed", 1, true)
+            then
+                return true
+            end
+
+            if txt:find("venomous", 1, true)
+                or txt:find("enforcer", 1, true)
+                or txt:find("tree", 1, true)
+                or txt:find("destroy", 1, true)
+                or txt:find("defeat", 1, true)
+            then
+                return false
+            end
+            return false
+        end
+
+        local BrokenTreeCooldown = {}
+        local function IsRealTreeModel(obj)
+            local low = string.lower(obj.Name)
+            if low:find("street", 1, true) or low:find("light", 1, true) or low:find("lamp", 1, true) or low:find("pole", 1, true) or low:find("lantern", 1, true) then
+                return false
+            end
+            if low == "tree" or low == "trees" or low:match("^tree[%d_%s]*$") or low:find("pinetree", 1, true) or low:find("palmtree", 1, true) or low:match("%f[%a]tree%f[%A]") then
+                return true
+            end
+            if obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Leaves", true) or obj:FindFirstChild("Foliage", true) then
+                return true
+            end
+            return false
+        end
+
+        local function GetHydraDestroyableTrees()
+            local dojoPos = DRAGON_HUNTER_POS.Position
+            local now = tick()
+            local list = {}
+            local map = Workspace:FindFirstChild("Map")
+            if not map then return list end
+
+            for _, obj in ipairs(map:GetDescendants()) do
+                if obj:IsA("Model")
+                    and (not BrokenTreeCooldown[obj] or now >= BrokenTreeCooldown[obj])
+                    and not string.lower(obj:GetFullName()):find("dojo", 1, true)
+                    and IsRealTreeModel(obj)
+                then
+                    local trunk = obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Wood", true)
+                    local part = (trunk and trunk:IsA("BasePart") and trunk)
+                        or (trunk and trunk:FindFirstChildWhichIsA("BasePart", true))
+                        or obj.PrimaryPart
+                        or obj:FindFirstChildWhichIsA("BasePart", true)
+
+                    if part and part:IsA("BasePart") and part.Transparency < 0.5 and part.CanCollide then
+                        local distDojo = (part.Position - dojoPos).Magnitude
+                        if distDojo >= 150 and distDojo <= 2800 and part.Position.Y > 820 and part.Position.Y < 1165 then
+                            local distArena = (part.Position - HYDRA_ARENA_POS).Magnitude
+                            table.insert(list, { model = obj, part = part, score = distArena })
+                        end
+                    end
+                end
+            end
+
+            table.sort(list, function(a, b) return a.score < b.score end)
+            return list
+        end
+
+        local function SweepFinalEmbersAfterQuest()
+            for _ = 1, 4 do
+                task.wait(0.35)
+                CollectNearbyBlazeEmbers()
+                local c = GetMaterialCount("Blaze Ember", true)
+                SetDojoProgress(emberQuestTitle, c, emberNeed)
+                if c >= emberNeed then break end
+            end
+        end
+
+        while GetMaterialCount("Blaze Ember", true) < emberNeed do
+            WaitCharacterReady(15)
+            CollectNearbyBlazeEmbers()
+            local curEmber = GetMaterialCount("Blaze Ember", true)
+            if curEmber >= emberNeed then break end
+
+            SetDojoProgress(emberQuestTitle, curEmber, emberNeed)
+            SetDojoStatus(string.format("Đang về Dragon Hunter nhận Quest (%d/%d Blaze Ember)...", curEmber, emberNeed))
+
+            if not GoToDragonHunter() then
+                task.wait(1)
+                continue
+            end
+            task.wait(0.25)
+
+            local questText = ""
+            local wantTrees, wantEnforcer, wantVenomous = false, false, false
+
+            for _ = 1, 3 do
+                SnapshotOldDoneNotifications()
+                hunterTaskCompleted = false
+                questText = ""
+
+                if rfHunter then
+                    local okChk, checkRes = pcall(function()
+                        return rfHunter:InvokeServer({ Context = "Check" })
+                    end)
+                    if okChk then
+                        questText = select(1, ExtractHunterResponseInfo(checkRes))
+                    end
+
+                    local hasActiveTask = questText:find("venomous", 1, true)
+                        or questText:find("enforcer", 1, true)
+                        or questText:find("tree", 1, true)
+                        or questText:find("destroy", 1, true)
+                        or questText:find("defeat", 1, true)
+
+                    if not hasActiveTask or IsHunterQuestFinished(checkRes) then
+                        task.wait(0.2)
+                        local okReq, reqRes = pcall(function()
+                            return rfHunter:InvokeServer({ Context = "RequestQuest" })
+                        end)
+                        if okReq then
+                            local reqTxt = select(1, ExtractHunterResponseInfo(reqRes))
+                            if reqTxt ~= "" then questText = reqTxt end
+                        end
+                        if not (questText:find("tree", 1, true) or questText:find("enforcer", 1, true) or questText:find("venomous", 1, true)) then
+                            task.wait(0.25)
+                            local okChk2, chk2 = pcall(function()
+                                return rfHunter:InvokeServer({ Context = "Check" })
+                            end)
+                            if okChk2 then
+                                local t2 = select(1, ExtractHunterResponseInfo(chk2))
+                                if t2 ~= "" then questText = t2 end
+                            end
+                        end
+                    end
+                end
+
+                wantTrees    = questText:find("tree", 1, true) ~= nil or questText:find("destructible", 1, true) ~= nil or questText:find("destroy", 1, true) ~= nil
+                wantEnforcer = questText:find("enforcer", 1, true) ~= nil
+                wantVenomous = questText:find("venomous", 1, true) ~= nil
+
+                if wantTrees or wantEnforcer or wantVenomous then
+                    break
+                end
+                GoToDragonHunter()
+                task.wait(0.5)
+            end
+
+            print("[DragonHunter] Quest hiện tại:", questText)
+            if not wantTrees and not wantEnforcer and not wantVenomous then
+                SetDojoStatus("Chưa nhận được Quest từ Dragon Hunter -> Đang thử nhận lại...")
+                task.wait(1.2)
+                continue
+            end
+
+            local startEmber = GetMaterialCount("Blaze Ember", true)
+            roundTargetEmber = math.min(emberNeed, startEmber + 3)
+            questAcceptedAt = tick()
+
+            if wantTrees then
+                SetDojoStatus("NV Phá 10 Cây -> Kiểm tra Skill & bay xuống rừng cây Hydra (Auto Hop Near)...")
+                if type(getgenv().EnsureWorkingDragonTalon) == "function" then
+                    getgenv().EnsureWorkingDragonTalon(true)
+                end
+                TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 18, 0)), 240)
+                task.wait(0.35)
+
+                local questStart = tick()
+                local treesDestroyed = 0
+                local hoppedOnTrees = false
+
+                local function CheckAndHopNearWhileTrees(focusPart)
+                    local nearP, nearD = FindNearbyPlayerAtCraftZone(focusPart, "hydra_tree", nil)
+                    if not nearP then return false end
+                    K4CancelMoveTween()
+                    if HasCollectibleBlazeEmber() then
+                        CollectNearbyBlazeEmbers()
+                    end
+                    local cNow = GetMaterialCount("Blaze Ember", true)
+                    SetDojoProgress(emberQuestTitle, cNow, emberNeed)
+                    if cNow >= emberNeed then
+                        hunterTaskCompleted = true
+                        return true
+                    end
+                    HopServerFromCraftMaterial(emberHopTag, string.format("Có người ở gần (%s - %dm)", tostring(nearP.Name), nearD or 0), true)
+                    hoppedOnTrees = true
+                    task.wait(0.4)
+                    return true
+                end
+
+                while not hunterTaskCompleted and not hoppedOnTrees and (tick() - questStart < 55) do
+                    CollectNearbyBlazeEmbers()
+                    local newC = GetMaterialCount("Blaze Ember", true)
+                    SetDojoProgress(emberQuestTitle, newC, emberNeed)
+                    if newC >= emberNeed
+                        or CheckHunterScreenCompleted(false)
+                        or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber())
+                        or treesDestroyed >= 10
+                    then
+                        break
+                    end
+
+                    if CheckAndHopNearWhileTrees(nil) then
+                        break
+                    end
+
+                    local treeList = GetHydraDestroyableTrees()
+                    if #treeList == 0 then
+                        BrokenTreeCooldown = {}
+                        TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 15, 0)), 240)
+                        task.wait(0.8)
+                    else
+                        for _, item in ipairs(treeList) do
+                            if hunterTaskCompleted or hoppedOnTrees or (tick() - questStart >= 55) then break end
+                            local tModel, tPart = item.model, item.part
+                            if tPart and tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide then
+                                if CheckAndHopNearWhileTrees(tPart) then
+                                    break
+                                end
+
+                                SetDojoStatus(string.format("Đang phá cây Hydra (%d/10 cây) [Auto Hop]...", treesDestroyed))
+                                if type(getgenv().EnsureWorkingDragonTalon) == "function" then
+                                    getgenv().EnsureWorkingDragonTalon(true)
+                                end
+
+                                local aimTarget = tPart.Position
+                                local standPos = aimTarget + Vector3.new(0, 2.5, 6.2)
+                                TweenTo(CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z)), 250)
+                                K4CancelMoveTween()
+
+                                for _ = 1, 2 do
+                                    if hoppedOnTrees or CheckHunterScreenCompleted(true) or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
+                                        break
+                                    end
+                                    if CheckAndHopNearWhileTrees(tPart) then
+                                        break
+                                    end
+                                    local tool = EquipDragonTalon(true)
+                                    local root = HumanoidRootPart()
+                                    if root then
+                                        root.AssemblyLinearVelocity = Vector3.zero
+                                        root.CFrame = CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z))
+                                    end
+                                    if tool then pcall(function() tool:Activate() end) end
+
+                                    for _, key in ipairs({ Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.Z }) do
+                                        if hoppedOnTrees or CheckHunterScreenCompleted(true) or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
+                                            break
+                                        end
+                                        if CheckAndHopNearWhileTrees(tPart) then
+                                            break
+                                        end
+                                        local rNow = HumanoidRootPart()
+                                        local cam = Workspace.CurrentCamera
+                                        if rNow then
+                                            rNow.AssemblyLinearVelocity = Vector3.zero
+                                            if (rNow.Position - standPos).Magnitude > 8 then
+                                                rNow.CFrame = CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z))
+                                            else
+                                                rNow.CFrame = CFrame.new(rNow.Position, Vector3.new(aimTarget.X, rNow.Position.Y, aimTarget.Z))
+                                            end
+                                            if cam then
+                                                local flatDiff = Vector3.new(aimTarget.X - rNow.Position.X, 0, aimTarget.Z - rNow.Position.Z)
+                                                local backUnit = (flatDiff.Magnitude > 0.2) and flatDiff.Unit or Vector3.new(0, 0, -1)
+                                                cam.CFrame = CFrame.new(rNow.Position - backUnit * 8 + Vector3.new(0, 2.5, 0), aimTarget)
+                                                local vpPos, onScr = cam:WorldToViewportPoint(aimTarget)
+                                                if onScr then
+                                                    pcall(function()
+                                                        VirtualInputManager:SendMouseMoveEvent(math.floor(vpPos.X + 0.5), math.floor(vpPos.Y + 0.5), game)
+                                                    end)
+                                                end
+                                            end
+                                        end
+                                        VirtualInputManager:SendKeyEvent(true, key, false, game)
+                                        task.wait(0.12)
+                                        VirtualInputManager:SendKeyEvent(false, key, false, game)
+                                        task.wait(0.28)
+                                    end
+                                end
+
+                                if hoppedOnTrees then
+                                    break
+                                end
+
+                                if not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
+                                    treesDestroyed = treesDestroyed + 1
+                                end
+                                BrokenTreeCooldown[tModel] = tick() + 18
+
+                                task.wait(0.55)
+                                CollectNearbyBlazeEmbers()
+                                local curC = GetMaterialCount("Blaze Ember", true)
+                                SetDojoProgress(emberQuestTitle, curC, emberNeed)
+                                if curC >= emberNeed
+                                    or CheckHunterScreenCompleted(false)
+                                    or (curC >= roundTargetEmber and not HasCollectibleBlazeEmber())
+                                    or treesDestroyed >= 10
+                                then
+                                    hunterTaskCompleted = true
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+
+                if not hoppedOnTrees then
+                    SweepFinalEmbersAfterQuest()
+                end
+            else
+                local targetSpawns = hydraSpawns
+                local mobLabel = "Hydra Enforcer"
+                if wantEnforcer and not wantVenomous then
+                    local enf = GetMobSpawnCFrames({ "hydra enforcer" })
+                    if #enf > 0 then targetSpawns = enf end
+                    mobLabel = "Hydra Enforcer"
+                elseif wantVenomous and not wantEnforcer then
+                    local ven = GetMobSpawnCFrames({ "venomous assailant" })
+                    if #ven > 0 then targetSpawns = ven end
+                    mobLabel = "Venomous Assailant"
+                end
+
+                local function IsTargetHunterMob(mob)
+                    local n = string.lower(tostring(mob and mob.Name or ""))
+                    if wantEnforcer and not wantVenomous then
+                        return n:find("hydra enforcer", 1, true) ~= nil
+                    elseif wantVenomous and not wantEnforcer then
+                        return n:find("venomous assailant", 1, true) ~= nil
+                    end
+                    return n:find("hydra enforcer", 1, true) ~= nil or n:find("venomous assailant", 1, true) ~= nil
+                end
+
+                local countedDeadMobs = {}
+                local deadTargetCount = 0
+                local function ScanDeadTargetMobs()
+                    local enemies = Workspace:FindFirstChild("Enemies")
+                    if not enemies then return end
+                    for _, m in ipairs(enemies:GetChildren()) do
+                        if not countedDeadMobs[m] and IsTargetHunterMob(m) then
+                            local h = m:FindFirstChildOfClass("Humanoid")
+                            if h and h.Health <= 0 then
+                                countedDeadMobs[m] = true
+                                deadTargetCount = deadTargetCount + 1
+                            end
+                        end
+                    end
+                end
+
+                SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái (Auto Hop Near)...")
+                TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240)
+                local questStart = tick()
+
+                RunZoneMobFarmWithAutoHop({
+                    zoneKind            = "hydra_ember",
+                    hopTag              = emberHopTag,
+                    spawns              = targetSpawns,
+                    fallbackCF          = HYDRA_MOB_POS,
+                    roamSpeed           = 230,
+                    roamWaitSec         = 0.5,
+                    filter              = IsTargetHunterMob,
+                    collectFn           = CollectNearbyBlazeEmbers,
+                    extraInterruptCheck = BaseEmberInterruptCheck,
+                    onTick = function()
+                        ScanDeadTargetMobs()
                         if HasCollectibleBlazeEmber() then
                             CollectNearbyBlazeEmbers()
                         end
-                        if CheckHunterScreenCompleted(false) then
-                            break
+                    end,
+                    beforeHop = function()
+                        if HasCollectibleBlazeEmber() then
+                            CollectNearbyBlazeEmbers()
                         end
-                    end
-                end
-            )
+                    end,
+                    shouldSkipRoam = function()
+                        ScanDeadTargetMobs()
+                        CollectNearbyBlazeEmbers()
+                        return CheckHunterScreenCompleted(false) or deadTargetCount >= 3
+                    end,
+                    isDone = function()
+                        ScanDeadTargetMobs()
+                        if HasCollectibleBlazeEmber() then
+                            CollectNearbyBlazeEmbers()
+                        end
+                        local c = GetMaterialCount("Blaze Ember", true)
+                        SetDojoProgress(emberQuestTitle, c, emberNeed)
 
-            SweepFinalEmbersAfterQuest()
-            SetDojoStatus("Đã hoàn thành lượt nhiệm vụ -> Quay về Dragon Hunter nhận Quest mới!")
-        end
-    end
+                        if c >= emberNeed then
+                            return true
+                        end
+                        if CheckHunterScreenCompleted(false) then
+                            return true
+                        end
+                        if c >= roundTargetEmber and not HasCollectibleBlazeEmber() then
+                            return true
+                        end
+                        if deadTargetCount >= 3 then
+                            for _ = 1, 3 do
+                                task.wait(0.3)
+                                CollectNearbyBlazeEmbers()
+                            end
+                            c = GetMaterialCount("Blaze Ember", true)
+                            SetDojoProgress(emberQuestTitle, c, emberNeed)
+                            if c >= emberNeed or CheckHunterScreenCompleted(false) or c >= roundTargetEmber or deadTargetCount >= 4 then
+                                return true
+                            end
+                        end
+                        return (tick() - questStart >= 45)
+                    end,
+                    onKill = function(killedMob)
+                        if killedMob and not countedDeadMobs[killedMob] then
+                            countedDeadMobs[killedMob] = true
+                            deadTargetCount = deadTargetCount + 1
+                        end
+                        ScanDeadTargetMobs()
+                        SetDojoStatus(string.format("Đã hạ %d/3 %s -> Chờ nhặt Blaze Ember...", math.min(deadTargetCount, 3), mobLabel))
+                        for _ = 1, 3 do
+                            task.wait(0.3)
+                            if HasCollectibleBlazeEmber() then
+                                CollectNearbyBlazeEmbers()
+                            end
+                            if CheckHunterScreenCompleted(false) then
+                                break
+                            end
+                        end
+                    end,
+                })
 
-    ShouldInterruptForBlazeEmber = nil
-    for _, conn in ipairs(notifConns) do
-        pcall(function() conn:Disconnect() end)
-    end
-
- -- 3. Về Dragon Hunter chế tạo Volcanic Magnet (Chuẩn cơ chế RF/Craft 4 tham số)
-    if emberOnlyGoal then
-        RefreshInventoryCardsUI(true)
-        return GetMaterialCount("Blaze Ember", true) >= emberNeed
-    end
-
-    SetDojoStatus("Đủ 15 Blaze Ember & 10 Scrap Metal -> Về Dragon Hunter chế tạo Volcanic Magnet...")
-    GoToDragonHunter()
-    task.wait(0.4)
-
-    pcall(function()
-        local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
-        if main and main:FindFirstChild("Dialogue") then
-            main.Dialogue.Visible = false
-        end
-    end)
-
-    local craftRF = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"):WaitForChild("RF/Craft")
-    for attempt = 1, 4 do
-        InvalidateInventoryCache()
-        if select(1, ScanControllerItem("Volcanic Magnet", false)) or GetMaterialCount("Volcanic Magnet", true) >= 1 then
-            CraftedMagnetSessionFlag = true
-            break
-        end
-
-        GoToDragonHunter()
-        local emberBefore = GetMaterialCount("Blaze Ember", true)
-        SetDojoStatus(string.format("Đang chế tạo Volcanic Magnet qua RF/Craft (lần %d/4)...", attempt))
-
-        for _, itemName in ipairs({ "VolcanicMagnet", "Volcanic Magnet" }) do
-            pcall(function() return craftRF:InvokeServer("PossibleHardcode", itemName) end)
-            local checkOk, checkResult = pcall(function() return craftRF:InvokeServer("Check", itemName) end)
-            print("[CRAFT CHECK]", itemName, "->", checkOk, checkResult)
-
-            if (checkOk and type(checkResult) == "table") or attempt >= 2 then
-                local recipe = (type(checkResult) == "table" and checkResult.Result and checkResult.Result.Recipe) or itemName
-                local craftOk, craftRes = pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
-                print("[CRAFT]", recipe, "->", craftOk, craftRes)
-
-                if not craftOk or craftRes == false then
-                    pcall(function() return craftRF:InvokeServer("Craft", recipe) end)
-                    local commf = CommF()
-                    if commf then
-                        pcall(function() return commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet") end)
-                    end
-                end
-
-                InvalidateInventoryCache()
-                CachedServiceTables = nil
-                LastGcMatScanAt = 0
-                task.wait(0.9)
-
-                local emberAfter = GetMaterialCount("Blaze Ember", true)
-                local spentEmber = (emberBefore >= 15) and ((emberBefore - emberAfter) >= 13)
-                if select(1, ScanControllerItem("Volcanic Magnet", false)) or GetMaterialCount("Volcanic Magnet", true) >= 1 or spentEmber then
-                    CraftedMagnetSessionFlag = true
-                    break
-                end
+                SweepFinalEmbersAfterQuest()
+                SetDojoStatus("Đã hoàn thành lượt nhiệm vụ -> Quay về Dragon Hunter nhận Quest mới!")
             end
         end
-        if CraftedMagnetSessionFlag then break end
-        task.wait(0.8)
-    end
 
-    RefreshInventoryCardsUI(true)
-    if CraftedMagnetSessionFlag or GetMaterialCount("Volcanic Magnet", true) >= 1 then
-        CraftedMagnetSessionFlag = true
+        ShouldInterruptForBlazeEmber = nil
+        for _, conn in ipairs(notifConns) do
+            pcall(function() conn:Disconnect() end)
+        end
+
+        -- 3. Về Dragon Hunter chế tạo Volcanic Magnet (Chuẩn cơ chế RF/Craft 4 tham số)
+        if emberOnlyGoal then
+            RefreshInventoryCardsUI(true)
+            return GetMaterialCount("Blaze Ember", true) >= emberNeed
+        end
+
+        SetDojoStatus("Đủ 15 Blaze Ember & 10 Scrap Metal -> Về Dragon Hunter chế tạo Volcanic Magnet...")
+        GoToDragonHunter()
+        task.wait(0.4)
+
+        pcall(function()
+            local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
+            if main and main:FindFirstChild("Dialogue") then
+                main.Dialogue.Visible = false
+            end
+        end)
+
+        local craftRF = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"):WaitForChild("RF/Craft")
+        for attempt = 1, 4 do
+            InvalidateInventoryCache()
+            if select(1, ScanControllerItem("Volcanic Magnet", false)) or GetMaterialCount("Volcanic Magnet", true) >= 1 then
+                CraftedMagnetSessionFlag = true
+                break
+            end
+
+            GoToDragonHunter()
+            local emberBefore = GetMaterialCount("Blaze Ember", true)
+            SetDojoStatus(string.format("Đang chế tạo Volcanic Magnet qua RF/Craft (lần %d/4)...", attempt))
+
+            for _, itemName in ipairs({ "VolcanicMagnet", "Volcanic Magnet" }) do
+                pcall(function() return craftRF:InvokeServer("PossibleHardcode", itemName) end)
+                local checkOk, checkResult = pcall(function() return craftRF:InvokeServer("Check", itemName) end)
+                print("[CRAFT CHECK]", itemName, "->", checkOk, checkResult)
+
+                if (checkOk and type(checkResult) == "table") or attempt >= 2 then
+                    local recipe = (type(checkResult) == "table" and checkResult.Result and checkResult.Result.Recipe) or itemName
+                    local craftOk, craftRes = pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
+                    print("[CRAFT]", recipe, "->", craftOk, craftRes)
+
+                    if not craftOk or craftRes == false then
+                        pcall(function() return craftRF:InvokeServer("Craft", recipe) end)
+                        local commf = CommF()
+                        if commf then
+                            pcall(function() return commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet") end)
+                        end
+                    end
+
+                    InvalidateInventoryCache()
+                    CachedServiceTables = nil
+                    LastGcMatScanAt = 0
+                    task.wait(0.9)
+
+                    local emberAfter = GetMaterialCount("Blaze Ember", true)
+                    local spentEmber = (emberBefore >= 15) and ((emberBefore - emberAfter) >= 13)
+                    if select(1, ScanControllerItem("Volcanic Magnet", false)) or GetMaterialCount("Volcanic Magnet", true) >= 1 or spentEmber then
+                        CraftedMagnetSessionFlag = true
+                        break
+                    end
+                end
+            end
+            if CraftedMagnetSessionFlag then break end
+            task.wait(0.8)
+        end
+
         RefreshInventoryCardsUI(true)
-        SetDojoStatus("Chế tạo thành công Volcanic Magnet! Bắt đầu đi tìm Đảo Núi Lửa...")
-        return true
+        if CraftedMagnetSessionFlag or GetMaterialCount("Volcanic Magnet", true) >= 1 then
+            CraftedMagnetSessionFlag = true
+            RefreshInventoryCardsUI(true)
+            SetDojoStatus("Chế tạo thành công Volcanic Magnet! Bắt đầu đi tìm Đảo Núi Lửa...")
+            return true
+        end
+        SetDojoStatus(string.format("Chưa craft được Volcanic Magnet (Scrap: %d/10 | Ember: %d/15) -> Kiểm tra lại nguyên liệu...",
+            GetMaterialCount("Scrap Metal", true), GetMaterialCount("Blaze Ember", true)))
+        return false
     end
-    SetDojoStatus(string.format("Chưa craft được Volcanic Magnet (Scrap: %d/10 | Ember: %d/15) -> Kiểm tra lại nguyên liệu...",
-        GetMaterialCount("Scrap Metal", true), GetMaterialCount("Blaze Ember", true)))
-    return false
-end
-
-do
-    local DRAGON_CREW_FALLBACK_1 = CFrame.new(6709.76, 92.0, -1139.03)
-    local DRAGON_CREW_FALLBACK_2 = CFrame.new(7014.84, 215.0, -1024.29)
 
     local function CraftWeaponAtDragonHunter(displayName, candidateKeys, expectedEmberCost)
         if HasDragonWeapon(displayName) then return true end
@@ -11831,7 +12306,7 @@ do
         local baseEmbers = math.max(tonumber(getgenv().TargetWeaponBlazeEmbers) or 45, 0)
         local needEmbers = math.max(baseEmbers - (hasHeart and 15 or 0) - (hasStorm and 30 or 0), 0)
 
-        -- 1. Cày 5 Dragon Scale trên đảo Hydra (Dragon Crew Warrior & Dragon Crew Archer)
+        -- 1. Cày 5 Dragon Scale trên đảo Hydra (Dragon Crew Warrior & Dragon Crew Archer) + Auto Hop khi có người ở gần
         if needScales > 0 and GetMaterialCount("Dragon Scale", true) < needScales then
             WaitCharacterReady(15)
             local root = HumanoidRootPart()
@@ -11852,44 +12327,41 @@ do
             if #scaleSpawns == 0 then
                 scaleSpawns = { DRAGON_CREW_FALLBACK_1, DRAGON_CREW_FALLBACK_2 }
             end
-            local sIdx = 1
+            local lastScaleFreshAt = 0
             SafeFlyTo(scaleSpawns[1], 1320)
 
-            FarmUntil(
-                function(mob)
+            RunZoneMobFarmWithAutoHop({
+                zoneKind    = "dragon_scale",
+                hopTag      = "Dragon Scale",
+                spawns      = scaleSpawns,
+                fallbackCF  = DRAGON_CREW_FALLBACK_1,
+                useSafeFly  = true,
+                safeCruiseY = 680,
+                roamSpeed   = 230,
+                roamWaitSec = 0.6,
+                filter = function(mob)
                     local n = string.lower(tostring(mob and mob.Name or ""))
                     return n:find("dragon crew warrior", 1, true) ~= nil or n:find("dragon crew archer", 1, true) ~= nil
                 end,
-                function()
-                    local c = GetMaterialCount("Dragon Scale", false)
+                isDone = function()
+                    local forceNow = (os.clock() - lastScaleFreshAt >= 2.5)
+                    if forceNow then lastScaleFreshAt = os.clock() end
+                    local c = GetMaterialCount("Dragon Scale", forceNow)
                     SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
-                    if c >= needScales then return true end
-                    local cFresh = GetMaterialCount("Dragon Scale", true)
-                    SetDojoProgress("Cày Dragon Scale [Black]", cFresh, needScales)
-                    return cFresh >= needScales
+                    return c >= needScales
                 end,
-                function()
-                    local cf = scaleSpawns[sIdx] or DRAGON_CREW_FALLBACK_1
-                    sIdx = (sIdx % #scaleSpawns) + 1
-                    local rNow = HumanoidRootPart()
-                    if rNow and (rNow.Position - cf.Position).Magnitude > 450 then
-                        SafeFlyTo(cf, math.max(cf.Position.Y + 180, 680))
-                    else
-                        TweenTo(cf, 230)
-                    end
-                    task.wait(0.5)
-                end,
-                function()
+                onKill = function()
+                    lastScaleFreshAt = os.clock()
                     local c = GetMaterialCount("Dragon Scale", true)
                     SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
-                    SetDojoStatus(string.format("🐉 Đang cày Dragon Scale: %d/%d...", c, needScales))
-                end
-            )
+                    SetDojoStatus(string.format("🐉 [Auto Hop] Đang cày Dragon Scale: %d/%d...", c, needScales))
+                end,
+            })
         end
 
-        -- 2. Cày 45 Blaze Ember qua nhiệm vụ Dragon Hunter
+        -- 2. Cày 45 Blaze Ember qua nhiệm vụ Dragon Hunter (có sẵn Auto Hop Near Players)
         if needEmbers > 0 and GetMaterialCount("Blaze Ember", true) < needEmbers then
-            SetDojoStatus(string.format("🔥 Bắt đầu cày %d Blaze Ember cho Dragonheart & Dragonstorm...", needEmbers))
+            SetDojoStatus(string.format("🔥 Bắt đầu cày %d Blaze Ember cho Dragonheart & Dragonstorm (Auto Hop Near)...", needEmbers))
             EnsureVolcanicMagnet(needEmbers)
         end
 
