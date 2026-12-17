@@ -45,6 +45,34 @@ local LocalPlayer = TeamPlayer
 local plr = TeamPlayer
 getgenv().AutoFastMode = (getgenv().AutoFastMode == nil) and true or getgenv().AutoFastMode
 
+-- Giải phóng dữ liệu trạng thái phiên cũ trong getgenv() & RAM 1 lần ngay khi vào game
+do
+    local env = getgenv()
+    env.__DojoSessionId = string.format("%d_%.4f_%d", LocalPlayer.UserId, os.clock(), math.random(10000, 99999))
+    env.__DojoLiveUiWatcherStarted = false
+    env.DojoInventoryAuthoritative = false
+    env.DojoStartupDataReleased = false
+    env.ManualJoiningJobId = false
+    env.VolcanoExtraHitTarget = nil
+    env.CurrentDragonheartMastery = 0
+    env.CurrentDragonstormMastery = 0
+    env.BothDragonWeapons500Mastery = false
+    env.VolcanoStageDone = false
+    env.DragonTetherCompleted = false
+    env.DragonEggCompleted = false
+    env.DragonWeaponsCompleted = false
+    env.DracoRaceCompleted = false
+    env.StatsAllocatedCompleted = false
+    env.DracoV2Completed = false
+    env.DracoV2QuestAccepted = nil
+    env.RainbowHakiCompleted = false
+    env.DracoV3Completed = false
+    env.DracoV3QuestAccepted = nil
+    env.DragonMastery500Completed = false
+    env.__LastMasJsonSyncAt = 0
+    pcall(collectgarbage, "collect")
+end
+
 local TeamRemote = nil
 do
     local remFolder = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
@@ -3159,6 +3187,8 @@ local PlayerGuiCountClock = -999
 local CachedServiceTablesAt = 0
 
 local FastReadDirectCount, ExtractExplicitCount
+local ResetGuiCountCache, ResetGcCountCache, MountAndSnapshotAllInventoryTiles
+local LastStartupPurgeClock = -999
 
 local function SafeIndex(obj, key)
     local t = type(obj)
@@ -3532,13 +3562,52 @@ ExtractExplicitCount = function(tbl, depth, visited, allowPlainGuiDigits, expect
     return 0
 end
 
-local function InvalidateInventoryCache()
+local function InvalidateInventoryCache(mode)
     LastServerInvFetchTick = 0
     TilesSnapshotClock = -999
     ServiceTablesClock = -999
     PlayerGuiCountClock = -999
     CachedServiceTables = nil
     LastGcMatScanAt = 0
+
+    if mode == "startup" then
+        CachedServerInv = {}
+        CachedServerInvReady = false
+        ServerInvEmptyInBFNew = false
+        ServerInvEmptyConfirmedAt = -999
+        EmptyTilesConfirmed = false
+        InventoryReady = false
+        InventoryReadyAt = nil
+        table.clear(OwnedTileItemIds)
+        if ResetGuiCountCache then ResetGuiCountCache(true) end
+        if ResetGcCountCache then ResetGcCountCache(true) end
+
+        -- Giải phóng bảng rác tồn đọng trong Lua Heap trước khi đọc kho mới
+        pcall(collectgarbage, "collect")
+        task.wait(0.05)
+        pcall(collectgarbage, "collect")
+
+        WaitInventoryReady(12.0)
+        local _, srvOk = FetchServerInventory(true)
+        if not srvOk then
+            task.wait(0.45)
+            FetchServerInventory(true)
+        end
+        if MountAndSnapshotAllInventoryTiles then
+            MountAndSnapshotAllInventoryTiles()
+        end
+        pcall(collectgarbage, "collect")
+        LastStartupPurgeClock = os.clock()
+        getgenv().DojoStartupDataReleased = true
+    elseif mode == "craft" or mode == true then
+        if ResetGuiCountCache then ResetGuiCountCache(true) end
+        if ResetGcCountCache then ResetGcCountCache(true) end
+        pcall(collectgarbage, "collect")
+    else
+        local clearLatch = (os.clock() - LastStartupPurgeClock >= 8.0)
+        if ResetGuiCountCache then ResetGuiCountCache(false) end
+        if ResetGcCountCache then ResetGcCountCache(clearLatch) end
+    end
 end
 
 FetchServerInventory = function(forceFresh)
@@ -4031,6 +4100,7 @@ end
 local ScanPlayerGuiItemCount
 do
   local guiById, guiByName, guiByIcon, guiIconOcc = {}, {}, {}, {}
+  local latchedById, latchedByName, latchedByIcon, latchedIconOcc = {}, {}, {}, {}
   local SKIP_GUIS = { Chat = true, BubbleChat = true, Backpack = true, TouchGui = true, Freecam = true }
 
   local function findSlotRoot(inst)
@@ -4051,6 +4121,14 @@ do
     return cand
   end
 
+  ResetGuiCountCache = function(clearLatched)
+    PlayerGuiCountClock = -999
+    table.clear(guiById); table.clear(guiByName); table.clear(guiByIcon); table.clear(guiIconOcc)
+    if clearLatched then
+      table.clear(latchedById); table.clear(latchedByName); table.clear(latchedByIcon); table.clear(latchedIconOcc)
+    end
+  end
+
   local function refreshGuiCounts()
     local now = os.clock()
     if now - PlayerGuiCountClock < 0.45 then return end
@@ -4065,14 +4143,22 @@ do
           if d:IsA("GuiObject") then
             local aId = d:GetAttribute("ItemId") or d:GetAttribute("Id") or d:GetAttribute("itemId")
             if aId ~= nil then
-              guiById[tostring(aId)] = math.max(guiById[tostring(aId)] or 0, ExtractGuiStackCount(d, true))
+              local sId = tostring(aId)
+              local c = ExtractGuiStackCount(d, true)
+              if c > 0 then
+                guiById[sId] = math.max(guiById[sId] or 0, c)
+                latchedById[sId] = guiById[sId]
+              end
             end
             local aNm = d:GetAttribute("ItemName") or d:GetAttribute("StorageKey") or d:GetAttribute("Name")
             if type(aNm) == "string" and aNm ~= "" then
               local low, c = string.lower(aNm), ExtractGuiStackCount(d, true)
               if c > 0 then
+                local compact = low:gsub("%s+", "")
                 guiByName[low] = math.max(guiByName[low] or 0, c)
-                guiByName[low:gsub("%s+", "")] = math.max(guiByName[low:gsub("%s+", "")] or 0, c)
+                guiByName[compact] = math.max(guiByName[compact] or 0, c)
+                latchedByName[low] = guiByName[low]
+                latchedByName[compact] = guiByName[compact]
               end
             end
             if d:IsA("ImageLabel") or d:IsA("ImageButton") then
@@ -4084,6 +4170,8 @@ do
                   seenSlots[slot] = true
                   guiIconOcc[dig] = (guiIconOcc[dig] or 0) + 1
                   guiByIcon[dig] = math.max(guiByIcon[dig] or 0, c)
+                  latchedIconOcc[dig] = math.max(latchedIconOcc[dig] or 0, guiIconOcc[dig])
+                  latchedByIcon[dig] = guiByIcon[dig]
                 end
               end
             end
@@ -4095,7 +4183,10 @@ do
 
   ScanPlayerGuiItemCount = function(id, namesMap, iconList, uniqueIconsMap)
     refreshGuiCounts()
-    local best = (id ~= nil) and (guiById[tostring(id)] or 0) or 0
+    local sId = (id ~= nil) and tostring(id) or nil
+    local stillOwned = (id == nil) or OwnedTileItemIds[id] or (sId ~= nil and OwnedTileItemIds[sId])
+
+    local best = (sId ~= nil) and (guiById[sId] or 0) or 0
     if type(namesMap) == "table" then
       for k in pairs(namesMap) do best = math.max(best, guiByName[k] or 0) end
     end
@@ -4107,6 +4198,24 @@ do
         end
       end
     end
+
+    -- Giữ số lượng đã chụp từ lần mount kho đồ khi cửa sổ Items đang đóng (chỉ áp dụng khi vật phẩm vẫn còn trong OwnedTileItemIds)
+    if best == 0 and stillOwned then
+      if sId ~= nil then
+        best = math.max(best, latchedById[sId] or 0)
+      end
+      if type(namesMap) == "table" then
+        for k in pairs(namesMap) do best = math.max(best, latchedByName[k] or 0) end
+      end
+      if best == 0 and type(iconList) == "table" then
+        for i = 1, #iconList do
+          local dig = iconList[i]
+          if ((not uniqueIconsMap) or ((uniqueIconsMap[dig] or 0) <= 1)) and (latchedIconOcc[dig] == 1) then
+            best = math.max(best, latchedByIcon[dig] or 0)
+          end
+        end
+      end
+    end
     return best
   end
 end
@@ -4115,11 +4224,27 @@ local GetVerifiedGcCount
 do
   local cachedByName, cachedById = {}, {}
   local gcFirstDone, gcRunning, lastGcClock = false, false, -999
+  local pendingHardCollect = false
+
+  ResetGcCountCache = function(hardPurge)
+    LastGcMatScanAt = 0
+    lastGcClock = -999
+    if hardPurge then
+      table.clear(cachedByName)
+      table.clear(cachedById)
+      gcFirstDone = false
+      pendingHardCollect = true
+    end
+  end
 
   local function startGcScan()
     if gcRunning or type(getgc) ~= "function" then return end
     gcRunning = true
     task.spawn(function()
+      if pendingHardCollect then
+        pendingHardCollect = false
+        pcall(collectgarbage, "collect")
+      end
       local byName, byId = {}, {}
       local ok, gcList = pcall(getgc, true)
       if ok and type(gcList) == "table" then
@@ -4164,13 +4289,14 @@ do
 
   GetVerifiedGcCount = function(targetLow, targetCompact, matchedId)
     if type(getgc) ~= "function" then return 0 end
-    local minInt = (LastGcMatScanAt == 0) and 0.4 or 2.0
-    if not gcFirstDone or LastGcMatScanAt == 0 or (os.clock() - lastGcClock >= minInt) then
+    local needFreshWait = (not gcFirstDone) or (LastGcMatScanAt == 0)
+    local minInt = (LastGcMatScanAt == 0) and 0.3 or 2.0
+    if needFreshWait or (os.clock() - lastGcClock >= minInt) then
       startGcScan()
     end
-    if not gcFirstDone then
+    if needFreshWait then
       local w = tick() + 1.4
-      while not gcFirstDone and tick() < w do task.wait(0.05) end
+      while gcRunning and tick() < w do task.wait(0.05) end
     end
     local alpha = targetLow and targetLow:gsub("[^%w]", "") or ""
     local c1 = cachedByName[targetLow] or cachedByName[targetCompact] or cachedByName[alpha] or 0
@@ -4183,6 +4309,7 @@ local ScanControllerItem
 do
   local itemIdMetaCache, snapshotByKey, iconUsage = {}, {}, {}
   local snapshotPopulated, triedSilentMount = false, false
+  local lastSilentMountClock = -999
 
   local function extractIcons(cfg)
     local icons, seen = {}, {}
@@ -4300,6 +4427,78 @@ do
     end
   end
 
+  MountAndSnapshotAllInventoryTiles = function()
+    if Farming or not InitInventoryModules(3.0) or not InventoryController then
+      return false
+    end
+    if os.clock() - lastSilentMountClock < 3.0 then
+      return false
+    end
+    lastSilentMountClock = os.clock()
+    triedSilentMount = true
+
+    local wasOpen = false
+    pcall(function()
+      if type(InventoryController.IsOpen) == "function" then
+        wasOpen = InventoryController:IsOpen() == true
+      elseif InventoryController.OpenState == true or InventoryController._isOpen == true then
+        wasOpen = true
+      end
+    end)
+
+    if not wasOpen then
+      pcall(function()
+        if type(InventoryController.Open) == "function" then InventoryController:Open() end
+      end)
+    end
+
+    task.wait(0.22)
+    TilesSnapshotClock = -999
+    refreshTilesSnapshot()
+    PlayerGuiCountClock = -999
+    ScanPlayerGuiItemCount(nil, nil, nil, nil)
+
+    -- Cuộn nhanh qua các dòng của ScrollingFrame kho đồ để mount đủ số lượng của mọi nguyên liệu
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+      local scrollers = {}
+      for _, sGui in ipairs(pg:GetChildren()) do
+        if sGui ~= StatusGui and sGui:IsA("ScreenGui") and sGui.Enabled
+          and sGui.Name ~= "Chat" and sGui.Name ~= "BubbleChat" and sGui.Name ~= "TouchGui" and sGui.Name ~= "Backpack"
+        then
+          for _, sc in ipairs(sGui:GetDescendants()) do
+            if sc:IsA("ScrollingFrame") and sc.Visible and sc.AbsoluteCanvasSize.Y > sc.AbsoluteWindowSize.Y + 20 then
+              if sc:FindFirstChildWhichIsA("UIGridLayout", true) ~= nil then
+                scrollers[#scrollers + 1] = sc
+              end
+            end
+          end
+        end
+      end
+
+      for _, sc in ipairs(scrollers) do
+        local maxScroll = math.max(sc.AbsoluteCanvasSize.Y - sc.AbsoluteWindowSize.Y, 0)
+        for _, ratio in ipairs({ 0.35, 0.70, 1.0 }) do
+          pcall(function() sc.CanvasPosition = Vector2.new(0, math.floor(maxScroll * ratio)) end)
+          task.wait(0.06)
+          PlayerGuiCountClock = -999
+          ScanPlayerGuiItemCount(nil, nil, nil, nil)
+        end
+        pcall(function() sc.CanvasPosition = Vector2.new(0, 0) end)
+      end
+    end
+
+    TilesSnapshotClock = -999
+    refreshTilesSnapshot()
+
+    if not wasOpen then
+      pcall(function()
+        if type(InventoryController.Close) == "function" then InventoryController:Close(true) end
+      end)
+    end
+    return true
+  end
+
   ScanControllerItem = function(itemName, needCount)
     local targetLow = string.lower(tostring(itemName or ""))
     local targetCompact, targetAlpha = targetLow:gsub("%s+", ""), targetLow:gsub("[^%w]", "")
@@ -4310,10 +4509,7 @@ do
     if hit then
       local best = hit.resolvedCount or hit.tileCount
       if needCount ~= false and best == 0 then
-        best = math.max(
-          QueryServiceCountById(hit.id, targetLow, targetCompact),
-          ScanPlayerGuiItemCount(hit.id, hit.meta and hit.meta.names, hit.meta and hit.meta.icons, iconUsage)
-        )
+        best = QueryServiceCountById(hit.id, targetLow, targetCompact)
         if best == 0 then
           local invMap, srvReady = FetchServerInventory(LastServerInvFetchTick == 0)
           if srvReady then
@@ -4323,32 +4519,16 @@ do
         if best == 0 then
           best = GetVerifiedGcCount(targetLow, targetCompact, hit.id)
         end
-        if best == 0 and not triedSilentMount and not Farming and InventoryController then
-          triedSilentMount = true
-          local wasOpen = false
-          pcall(function()
-            if type(InventoryController.IsOpen) == "function" then
-              wasOpen = InventoryController:IsOpen() == true
-            elseif InventoryController.OpenState == true or InventoryController._isOpen == true then
-              wasOpen = true
-            end
-          end)
-          if not wasOpen then
-            pcall(function()
-              if type(InventoryController.Open) == "function" then InventoryController:Open() end
-            end)
-            task.wait(0.18)
-            PlayerGuiCountClock = -999
-            TilesSnapshotClock = -999
-            refreshTilesSnapshot()
+        if best == 0 then
+          best = ScanPlayerGuiItemCount(hit.id, hit.meta and hit.meta.names, hit.meta and hit.meta.icons, iconUsage)
+        end
+        if best == 0 and (not triedSilentMount or (os.clock() - lastSilentMountClock >= 15.0)) and not Farming and InventoryController then
+          if MountAndSnapshotAllInventoryTiles() then
             local rHit = snapshotByKey[targetLow] or snapshotByKey[targetCompact] or snapshotByKey[targetAlpha] or hit
             best = math.max(
               rHit.tileCount or 0,
               ScanPlayerGuiItemCount(hit.id, hit.meta and hit.meta.names, hit.meta and hit.meta.icons, iconUsage)
             )
-            pcall(function()
-              if type(InventoryController.Close) == "function" then InventoryController:Close(true) end
-            end)
           end
         end
         if best > 0 then hit.resolvedCount = best end
@@ -21130,15 +21310,31 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
     return RunTetherStep, RunDracoRaceStep, RunStatsStep, RunDracoV2AndMasteryStep, HasDracoV1Local, HasDracoV2Local
 end)()
 
+local function ReleaseInventoryDataOnJoinOnce()
+    if getgenv().DojoStartupDataReleased == true then
+        return
+    end
+    SetDojoStatus("🧹 Giải phóng dữ liệu cũ & đồng bộ lại số lượng kho đồ...")
+    table.clear(MaterialCountCache)
+    CraftedMagnetSessionFlag = false
+    InvalidateInventoryCache("startup")
+    RefreshAllBeltsUI(false)
+end
+
 local function StartLiveDojoUiSync()
     if getgenv().__DojoLiveUiWatcherStarted then return end
     getgenv().__DojoLiveUiWatcherStarted = true
+    local mySessionId = getgenv().__DojoSessionId
     task.spawn(function()
         WaitInventoryReady(15.0)
-        if getgenv().ManualJoiningJobId ~= true then
-            pcall(RefreshAllBeltsUI, true)
+        if getgenv().__DojoSessionId ~= mySessionId then return end
+        if getgenv().ManualJoiningJobId ~= true and getgenv().DojoStartupDataReleased == true then
+            pcall(RefreshAllBeltsUI, false)
         end
         while task.wait(4.5) do
+            if getgenv().__DojoSessionId ~= mySessionId then
+                break
+            end
             if getgenv().ManualJoiningJobId ~= true and getgenv().DojoInventoryAuthoritative == true then
                 pcall(RefreshAllBeltsUI, false)
             end
@@ -21872,6 +22068,7 @@ local function proo()
     while getgenv().ManualJoiningJobId == true do
         task.wait(0.25)
     end
+    ReleaseInventoryDataOnJoinOnce()
     if not HasDragonTalon() then
         BuyDragonTalon()
     end
