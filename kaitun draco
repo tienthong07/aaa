@@ -909,11 +909,26 @@ local function HasDragonTalon()
     return FindTool("Dragon Talon") or FindTool("DragonTalon")
 end
 
-local function TweenTo(targetCF, speed)
+local function K4HoldHoverPosition(holdCF)
+    local _, hum, root = K4GetCharacterParts()
+    if not hum or not root or hum.Health <= 0 then return false end
+    local cf = (typeof(holdCF) == "CFrame") and holdCF or CFrame.new(root.Position)
+    return module:topos(cf, {
+        Speed = math.max(tonumber(getgenv().DojoMoveSpeed) or 250, 1),
+        ArrivalDistance = 2,
+        TargetResponsiveness = 30,
+        Acceleration = 900,
+        Deceleration = 1000,
+        Follow = false,
+        ResetVelocity = true,
+    })
+end
+
+local function TweenTo(targetCF, speed, keepHover, stopWhenFn)
     if typeof(targetCF) ~= "CFrame" then return false end
     local root = HumanoidRootPart()
     if not root then return false end
-    local configuredSpeed = math.max(tonumber(getgenv().DojoMoveSpeed) or 250, 1)
+    local configuredSpeed = math.max(tonumber(speed) or tonumber(getgenv().DojoMoveSpeed) or 250, 1)
     local initialDistance = (root.Position - targetCF.Position).Magnitude
     local timeout = math.max(5, initialDistance / configuredSpeed + 10)
     local moveOptions = {
@@ -929,7 +944,16 @@ local function TweenTo(targetCF, speed)
     local lastProgressAt = started
     local lastDistance = initialDistance
     repeat
-        task.wait(0.10)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            root = HumanoidRootPart()
+            if keepHover == true and root then
+                K4HoldHoverPosition(CFrame.new(root.Position))
+            else
+                K4CancelMoveTween(false)
+            end
+            return true
+        end
+        task.wait(0.08)
         root = HumanoidRootPart()
         local humanoid = Humanoid()
         if not root or not humanoid or humanoid.Health <= 0 then
@@ -938,8 +962,12 @@ local function TweenTo(targetCF, speed)
         end
         local distance = (root.Position - targetCF.Position).Magnitude
         if distance <= 7 then
-            K4CancelMoveTween(false)
-            activeMoveTarget = targetCF
+            if keepHover == true then
+                K4HoldHoverPosition(targetCF)
+            else
+                K4CancelMoveTween(false)
+                activeMoveTarget = targetCF
+            end
             return true
         end
         if distance < lastDistance - 1 then
@@ -957,11 +985,19 @@ local function TweenTo(targetCF, speed)
     until tick() - started >= timeout
     root = HumanoidRootPart()
     if root and (root.Position - targetCF.Position).Magnitude <= 15 then
-        K4CancelMoveTween(false)
-        activeMoveTarget = targetCF
+        if keepHover == true then
+            K4HoldHoverPosition(targetCF)
+        else
+            K4CancelMoveTween(false)
+            activeMoveTarget = targetCF
+        end
         return true
     end
-    K4CancelMoveTween()
+    if keepHover == true and root then
+        K4HoldHoverPosition(CFrame.new(root.Position))
+    else
+        K4CancelMoveTween()
+    end
     return false
 end
 
@@ -1986,8 +2022,8 @@ local function goo(mob)
         local hum = Humanoid()
         if not root or not hum or hum.Health <= 0 then break end
         if ShouldInterruptForBlazeEmber and ShouldInterruptForBlazeEmber() then
-            K4CancelMoveTween()
             if CollectBlazeEmbersNow then
+                K4CancelMoveTween()
                 CollectBlazeEmbersNow()
             end
             break
@@ -2072,7 +2108,14 @@ local function goo(mob)
 
     CombatState.CurrentMob = nil
     CombatState.ReleaseBrought(true)
-    K4CancelMoveTween()
+    local endRoot = HumanoidRootPart()
+    local endHum = Humanoid()
+    if Farming and endRoot and endHum and endHum.Health > 0 then
+        local holdY = math.max(endRoot.Position.Y, (mobOrigin and mobOrigin.Y or endRoot.Position.Y) + hoverY)
+        K4HoldHoverPosition(CFrame.new(endRoot.Position.X, holdY, endRoot.Position.Z))
+    else
+        K4CancelMoveTween()
+    end
     return killed
 end
 
@@ -3701,7 +3744,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
     end
 
     FetchServerInventory = function(forceFresh)
-        if not forceFresh and ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < 15) then
+        if ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < ((Farming or getgenv().__InZoneMobFarm == true) and 60 or 20)) then
             return CachedServerInv, false
         end
         if not forceFresh and CachedServerInvReady and (LastServerInvFetchTick > 0) and (tick() - LastServerInvFetchTick < 2.2) then
@@ -3784,6 +3827,9 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
             end)
         end
 
+        if (Farming or getgenv().__InZoneMobFarm == true) and (CachedServerInvReady or ServerInvEmptyInBFNew) then
+            return CachedServerInv, CachedServerInvReady
+        end
         local waitEnd = tick() + (forceFresh and 2.8 or 1.8)
         while ServerInvInFlight and tick() < waitEnd do
             task.wait(0.05)
@@ -4551,16 +4597,24 @@ getgenv().DojoBoatName = "Guardian"
 getgenv().DojoBoatDealerPos = CFrame.new(-16206.564453125, 9.37473201751709, 474.708740234375)
 getgenv().DojoSeaTargetPos = CFrame.new(-35000, 20, 474)
 
-local function SafeFlyTo(targetCF, cruiseY)
+local function SafeFlyTo(targetCF, cruiseY, keepHover, stopWhenFn)
     local root = HumanoidRootPart()
     if not root then return false end
     local safeY = math.max(tonumber(cruiseY) or 350, root.Position.Y, targetCF.Position.Y + 80)
 
     if (root.Position - targetCF.Position).Magnitude > 120 then
-        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200)
-        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200)
+        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200, true, stopWhenFn)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            if keepHover ~= true then K4CancelMoveTween(false) end
+            return true
+        end
+        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200, true, stopWhenFn)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            if keepHover ~= true then K4CancelMoveTween(false) end
+            return true
+        end
     end
-    return TweenTo(targetCF, 200)
+    return TweenTo(targetCF, 200, keepHover == true, stopWhenFn)
 end
 
 getgenv().DojoMoveSpeed = 250
@@ -11044,11 +11098,11 @@ do
                             seen[sp] = true
                             if sp:IsA("BasePart") then
                                 if not (sp.Parent and seen[sp.Parent]) then
-                                    table.insert(list, sp.CFrame * CFrame.new(0, 20, 0))
+                                    table.insert(list, CFrame.new(sp.Position + Vector3.new(0, 20, 0)))
                                 end
                             else
                                 local ok, piv = pcall(function() return sp:GetPivot() end)
-                                if ok and piv then table.insert(list, piv * CFrame.new(0, 20, 0)) end
+                                if ok and piv then table.insert(list, CFrame.new(piv.Position + Vector3.new(0, 20, 0))) end
                             end
                             break
                         end
@@ -11065,7 +11119,7 @@ do
                             for _, kw in ipairs(keywords) do
                                 if low:find(kw, 1, true) then
                                     local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
-                                    if hrp then table.insert(list, hrp.CFrame * CFrame.new(0, 20, 0)) end
+                                    if hrp then table.insert(list, CFrame.new(hrp.Position + Vector3.new(0, 20, 0))) end
                                     break
                                 end
                             end
@@ -11237,14 +11291,38 @@ do
 
         ReadGcMaterialCount = function(itemName, forceFresh)
             if type(getgc) ~= "function" then return 0, false, false end
+            local ck = canonicalKey(itemName)
             local now = os.clock()
+            local inCombat = (Farming == true) or (getgenv().__InZoneMobFarm == true)
             local needNow = (not firstDone) or forceFresh or (LastGcMatScanAt == 0)
+
+            if firstDone and ck ~= "" then
+                local liveGuide = readLiveModuleMaterialCounts()
+                if liveGuide and liveGuide[ck] ~= nil then
+                    liveCountMap[ck] = liveGuide[ck]
+                    resolvedMap[ck] = liveGuide[ck]
+                end
+            end
+
             if needNow then
-                if firstDone and (now - lastScanClock < 0.15) and not scanning then
+                if firstDone and inCombat then
+                    if not scanning and (now - lastScanClock >= 1.0) then
+                        scanning = true
+                        task.spawn(function()
+                            pcall(runGcScan)
+                            scanning = false
+                            if RefreshInventoryCardsUI then
+                                pcall(RefreshInventoryCardsUI, false)
+                            end
+                        end)
+                    end
+                elseif firstDone and (now - lastScanClock < 0.85) and not scanning then
                     if LastGcMatScanAt == 0 then LastGcMatScanAt = tick() end
                 elseif scanning then
-                    local w = os.clock() + 1.5
-                    while scanning and os.clock() < w do task.wait(0.02) end
+                    if not inCombat then
+                        local w = os.clock() + 1.5
+                        while scanning and os.clock() < w do task.wait(0.02) end
+                    end
                 else
                     scanning = true
                     pcall(runGcScan)
@@ -11258,7 +11336,6 @@ do
                 end)
             end
 
-            local ck = canonicalKey(itemName)
             if ck ~= "" and resolvedMap[ck] ~= nil then
                 return resolvedMap[ck], true, hasAnyMat
             end
@@ -11360,6 +11437,9 @@ do
         if c1 or c2 then
             CraftedWeaponsSession[norm] = true
             return true
+        end
+        if pop then
+            return false
         end
         local invMap, serverReady = FetchServerInventory(false)
         if serverReady and ((invMap[targetLow] or invMap[norm] or invMap[string.lower(spaced)] or 0) >= 1) then
@@ -12049,10 +12129,12 @@ local EnsureVolcanicMagnet
 
     local function RunZoneMobFarmWithAutoHop(opts)
         LoadAttack()
+        getgenv().__InZoneMobFarm = true
         local prevInterruptFn = ShouldInterruptForBlazeEmber
         local prevCollectFn   = CollectBlazeEmbersNow
         local spottedMidPlr, spottedMidDist = nil, nil
         local lastNearPollAt  = 0
+        local lastDonePollAt  = 0
         local sIdx            = 1
         local spawnList       = (type(opts.spawns) == "table" and #opts.spawns > 0) and opts.spawns or { opts.fallbackCF }
 
@@ -12061,10 +12143,13 @@ local EnsureVolcanicMagnet
             if type(opts.extraInterruptCheck) == "function" and opts.extraInterruptCheck() then
                 return true
             end
-            if opts.isDone() == true then
-                return true
-            end
             local now = os.clock()
+            if now - lastDonePollAt >= 0.8 then
+                lastDonePollAt = now
+                if opts.isDone() == true then
+                    return true
+                end
+            end
             local checkInterval = math.clamp(tonumber(getgenv().CraftMatNearCheckEvery) or tonumber(getgenv().NearCheckEvery) or 0.5, 0.2, 2.0)
             if now - lastNearPollAt >= checkInterval then
                 lastNearPollAt = now
@@ -12077,6 +12162,13 @@ local EnsureVolcanicMagnet
                 end
             end
             return false
+        end
+
+        local function hasLiveTargetMobNear()
+            local m = GetNearestMob(opts.filter)
+            local r = HumanoidRootPart()
+            local mHRP = m and m:FindFirstChild("HumanoidRootPart")
+            return (r ~= nil and mHRP ~= nil and (r.Position - mHRP.Position).Magnitude <= 250)
         end
 
         local okRun, errRun = pcall(function()
@@ -12147,14 +12239,19 @@ local EnsureVolcanicMagnet
                             sIdx = (sIdx % #spawnList) + 1
                             local rNow = HumanoidRootPart()
                             if opts.useSafeFly and rNow and (rNow.Position - cf.Position).Magnitude > 450 then
-                                SafeFlyTo(cf, math.max(cf.Position.Y + 180, tonumber(opts.safeCruiseY) or 680))
+                                SafeFlyTo(cf, math.max(cf.Position.Y + 180, tonumber(opts.safeCruiseY) or 680), true, hasLiveTargetMobNear)
                             else
-                                TweenTo(cf, tonumber(opts.roamSpeed) or 230)
+                                TweenTo(cf, tonumber(opts.roamSpeed) or 230, true, hasLiveTargetMobNear)
                             end
-                            K4CancelMoveTween()
+                            if not hasLiveTargetMobNear() then
+                                K4HoldHoverPosition(cf)
+                            end
 
                             local waitSpawn = tick() + (tonumber(opts.roamWaitSec) or 0.75)
                             while tick() < waitSpawn do
+                                if GetNearestMob(opts.filter) ~= nil then
+                                    break
+                                end
                                 if type(opts.onTick) == "function" then
                                     opts.onTick()
                                 end
@@ -12171,18 +12268,16 @@ local EnsureVolcanicMagnet
                                     end
                                     break
                                 end
-                                if GetNearestMob(opts.filter) ~= nil then
-                                    break
-                                end
-                                task.wait(0.15)
+                                task.wait(0.12)
                             end
                         end
                     end
                 end
-                task.wait(0.08)
+                task.wait(0.05)
             end
         end)
 
+        getgenv().__InZoneMobFarm = false
         Farming = false
         CurrentTargetFilter = nil
         CombatState.CurrentMob = nil
@@ -12210,8 +12305,16 @@ local EnsureVolcanicMagnet
             if GetMaterialCount("Scrap Metal") < scrapNeed then
                 SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet (Auto Hop Near)...")
                 local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
-                local lastScrapFreshAt = 0
-                SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
+                local lastScrapFreshAt = os.clock()
+                local function isScrapMob(mob)
+                    local n = string.lower(tostring(mob and mob.Name or ""))
+                    return n:find("pirate millionaire", 1, true) ~= nil or n:find("pistol billionaire", 1, true) ~= nil
+                end
+                SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350, true, function()
+                    local m = GetNearestMob(isScrapMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+                end)
 
                 RunZoneMobFarmWithAutoHop({
                     zoneKind    = "scrap",
@@ -12220,20 +12323,17 @@ local EnsureVolcanicMagnet
                     fallbackCF  = SCRAP_FARM_POS,
                     roamSpeed   = 220,
                     roamWaitSec = 0.8,
-                    filter = function(mob)
-                        local n = string.lower(tostring(mob and mob.Name or ""))
-                        return n:find("pirate millionaire", 1, true) ~= nil or n:find("pistol billionaire", 1, true) ~= nil
-                    end,
+                    filter      = isScrapMob,
                     isDone = function()
                         local forceNow = (os.clock() - lastScrapFreshAt >= 2.5)
-                        if forceNow then lastScrapFreshAt = os.clock() end
                         local cur = GetMaterialCount("Scrap Metal", forceNow)
+                        if forceNow then lastScrapFreshAt = os.clock() end
                         SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
                         return cur >= scrapNeed
                     end,
                     onKill = function()
-                        lastScrapFreshAt = os.clock()
                         local cur = GetMaterialCount("Scrap Metal", true)
+                        lastScrapFreshAt = os.clock()
                         SetDojoProgress("Cày Scrap Metal (Volcanic Magnet)", cur, scrapNeed)
                         SetDojoStatus(string.format("🔩 [Auto Hop] Đang cày Scrap Metal: %d/%d...", cur, scrapNeed))
                     end,
@@ -12988,7 +13088,11 @@ local EnsureVolcanicMagnet
                 end
 
                 SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái (Auto Hop Near)...")
-                TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240)
+                TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240, true, function()
+                    local m = GetNearestMob(IsTargetHunterMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+                end)
                 local questStart = tick()
 
                 RunZoneMobFarmWithAutoHop({
@@ -13229,8 +13333,16 @@ local EnsureVolcanicMagnet
             if #scaleSpawns == 0 then
                 scaleSpawns = { DRAGON_CREW_FALLBACK_1, DRAGON_CREW_FALLBACK_2 }
             end
-            local lastScaleFreshAt = 0
-            SafeFlyTo(scaleSpawns[1], 1320)
+            local lastScaleFreshAt = os.clock()
+            local function isScaleMob(mob)
+                local n = string.lower(tostring(mob and mob.Name or ""))
+                return n:find("dragon crew warrior", 1, true) ~= nil or n:find("dragon crew archer", 1, true) ~= nil
+            end
+            SafeFlyTo(scaleSpawns[1], 1320, true, function()
+                local m = GetNearestMob(isScaleMob)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+            end)
 
             RunZoneMobFarmWithAutoHop({
                 zoneKind    = "dragon_scale",
@@ -13241,20 +13353,17 @@ local EnsureVolcanicMagnet
                 safeCruiseY = 680,
                 roamSpeed   = 230,
                 roamWaitSec = 0.6,
-                filter = function(mob)
-                    local n = string.lower(tostring(mob and mob.Name or ""))
-                    return n:find("dragon crew warrior", 1, true) ~= nil or n:find("dragon crew archer", 1, true) ~= nil
-                end,
+                filter      = isScaleMob,
                 isDone = function()
                     local forceNow = (os.clock() - lastScaleFreshAt >= 2.5)
-                    if forceNow then lastScaleFreshAt = os.clock() end
                     local c = GetMaterialCount("Dragon Scale", forceNow)
+                    if forceNow then lastScaleFreshAt = os.clock() end
                     SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
                     return c >= needScales
                 end,
                 onKill = function()
-                    lastScaleFreshAt = os.clock()
                     local c = GetMaterialCount("Dragon Scale", true)
+                    lastScaleFreshAt = os.clock()
                     SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
                     SetDojoStatus(string.format("🐉 [Auto Hop] Đang cày Dragon Scale: %d/%d...", c, needScales))
                 end,
@@ -19483,15 +19592,20 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         root = HumanoidRootPart()
         if not root then return false end
+        local function hasForestPirateNear()
+            local m = GetNearestMob(IsDracoV2FarmMob)
+            local r = HumanoidRootPart()
+            return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+        end
         local dAfter = (root.Position - targetCF.Position).Magnitude
         if dAfter > 260 then
-            SafeFlyTo(targetCF, 455)
-            K4CancelMoveTween()
+            SafeFlyTo(targetCF, 455, true, hasForestPirateNear)
         elseif dAfter > 10 then
             SetDojoStatus(string.format("🌲 Chờ Forest Pirate hồi sinh (20s) & quét Fire Flower | Hoa: %d/%d | Storm Mas: %d",
                 tonumber(curFlowers) or 0, tonumber(flowerGoal) or 5, tonumber(curMas) or 0))
-            TweenTo(targetCF, 235)
-            K4CancelMoveTween()
+            TweenTo(targetCF, 235, true, hasForestPirateNear)
+        elseif not hasForestPirateNear() then
+            K4HoldHoverPosition(targetCF)
         end
         return true
     end
@@ -22187,18 +22301,30 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     end
                 end
                 root = HumanoidRootPart()
+                local function hasHauntedMobNear()
+                    local m = GetNearestMob(IsHauntedBoneMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+                end
                 if root then
                     SetDojoStatus(string.format("🏰 Bay về Haunted Castle farm Mastery (Storm %d/%d | Heart %d/%d)...",
                         stormMas, stormGoal, heartMas, heartGoal))
-                    SafeFlyTo(targetCF, 430)
-                    K4CancelMoveTween()
+                    SafeFlyTo(targetCF, 430, true, hasHauntedMobNear)
                 end
             elseif dist > 240 then
-                SafeFlyTo(targetCF, 340)
-                K4CancelMoveTween()
+                SafeFlyTo(targetCF, 340, true, function()
+                    local m = GetNearestMob(IsHauntedBoneMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+                end)
             elseif dist > 12 then
-                TweenTo(targetCF, 240)
-                K4CancelMoveTween()
+                TweenTo(targetCF, 240, true, function()
+                    local m = GetNearestMob(IsHauntedBoneMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+                end)
+            else
+                K4HoldHoverPosition(targetCF)
             end
             return true
         end
@@ -23350,17 +23476,29 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 150
                 end
             end
             root = HumanoidRootPart()
+            local function hasBoneMobNear()
+                local m = GetNearestMob(IsBoneMonster)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+            end
             if root then
                 SetDojoStatus(string.format("🐉 Bay tới Haunted Castle cày Dragon Talon (%d/500 Mas)...", curMas))
-                SafeFlyTo(targetCF, 430)
-                K4CancelMoveTween()
+                SafeFlyTo(targetCF, 430, true, hasBoneMobNear)
             end
         elseif dist > 240 then
-            SafeFlyTo(targetCF, 340)
-            K4CancelMoveTween()
+            SafeFlyTo(targetCF, 340, true, function()
+                local m = GetNearestMob(IsBoneMonster)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+            end)
         elseif dist > 12 then
-            TweenTo(targetCF, 240)
-            K4CancelMoveTween()
+            TweenTo(targetCF, 240, true, function()
+                local m = GetNearestMob(IsBoneMonster)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 180
+            end)
+        else
+            K4HoldHoverPosition(targetCF)
         end
         return true
     end
