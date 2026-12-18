@@ -1230,11 +1230,11 @@ end
 
 getgenv().DojoResetOnNoDamage = (getgenv().DojoResetOnNoDamage == nil) and true or getgenv().DojoResetOnNoDamage
 getgenv().DojoNoDamageResetSec = tonumber(getgenv().DojoNoDamageResetSec) or 4.0
-if not getgenv().DojoAttackDelay or tonumber(getgenv().DojoAttackDelay) < 0.025 then
-    getgenv().DojoAttackDelay = 0.035
+if getgenv().DojoAttackDelay == nil or tonumber(getgenv().DojoAttackDelay) == 0.035 then
+    getgenv().DojoAttackDelay = 0
 end
-if not getgenv().DojoAttackBurst or tonumber(getgenv().DojoAttackBurst) > 2 then
-    getgenv().DojoAttackBurst = 2
+if not getgenv().DojoAttackBurst or tonumber(getgenv().DojoAttackBurst) < 4 then
+    getgenv().DojoAttackBurst = 4
 end
 
 local CombatState = {
@@ -1449,9 +1449,22 @@ local function LoadAttack()
     end)
 
     local REMOTE_FOLDERS = { "Util", "Common", "Remotes", "Assets", "FX" }
+    local hookedRemotes = setmetatable({}, { __mode = "k" })
 
     local function bindRemoteCandidate(obj)
         if not obj or not obj:IsA("RemoteEvent") then return false end
+        if not hookedRemotes[obj] then
+            hookedRemotes[obj] = true
+            pcall(function()
+                obj:GetAttributeChangedSignal("Id"):Connect(function()
+                    local newId = obj:GetAttribute("Id")
+                    if newId ~= nil then
+                        remoteAttack = obj
+                        idremote = newId
+                    end
+                end)
+            end)
+        end
         local idVal = obj:GetAttribute("Id")
         if idVal ~= nil then
             remoteAttack = obj
@@ -1459,6 +1472,17 @@ local function LoadAttack()
             return true
         end
         return false
+    end
+
+    local function scanAllRemoteFolders()
+        for _, fName in ipairs(REMOTE_FOLDERS) do
+            local folder = ReplicatedStorage:FindFirstChild(fName)
+            if folder then
+                for _, obj in ipairs(folder:GetChildren()) do
+                    bindRemoteCandidate(obj)
+                end
+            end
+        end
     end
 
     local function getRemoteAttack()
@@ -1470,17 +1494,8 @@ local function LoadAttack()
             end
         end
         remoteAttack, idremote = nil, nil
-        for _, fName in ipairs(REMOTE_FOLDERS) do
-            local folder = ReplicatedStorage:FindFirstChild(fName)
-            if folder then
-                for _, obj in ipairs(folder:GetChildren()) do
-                    if bindRemoteCandidate(obj) then
-                        return true
-                    end
-                end
-            end
-        end
-        return false
+        scanAllRemoteFolders()
+        return remoteAttack ~= nil and idremote ~= nil
     end
 
     CombatState.RefreshAttackFn = function()
@@ -1503,18 +1518,13 @@ local function LoadAttack()
                         if not bindRemoteCandidate(obj) then
                             task.defer(bindRemoteCandidate, obj)
                         end
-                        pcall(function()
-                            obj:GetAttributeChangedSignal("Id"):Connect(function()
-                                bindRemoteCandidate(obj)
-                            end)
-                        end)
                     end
                 end)
             end
         end
     end)
 
-    getRemoteAttack()
+    scanAllRemoteFolders()
 
     local lastAttack = 0
     local AttackDistance = 95
@@ -1605,6 +1615,14 @@ local function LoadAttack()
         return okFire
     end
 
+    local function fireAttackBatch(hitData, burstCount)
+        for _ = 1, burstCount do
+            pcall(function() RegisterAttack:FireServer(0) end)
+            pcall(function() RegisterHit:FireServer(unpack(hitData)) end)
+            encryptedRegisterHit(hitData)
+        end
+    end
+
     local isFiringAttack = false
     local lastToolActivate = 0
     local lastAuraAttack = 0
@@ -1623,8 +1641,8 @@ local function LoadAttack()
         end
 
         local now = tick()
-        local delayCfg = math.max(tonumber(getgenv().DojoAttackDelay) or 0.035, 0.03)
-        if now - lastAuraAttack < delayCfg then
+        local delayCfg = math.max(tonumber(getgenv().DojoAttackDelay) or 0, 0)
+        if delayCfg > 0 and (now - lastAuraAttack < delayCfg) then
             return false
         end
 
@@ -1659,18 +1677,14 @@ local function LoadAttack()
         isFiringAttack = true
         lastAuraAttack = now
 
-        if (now - lastAuraActivate >= 0.28) and (now - lastToolActivate >= 0.24) then
+        if (now - lastAuraActivate >= 0.20) and (now - lastToolActivate >= 0.18) then
             lastAuraActivate = now
             lastToolActivate = now
             pcall(function() tool:Activate() end)
         end
 
-        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 1, 1, 2)
-        pcall(function() RegisterAttack:FireServer(0) end)
-        for _ = 1, burstCount do
-            pcall(function() RegisterHit:FireServer(unpack(hitData)) end)
-            encryptedRegisterHit(hitData)
-        end
+        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 4, 1, 6)
+        fireAttackBatch(hitData, burstCount)
 
         isFiringAttack = false
         return true
@@ -1685,9 +1699,10 @@ local function LoadAttack()
         if not tool or tool.ToolTip == "Gun" then return end
 
         local now = tick()
-        local delayCfg = math.max(tonumber(getgenv().DojoAttackDelay) or 0.04, 0.03)
-        local elapsed = now - lastAttack
-        if elapsed < delayCfg then return end
+        local delayCfg = math.max(tonumber(getgenv().DojoAttackDelay) or 0, 0)
+        if delayCfg > 0 and (now - lastAttack < delayCfg) then
+            return
+        end
 
         local targets = getAttackTargets()
         local extra = getgenv().VolcanoExtraHitTarget
@@ -1724,23 +1739,28 @@ local function LoadAttack()
         isFiringAttack = true
         lastAttack = now
 
-        if now - lastToolActivate >= 0.24 then
+        if now - lastToolActivate >= 0.18 then
             lastToolActivate = now
             pcall(function() tool:Activate() end)
         end
 
-        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 1, 1, 2)
-        pcall(function() RegisterAttack:FireServer(0) end)
-        for _ = 1, burstCount do
-            pcall(function() RegisterHit:FireServer(unpack(hitData)) end)
-            encryptedRegisterHit(hitData)
-        end
+        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 4, 1, 6)
+        fireAttackBatch(hitData, burstCount)
 
         isFiringAttack = false
     end
 
     getgenv().DragonTalonFastAttack = FastAttack
     RunService.Heartbeat:Connect(FastAttack)
+    task.spawn(function()
+        while true do
+            local d = tonumber(getgenv().DojoAttackDelay) or 0
+            task.wait(d > 0 and math.max(d, 0.01) or 0.01)
+            if Farming then
+                pcall(FastAttack)
+            end
+        end
+    end)
 end
 
 local function BuyDragonTalon()
@@ -12395,13 +12415,38 @@ local EnsureVolcanicMagnet
             return false
         end
 
-        local BrokenTreeCooldown = {}
+        local BrokenTreeCooldown = setmetatable({}, { __mode = "k" })
+        local TreeFailStrikes = setmetatable({}, { __mode = "k" })
+        local CachedHydraTrees = { map = nil, at = 0, list = {} }
+
         local function IsRealTreeModel(obj)
+            if not obj or not obj:IsA("Model") then return false end
             local low = string.lower(obj.Name)
-            if low:find("street", 1, true) or low:find("light", 1, true) or low:find("lamp", 1, true) or low:find("pole", 1, true) or low:find("lantern", 1, true) then
+            if low == "trees" or low == "foliage" or low == "forest"
+                or low:find("street", 1, true) or low:find("light", 1, true)
+                or low:find("lamp", 1, true) or low:find("pole", 1, true)
+                or low:find("lantern", 1, true) or low:find("torch", 1, true)
+                or low:find("pillar", 1, true)
+            then
                 return false
             end
-            if low == "tree" or low == "trees" or low:match("^tree[%d_%s]*$") or low:find("pinetree", 1, true) or low:find("palmtree", 1, true) or low:match("%f[%a]tree%f[%A]") then
+
+            -- Loại bỏ các Model gom nhóm chứa nhiều cây con bên trong (ví dụ Map.Waterfall.Trees)
+            local childModelWithPart = 0
+            for _, ch in ipairs(obj:GetChildren()) do
+                if ch:IsA("Model") and ch:FindFirstChildWhichIsA("BasePart", true) then
+                    childModelWithPart = childModelWithPart + 1
+                    if childModelWithPart >= 2 then
+                        return false
+                    end
+                end
+            end
+
+            local pLow = obj.Parent and string.lower(obj.Parent.Name) or ""
+            if pLow == "trees" or pLow == "tree" then
+                return true
+            end
+            if low == "tree" or low:match("^tree[%d_%s]*$") or low:find("pinetree", 1, true) or low:find("palmtree", 1, true) or low:match("%f[%a]tree%f[%A]") then
                 return true
             end
             if obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Leaves", true) or obj:FindFirstChild("Foliage", true) then
@@ -12410,42 +12455,185 @@ local EnsureVolcanicMagnet
             return false
         end
 
-        local function GetHydraDestroyableTrees()
-            local dojoPos = DRAGON_HUNTER_POS.Position
-            local now = tick()
-            local list = {}
+        local function FindTreeTrunkPart(treeModel)
+            local explicit = treeModel:FindFirstChild("Trunk", true) or treeModel:FindFirstChild("Wood", true)
+            if explicit then
+                local p = explicit:IsA("BasePart") and explicit or explicit:FindFirstChildWhichIsA("BasePart", true)
+                if p and p.CanCollide and p.Transparency < 0.45 and p.Anchored then
+                    return p
+                end
+            end
+            local lowestPart, lowestY = nil, math.huge
+            for _, d in ipairs(treeModel:GetDescendants()) do
+                if d:IsA("BasePart") and d.CanCollide and d.Transparency < 0.45 and d.Anchored then
+                    if d.Position.Y < lowestY then
+                        lowestY = d.Position.Y
+                        lowestPart = d
+                    end
+                end
+            end
+            return lowestPart
+        end
+
+        local function IsTreeEntryIntact(entry)
+            if not entry or not entry.model or not entry.model.Parent then return false end
+            local p = entry.part
+            if not p or not p.Parent then return false end
+            if p.Transparency >= 0.45 or not p.CanCollide or not p.Anchored then
+                return false
+            end
+            if entry.origPos and (p.Position - entry.origPos).Magnitude > 1.25 then
+                return false
+            end
+            if p.AssemblyLinearVelocity.Magnitude > 1.5 then
+                return false
+            end
+            return true
+        end
+
+        local function GetHydraDestroyableTrees(forceRebuild)
             local map = Workspace:FindFirstChild("Map")
-            if not map then return list end
+            if not map then return {} end
 
-            for _, obj in ipairs(map:GetDescendants()) do
-                if obj:IsA("Model")
-                    and (not BrokenTreeCooldown[obj] or now >= BrokenTreeCooldown[obj])
-                    and not string.lower(obj:GetFullName()):find("dojo", 1, true)
-                    and IsRealTreeModel(obj)
-                then
-                    local trunk = obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Wood", true)
-                    local part = (trunk and trunk:IsA("BasePart") and trunk)
-                        or (trunk and trunk:FindFirstChildWhichIsA("BasePart", true))
-                        or obj.PrimaryPart
-                        or obj:FindFirstChildWhichIsA("BasePart", true)
+            local nowClock = os.clock()
+            if forceRebuild or CachedHydraTrees.map ~= map or #CachedHydraTrees.list == 0 or (nowClock - CachedHydraTrees.at >= 6.0) then
+                CachedHydraTrees.map = map
+                CachedHydraTrees.at = nowClock
+                table.clear(CachedHydraTrees.list)
 
-                    if part and part:IsA("BasePart") and part.Transparency < 0.5 and part.CanCollide then
-                        local distDojo = (part.Position - dojoPos).Magnitude
-                        if distDojo >= 150 and distDojo <= 2800 and part.Position.Y > 820 and part.Position.Y < 1165 then
-                            local distArena = (part.Position - HYDRA_ARENA_POS).Magnitude
-                            table.insert(list, { model = obj, part = part, score = distArena })
+                local dojoPos = DRAGON_HUNTER_POS.Position
+                for _, obj in ipairs(map:GetDescendants()) do
+                    if obj:IsA("Model")
+                        and not string.lower(obj:GetFullName()):find("dojo", 1, true)
+                        and IsRealTreeModel(obj)
+                    then
+                        local part = FindTreeTrunkPart(obj)
+                        if part then
+                            local pos = part.Position
+                            local distDojo = (pos - dojoPos).Magnitude
+                            -- Bao phủ toàn bộ rừng cây đảo Hydra từ chân đảo (Y > 35) tới đỉnh núi (Y < 1245)
+                            if pos.X > 3600 and pos.X < 7600 and pos.Z > -1650 and pos.Z < 1550
+                                and pos.Y > 35 and pos.Y < 1245 and distDojo >= 95
+                            then
+                                CachedHydraTrees.list[#CachedHydraTrees.list + 1] = {
+                                    model = obj,
+                                    part = part,
+                                    origPos = pos,
+                                }
+                            end
                         end
                     end
                 end
             end
 
-            table.sort(list, function(a, b) return a.score < b.score end)
-            return list
+            local now = tick()
+            local root = HumanoidRootPart()
+            local refPos = (root and root.Position) or HYDRA_ARENA_POS
+            local active = {}
+
+            for i = 1, #CachedHydraTrees.list do
+                local entry = CachedHydraTrees.list[i]
+                if (not BrokenTreeCooldown[entry.model] or now >= BrokenTreeCooldown[entry.model]) then
+                    if not IsTreeEntryIntact(entry) then
+                        local refreshedPart = entry.model and entry.model.Parent and FindTreeTrunkPart(entry.model) or nil
+                        if refreshedPart then
+                            entry.part = refreshedPart
+                            entry.origPos = refreshedPart.Position
+                        end
+                    end
+                    if IsTreeEntryIntact(entry) then
+                        active[#active + 1] = entry
+                    end
+                end
+            end
+
+            for i = 1, #active do
+                local e = active[i]
+                local d = (e.part.Position - refPos).Magnitude
+                local hasClusterNeighbor = false
+                for j = 1, #active do
+                    if i ~= j and (active[j].part.Position - e.part.Position).Magnitude <= 18.5 then
+                        hasClusterNeighbor = true
+                        break
+                    end
+                end
+                e.score = d - (hasClusterNeighbor and 7.0 or 0)
+            end
+
+            table.sort(active, function(a, b) return a.score < b.score end)
+            return active
+        end
+
+        local TreeSkillCdUntil = {}
+        local function IsTreeSkillReady(tool, keyCode, keyStr)
+            if not tool or not tool.Parent then return false end
+            local cdKey = tostring(tool.Name) .. "_" .. keyStr
+            if tick() < (TreeSkillCdUntil[cdKey] or 0) then
+                return false
+            end
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local main = pg and pg:FindFirstChild("Main")
+            local skills = main and main:FindFirstChild("Skills")
+            local tf = skills and skills:FindFirstChild(tool.Name)
+            local kf = tf and tf:FindFirstChild(keyStr)
+            if tf and not kf and tf:FindFirstChild("Z") then
+                return false
+            end
+            local cdBar = kf and kf:FindFirstChild("Cooldown")
+            if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible and cdBar.BackgroundTransparency < 0.95 then
+                local kfW = (kf:IsA("GuiObject") and kf.AbsoluteSize.X > 12) and kf.AbsoluteSize.X or 100
+                if cdBar.AbsoluteSize.X > math.max(8, kfW * 0.08) and cdBar.AbsoluteSize.Y > 4 then
+                    return false
+                end
+            end
+            return true
+        end
+
+        local function GetTreeBreakerRotation()
+            local plan = {}
+            local char = LocalPlayer.Character
+            local bp = Backpack()
+            local talon = HasDragonTalon()
+            if talon then
+                plan[#plan + 1] = { tool = talon, keys = {
+                    { code = Enum.KeyCode.C, str = "C", close = true },
+                    { code = Enum.KeyCode.X, str = "X", close = false },
+                    { code = Enum.KeyCode.Z, str = "Z", close = false },
+                } }
+            end
+            for _, cont in ipairs({ char, bp }) do
+                if cont then
+                    for _, item in ipairs(cont:GetChildren()) do
+                        if item:IsA("Tool") and item ~= talon and not item:FindFirstChild("EatRemote", true) and type(item:GetAttribute("OriginalName")) ~= "string" then
+                            local tip = tostring(item.ToolTip or "")
+                            local m = mas(item)
+                            if tip == "Sword" and m >= 150 then
+                                local ks = { { code = Enum.KeyCode.Z, str = "Z", close = false } }
+                                if m >= 300 then ks[#ks + 1] = { code = Enum.KeyCode.X, str = "X", close = true } end
+                                plan[#plan + 1] = { tool = item, keys = ks }
+                            elseif tip == "Gun" and m >= 125 then
+                                local ks = { { code = Enum.KeyCode.Z, str = "Z", close = false } }
+                                if m >= 250 then ks[#ks + 1] = { code = Enum.KeyCode.X, str = "X", close = false } end
+                                plan[#plan + 1] = { tool = item, keys = ks }
+                            elseif tip == "Blox Fruit" then
+                                local low = string.lower(item.Name)
+                                if not low:find("portal", 1, true) and not low:find("control", 1, true) then
+                                    local ks = { { code = Enum.KeyCode.Z, str = "Z", close = false } }
+                                    if m >= 50 then ks[#ks + 1] = { code = Enum.KeyCode.X, str = "X", close = false } end
+                                    if m >= 100 then ks[#ks + 1] = { code = Enum.KeyCode.C, str = "C", close = true } end
+                                    plan[#plan + 1] = { tool = item, keys = ks }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            return plan
         end
 
         local function SweepFinalEmbersAfterQuest()
             for _ = 1, 4 do
-                task.wait(0.35)
+                task.wait(0.30)
                 CollectNearbyBlazeEmbers()
                 local c = GetMaterialCount("Blaze Ember", true)
                 SetDojoProgress(emberQuestTitle, c, emberNeed)
@@ -12535,12 +12723,17 @@ local EnsureVolcanicMagnet
             questAcceptedAt = tick()
 
             if wantTrees then
-                SetDojoStatus("NV Phá 10 Cây -> Kiểm tra Skill & bay xuống rừng cây Hydra (Auto Hop Near)...")
+                SetDojoStatus("NV Phá 10 Cây -> Bay nhanh xuống cụm cây Hydra gần nhất...")
                 if type(getgenv().EnsureWorkingDragonTalon) == "function" then
                     getgenv().EnsureWorkingDragonTalon(true)
                 end
-                TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 18, 0)), 240)
-                task.wait(0.35)
+
+                local initTrees = GetHydraDestroyableTrees(true)
+                if #initTrees == 0 then
+                    TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 18, 0)), 250)
+                    K4CancelMoveTween()
+                    task.wait(0.25)
+                end
 
                 local questStart = tick()
                 local treesDestroyed = 0
@@ -12565,81 +12758,123 @@ local EnsureVolcanicMagnet
                     return true
                 end
 
+                local patrolFallbackSpots = {
+                    CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 16, 0)),
+                    CFrame.new(4620, 1006, 585),
+                    CFrame.new(5735, 616, -265),
+                    CFrame.new(6580, 115, -980),
+                }
+                local patrolIdx = 1
+
                 while not hunterTaskCompleted and not hoppedOnTrees and (tick() - questStart < 55) do
-                    CollectNearbyBlazeEmbers()
-                    local newC = GetMaterialCount("Blaze Ember", true)
-                    SetDojoProgress(emberQuestTitle, newC, emberNeed)
-                    if newC >= emberNeed
-                        or CheckHunterScreenCompleted(false)
-                        or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber())
-                        or treesDestroyed >= 10
-                    then
-                        break
+                    if HasCollectibleBlazeEmber() then
+                        CollectNearbyBlazeEmbers()
+                        local newC = GetMaterialCount("Blaze Ember", true)
+                        SetDojoProgress(emberQuestTitle, newC, emberNeed)
+                        if newC >= emberNeed or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber()) then
+                            hunterTaskCompleted = true
+                            break
+                        end
                     end
 
+                    if CheckHunterScreenCompleted(false) then
+                        hunterTaskCompleted = true
+                        break
+                    end
                     if CheckAndHopNearWhileTrees(nil) then
                         break
                     end
 
-                    local treeList = GetHydraDestroyableTrees()
+                    local treeList = GetHydraDestroyableTrees(false)
                     if #treeList == 0 then
-                        BrokenTreeCooldown = {}
-                        TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 15, 0)), 240)
-                        task.wait(0.8)
+                        BrokenTreeCooldown = setmetatable({}, { __mode = "k" })
+                        local pCF = patrolFallbackSpots[patrolIdx]
+                        patrolIdx = (patrolIdx % #patrolFallbackSpots) + 1
+                        TweenTo(pCF, 250)
+                        K4CancelMoveTween()
+                        GetHydraDestroyableTrees(true)
+                        task.wait(0.25)
                     else
-                        for _, item in ipairs(treeList) do
-                            if hunterTaskCompleted or hoppedOnTrees or (tick() - questStart >= 55) then break end
-                            local tModel, tPart = item.model, item.part
-                            if tPart and tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide then
-                                if CheckAndHopNearWhileTrees(tPart) then
-                                    break
-                                end
+                        local targetEntry = treeList[1]
+                        local tModel, tPart = targetEntry.model, targetEntry.part
+                        if CheckAndHopNearWhileTrees(tPart) then
+                            break
+                        end
 
-                                SetDojoStatus(string.format("Đang phá cây Hydra (%d/10 cây) [Auto Hop]...", treesDestroyed))
-                                if type(getgenv().EnsureWorkingDragonTalon) == "function" then
-                                    getgenv().EnsureWorkingDragonTalon(true)
-                                end
+                        -- Tìm cây hàng xóm sát bên (<= 18.5 studs) để căn góc bắn xuyên 2-3 cây cùng lúc
+                        local neighborEntry = nil
+                        for nIdx = 2, math.min(#treeList, 6) do
+                            local cand = treeList[nIdx]
+                            if (cand.part.Position - tPart.Position).Magnitude <= 18.5 then
+                                neighborEntry = cand
+                                break
+                            end
+                        end
 
-                                local aimTarget = tPart.Position
-                                local standPos = aimTarget + Vector3.new(0, 2.5, 6.2)
-                                TweenTo(CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z)), 250)
-                                K4CancelMoveTween()
+                        local aimTarget = tPart.Position + Vector3.new(0, 1.8, 0)
+                        local approachDir
+                        if neighborEntry then
+                            local flatLine = Vector3.new(neighborEntry.part.Position.X - tPart.Position.X, 0, neighborEntry.part.Position.Z - tPart.Position.Z)
+                            approachDir = (flatLine.Magnitude > 0.5) and (-flatLine.Unit) or Vector3.new(0, 0, 1)
+                        else
+                            local r0 = HumanoidRootPart()
+                            local fromMe = r0 and Vector3.new(r0.Position.X - tPart.Position.X, 0, r0.Position.Z - tPart.Position.Z) or Vector3.new(0, 0, 1)
+                            approachDir = (fromMe.Magnitude > 0.5) and fromMe.Unit or Vector3.new(0, 0, 1)
+                        end
 
-                                for _ = 1, 2 do
-                                    if hoppedOnTrees or CheckHunterScreenCompleted(true) or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
+                        local farStandPos = tPart.Position + approachDir * 2.4 + Vector3.new(0, 2.0, 0)
+                        local closeStandPos = neighborEntry
+                            and (tPart.Position:Lerp(neighborEntry.part.Position, 0.35) + Vector3.new(0, 2.0, 0))
+                            or (tPart.Position + approachDir * 1.1 + Vector3.new(0, 2.0, 0))
+
+                        SetDojoStatus(string.format("🌲 Đang phá nhanh cụm cây Hydra (%d/10 cây)...", math.min(treesDestroyed, 10)))
+                        TweenTo(CFrame.new(farStandPos, Vector3.new(aimTarget.X, farStandPos.Y, aimTarget.Z)), 250)
+                        K4CancelMoveTween()
+
+                        local rotation = GetTreeBreakerRotation()
+                        local skillsFiredOnTree = 0
+
+                        for gIdx = 1, #rotation do
+                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber() or hoppedOnTrees then
+                                break
+                            end
+                            local grp = rotation[gIdx]
+                            local tool = grp.tool
+                            if tool and tool.Parent then
+                                for kIdx = 1, #grp.keys do
+                                    if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber() or hoppedOnTrees then
                                         break
                                     end
                                     if CheckAndHopNearWhileTrees(tPart) then
                                         break
                                     end
-                                    local tool = EquipDragonTalon(true)
-                                    local root = HumanoidRootPart()
-                                    if root then
-                                        root.AssemblyLinearVelocity = Vector3.zero
-                                        root.CFrame = CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z))
-                                    end
-                                    if tool then pcall(function() tool:Activate() end) end
+                                    local kInfo = grp.keys[kIdx]
+                                    if IsTreeSkillReady(tool, kInfo.code, kInfo.str) then
+                                        local hum = Humanoid()
+                                        local ch = LocalPlayer.Character
+                                        if ch and hum and hum.Health > 0 and tool.Parent ~= ch then
+                                            pcall(function() hum:EquipTool(tool) end)
+                                            local eqEnd = tick() + 0.22
+                                            while tool.Parent ~= ch and tick() < eqEnd do
+                                                task.wait(0.03)
+                                            end
+                                        end
 
-                                    for _, key in ipairs({ Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.Z }) do
-                                        if hoppedOnTrees or CheckHunterScreenCompleted(true) or not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
-                                            break
-                                        end
-                                        if CheckAndHopNearWhileTrees(tPart) then
-                                            break
-                                        end
+                                        local usePos = kInfo.close and closeStandPos or farStandPos
                                         local rNow = HumanoidRootPart()
                                         local cam = Workspace.CurrentCamera
                                         if rNow then
                                             rNow.AssemblyLinearVelocity = Vector3.zero
-                                            if (rNow.Position - standPos).Magnitude > 8 then
-                                                rNow.CFrame = CFrame.new(standPos, Vector3.new(aimTarget.X, standPos.Y, aimTarget.Z))
-                                            else
-                                                rNow.CFrame = CFrame.new(rNow.Position, Vector3.new(aimTarget.X, rNow.Position.Y, aimTarget.Z))
+                                            rNow.CFrame = CFrame.new(usePos, aimTarget)
+                                            local mp = tool:FindFirstChild("MousePos", true)
+                                            if mp then
+                                                pcall(function()
+                                                    if mp:IsA("Vector3Value") then mp.Value = aimTarget
+                                                    elseif mp:IsA("CFrameValue") then mp.Value = CFrame.new(aimTarget) end
+                                                end)
                                             end
                                             if cam then
-                                                local flatDiff = Vector3.new(aimTarget.X - rNow.Position.X, 0, aimTarget.Z - rNow.Position.Z)
-                                                local backUnit = (flatDiff.Magnitude > 0.2) and flatDiff.Unit or Vector3.new(0, 0, -1)
-                                                cam.CFrame = CFrame.new(rNow.Position - backUnit * 8 + Vector3.new(0, 2.5, 0), aimTarget)
+                                                cam.CFrame = CFrame.new(usePos + approachDir * 7.5 + Vector3.new(0, 2.6, 0), aimTarget)
                                                 local vpPos, onScr = cam:WorldToViewportPoint(aimTarget)
                                                 if onScr then
                                                     pcall(function()
@@ -12648,34 +12883,63 @@ local EnsureVolcanicMagnet
                                                 end
                                             end
                                         end
-                                        VirtualInputManager:SendKeyEvent(true, key, false, game)
-                                        task.wait(0.12)
-                                        VirtualInputManager:SendKeyEvent(false, key, false, game)
-                                        task.wait(0.28)
+
+                                        VirtualInputManager:SendKeyEvent(true, kInfo.code, false, game)
+                                        task.wait(0.08)
+                                        VirtualInputManager:SendKeyEvent(false, kInfo.code, false, game)
+
+                                        TreeSkillCdUntil[tostring(tool.Name) .. "_" .. kInfo.str] = tick() + 1.8
+                                        skillsFiredOnTree = skillsFiredOnTree + 1
+
+                                        -- Chờ tối đa 0.18s và ngắt ngay khoảnh khắc cây vừa gãy để bay sang cây kế tiếp tức thì
+                                        local checkEnd = tick() + 0.18
+                                        while tick() < checkEnd do
+                                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber() then
+                                                break
+                                            end
+                                            task.wait(0.03)
+                                        end
                                     end
                                 end
+                            end
+                            if skillsFiredOnTree >= 3 then
+                                break
+                            end
+                        end
 
-                                if hoppedOnTrees then
-                                    break
-                                end
+                        if hoppedOnTrees then
+                            break
+                        end
 
-                                if not (tPart.Parent and tPart.Transparency < 0.5 and tPart.CanCollide) then
+                        -- Đếm chính xác mọi cây trong cụm vừa gãy sau đòn AoE (không cần chờ 0.55s hay quét getInventory gây khựng)
+                        local brokeAny = false
+                        for chkIdx = 1, math.min(#treeList, 8) do
+                            local nearTree = treeList[chkIdx]
+                            if not IsTreeEntryIntact(nearTree) then
+                                if not BrokenTreeCooldown[nearTree.model] or tick() >= BrokenTreeCooldown[nearTree.model] then
+                                    BrokenTreeCooldown[nearTree.model] = tick() + 18
+                                    TreeFailStrikes[nearTree.model] = nil
                                     treesDestroyed = treesDestroyed + 1
+                                    brokeAny = true
                                 end
-                                BrokenTreeCooldown[tModel] = tick() + 18
+                            end
+                        end
 
-                                task.wait(0.55)
-                                CollectNearbyBlazeEmbers()
-                                local curC = GetMaterialCount("Blaze Ember", true)
-                                SetDojoProgress(emberQuestTitle, curC, emberNeed)
-                                if curC >= emberNeed
-                                    or CheckHunterScreenCompleted(false)
-                                    or (curC >= roundTargetEmber and not HasCollectibleBlazeEmber())
-                                    or treesDestroyed >= 10
-                                then
-                                    hunterTaskCompleted = true
-                                    break
-                                end
+                        if not brokeAny then
+                            local strikes = (TreeFailStrikes[tModel] or 0) + 1
+                            TreeFailStrikes[tModel] = strikes
+                            if strikes >= 2 or skillsFiredOnTree >= 2 then
+                                BrokenTreeCooldown[tModel] = tick() + 14
+                            else
+                                task.wait(0.10)
+                            end
+                        end
+
+                        if CheckHunterScreenCompleted(false) or HasCollectibleBlazeEmber() then
+                            CollectNearbyBlazeEmbers()
+                            if CheckHunterScreenCompleted(false) or GetMaterialCount("Blaze Ember", true) >= roundTargetEmber then
+                                hunterTaskCompleted = true
+                                break
                             end
                         end
                     end
@@ -22016,8 +22280,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
             local cutOffPct = math.clamp(tonumber(getgenv().HauntedHeartCutOffPct) or 0.40, 0.15, 0.75)
             local nearCheckInterval = math.clamp(tonumber(getgenv().NearCheckEvery) or 0.5, 0.2, 2.0)
-            local savedAtkDelay = tonumber(getgenv().DojoAttackDelay) or 0.035
-            local savedAtkBurst = tonumber(getgenv().DojoAttackBurst) or 2
+            local savedAtkDelay = (tonumber(getgenv().DojoAttackDelay) ~= nil) and tonumber(getgenv().DojoAttackDelay) or 0
+            local savedAtkBurst = tonumber(getgenv().DojoAttackBurst) or 4
 
             CombatState.CurrentMob = mob
             CombatState.TrackOrigin(mob)
