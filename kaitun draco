@@ -1544,7 +1544,7 @@ local function LoadAttack()
                     CombatState.TrackOrigin(enemy)
                     local lowName = string.lower(enemy.Name)
                     local isGolemTarget = string.find(lowName, "golem", 1, true) ~= nil
-                    local maxRange = (isGolemTarget and 250)
+                    local maxRange = (isGolemTarget and 82)
                         or ((enemy:GetAttribute("IsBoss") == true
                             or string.find(lowName, "terrorshark", 1, true)
                             or string.find(lowName, "diablo", 1, true)
@@ -1624,20 +1624,29 @@ local function LoadAttack()
 
         local now = tick()
         local delayCfg = math.max(tonumber(getgenv().DojoAttackDelay) or 0.035, 0.03)
-        if (now - lastAttack < delayCfg) or (now - lastAuraAttack < delayCfg) then
+        if now - lastAuraAttack < delayCfg then
             return false
         end
+
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return false end
 
         local hitList = {}
         local mainPart = nil
         for i = 1, #targetEntries do
             local entry = targetEntries[i]
-            local m, p = entry[1], entry[2]
+            local m, p, d = entry[1], entry[2], entry[3]
             if m and m.Parent and p and p.Parent then
-                mainPart = mainPart or p
-                hitList[#hitList + 1] = { m, p }
+                local dist = d or (p.Position - root.Position).Magnitude
+                if not mainPart and dist <= 82 then
+                    mainPart = p
+                end
+                if dist <= 125 then
+                    hitList[#hitList + 1] = { m, p }
+                end
             end
         end
+        -- Bắt buộc mục tiêu chính hitData[1] nằm trong tầm M1 thật (<= 82 studs) để không gửi gói tin ảo gây nghẽn cooldown vá lỗ
         if not mainPart or #hitList == 0 then
             return false
         end
@@ -1648,7 +1657,6 @@ local function LoadAttack()
         }
 
         isFiringAttack = true
-        lastAttack = now
         lastAuraAttack = now
 
         if (now - lastAuraActivate >= 0.28) and (now - lastToolActivate >= 0.24) then
@@ -1687,11 +1695,20 @@ local function LoadAttack()
             local root = char:FindFirstChild("HumanoidRootPart")
             local checkPos = extra.aimPos or extra.part.Position
             if root and (checkPos - root.Position).Magnitude <= 110 then
-                table.insert(targets, 1, {
-                    extra.model or extra.part.Parent or extra.part,
-                    extra.part,
-                    -2
-                })
+                -- Nếu có Golem trong tầm M1 thật thì giữ Golem làm hitData[1] để Server tính chuẩn sát thương lên cả Golem lẫn lỗ phun
+                if #targets > 0 then
+                    targets[#targets + 1] = {
+                        extra.model or extra.part.Parent or extra.part,
+                        extra.part,
+                        999
+                    }
+                else
+                    table.insert(targets, 1, {
+                        extra.model or extra.part.Parent or extra.part,
+                        extra.part,
+                        -2
+                    })
+                end
             end
         end
         if #targets <= 0 then return end
@@ -13007,8 +13024,8 @@ local EnsureVolcanicMagnet
     end
 end)()
 
-if getgenv().DojoVolcanoConfigVer ~= 26 then
-    getgenv().DojoVolcanoConfigVer         = 26
+if getgenv().DojoVolcanoConfigVer ~= 27 then
+    getgenv().DojoVolcanoConfigVer         = 27
     getgenv().DojoVolcanoHighPressurePct   = 70
     getgenv().DojoVolcanoLowPressurePct    = 60
     getgenv().DojoVolcanoRockStandDist     = 22.0 -- Khoảng cách lơ lửng ngoài không trung đủ xa để ném chiêu trúng tâm lỗ
@@ -14966,46 +14983,99 @@ local RunBlackBeltVolcano = (function()
         return okMob and hum ~= nil and hum.Health > 0
     end
 
-    -- ====== KILL AURA GOLEM KÉP CHO ĐẢO NÚI LỬA (MULTI-TARGET REGISTERHIT AURA + INSTA-KILL OWNERSHIP + CHỐNG GHOST) ======
+    -- ====== KILL AURA GOLEM CHUẨN (FULL-RANGE NETWORK OWNERSHIP + CHỐNG GHOST THEO DI CHUYỂN NGANG + CÁCH LY COOLDOWN VÁ LỖ) ======
     local GolemAuraConn = nil
     local GolemAuraRelicPos = nil
+    local GolemAuraIslandRef = nil
     local GolemAuraLastPulseAt = 0
     local GolemAuraLastSimAt = 0
     local GolemAuraLastGunAt = 0
+    local GolemFirstSeenAt = setmetatable({}, { __mode = "k" })
     local GolemAuraKilledAt = setmetatable({}, { __mode = "k" })
+    local GolemAuraKillPos = setmetatable({}, { __mode = "k" })
+    local GolemAuraKilledDist = setmetatable({}, { __mode = "k" })
+    local GolemRequireCloserRange = setmetatable({}, { __mode = "k" })
+    local GolemCloseFailStrikes = setmetatable({}, { __mode = "k" })
     local GolemPreZeroHp = setmetatable({}, { __mode = "k" })
-    local GolemMaxHpSeen = setmetatable({}, { __mode = "k" })
     local GolemCloseSince = setmetatable({}, { __mode = "k" })
     local GolemCountedDead = setmetatable({}, { __mode = "k" })
     local GolemHealthZeroImmune = setmetatable({}, { __mode = "k" })
-    local ServerInstaKillFailCount = 0
-    local SessionInstaKillRejected = false
+    local NetOwnerCapabilityMode = nil -- "accurate" | "fallback"
+    local NetOwnerLastProbeAt = 0
+    local LearnedFallbackAuraRadius = 300
+    local FallbackCloseInstaKillBlocked = false
     local VolcanoKillAuraKillCount = 0
 
-    local function CanClaimGolemPhysicsOwnership(hrp, dRoot, closeElapsed)
-        if dRoot > 145 then
-            return false
+    local function ExpandVolcanoSimulationRadius()
+        if type(sethiddenproperty) == "function" then
+            pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge)
+            pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", math.huge)
         end
-        if type(isnetworkowner) == "function" then
-            local okOwn, resOwn = pcall(isnetworkowner, hrp)
-            if okOwn and resOwn == true then
-                return true
+        if type(setsimulationradius) == "function" then
+            pcall(setsimulationradius, math.huge, math.huge)
+        end
+        pcall(function()
+            LocalPlayer.MaximumSimulationRadius = math.huge
+        end)
+    end
+
+    local function DetectExecutorNetOwnerMode(myRoot)
+        local now = os.clock()
+        if NetOwnerCapabilityMode ~= nil and (now - NetOwnerLastProbeAt < 5.0) then
+            return NetOwnerCapabilityMode
+        end
+        NetOwnerLastProbeAt = now
+        if type(isnetworkowner) ~= "function" or not myRoot or myRoot.Anchored then
+            NetOwnerCapabilityMode = "fallback"
+            return NetOwnerCapabilityMode
+        end
+
+        local okSelf, resSelf = pcall(isnetworkowner, myRoot)
+        if not okSelf or resSelf ~= true then
+            NetOwnerCapabilityMode = "fallback"
+            return NetOwnerCapabilityMode
+        end
+
+        -- Kiểm tra thêm trên 1 BasePart Anchored để phát hiện Executor làm giả isnetworkowner = function() return true end
+        local anchoredPart = nil
+        if GolemAuraIslandRef and GolemAuraIslandRef.Parent then
+            for _, d in ipairs(GolemAuraIslandRef:GetDescendants()) do
+                if d:IsA("BasePart") and d.Anchored then
+                    anchoredPart = d
+                    break
+                end
             end
         end
-        -- Dự phòng cho Delta / LDPlayer khi isnetworkowner trả về false/nil trên NPC:
-        -- Khi đã lướt vào <= 62 studs đủ >= 0.16s và không có người chơi nào đứng gần Golem hơn mình
-        if dRoot <= 62 and closeElapsed >= 0.16 then
-            for _, otherPlr in ipairs(Players:GetPlayers()) do
-                if otherPlr ~= LocalPlayer and otherPlr.Character then
-                    local oHRP = otherPlr.Character:FindFirstChild("HumanoidRootPart")
-                    if oHRP and (oHRP.Position - hrp.Position).Magnitude + 5 < dRoot then
+        if anchoredPart then
+            local okAnc, resAnc = pcall(isnetworkowner, anchoredPart)
+            if okAnc and resAnc == true then
+                NetOwnerCapabilityMode = "fallback"
+                return NetOwnerCapabilityMode
+            end
+        end
+
+        NetOwnerCapabilityMode = "accurate"
+        return NetOwnerCapabilityMode
+    end
+
+    local function IsClosestPlayerToGolem(golemPos, myDist)
+        for _, otherPlr in ipairs(Players:GetPlayers()) do
+            if otherPlr ~= LocalPlayer and otherPlr.Character then
+                local oHRP = otherPlr.Character:FindFirstChild("HumanoidRootPart")
+                local oHum = otherPlr.Character:FindFirstChildOfClass("Humanoid")
+                if oHRP and (not oHum or oHum.Health > 0) then
+                    if (oHRP.Position - golemPos).Magnitude + 4 < myDist then
                         return false
                     end
                 end
             end
-            return true
         end
-        return false
+        return true
+    end
+
+    local function GetGolemAliveAge(mob)
+        local t0 = mob and GolemFirstSeenAt[mob]
+        return t0 and math.max(0, os.clock() - t0) or 0
     end
 
     local function PulseVolcanoGolemKillAura(relicPosOverride)
@@ -15030,12 +15100,9 @@ local RunBlackBeltVolcano = (function()
             return 0
         end
 
-        if now - GolemAuraLastSimAt >= 0.50 then
+        if now - GolemAuraLastSimAt >= 0.35 then
             GolemAuraLastSimAt = now
-            if type(sethiddenproperty) == "function" then
-                pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge)
-                pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", math.huge)
-            end
+            ExpandVolcanoSimulationRadius()
         end
 
         local enemies = Workspace:FindFirstChild("Enemies")
@@ -15043,8 +15110,8 @@ local RunBlackBeltVolcano = (function()
             return 0
         end
 
+        local ownerMode = DetectExecutorNetOwnerMode(root)
         local auraRange = math.max(tonumber(getgenv().DojoVolcanoKillAuraRange) or 550, 220)
-        local hitAuraRange = 235
         local killedThisPulse = 0
         local auraTargets = {}
         local gunHitParts = {}
@@ -15057,20 +15124,9 @@ local RunBlackBeltVolcano = (function()
                 local dRoot = (hrp.Position - root.Position).Magnitude
                 local dRelic = refPos and (hrp.Position - refPos).Magnitude or dRoot
                 if dRoot <= auraRange or dRelic <= auraRange then
-                    if hum.Health > 0 then
-                        local maxSeen = math.max(GolemMaxHpSeen[mob] or 0, hum.MaxHealth, hum.Health)
-                        GolemMaxHpSeen[mob] = maxSeen
-                        GolemPreZeroHp[mob] = hum.Health
-                        if dRoot < anchorDist and dRoot <= 140 then
-                            anchorDist = dRoot
-                            anchorClusterPos = hrp.Position
-                        end
-                    elseif not GolemCountedDead[mob] then
-                        GolemCountedDead[mob] = true
-                        VolcanoKillAuraKillCount = VolcanoKillAuraKillCount + 1
-                    end
+                    GolemFirstSeenAt[mob] = GolemFirstSeenAt[mob] or now
 
-                    if dRoot <= 65 then
+                    if dRoot <= 72 then
                         GolemCloseSince[mob] = GolemCloseSince[mob] or now
                     else
                         GolemCloseSince[mob] = nil
@@ -15079,53 +15135,111 @@ local RunBlackBeltVolcano = (function()
 
                     local killedStamp = GolemAuraKilledAt[mob]
                     if hum.Health <= 0 then
-                        -- Vẫn bồi thêm RegisterHit trong 1.35s đầu sau khi ép Health = 0 để chắc chắn Server tính sát thương & diệt hẳn
-                        if killedStamp and (now - killedStamp <= 1.35) and dRoot <= hitAuraRange then
+                        pcall(function()
+                            hrp.CanCollide = false
+                        end)
+                        if not GolemCountedDead[mob] then
+                            GolemCountedDead[mob] = true
+                            VolcanoKillAuraKillCount = VolcanoKillAuraKillCount + 1
+                        end
+
+                        -- Bồi thêm M1 trong 0.8s đầu nếu đang đứng sát <= 75 studs (không gửi xa tránh kẹt cooldown vá lỗ)
+                        if killedStamp and (now - killedStamp <= 0.80) and dRoot <= 75 then
                             auraTargets[#auraTargets + 1] = { mob, hrp, dRoot }
                             gunHitParts[#gunHitParts + 1] = hrp
                         end
-                        -- Nếu sau 2.0s model vẫn còn nguyên trong Enemies (Server từ chối Health = 0), khôi phục HP thật để chém dứt điểm bằng Multi-Target Hit Aura
-                        if killedStamp and (now - killedStamp >= 2.0) then
-                            local head = mob:FindFirstChild("Head")
-                            if mob.Parent == enemies and (not head or head.Transparency < 0.25) then
-                                GolemHealthZeroImmune[mob] = true
+
+                        -- Chống Ghost chuẩn xác 100%: xác Golem chết thật nằm yên chờ Debris xóa (3.5-5.5s),
+                        -- CHỈ khi Server vẫn điều khiển Golem đi bộ ngang > 7.5 studs (sau >= 0.95s) hoặc quá 7.0s chưa xóa mới là chết ảo!
+                        if killedStamp then
+                            local oldPos = GolemAuraKillPos[mob]
+                            local flatMoved = oldPos
+                                and Vector2.new(hrp.Position.X - oldPos.X, hrp.Position.Z - oldPos.Z).Magnitude
+                                or 0
+                            local elapsedDead = now - killedStamp
+                            local walkedOnServer = (elapsedDead >= 0.95) and (flatMoved > 7.5)
+                            local neverDespawned = (elapsedDead >= 7.0) and (mob.Parent == enemies)
+
+                            if walkedOnServer or neverDespawned then
+                                local prevKillDist = GolemAuraKilledDist[mob] or dRoot
                                 GolemAuraKilledAt[mob] = nil
-                                GolemCountedDead[mob] = nil
-                                ServerInstaKillFailCount = ServerInstaKillFailCount + 1
-                                if ServerInstaKillFailCount >= 2 then
-                                    SessionInstaKillRejected = true
+                                if GolemCountedDead[mob] then
+                                    GolemCountedDead[mob] = nil
+                                    VolcanoKillAuraKillCount = math.max(0, VolcanoKillAuraKillCount - 1)
                                 end
+
+                                if prevKillDist > 68 then
+                                    -- Chết ảo do thử hạ từ quá xa ngoài bán kính Ownership thực -> thu hẹp cự ly yêu cầu để hạ lại khi tới gần
+                                    local tighter = math.max(math.min(prevKillDist * 0.58, 95), 52)
+                                    GolemRequireCloserRange[mob] = tighter
+                                    if ownerMode == "fallback" then
+                                        LearnedFallbackAuraRadius = math.max(math.min(prevKillDist * 0.68, LearnedFallbackAuraRadius), 68)
+                                    end
+                                else
+                                    local strikes = (GolemCloseFailStrikes[mob] or 0) + 1
+                                    GolemCloseFailStrikes[mob] = strikes
+                                    if strikes >= 2 then
+                                        GolemHealthZeroImmune[mob] = true
+                                        if ownerMode == "fallback" then
+                                            FallbackCloseInstaKillBlocked = true
+                                        end
+                                    end
+                                end
+
                                 pcall(function()
                                     hum.Health = GolemPreZeroHp[mob] or math.max(hum.MaxHealth, 100)
                                 end)
                             end
                         end
                     else
-                        -- 1. Đưa mọi Golem trong bán kính 235 studs vào danh sách Multi-Target RegisterHit Aura (chạy ngầm kể cả khi Farming = false)
-                        if dRoot <= hitAuraRange then
-                            auraTargets[#auraTargets + 1] = { mob, hrp, dRoot }
-                            gunHitParts[#gunHitParts + 1] = hrp
+                        GolemPreZeroHp[mob] = hum.Health
+                        if dRoot < anchorDist and dRoot <= 82 then
+                            anchorDist = dRoot
+                            anchorClusterPos = hrp.Position
                         end
 
-                        local canOwn = CanClaimGolemPhysicsOwnership(hrp, dRoot, closeElapsed)
-                        if canOwn then
+                        -- Chỉ gom vào danh sách M1/Cleaves khi nằm trong tầm hợp lệ của Server (<= 115 studs, mục tiêu chính <= 82 studs)
+                        if dRoot <= 115 then
+                            auraTargets[#auraTargets + 1] = { mob, hrp, dRoot }
+                            if dRoot <= 85 then
+                                gunHitParts[#gunHitParts + 1] = hrp
+                            end
+                        end
+
+                        local maxAllowedDist = GolemRequireCloserRange[mob] or auraRange
+                        local hasOwner = false
+                        if dRoot <= maxAllowedDist then
+                            if ownerMode == "accurate" then
+                                -- Không giới hạn 145 studs: hễ Roblox xác nhận Network Ownership ở bất kỳ cự ly nào (kể cả 300-550 studs) là hạ ngay!
+                                local okOwn, resOwn = pcall(isnetworkowner, hrp)
+                                hasOwner = (okOwn and resOwn == true)
+                            elseif not FallbackCloseInstaKillBlocked then
+                                local effRad = math.min(maxAllowedDist, LearnedFallbackAuraRadius)
+                                if dRoot <= effRad and (dRoot <= 68 and closeElapsed >= 0.12 or dRoot > 68) and IsClosestPlayerToGolem(hrp.Position, dRoot) then
+                                    hasOwner = true
+                                end
+                            end
+                        end
+
+                        if hasOwner then
                             pcall(function()
                                 hrp.CanCollide = false
                                 hrp.AssemblyLinearVelocity = Vector3.zero
                                 hrp.AssemblyAngularVelocity = Vector3.zero
                                 hum.WalkSpeed = 0
                                 hum.JumpPower = 0
-                                if anchorClusterPos and (hrp.Position - anchorClusterPos).Magnitude > 4.5 and (hrp.Position - anchorClusterPos).Magnitude <= 115 then
+                                hum.PlatformStand = true
+                                local anim = hum:FindFirstChildOfClass("Animator")
+                                if anim then anim:Destroy() end
+                                if anchorClusterPos and dRoot <= 95 and (hrp.Position - anchorClusterPos).Magnitude > 4.0 and (hrp.Position - anchorClusterPos).Magnitude <= 85 then
                                     hrp.CFrame = CFrame.new(anchorClusterPos)
                                 end
                             end)
 
-                            -- 2. Kích hoạt Insta-Kill ngay khi đã tag sát thương lên Server (hoặc đã khóa áp sát >= 0.30s)
-                            local maxHpRef = GolemMaxHpSeen[mob] or hum.MaxHealth
-                            local taggedOnServer = (maxHpRef > 0 and hum.Health < maxHpRef - 1) or (closeElapsed >= 0.30)
-                            if not SessionInstaKillRejected and not GolemHealthZeroImmune[mob] and taggedOnServer then
+                            if not GolemHealthZeroImmune[mob] then
                                 GolemAuraKilledAt[mob] = now
-                                GolemPreZeroHp[mob] = hum.Health
+                                GolemAuraKillPos[mob] = hrp.Position
+                                GolemAuraKilledDist[mob] = dRoot
                                 pcall(function()
                                     hum:ChangeState(Enum.HumanoidStateType.Dead)
                                     hum.Health = 0
@@ -15142,23 +15256,25 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        -- 3. Xả sát thương Kill Aura ngầm lên TOÀN BỘ Golem cùng lúc (không phụ thuộc biến Farming!)
+        -- Xả sát thương M1 Kill Aura khi có Golem đứng gần <= 82 studs mà không tranh chấp gói tin với luồng vá lỗ ở xa
         if #auraTargets > 0 then
             if #auraTargets > 1 then
                 table.sort(auraTargets, function(a, b) return a[3] < b[3] end)
             end
-            local tool = char:FindFirstChildWhichIsA("Tool")
-            if tool and (tool.ToolTip == "Melee" or tool.ToolTip == "Sword") then
-                if type(CombatState.FireKillAuraHits) == "function" then
-                    CombatState.FireKillAuraHits(auraTargets)
-                end
-            elseif tool and tool.ToolTip == "Gun" and (now - GolemAuraLastGunAt >= 0.14) then
-                GolemAuraLastGunAt = now
-                local shootRE = GetVolcanoShootGunEvent()
-                if shootRE and auraTargets[1] and auraTargets[1][2] then
-                    pcall(function()
-                        shootRE:FireServer(auraTargets[1][2].Position, gunHitParts)
-                    end)
+            if auraTargets[1][3] <= 82 then
+                local tool = char:FindFirstChildWhichIsA("Tool")
+                if not Farming and tool and (tool.ToolTip == "Melee" or tool.ToolTip == "Sword") then
+                    if type(CombatState.FireKillAuraHits) == "function" then
+                        CombatState.FireKillAuraHits(auraTargets)
+                    end
+                elseif tool and tool.ToolTip == "Gun" and #gunHitParts > 0 and (now - GolemAuraLastGunAt >= 0.16) then
+                    GolemAuraLastGunAt = now
+                    local shootRE = GetVolcanoShootGunEvent()
+                    if shootRE and gunHitParts[1] then
+                        pcall(function()
+                            shootRE:FireServer(gunHitParts[1].Position, gunHitParts)
+                        end)
+                    end
                 end
             end
         end
@@ -15166,11 +15282,13 @@ local RunBlackBeltVolcano = (function()
         return killedThisPulse
     end
 
-    local function BindVolcanoGolemKillAura(initialRelicPos)
+    local function BindVolcanoGolemKillAura(initialRelicPos, islandModelRef)
         GolemAuraRelicPos = initialRelicPos or GolemAuraRelicPos
+        GolemAuraIslandRef = islandModelRef or GolemAuraIslandRef
         if GolemAuraConn or getgenv().DojoVolcanoKillAuraGolem == false then
             return
         end
+        ExpandVolcanoSimulationRadius()
         GolemAuraConn = RunService.Heartbeat:Connect(function()
             PulseVolcanoGolemKillAura(nil)
         end)
@@ -15182,16 +15300,18 @@ local RunBlackBeltVolcano = (function()
             GolemAuraConn = nil
         end
         GolemAuraRelicPos = nil
+        GolemAuraIslandRef = nil
     end
 
     local LastRsGolemScanAt = 0
     local CachedRsGolem = nil
 
-    local function FindPriorityLavaGolem(relicPos)
+    local function FindPriorityLavaGolem(relicPos, preferredMob)
         local root = HumanoidRootPart()
-        if not root then return nil, math.huge, false, 0 end
+        if not root then return nil, math.huge, false, 0, 0 end
         local best, bestMetric, bestRelicDist, bestUnstreamed = nil, math.huge, math.huge, false
         local totalAlive = 0
+        local now = os.clock()
 
         local enemies = Workspace:FindFirstChild("Enemies")
         if enemies then
@@ -15199,10 +15319,15 @@ local RunBlackBeltVolcano = (function()
                 if IsVolcanoMob(mob, relicPos) then
                     local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
                     if hrp and (not relicPos or (hrp.Position - relicPos).Magnitude <= 1500) then
+                        GolemFirstSeenAt[mob] = GolemFirstSeenAt[mob] or now
                         totalAlive = totalAlive + 1
-                        local dRelic = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
-                        if dRelic < bestMetric then
-                            bestMetric = dRelic
+                        local dRoot = (hrp.Position - root.Position).Magnitude
+                        local dRelic = relicPos and (hrp.Position - relicPos).Magnitude or dRoot
+                        -- Ưu tiên Golem sát Relic nhất, kết hợp hệ số gần người chơi & giữ mục tiêu đang đánh để không bay qua lại
+                        local stickyBonus = (preferredMob ~= nil and mob == preferredMob) and -18 or 0
+                        local metric = dRelic + (dRoot * 0.22) + stickyBonus
+                        if metric < bestMetric then
+                            bestMetric = metric
                             bestRelicDist = dRelic
                             best = mob
                             bestUnstreamed = false
@@ -15213,7 +15338,6 @@ local RunBlackBeltVolcano = (function()
         end
 
         if not best then
-            local now = os.clock()
             if now - LastRsGolemScanAt >= 0.8 then
                 LastRsGolemScanAt = now
                 CachedRsGolem = nil
@@ -15230,6 +15354,7 @@ local RunBlackBeltVolcano = (function()
             if CachedRsGolem and CachedRsGolem.Parent == ReplicatedStorage and IsVolcanoMob(CachedRsGolem, relicPos) then
                 local hrp = CachedRsGolem:FindFirstChild("HumanoidRootPart") or CachedRsGolem.PrimaryPart
                 if hrp then
+                    GolemFirstSeenAt[CachedRsGolem] = GolemFirstSeenAt[CachedRsGolem] or now
                     totalAlive = totalAlive + 1
                     best = CachedRsGolem
                     bestRelicDist = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
@@ -15238,7 +15363,8 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        return best, bestRelicDist, bestUnstreamed, totalAlive
+        local bestAge = best and GetGolemAliveAge(best) or 0
+        return best, bestRelicDist, bestUnstreamed, totalAlive, bestAge
     end
 
     local RockCooldownUntil = setmetatable({}, { __mode = "k" })
@@ -15303,10 +15429,45 @@ local RunBlackBeltVolcano = (function()
         return nil, 0
     end
 
-    local function FindActiveLavaLeak(islandModel)
-        if not islandModel then return nil, nil, 0 end
+    local function EstimateVentRouteDistance(part, rootPos, volcanoCenter)
+        if not rootPos then return 0, 0 end
+        local standPos
+        local cachedGeo = RockGeoCache[part]
+        if cachedGeo and cachedGeo.standCF then
+            standPos = cachedGeo.standCF.Position
+        elseif volcanoCenter then
+            local fv = Vector3.new(part.Position.X - volcanoCenter.X, 0, part.Position.Z - volcanoCenter.Z)
+            local od = (fv.Magnitude > 1) and fv.Unit or Vector3.new(0, 0, 1)
+            standPos = part.Position + od * 20.0 + Vector3.new(0, 5.0, 0)
+        else
+            standPos = part.Position
+        end
+
+        local directDist = (standPos - rootPos).Magnitude
+        local routeDist = directDist
+
+        -- Cộng quãng đường bay vòng quanh nón núi lửa để miệng núi lửa cùng sườn ở gần LUÔN được chọn trước miệng bên kia núi
+        if volcanoCenter then
+            local myFlat = Vector2.new(rootPos.X - volcanoCenter.X, rootPos.Z - volcanoCenter.Z)
+            local rkFlat = Vector2.new(standPos.X - volcanoCenter.X, standPos.Z - volcanoCenter.Z)
+            if myFlat.Magnitude > 18 and rkFlat.Magnitude > 18 then
+                local cosAng = math.clamp(myFlat.Unit:Dot(rkFlat.Unit), -1, 1)
+                local ang = math.acos(cosAng)
+                local avgR = (myFlat.Magnitude + rkFlat.Magnitude) * 0.5
+                local arcHoriz = avgR * ang
+                local dy = math.abs(standPos.Y - rootPos.Y)
+                local arc3D = math.sqrt(arcHoriz * arcHoriz + dy * dy)
+                routeDist = math.max(directDist, arc3D * 0.88)
+            end
+        end
+
+        return routeDist, directDist
+    end
+
+    local function FindActiveLavaLeak(islandModel, volcanoCenter, lockedRock)
+        if not islandModel then return nil, nil, 0, math.huge end
         local nowClock = os.clock()
-        if RockFolderCache.model ~= islandModel or #RockFolderCache.list == 0 or (nowClock - RockFolderCache.at >= 3.0) then
+        if RockFolderCache.model ~= islandModel or #RockFolderCache.list == 0 or (nowClock - RockFolderCache.at >= 2.5) then
             RockFolderCache.model = islandModel
             RockFolderCache.at = nowClock
             table.clear(RockFolderCache.list)
@@ -15327,8 +15488,11 @@ local RunBlackBeltVolcano = (function()
 
         local now = tick()
         local root = HumanoidRootPart()
-        local bestPart, bestRock, bestTier, bestDist = nil, nil, -1, math.huge
-        local fallbackPart, fallbackRock, fallbackDist = nil, nil, math.huge
+        local rootPos = root and root.Position or nil
+
+        local bestPart, bestRock, bestRouteDist, bestDirectDist = nil, nil, math.huge, math.huge
+        local fallbackPart, fallbackRock, fallbackRouteDist, fallbackDirectDist = nil, nil, math.huge, math.huge
+        local lockedPart, lockedRouteDist, lockedDirectDist = nil, math.huge, math.huge
         local totalLeaking = 0
 
         for i = 1, #RockFolderCache.list do
@@ -15336,22 +15500,39 @@ local RunBlackBeltVolcano = (function()
             local part, tier = CheckSingleVolcanoRock(rock)
             if part and tier > 0 then
                 totalLeaking = totalLeaking + 1
-                local d = root and (part.Position - root.Position).Magnitude or 0
-                if d < fallbackDist then
-                    fallbackPart, fallbackRock, fallbackDist = part, rock, d
+                local routeDist, directDist = EstimateVentRouteDistance(part, rootPos, volcanoCenter)
+
+                if routeDist < fallbackRouteDist then
+                    fallbackPart, fallbackRock, fallbackRouteDist, fallbackDirectDist = part, rock, routeDist, directDist
                 end
-                if not RockCooldownUntil[rock] or now >= RockCooldownUntil[rock] then
-                    if tier > bestTier or (tier == bestTier and d < bestDist) then
-                        bestPart, bestRock, bestTier, bestDist = part, rock, tier, d
+
+                local onCooldown = (RockCooldownUntil[rock] ~= nil and now < RockCooldownUntil[rock])
+                if not onCooldown then
+                    if lockedRock ~= nil and rock == lockedRock then
+                        lockedPart = part
+                        lockedRouteDist = routeDist
+                        lockedDirectDist = directDist
+                    end
+                    -- Ưu tiên tuyệt đối miệng núi lửa ở gần nhất trước (không để tier nhảy cóc ra miệng ở xa)
+                    if routeDist < bestRouteDist then
+                        bestPart, bestRock, bestRouteDist, bestDirectDist = part, rock, routeDist, directDist
                     end
                 end
             end
         end
 
-        if not bestPart and fallbackPart then
-            return fallbackPart, fallbackRock, totalLeaking
+        -- Khóa chặt miệng núi lửa đang vá ở gần cho tới khi vá XONG HẲN mới chuyển sang miệng ở xa;
+        -- nhưng nếu đang trên đường bay tới miệng xa mà có miệng mới phun ngay gần mình hơn >= 20 studs thì ghé vá miệng gần trước!
+        if lockedPart then
+            if isCastingVolcanoSkill or lockedDirectDist <= 36 or not bestPart or (bestRouteDist + 20 >= lockedRouteDist) then
+                return lockedPart, lockedRock, totalLeaking, lockedDirectDist
+            end
         end
-        return bestPart, bestRock, totalLeaking
+
+        if not bestPart and fallbackPart then
+            return fallbackPart, fallbackRock, totalLeaking, fallbackDirectDist
+        end
+        return bestPart, bestRock, totalLeaking, bestDirectDist
     end
 
     -- Kiểm tra nhanh phần thưởng trong lúc đang giao tranh (O(1), không quét GetDescendants trên toàn đảo)
@@ -16074,8 +16255,9 @@ local RunBlackBeltVolcano = (function()
 
                 local startEggCount = isEggMode and GetMaterialCount("Dragon Egg", true) or 0
                 VolcanoKillAuraKillCount = 0
-                ServerInstaKillFailCount = 0
-                SessionInstaKillRejected = false
+                NetOwnerCapabilityMode = nil
+                LearnedFallbackAuraRadius = 300
+                FallbackCloseInstaKillBlocked = false
                 ResetVolcanoHudCache()
                 RockCooldownUntil = setmetatable({}, { __mode = "k" })
                 RockFolderCache.model = nil
@@ -16225,9 +16407,10 @@ local RunBlackBeltVolcano = (function()
                             prioritizeLeakMode = false
                         end
 
+                        local volcanoCenter, peakY = GetVolcanoCenterAndPeak(islandModel, relicPos)
                         PulseVolcanoGolemKillAura(relicPos)
-                        local golem, golemRelicDist, golemUnstreamed, aliveGolemCount = FindPriorityLavaGolem(relicPos)
-                        local leakPart, leakRock, activeLeakCount = FindActiveLavaLeak(islandModel)
+                        local golem, golemRelicDist, golemUnstreamed, aliveGolemCount, golemAliveAge = FindPriorityLavaGolem(relicPos, CombatState.CurrentMob)
+                        local leakPart, leakRock, activeLeakCount, leakDirectDist = FindActiveLavaLeak(islandModel, volcanoCenter, currentRockTarget)
 
                         if golem ~= nil or hudShown or (leakPart ~= nil and not (skullPrompt and skullPrompt.Parent and skullPrompt.Enabled)) then
                             eventActive = true
@@ -16256,16 +16439,21 @@ local RunBlackBeltVolcano = (function()
                         else
                             SetVolcanoLavaProtection(islandModel, true)
                             GolemAuraRelicPos = relicPos
-                            BindVolcanoGolemKillAura(relicPos)
+                            BindVolcanoGolemKillAura(relicPos, islandModel)
                             PulseVolcanoGolemKillAura(relicPos)
-                            golem, golemRelicDist, golemUnstreamed, aliveGolemCount = FindPriorityLavaGolem(relicPos)
+                            golem, golemRelicDist, golemUnstreamed, aliveGolemCount, golemAliveAge = FindPriorityLavaGolem(relicPos, CombatState.CurrentMob)
+                            if leakRock and CheckSingleVolcanoRock(leakRock) == nil then
+                                if currentRockTarget == leakRock then
+                                    currentRockTarget, rockCloseHitSince = nil, nil
+                                end
+                                leakPart, leakRock, activeLeakCount, leakDirectDist = FindActiveLavaLeak(islandModel, volcanoCenter, nil)
+                            end
 
                             if tick() - lastBuffAt >= 3.5 then
                                 lastBuffAt = tick()
                                 EnableVolcanoBuffs()
                             end
 
-                            local volcanoCenter, peakY = GetVolcanoCenterAndPeak(islandModel, relicPos)
                             local hpPct = curHum.Health / math.max(curHum.MaxHealth, 1)
 
                             if not evading and hpPct < evadeBelow then
@@ -16288,12 +16476,23 @@ local RunBlackBeltVolcano = (function()
                                 lastLeakSeenInPriorityAt = tick()
                             end
 
-                            -- Khi Áp suất an toàn (<= 70%): có Golem là lướt ngay vào tầm Kill Aura để dọn sạch cả cụm tức thì rồi quay lại vá lỗ!
-                            -- Khi Áp suất cao (> 70%, prioritizeLeakMode): ưu tiên hạ áp suất về <= 60% trước, trừ khi Golem đã lọt sát Relic <= 55 studs!
-                            local urgentGolemSweep = (golem ~= nil) and (
-                                (not prioritizeLeakMode)
-                                or (not golemUnstreamed and (golemRelicDist or math.huge) <= 55)
+                            -- Kill Aura xử lý Golem ngầm liên tục:
+                            -- 1) Đang đứng vá miệng núi lửa ở gần (<= 38 studs / đang cast skill) -> vá XONG HẲN miệng gần trước, trừ khi Golem áp sát Relic <= 72 studs!
+                            -- 2) Khi chuyển giữa các miệng xa và Áp suất thấp (< 58%), nếu còn Golem sống sót > 0.50s chưa nhận Ownership từ xa thì lướt qua quét sạch rồi vá tiếp!
+                            local relicInDanger = (golem ~= nil)
+                                and (not golemUnstreamed)
+                                and ((golemRelicDist or math.huge) <= 72)
+                                and ((golemAliveAge or 0) >= 0.30)
+                            local busySealingNearVent = (leakPart ~= nil) and (
+                                isCastingVolcanoSkill
+                                or ((leakDirectDist or math.huge) <= 38)
+                                or prioritizeLeakMode
+                                or (pressurePct >= 58)
                             )
+                            local betweenVentsGolemSweep = (golem ~= nil)
+                                and (not busySealingNearVent)
+                                and ((golemAliveAge or 0) >= 0.50)
+                            local urgentGolemSweep = relicInDanger or betweenVentsGolemSweep
                             local shouldPatchFirst = (leakPart ~= nil) and (not urgentGolemSweep)
                             local holdCraterWatch = (leakPart == nil) and prioritizeLeakMode and (tick() - lastLeakSeenInPriorityAt < 2.2) and not urgentGolemSweep
 
@@ -16341,10 +16540,11 @@ local RunBlackBeltVolcano = (function()
                                     })
                                 end
 
-                                if distToStand <= 6.5 or isCastingVolcanoSkill then
+                                if distToStand <= 7.0 or isCastingVolcanoSkill then
                                     rockCloseHitSince = rockCloseHitSince or tick()
-                                    if activeLeakCount >= 2 and leakRock and (tick() - rockCloseHitSince > 5.5) and not isCastingVolcanoSkill then
-                                        RockCooldownUntil[leakRock] = tick() + 2.0
+                                    -- Giữ vá dứt điểm miệng núi lửa ở gần trước (chỉ chuyển nếu bị kẹt lỗi hiển thị quá 15s)
+                                    if activeLeakCount >= 2 and leakRock and (tick() - rockCloseHitSince > 15.0) and not isCastingVolcanoSkill then
+                                        RockCooldownUntil[leakRock] = tick() + 3.0
                                         currentRockTarget, rockCloseHitSince = nil, nil
                                     end
 
@@ -16363,16 +16563,19 @@ local RunBlackBeltVolcano = (function()
                                         pcall(function() leakPrompt.HoldDuration = 0; fireproximityprompt(leakPrompt) end)
                                     end
 
+                                    local boundRock = leakRock
+                                    local boundPart = leakPart
+                                    local boundAimPos = rockAimPos
                                     TryCastSafeVolcanoSkills(
                                         function()
-                                            if not leakPart or not leakPart.Parent then return rockAimPos end
-                                            local _, _, liveAim = ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter, islandModel)
-                                            return liveAim or rockAimPos
+                                            if not boundPart or not boundPart.Parent then return boundAimPos end
+                                            local _, _, liveAim = ComputeSafeOutwardRockCF(boundPart, boundRock, volcanoCenter, islandModel)
+                                            return liveAim or boundAimPos
                                         end,
                                         safeRockCF,
                                         true,
                                         function()
-                                            if evading or not leakPart or not leakPart.Parent then return false end
+                                            if evading or not boundPart or not boundPart.Parent then return false end
                                             local _, livePress = ReadVolcanoHudStats(false)
                                             if livePress > highPressurePct then
                                                 prioritizeLeakMode = true
@@ -16381,15 +16584,13 @@ local RunBlackBeltVolcano = (function()
                                                 prioritizeLeakMode = false
                                             end
                                             PulseVolcanoGolemKillAura(relicPos)
-                                            local remGolem, remDist, remUnstreamed = FindPriorityLavaGolem(relicPos)
-                                            if remGolem ~= nil then
-                                                if (not prioritizeLeakMode) or (not remUnstreamed and (remDist or math.huge) <= 55) then
-                                                    return false
-                                                end
+                                            local remGolem, remDist, remUnstreamed, _, remAge = FindPriorityLavaGolem(relicPos, CombatState.CurrentMob)
+                                            if remGolem ~= nil and not remUnstreamed and (remDist or math.huge) <= 72 and (remAge or 0) >= 0.30 then
+                                                return false
                                             end
-                                            return CheckSingleVolcanoRock(leakRock or leakPart) ~= nil
+                                            return CheckSingleVolcanoRock(boundRock or boundPart) ~= nil
                                         end,
-                                        leakPart,
+                                        boundPart,
                                         closeAoeCF
                                     )
                                 else
@@ -16399,12 +16600,13 @@ local RunBlackBeltVolcano = (function()
                                 end
 
                                 local castNote = (lastVolcanoCastTag ~= "") and (" [" .. lastVolcanoCastTag .. "]") or ""
+                                local nearMeters = math.floor(distToStand)
                                 if prioritizeLeakMode then
-                                    SetDojoStatus(string.format("🔥 Áp suất %d%% (>%d%%) -> Vá lỗ về <=%d%%%s (%d lỗ) | KillAura: %d | Relic: %d%%",
-                                        pressurePct, highPressurePct, lowPressurePct, castNote, activeLeakCount, VolcanoKillAuraKillCount, relicHpPct))
+                                    SetDojoStatus(string.format("🔥 Áp suất %d%% -> Vá miệng gần trước (%dm | còn %d lỗ)%s | KillAura: %d | Relic: %d%%",
+                                        pressurePct, nearMeters, activeLeakCount, castNote, VolcanoKillAuraKillCount, relicHpPct))
                                 else
-                                    SetDojoStatus(string.format("🌋 Vá lỗ ngoài sườn%s (%d lỗ | Áp suất: %d%%) | KillAura Golem: %d | Relic: %d%%",
-                                        castNote, activeLeakCount, pressurePct, VolcanoKillAuraKillCount, relicHpPct))
+                                    SetDojoStatus(string.format("🌋 Vá miệng gần -> xa (%dm | còn %d lỗ | Áp suất: %d%%)%s | KillAura: %d | Relic: %d%%",
+                                        nearMeters, activeLeakCount, pressurePct, castNote, VolcanoKillAuraKillCount, relicHpPct))
                                 end
 
                             elseif holdCraterWatch then
