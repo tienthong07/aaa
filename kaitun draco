@@ -13805,15 +13805,73 @@ local RunBlackBeltVolcano = (function()
     -- Tính vị trí bay lơ lửng ngang sườn ngoài núi lửa đối diện thẳng vào lỗ phun trào (chuẩn theo sơ đồ bay bên ngoài ném skill vào lỗ)
     local RockGeoCache = setmetatable({}, { __mode = "k" })
 
-    local RockGeoCache = setmetatable({}, { __mode = "k" })
-
     local function RotateFlatVectorY(vec, deg)
         local rad = math.rad(deg)
         local cs, sn = math.cos(rad), math.sin(rad)
         return Vector3.new(vec.X * cs - vec.Z * sn, 0, vec.X * sn + vec.Z * cs)
     end
 
-    -- Dò tia từ xa ngoài không trung (95 studs) vào thẳng mặt lỗ để tìm góc thoáng 100% không vướng vách đá và lùi ra đúng cự ly ném chiêu (22 studs)
+    local function Build3DDirection(flatUnit, pitchDeg)
+        local rad = math.rad(pitchDeg)
+        local cp, sp = math.cos(rad), math.sin(rad)
+        return Vector3.new(flatUnit.X * cp, sp, flatUnit.Z * cp).Unit
+    end
+
+    -- Bỏ qua các khối vùng vô hình (Transparency >= 0.92 hoặc CanCollide == false) và chính tảng đá lỗ đang phá
+    local function RaycastSolidVolcanoWall(origin, direction, islandModel, leakPart, leakRock)
+        if not (islandModel and islandModel.Parent) or direction.Magnitude < 0.2 then
+            return nil
+        end
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Include
+        rp.FilterDescendantsInstances = { islandModel }
+
+        local curOrigin = origin
+        local remain = direction.Magnitude
+        local unitDir = direction.Unit
+
+        for _ = 1, 6 do
+            if remain <= 0.25 then break end
+            local hit = Workspace:Raycast(curOrigin, unitDir * remain, rp)
+            if not hit then
+                return nil
+            end
+            local inst = hit.Instance
+            local isLeak = (inst == leakPart) or (leakRock ~= nil and inst:IsDescendantOf(leakRock))
+            local isSolidWall = (not isLeak) and inst.CanCollide and (inst.Transparency < 0.92)
+            if isSolidWall then
+                return hit
+            end
+            local traveled = (hit.Position - curOrigin).Magnitude + 0.35
+            curOrigin = curOrigin + unitDir * traveled
+            remain = remain - traveled
+        end
+        return nil
+    end
+
+    local function IsPointOverlappingSolidWall(pos, radius, islandModel, leakPart, leakRock)
+        if not (islandModel and islandModel.Parent) then return false end
+        local ok, parts = pcall(function()
+            local op = OverlapParams.new()
+            op.FilterType = Enum.RaycastFilterType.Include
+            op.FilterDescendantsInstances = { islandModel }
+            return Workspace:GetPartBoundsInRadius(pos, radius, op)
+        end)
+        if not ok or type(parts) ~= "table" then return false end
+        for i = 1, #parts do
+            local p = parts[i]
+            if p and p ~= leakPart
+                and not (leakRock and p:IsDescendantOf(leakRock))
+                and p.CanCollide
+                and p.Transparency < 0.92
+            then
+                return true
+            end
+        end
+        return false
+    end
+
+    -- Quét 360 độ + 4 góc nâng quanh lỗ để chọn điểm đứng ngoài không trung thoáng đãng cách mặt lỗ ~22 studs
     local function ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter, islandModel)
         local standDist = math.clamp(tonumber(getgenv().DojoVolcanoRockStandDist) or 22.0, 14.0, 36.0)
         local closeAoeDist = math.clamp(tonumber(getgenv().DojoVolcanoRockCloseAoeDist) or 13.5, 10.0, math.max(standDist - 3.0, 10.5))
@@ -13833,81 +13891,81 @@ local RunBlackBeltVolcano = (function()
             and Vector3.new(leakPart.Position.X - volcanoCenter.X, 0, leakPart.Position.Z - volcanoCenter.Z)
             or Vector3.new(0, 0, 1)
         local outDir = (flatVec.Magnitude > 1) and flatVec.Unit or Vector3.new(0, 0, 1)
+        local minSafeY = (volcanoCenter and volcanoCenter.Y or 25) + 10.5
 
-        -- 1. Tìm đúng mặt ngoài thực tế của tảng đá lỗ phun trào
-        local rockFacePos = nil
-        pcall(function()
-            local rp = RaycastParams.new()
-            rp.FilterType = Enum.RaycastFilterType.Include
-            rp.FilterDescendantsInstances = { leakRock or leakPart }
-            local origin = leakPart.Position + outDir * 95 + Vector3.new(0, 8, 0)
-            local hit = Workspace:Raycast(origin, leakPart.Position - origin, rp)
-            if hit then
-                rockFacePos = hit.Position
-            end
-        end)
-
-        if not rockFacePos then
-            local shellOffset = math.clamp(math.max(leakPart.Size.X, leakPart.Size.Z) * 0.40, 2.5, 11.0)
-            rockFacePos = leakPart.Position + outDir * shellOffset
-        end
-
-        local rockAimPos = rockFacePos:Lerp(leakPart.Position, 0.22)
-        local bestSurfacePt = rockFacePos
-        local bestRayOutUnit = (outDir * standDist + Vector3.new(0, heightOff, 0)).Unit
-
-        -- 2. Quét góc bắn thoáng từ 95 studs ngoài biển nhìn thẳng vào tâm lỗ (tránh hoàn toàn gờ đá nhô ra quanh miệng lỗ)
-        if islandModel and islandModel.Parent then
+        local function getLeakSurfaceAlong(dir3D)
+            local face = nil
             pcall(function()
-                local rpIsland = RaycastParams.new()
-                rpIsland.FilterType = Enum.RaycastFilterType.Include
-                rpIsland.FilterDescendantsInstances = { islandModel }
-
-                local candidateAngles = { 0, -14, 14, -26, 26, -38, 38 }
-                local candidateHeights = { heightOff, heightOff + 4.5, heightOff + 9.0, 0.8 }
-                local foundClearLOS = false
-                local closestBlockedDist = math.huge
-
-                for _, dy in ipairs(candidateHeights) do
-                    for _, ang in ipairs(candidateAngles) do
-                        local hDir = RotateFlatVectorY(outDir, ang)
-                        local farOrigin = rockAimPos + hDir * 95 + Vector3.new(0, dy * (95 / standDist), 0)
-                        local toAim = rockAimPos - farOrigin
-                        local hit = Workspace:Raycast(farOrigin, toAim * 1.04, rpIsland)
-                        local rayOut = (farOrigin - rockAimPos).Unit
-
-                        if not hit
-                            or hit.Instance == leakPart
-                            or (leakRock and hit.Instance:IsDescendantOf(leakRock))
-                            or (hit.Position - rockAimPos).Magnitude <= 5.5
-                        then
-                            bestSurfacePt = hit and hit.Position or rockFacePos
-                            bestRayOutUnit = rayOut
-                            if hit and (hit.Instance == leakPart or (leakRock and hit.Instance:IsDescendantOf(leakRock))) then
-                                rockAimPos = hit.Position:Lerp(leakPart.Position, 0.18)
-                            end
-                            foundClearLOS = true
-                            break
-                        else
-                            local blockDist = (hit.Position - rockAimPos).Magnitude
-                            if blockDist < closestBlockedDist then
-                                closestBlockedDist = blockDist
-                                bestSurfacePt = hit.Position
-                                bestRayOutUnit = rayOut
-                            end
-                        end
-                    end
-                    if foundClearLOS then break end
+                local rp = RaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Include
+                rp.FilterDescendantsInstances = { leakRock or leakPart }
+                local probe = leakPart.Position + dir3D * 52
+                local hit = Workspace:Raycast(probe, leakPart.Position - probe, rp)
+                if hit then
+                    face = hit.Position
                 end
             end)
+            if not face then
+                local shell = math.clamp(math.max(leakPart.Size.X, leakPart.Size.Z) * 0.38, 2.5, 9.5)
+                face = leakPart.Position + dir3D * shell
+            end
+            return face
         end
 
-        local minSafeY = (volcanoCenter and volcanoCenter.Y or 25) + 9.5
-        local rawStandPos = bestSurfacePt + bestRayOutUnit * standDist
+        local azimuths = { 0, -25, 25, -50, 50, -75, 75, -105, 105, -135, 135, -160, 160, 180 }
+        local pitches = { 14, 28, 42, 56 }
+
+        local bestDir3D = Build3DDirection(outDir, 18)
+        local bestFacePos = getLeakSurfaceAlong(bestDir3D)
+        local bestScore = -1e9
+
+        for pIdx = 1, #pitches do
+            local pitch = pitches[pIdx]
+            for aIdx = 1, #azimuths do
+                local az = azimuths[aIdx]
+                local hDir = RotateFlatVectorY(outDir, az)
+                local dir3D = Build3DDirection(hDir, pitch)
+                local facePos = getLeakSurfaceAlong(dir3D)
+                local candStand = facePos + dir3D * standDist
+                if candStand.Y >= minSafeY then
+                    local candCam = candStand + dir3D * 9.5 + Vector3.new(0, 2.8, 0)
+                    local rayStart = facePos + dir3D * 1.4
+
+                    local hitOut = RaycastSolidVolcanoWall(rayStart, candCam - rayStart, islandModel, leakPart, leakRock)
+                    local hitIn = (not hitOut) and RaycastSolidVolcanoWall(candCam, rayStart - candCam, islandModel, leakPart, leakRock) or true
+
+                    if not hitOut and not hitIn
+                        and not IsPointOverlappingSolidWall(candStand, 2.6, islandModel, leakPart, leakRock)
+                        and not IsPointOverlappingSolidWall(candCam, 1.6, islandModel, leakPart, leakRock)
+                    then
+                        local skyHit = RaycastSolidVolcanoWall(candStand + Vector3.new(0, 175, 0), Vector3.new(0, -175, 0), islandModel, leakPart, leakRock)
+                        local score = (skyHit == nil and 1000 or 300) - (math.abs(az) * 1.2) - (pIdx * 35)
+                        if score > bestScore then
+                            bestScore = score
+                            bestDir3D = dir3D
+                            bestFacePos = facePos
+                        end
+                        if skyHit == nil and pIdx <= 2 and math.abs(az) <= 50 then
+                            break
+                        end
+                    end
+                end
+            end
+            if bestScore >= 900 then break end
+        end
+
+        if bestScore < 0 then
+            -- Dự phòng bay cao chéo phía trên miệng lỗ nếu mọi hướng ngang đều bị vách hẻm bao quanh
+            bestDir3D = Build3DDirection(outDir, 62)
+            bestFacePos = getLeakSurfaceAlong(bestDir3D)
+        end
+
+        local rockAimPos = bestFacePos:Lerp(leakPart.Position, 0.20)
+        local rawStandPos = bestFacePos + bestDir3D * standDist
         local standPos = Vector3.new(rawStandPos.X, math.max(rawStandPos.Y, minSafeY), rawStandPos.Z)
         local standCF = SafeLookCFrame(standPos, rockAimPos)
 
-        local rawClosePos = bestSurfacePt + bestRayOutUnit * closeAoeDist
+        local rawClosePos = bestFacePos + bestDir3D * closeAoeDist
         local closePos = Vector3.new(rawClosePos.X, math.max(rawClosePos.Y, minSafeY), rawClosePos.Z)
         local closeAoeCF = SafeLookCFrame(closePos, rockAimPos)
 
@@ -13924,24 +13982,24 @@ local RunBlackBeltVolcano = (function()
         return standCF, outDir, rockAimPos, closeAoeCF
     end
 
-    -- Di chuyển vòng theo vành ngoài sườn núi lửa (không bay xuyên qua lõi dung nham hoặc miệng núi lửa)
+    -- Di chuyển vòng rộng bên ngoài sườn núi lửa (tránh bay xuyên qua khối dung nham giữa núi khi đổi lỗ)
     local function MoveVolcanoSafe(targetCF, volcanoCenter, peakY, speed, extraOpts)
         local root = HumanoidRootPart()
         if not root or typeof(targetCF) ~= "CFrame" then return end
 
         local distToTarget = (root.Position - targetCF.Position).Magnitude
-        if volcanoCenter and (distToTarget > 18 or not (type(extraOpts) == "table" and extraOpts.Follow == true)) then
+        if volcanoCenter and (distToTarget > 20 or not (type(extraOpts) == "table" and extraOpts.Follow == true)) then
             local curFlat = Vector2.new(root.Position.X - volcanoCenter.X, root.Position.Z - volcanoCenter.Z)
             local tgtFlat = Vector2.new(targetCF.Position.X - volcanoCenter.X, targetCF.Position.Z - volcanoCenter.Z)
             local curR, tgtR = curFlat.Magnitude, tgtFlat.Magnitude
 
-            if curR > 22 and tgtR > 22 and root.Position.Y < (peakY + 14) and targetCF.Position.Y < (peakY + 14) then
+            if curR > 22 and tgtR > 22 and root.Position.Y < (peakY + 18) and targetCF.Position.Y < (peakY + 18) then
                 local seg = tgtFlat - curFlat
                 local segLenSq = seg.X * seg.X + seg.Y * seg.Y
-                if segLenSq > 25 then
+                if segLenSq > 36 then
                     local tProj = math.clamp(-(curFlat.X * seg.X + curFlat.Y * seg.Y) / segLenSq, 0, 1)
                     local closestPt = curFlat + seg * tProj
-                    local coneSafeRadius = math.max(math.min(curR, tgtR) - 5.5, 38)
+                    local coneSafeRadius = math.max(math.min(curR, tgtR) - 4.0, 82)
 
                     if tProj > 0.05 and tProj < 0.95 and closestPt.Magnitude < coneSafeRadius then
                         local curAng = math.atan2(curFlat.Y, curFlat.X)
@@ -13951,14 +14009,14 @@ local RunBlackBeltVolcano = (function()
                             dAng = (dAng >= 0) and 0.85 or -0.85
                         end
                         local stepAng = curAng + math.clamp(dAng, -0.95, 0.95)
-                        local orbitR = math.max(curR, tgtR, 62) + 8.5
-                        local wpY = math.max(root.Position.Y, targetCF.Position.Y, volcanoCenter.Y + 18)
+                        local orbitR = math.max(curR, tgtR, 108) + 12.0
+                        local wpY = math.max(root.Position.Y, targetCF.Position.Y, volcanoCenter.Y + 38)
                         local arcPos = Vector3.new(
                             volcanoCenter.X + math.cos(stepAng) * orbitR,
                             wpY,
                             volcanoCenter.Z + math.sin(stepAng) * orbitR
                         )
-                        module:topos(SafeLookCFrame(arcPos, targetCF.Position), { Speed = speed or 250, ArrivalDistance = 7 })
+                        module:topos(SafeLookCFrame(arcPos, targetCF.Position), { Speed = speed or 250, ArrivalDistance = 8 })
                         return
                     end
                 end
@@ -14021,7 +14079,8 @@ local RunBlackBeltVolcano = (function()
         if not tool then return 0 end
         local lvObj = tool:FindFirstChild("Level") or tool:FindFirstChild("Mastery")
         if lvObj and (lvObj:IsA("IntValue") or lvObj:IsA("NumberValue")) then
-            return tonumber(lvObj.Value) or 0
+            local v = tonumber(lvObj.Value) or 0
+            if v > 0 then return v end
         end
         local attrLv = tonumber(tool:GetAttribute("Level") or tool:GetAttribute("Mastery"))
         if attrLv and attrLv > 0 then
@@ -14029,8 +14088,26 @@ local RunBlackBeltVolcano = (function()
         end
         local m = mas(tool)
         if m > 0 then return m end
+
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local skillsRoot = main and main:FindFirstChild("Skills")
+        local toolFrame = skillsRoot and skillsRoot:FindFirstChild(tool.Name)
+        if toolFrame then
+            local masNode = toolFrame:FindFirstChild("Mastery") or toolFrame:FindFirstChild("Level")
+            if masNode then
+                local lbl = masNode:IsA("TextLabel") and masNode or masNode:FindFirstChildWhichIsA("TextLabel", true)
+                local num = lbl and tonumber(tostring(lbl.Text or ""):match("(%d+)"))
+                if num and num > 0 then
+                    return num
+                end
+            end
+        end
+
         local low = string.lower(tostring(tool.Name or ""))
-        if low:find("dragonheart", 1, true) or low:find("dragon heart", 1, true) then
+        if low:find("dragon talon", 1, true) or low:find("dragontalon", 1, true) then
+            return math.max(TalonMastery(), 500)
+        elseif low:find("dragonheart", 1, true) or low:find("dragon heart", 1, true) then
             return tonumber(getgenv().CurrentDragonheartMastery) or 0
         elseif low:find("dragonstorm", 1, true) or low:find("dragon storm", 1, true) then
             return tonumber(getgenv().CurrentDragonstormMastery) or 0
@@ -14074,7 +14151,7 @@ local RunBlackBeltVolcano = (function()
                             end
                         elseif tip == "Gun" then
                             local isStorm = (IsToolMatch(item, "Dragonstorm") or IsToolMatch(item, "Dragon Storm"))
-                            if isStorm or m >= 125 then
+                            if m >= 125 or (isStorm and m >= 125) then
                                 local score = (isStorm and 5000 or 0) + m
                                 if score > bestGunScore then
                                     bestGunScore = score
@@ -14083,7 +14160,7 @@ local RunBlackBeltVolcano = (function()
                             end
                         elseif tip == "Sword" then
                             local isHeart = (IsToolMatch(item, "Dragonheart") or IsToolMatch(item, "Dragon Heart"))
-                            if m >= 125 or (isHeart and m >= 150) then
+                            if m >= 150 or (item.Name == "Saber" and m >= 50) then
                                 local score = (isHeart and 5000 or 0) + m
                                 if score > bestSwordScore then
                                     bestSwordScore = score
@@ -14108,7 +14185,6 @@ local RunBlackBeltVolcano = (function()
         return bestMelee, bestGun, bestSword, bestFruit
     end
 
-    -- Chỉ nạp thêm Kiếm/Súng từ kho nếu thực sự đủ Mastery mở khóa Skill (chặn triệt để lỗi rút vũ khí Mastery 1 báo Skill locked!)
     local function PreloadVolcanoArsenalOnce()
         local char = LocalPlayer.Character
         if not char or lastPreloadedVolcanoChar == char then return end
@@ -14129,10 +14205,6 @@ local RunBlackBeltVolcano = (function()
 
         local pickSwordName, pickSwordMas = nil, 149
         local pickGunName, pickGunMas = nil, 124
-
-        if needGun and HasDragonWeapon("Dragonstorm") then
-            pickGunName, pickGunMas = "Dragonstorm", 9999
-        end
 
         local invDone, invData = false, nil
         task.spawn(function()
@@ -14158,8 +14230,8 @@ local RunBlackBeltVolcano = (function()
                         if needSword and eType == "Sword" and eMas > pickSwordMas then
                             pickSwordMas = eMas
                             pickSwordName = eName
-                        elseif needGun and eType == "Gun" and (eMas > pickGunMas or string.lower(eName):find("dragonstorm", 1, true)) then
-                            pickGunMas = math.max(eMas, 125)
+                        elseif needGun and eType == "Gun" and eMas > pickGunMas then
+                            pickGunMas = eMas
                             pickGunName = eName
                         end
                     end
@@ -14268,6 +14340,7 @@ local RunBlackBeltVolcano = (function()
         return 150
     end
 
+    -- Xác thực mở khóa bằng Mastery thật (không quét nhầm nhãn "M..." cố định trên giao diện Mobile)
     local function IsVolcanoToolSkillUnlocked(tool, keyCode)
         if not tool or not tool.Parent then return false end
         local keyStr = KEY_LABEL_MAP[keyCode]
@@ -14275,10 +14348,10 @@ local RunBlackBeltVolcano = (function()
 
         local lv = ReadVolcanoToolMastery(tool)
         local minReq = GetVolcanoMinSkillMastery(tool, keyStr)
-        if lv > 0 and lv < minReq then
-            return false
+        if lv > 0 then
+            return lv >= minReq
         end
-        if lv == 0 and (tool.ToolTip == "Sword" or tool.ToolTip == "Gun") then
+        if tool.ToolTip == "Sword" or tool.ToolTip == "Gun" then
             return false
         end
 
@@ -14296,17 +14369,35 @@ local RunBlackBeltVolcano = (function()
                 if keyFrame:IsA("GuiObject") and not keyFrame.Visible then
                     return false
                 end
-                for _, sub in ipairs(keyFrame:GetDescendants()) do
-                    if sub:IsA("TextLabel") and sub.Visible then
-                        local tl = string.lower(tostring(sub.Text or ""))
-                        if tl:find("mastery", 1, true) or tl:find("mas.", 1, true) or tl:find("locked", 1, true) or tl:find("required", 1, true) then
-                            return false
-                        end
+                local titleLbl = keyFrame:FindFirstChild("Title")
+                if titleLbl and titleLbl:IsA("TextLabel") and titleLbl.Visible and titleLbl.TextTransparency < 0.8 then
+                    local tl = string.lower(tostring(titleLbl.Text or ""))
+                    if tl:find("mastery", 1, true) or tl:find("mas.", 1, true) or tl:find("locked", 1, true) or tl:find("required", 1, true) then
+                        return false
                     end
                 end
             end
         end
         return true
+    end
+
+    local function IsVolcanoSkillOnUiCooldown(tool, keyStr)
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local skillsRoot = main and main:FindFirstChild("Skills")
+        if skillsRoot and not skillsRoot.Visible then
+            pcall(function() skillsRoot.Visible = true end)
+        end
+        local toolFrame = skillsRoot and skillsRoot:FindFirstChild(tool.Name)
+        local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
+        local cdBar = keyFrame and keyFrame:FindFirstChild("Cooldown")
+        if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible and cdBar.BackgroundTransparency < 0.95 then
+            local kfW = (keyFrame:IsA("GuiObject") and keyFrame.AbsoluteSize.X > 12) and keyFrame.AbsoluteSize.X or 100
+            if cdBar.AbsoluteSize.X > math.max(8, kfW * 0.08) and cdBar.AbsoluteSize.Y > 4 then
+                return true
+            end
+        end
+        return false
     end
 
     local function IsVolcanoToolSkillReady(tool, keyCode)
@@ -14318,29 +14409,52 @@ local RunBlackBeltVolcano = (function()
         if tick() < (SkillLocalCdUntil[cdKey] or 0) then
             return false
         end
-
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        local main = pg and pg:FindFirstChild("Main")
-        local skillsRoot = main and main:FindFirstChild("Skills")
-        if skillsRoot and not skillsRoot.Visible then
-            pcall(function() skillsRoot.Visible = true end)
-        end
-        local toolFrame = skillsRoot and skillsRoot:FindFirstChild(tool.Name)
-        local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
-        if keyFrame then
-            local cdBar = keyFrame:FindFirstChild("Cooldown")
-            if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible then
-                local xReady = (cdBar.Size.X.Scale <= 0.04 and cdBar.Size.X.Offset <= 4)
-                local yReady = (cdBar.Size.Y.Scale <= 0.04 and cdBar.Size.Y.Offset <= 4)
-                if not (xReady or yReady) then
-                    return false
-                end
-            end
+        if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+            return false
         end
         return true
     end
 
-    -- Đứng lơ lửng cố định ở khoảng cách 22 studs ngoài sườn núi, khóa Camera Scriptable vượt qua đỉnh đầu nhìn thẳng vào tâm lỗ & giữ tâm trọn hết hoạt ảnh vung chiêu
+    local function TriggerMobileUseSkillButton(tool, keyStr)
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local skillsRoot = main and main:FindFirstChild("Skills")
+        local toolFrame = skillsRoot and skillsRoot:FindFirstChild(tool.Name)
+        local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
+        if not keyFrame then return false end
+
+        local useBtn = nil
+        for _, d in ipairs(keyFrame:GetDescendants()) do
+            if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 8 and d.AbsoluteSize.Y > 8 then
+                local txt = d:IsA("TextButton") and string.lower(tostring(d.Text or "")) or ""
+                if txt:find("use", 1, true) or string.lower(d.Name):find("use", 1, true) or not useBtn then
+                    useBtn = d
+                    if txt:find("use", 1, true) then break end
+                end
+            end
+        end
+        if not useBtn then return false end
+
+        if type(firesignal) == "function" then
+            pcall(firesignal, useBtn.MouseButton1Down)
+            task.wait(0.05)
+            pcall(firesignal, useBtn.MouseButton1Up)
+            pcall(firesignal, useBtn.Activated)
+            pcall(firesignal, useBtn.MouseButton1Click)
+            return true
+        end
+
+        local sGui = useBtn:FindFirstAncestorOfClass("ScreenGui")
+        local insetY = (sGui and sGui.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+        local tapX = math.floor(useBtn.AbsolutePosition.X + useBtn.AbsoluteSize.X * 0.5)
+        local tapY = math.floor(useBtn.AbsolutePosition.Y + useBtn.AbsoluteSize.Y * 0.5 + insetY)
+        VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
+        return true
+    end
+
+    -- Đứng lơ lửng ở khoảng cách thoáng 22 studs ngoài sườn núi, giữ Camera Custom ngắm thẳng vào tâm lỗ và xả chiêu
     local function TryCastSafeVolcanoSkills(aimSource, safeReturnCF, isRockTarget, canCastFn, targetRockPart, closeAoeCF)
         if not isRockTarget then return end
         if isCastingVolcanoSkill or (tick() - lastVolcanoSkillAt < 0.14) then return end
@@ -14356,6 +14470,8 @@ local RunBlackBeltVolcano = (function()
                 getgenv().VolcanoExtraHitTarget = nil
 
                 pcall(function()
+                    local tb = UserInputService:GetFocusedTextBox()
+                    if tb then tb:ReleaseFocus() end
                     local mouse = LocalPlayer:GetMouse()
                     if mouse then
                         mouse.TargetFilter = LocalPlayer.Character
@@ -14423,12 +14539,12 @@ local RunBlackBeltVolcano = (function()
                         gyro.CFrame = aimCF
                     end
 
-                    -- Khóa Camera Scriptable cao hơn đầu nhân vật (+3.4 studs) để tia ngắm tâm màn hình Mobile/PC xuyên thẳng vào giữa lỗ không bị đầu nhân vật hay vách đá che
+                    -- Giữ CameraType = Custom (không ép Scriptable) và ghi đè CFrame ở RenderStep để tương thích cả PC lẫn Mobile LDPlayer
                     if cam then
-                        if cam.CameraType ~= Enum.CameraType.Scriptable then
-                            cam.CameraType = Enum.CameraType.Scriptable
+                        if cam.CameraType == Enum.CameraType.Scriptable then
+                            cam.CameraType = Enum.CameraType.Custom
                         end
-                        local camOrigin = basePos - (diff.Unit * 10.5) + Vector3.new(0, 3.4, 0)
+                        local camOrigin = basePos - (diff.Unit * 9.5) + Vector3.new(0, 2.8, 0)
                         cam.CFrame = SafeLookCFrame(camOrigin, liveAim)
                     end
                     syncToolMousePos(liveAim)
@@ -14501,6 +14617,12 @@ local RunBlackBeltVolcano = (function()
                     end
                 end
 
+                local function readCharEnergy()
+                    local ch = LocalPlayer.Character
+                    local en = ch and ch:FindFirstChild("Energy")
+                    return en and tonumber(en.Value) or nil
+                end
+
                 local function fireWeaponSkillAtHole(tool, keyCode, castMode)
                     if type(canCastFn) == "function" and not canCastFn() then return false end
                     local keyStr = KEY_LABEL_MAP[keyCode] or "?"
@@ -14515,6 +14637,11 @@ local RunBlackBeltVolcano = (function()
                         snapToHoverSpot(safeReturnCF)
                     end
 
+                    pcall(function()
+                        local tb = UserInputService:GetFocusedTextBox()
+                        if tb then tb:ReleaseFocus() end
+                    end)
+
                     allowLungeNow = false
                     for _ = 1, 2 do
                         syncAimAndMouseOnce()
@@ -14525,10 +14652,11 @@ local RunBlackBeltVolcano = (function()
                         fireGunBurstAtHole(tool)
                     end
 
+                    local energyBefore = readCharEnergy()
                     allowLungeNow = isLunge
                     local lowTool = string.lower(tostring(tool.Name or ""))
                     local isStormZ = (keyCode == Enum.KeyCode.Z) and (lowTool:find("dragonstorm", 1, true) ~= nil or lowTool:find("dragon storm", 1, true) ~= nil)
-                    local holdSec = isStormZ and 0.24 or 0.12
+                    local holdSec = isStormZ and 0.24 or 0.13
 
                     VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
                     local holdEnd = tick() + holdSec
@@ -14539,11 +14667,25 @@ local RunBlackBeltVolcano = (function()
                     end
                     VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
 
-                    SkillLocalCdUntil[cdKey] = tick() + 2.2
+                    for _ = 1, 2 do
+                        syncAimAndMouseOnce()
+                        task.wait(0.035)
+                    end
+
+                    -- Dự phòng Mobile UI: Nếu SendKeyEvent chưa kích hoạt được chiêu (Energy không giảm & Cooldown chưa chạy), bấm trực tiếp nút Use
+                    local energyAfter = readCharEnergy()
+                    local chNow = LocalPlayer.Character
+                    local isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
+                    local usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
+                    if not usedEnergy and not isBusy and not IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+                        syncAimAndMouseOnce()
+                        TriggerMobileUseSkillButton(tool, keyStr)
+                    end
+
+                    SkillLocalCdUntil[cdKey] = tick() + 2.1
                     SkillLastFiredAt[cdKey] = tick()
 
-                    -- Giữ nguyên khóa tâm suốt toàn bộ hoạt ảnh vung tay / lao đấm để đạn xuất ra trúng thẳng tâm lỗ rồi mới chuyển chiêu
-                    local postWindow = isLunge and 0.34 or (isCloseAoe and 0.44 or 0.38)
+                    local postWindow = isLunge and 0.34 or (isCloseAoe and 0.42 or 0.36)
                     local postEnd = tick() + postWindow
                     while tick() < postEnd do
                         if type(canCastFn) == "function" and not canCastFn() then break end
@@ -14566,7 +14708,6 @@ local RunBlackBeltVolcano = (function()
                 snapToHoverSpot(safeReturnCF)
                 local meleeTool, gunTool, swordTool, fruitTool = GetVolcanoBreakerArsenal(false)
 
-                -- Ưu tiên ném chiêu tầm xa từ cự ly 22 studs trước -> chiêu AoE C (lướt vào 13.5 studs rồi lùi ra) -> chiêu lao Z
                 local rotationPlan = {}
                 if getgenv().DojoVolcanoUseMeleeSkills ~= false and meleeTool then
                     rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.X }, mode = "ranged" }
@@ -14617,7 +14758,6 @@ local RunBlackBeltVolcano = (function()
                     end
                 end
 
-                -- Dự phòng khi tất cả chiêu đã mở khóa đều đang hồi: CHỈ chọn những chiêu thực sự đã đủ Mastery (tuyệt đối không bấm chiêu đang bị khóa!)
                 if firedCount == 0 and (type(canCastFn) ~= "function" or canCastFn()) then
                     if gunTool and gunTool.Parent and (IsToolMatch(gunTool, "Dragonstorm") or IsToolMatch(gunTool, "Dragon Storm")) and equipBreakerToolFast(gunTool) then
                         fireGunBurstAtHole(gunTool)
@@ -14654,6 +14794,7 @@ local RunBlackBeltVolcano = (function()
             isCastingVolcanoSkill = false
         end)
     end
+
     local function IsVolcanoMob(mob, centerPos)
         if not mob or not mob.Parent then return false end
         local hum = mob:FindFirstChildOfClass("Humanoid")
@@ -15797,20 +15938,21 @@ local RunBlackBeltVolcano = (function()
                                 end
 
                                 CombatState.CurrentMob = nil
-                                local safeRockCF, _, rockAimPos = ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter, islandModel)
+                                local safeRockCF, _, rockAimPos, closeAoeCF = ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter, islandModel)
                                 local distToStand = (root.Position - safeRockCF.Position).Magnitude
 
-                                if distToStand > 16 then
+                                if distToStand > 18 then
                                     Farming = false
                                     CurrentTargetFilter = nil
                                     getgenv().VolcanoExtraHitTarget = nil
-                                    MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, 250)
-                                else
+                                    MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, 250, { AimPosition = rockAimPos })
+                                elseif not isCastingVolcanoSkill then
                                     MoveVolcanoSafe(safeRockCF, volcanoCenter, peakY, 250, {
                                         Follow = true,
                                         FollowPart = leakPart,
                                         FollowOffset = safeRockCF.Position - leakPart.Position,
-                                        FollowDeadZone = 0.35,
+                                        AimPosition = rockAimPos,
+                                        FollowDeadZone = 0.30,
                                         FollowGain = 12,
                                         TargetResponsiveness = 34,
                                         Acceleration = 1100,
@@ -15818,10 +15960,10 @@ local RunBlackBeltVolcano = (function()
                                     })
                                 end
 
-                                if distToStand <= 7.5 or (root.Position - rockAimPos).Magnitude <= 16.5 then
+                                if distToStand <= 6.5 or isCastingVolcanoSkill then
                                     rockCloseHitSince = rockCloseHitSince or tick()
-                                    if activeLeakCount >= 2 and leakRock and (tick() - rockCloseHitSince > 3.2) and not isCastingVolcanoSkill then
-                                        RockCooldownUntil[leakRock] = tick() + 1.8
+                                    if activeLeakCount >= 2 and leakRock and (tick() - rockCloseHitSince > 5.5) and not isCastingVolcanoSkill then
+                                        RockCooldownUntil[leakRock] = tick() + 2.0
                                         currentRockTarget, rockCloseHitSince = nil, nil
                                     end
 
@@ -15862,7 +16004,8 @@ local RunBlackBeltVolcano = (function()
                                             end
                                             return CheckSingleVolcanoRock(leakRock or leakPart) ~= nil
                                         end,
-                                        leakPart
+                                        leakPart,
+                                        closeAoeCF
                                     )
                                 else
                                     Farming = false
