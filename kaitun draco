@@ -4469,27 +4469,30 @@ getgenv().DojoBoatSpeed = 250
 getgenv().DojoGreenBoatSpeed = 250
 getgenv().DojoRedBoatSpeed = 250
 getgenv().DojoBlackBoatSpeed = 250
-getgenv().DojoSailMaxDist = 58000       -- Dự phòng >= 10000m thực tế khi UI la bàn ẩn
+getgenv().DojoSailMaxDist = 58000       -- Bán kính dự phòng >= 10000m tính từ Tiki khi UI la bàn ẩn
 getgenv().DojoRedMaxDist = 58000
-getgenv().DojoSailOrbitRadius = 2500
-getgenv().DojoRedOrbitRadius = 2500
+getgenv().DojoSailOrbitSteps = tonumber(getgenv().DojoSailOrbitSteps) or 72        -- 72 cung (5 độ/nhịp) tạo vòng tròn mượt quanh Tiki
+getgenv().DojoSailOrbitDirection = tonumber(getgenv().DojoSailOrbitDirection) or -1 -- -1: rẽ trái ngược chiều kim đồng hồ như hình vẽ | 1: rẽ phải
 
 local activeSailBoat = nil
 local BlacklistedBoats = setmetatable({}, { __mode = "k" })
 local NeedForceBuyNewBoat = false
 local LastKnownMyBoat = nil
 local Reached10000mOrbit = false
-local Dynamic10000mBorderX = nil
-local FirstReached9999PlusX = nil
-local FirstHit9999X = nil
+local BaseOrbitRadius10000m = nil
+local OrbitSectorRadii = {}
+local FirstReached9999PlusDist = nil
+local FirstHit9999Dist = nil
 local SharedOrbitWpIndex = 1
 local BoatStallStrikes = 0
 
 local function ResetSailOrbitState()
     Reached10000mOrbit = false
-    Dynamic10000mBorderX = nil
-    FirstReached9999PlusX = nil
-    FirstHit9999X = nil
+    BaseOrbitRadius10000m = nil
+    table.clear(OrbitSectorRadii)
+    FirstReached9999PlusDist = nil
+    FirstHit9999Dist = nil
+    SharedOrbitWpIndex = 1
     BoatStallStrikes = 0
 end
 
@@ -4851,7 +4854,10 @@ local function BuyAndSitBoat()
         activeSailBoat = nil
         ResetSailOrbitState()
 
-        if root.Position.X < -19500 and (root.Position - dealerCF.Position).Magnitude > 2500 then
+        local flatDistFromTiki = Vector2.new(root.Position.X - dealerCF.Position.X, root.Position.Z - dealerCF.Position.Z).Magnitude
+        if (root.Position.X < -19500 or (flatDistFromTiki > 26000 and root.Position.Y > -200))
+            and (root.Position - dealerCF.Position).Magnitude > 2500
+        then
             SetDojoStatus("Thuyền bị hỏng ngoài biển -> Reset nhân vật về Tiki mua thuyền mới...")
             ResetCharacterAndWait()
             _, hum, root = WaitCharacterReady(15)
@@ -4934,7 +4940,7 @@ end
 
 local Belts
 
--- Lái thuyền tốc độ 250 thẳng ra khơi cho đến khi La Bàn game thực sự báo "9999+m" (hoặc đạt 58000 studs nếu la bàn ẩn), sau đó mới chạy vòng quanh
+-- Lái thuyền tốc độ 250 thẳng từ Tiki ra mốc 10000m (9999+m), sau đó rẽ trái chạy thành vòng tròn 360 độ quanh tâm Tiki
 local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
     local boat, seat = BuyAndSitBoat()
     if not boat or not seat then
@@ -4949,17 +4955,31 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
     local speed = tonumber(getgenv().DojoBoatSpeed) or 250
     local originPos = getgenv().DojoBoatDealerPos.Position
     local fallbackDist = tonumber(getgenv().DojoSailMaxDist) or 58000
-    local maxHardCapDist = 90000
-    local orbitRadius = tonumber(getgenv().DojoSailOrbitRadius) or 2500
+    local maxHardCapDist = 95000
+    local orbitSteps = math.clamp(math.floor(tonumber(getgenv().DojoSailOrbitSteps) or 72), 16, 180)
+    local stepAngle = (math.pi * 2) / orbitSteps
+    local orbitDir = (tonumber(getgenv().DojoSailOrbitDirection) == 1) and 1 or -1
     local sailY = 20
 
     local flatOrigin = Vector3.new(originPos.X, sailY, originPos.Z)
     local flatSeat = Vector3.new(seat.Position.X, sailY, seat.Position.Z)
-    local currentDist = (flatSeat - flatOrigin).Magnitude
+    local relVec = flatSeat - flatOrigin
+    local currentDist = relVec.Magnitude
 
-    local refBorderX = Dynamic10000mBorderX or (originPos.X - fallbackDist)
-    if seat.Position.X > (refBorderX + 4500) and currentDist < (fallbackDist - 4500) then
+    local refOrbitR = BaseOrbitRadius10000m or fallbackDist
+    if Reached10000mOrbit and currentDist < math.max(refOrbitR - 10000, 25000) then
         ResetSailOrbitState()
+    end
+
+    local function LockCircularOrbitAtRadius(lockedR)
+        local r = math.clamp(tonumber(lockedR) or fallbackDist, 35000, maxHardCapDist)
+        BaseOrbitRadius10000m = r
+        for i = 1, orbitSteps do
+            if (OrbitSectorRadii[i] or 0) < r then
+                OrbitSectorRadii[i] = r
+            end
+        end
+        Reached10000mOrbit = true
     end
 
     local compassM, is9999Plus, compassRaw = ReadGameCompassMeter(currentDist)
@@ -4967,53 +4987,60 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
     if not Reached10000mOrbit then
         if compassM ~= nil then
             if is9999Plus then
-                FirstReached9999PlusX = FirstReached9999PlusX or seat.Position.X
-                if seat.Position.X <= (FirstReached9999PlusX - 500) then
-                    Dynamic10000mBorderX = seat.Position.X
-                    Reached10000mOrbit = true
+                FirstReached9999PlusDist = FirstReached9999PlusDist or currentDist
+                if currentDist >= (FirstReached9999PlusDist + 600) then
+                    LockCircularOrbitAtRadius(currentDist)
                 end
             elseif compassM >= 9999 then
-                FirstHit9999X = FirstHit9999X or seat.Position.X
-                if seat.Position.X <= (FirstHit9999X - 1200) then
-                    Dynamic10000mBorderX = seat.Position.X
-                    Reached10000mOrbit = true
+                FirstHit9999Dist = FirstHit9999Dist or currentDist
+                if currentDist >= (FirstHit9999Dist + 1200) then
+                    LockCircularOrbitAtRadius(currentDist)
                 end
             end
-        elseif currentDist >= fallbackDist or seat.Position.X <= (originPos.X - fallbackDist) then
-            Dynamic10000mBorderX = seat.Position.X
-            Reached10000mOrbit = true
+        elseif currentDist >= fallbackDist then
+            LockCircularOrbitAtRadius(currentDist)
         end
 
-        if currentDist >= maxHardCapDist then
-            Dynamic10000mBorderX = seat.Position.X
-            Reached10000mOrbit = true
+        if not Reached10000mOrbit and currentDist >= maxHardCapDist then
+            LockCircularOrbitAtRadius(currentDist)
         end
     end
 
     local flatTarget
     if not Reached10000mOrbit then
-        -- Bay/lướt thẳng một mạch về hướng -X tới khi la bàn báo 9999+m thì tự cắt sang chạy vòng
-        local aimDist = (compassM ~= nil) and maxHardCapDist or (fallbackDist + 400)
-        flatTarget = Vector3.new(originPos.X - aimDist, sailY, originPos.Z)
+        -- Tiến thẳng từ Tiki ra mốc 9999+m (10000m) trước khi bắt đầu ôm vòng tròn quanh Tiki
+        local outUnit = ((seat.Position.X <= originPos.X - 1500 or currentDist >= 26000) and currentDist > 25)
+            and relVec.Unit
+            or Vector3.new(-1, 0, 0)
+        local aimDist = (compassM ~= nil) and maxHardCapDist or (fallbackDist + 600)
+        flatTarget = flatOrigin + outUnit * aimDist
         if type(onTickStatusFn) ~= "function" then
             local label = compassRaw and ("La bàn: " .. compassRaw) or string.format("~%dm", math.floor(currentDist / 5.6))
             SetDojoStatus(string.format("Đang lái thuyền tốc 250 ra 9999+m (%s)...", label))
         end
     else
-        local borderX = Dynamic10000mBorderX or (originPos.X - fallbackDist)
-        local orbitWaypoints = {
-            Vector3.new(borderX,                   sailY, originPos.Z - orbitRadius),
-            Vector3.new(borderX - orbitRadius * 2, sailY, originPos.Z - orbitRadius),
-            Vector3.new(borderX - orbitRadius * 2, sailY, originPos.Z + orbitRadius),
-            Vector3.new(borderX,                   sailY, originPos.Z + orbitRadius),
-        }
-        flatTarget = orbitWaypoints[((SharedOrbitWpIndex - 1) % #orbitWaypoints) + 1]
-        if (flatTarget - flatSeat).Magnitude < 280 then
-            SharedOrbitWpIndex = (SharedOrbitWpIndex % #orbitWaypoints) + 1
-            flatTarget = orbitWaypoints[SharedOrbitWpIndex]
-        end
+        local curTheta = (currentDist > 10) and math.atan2(relVec.Z, relVec.X) or math.pi
+        local progressRad = (orbitDir == -1)
+            and ((math.pi - curTheta) % (math.pi * 2))
+            or ((curTheta - math.pi) % (math.pi * 2))
+        local curStepFloat = progressRad / stepAngle
+        local wpIdx = (math.floor(curStepFloat + 0.35) % orbitSteps) + 1
+        SharedOrbitWpIndex = wpIdx
+
+        local baseR = BaseOrbitRadius10000m or fallbackDist
+        local targetRadius = math.clamp(OrbitSectorRadii[wpIdx] or baseR, baseR, maxHardCapDist)
+        local targetProgRad = wpIdx * stepAngle
+        local targetTheta = (orbitDir == -1) and (math.pi - targetProgRad) or (math.pi + targetProgRad)
+
+        flatTarget = Vector3.new(
+            originPos.X + targetRadius * math.cos(targetTheta),
+            sailY,
+            originPos.Z + targetRadius * math.sin(targetTheta)
+        )
         if type(onTickStatusFn) ~= "function" then
-            SetDojoStatus(string.format("Đã đạt %s -> Chạy vòng quanh (góc %d/4)...", compassRaw or "9999+m", SharedOrbitWpIndex))
+            local deg = math.floor((wpIdx / orbitSteps) * 360 + 0.5)
+            SetDojoStatus(string.format("Đã đạt %s -> Lái vòng tròn quanh Tiki (%d° | %d/%d)...",
+                compassRaw or "9999+m", deg, wpIdx, orbitSteps))
         end
     end
 
@@ -5023,6 +5050,29 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
         return "ok"
     end
     local dirUnit = diff.Unit
+
+    -- Xoay mũi thuyền mượt vào tiếp tuyến vòng tròn trước khi lướt (đặc biệt ở nhịp rẽ trái đầu tiên tại mốc 9999+m)
+    local curLook = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+    if Reached10000mOrbit and curLook.Magnitude > 0.1 and curLook.Unit:Dot(dirUnit) < 0.85 then
+        local turnTween = TweenService:Create(
+            seat,
+            TweenInfo.new(0.22, Enum.EasingStyle.Sine, Enum.EasingDirection.Out),
+            { CFrame = CFrame.new(flatSeat, flatSeat + dirUnit) }
+        )
+        turnTween:Play()
+        task.wait(0.22)
+        if not seat.Parent or IsBoatBroken(boat, seat) then
+            return "boat_broken"
+        end
+        flatSeat = Vector3.new(seat.Position.X, sailY, seat.Position.Z)
+        diff = flatTarget - flatSeat
+        stepDist = diff.Magnitude
+        if stepDist < 25 then
+            return "ok"
+        end
+        dirUnit = diff.Unit
+    end
+
     local targetCF = CFrame.new(flatTarget, flatTarget + dirUnit)
     local duration = math.max(stepDist / speed, 0.2)
 
@@ -5091,51 +5141,60 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
         if not Reached10000mOrbit then
             if liveM ~= nil then
                 if livePlus then
-                    FirstReached9999PlusX = FirstReached9999PlusX or seat.Position.X
-                    if seat.Position.X <= (FirstReached9999PlusX - 500) then
-                        Dynamic10000mBorderX = seat.Position.X
-                        Reached10000mOrbit = true
+                    FirstReached9999PlusDist = FirstReached9999PlusDist or liveDist
+                    if liveDist >= (FirstReached9999PlusDist + 600) then
+                        LockCircularOrbitAtRadius(liveDist)
                         tween:Cancel()
                         break
                     end
                 elseif liveM >= 9999 then
-                    FirstHit9999X = FirstHit9999X or seat.Position.X
-                    if seat.Position.X <= (FirstHit9999X - 1200) then
-                        Dynamic10000mBorderX = seat.Position.X
-                        Reached10000mOrbit = true
+                    FirstHit9999Dist = FirstHit9999Dist or liveDist
+                    if liveDist >= (FirstHit9999Dist + 1200) then
+                        LockCircularOrbitAtRadius(liveDist)
                         tween:Cancel()
                         break
                     end
                 else
-                    FirstReached9999PlusX = nil
-                    FirstHit9999X = nil
+                    FirstReached9999PlusDist = nil
+                    FirstHit9999Dist = nil
                 end
-            elseif liveDist >= fallbackDist or seat.Position.X <= (originPos.X - fallbackDist) then
-                Dynamic10000mBorderX = seat.Position.X
-                Reached10000mOrbit = true
+            elseif liveDist >= fallbackDist then
+                LockCircularOrbitAtRadius(liveDist)
                 tween:Cancel()
                 break
             end
 
-            if liveDist >= maxHardCapDist then
-                Dynamic10000mBorderX = seat.Position.X
-                Reached10000mOrbit = true
+            if not Reached10000mOrbit and liveDist >= maxHardCapDist then
+                LockCircularOrbitAtRadius(liveDist)
                 tween:Cancel()
                 break
             end
         else
-            -- Đang chạy vòng quanh mà có góc nào làm la bàn tụt dưới 9999+m -> tự đẩy biên ra xa thêm 1500 studs!
+            -- Nếu ở góc nào quanh Tiki (VD phía sau đảo Hydra) làm la bàn tụt dưới 9999+m -> tự nới bán kính cung đó ra xa hơn
             if liveM ~= nil and not livePlus and liveM < 9999 then
-                Dynamic10000mBorderX = math.min(Dynamic10000mBorderX or seat.Position.X, seat.Position.X - 1500)
-                tween:Cancel()
-                break
+                local baseR = BaseOrbitRadius10000m or fallbackDist
+                local curTargetR = OrbitSectorRadii[SharedOrbitWpIndex] or baseR
+                if curTargetR < (liveDist + 1200) and curTargetR < (maxHardCapDist - 100) then
+                    local needExtra = math.clamp((10000 - liveM) * 5.8 + 1200, 1500, 26000)
+                    local newR = math.min(math.max(liveDist + needExtra, baseR + 1500), maxHardCapDist)
+                    for off = -2, 10 do
+                        local idx = ((SharedOrbitWpIndex - 1 + off) % orbitSteps) + 1
+                        local w = (off <= 3) and 1.0 or math.max(0, 1.0 - (off - 3) / 7.0)
+                        local candR = baseR + (newR - baseR) * w
+                        if candR > (OrbitSectorRadii[idx] or baseR) then
+                            OrbitSectorRadii[idx] = candR
+                        end
+                    end
+                    tween:Cancel()
+                    break
+                end
             end
         end
 
         if type(onTickStatusFn) == "function" then
-            -- Quy đổi displayDist để mọi hàm hiển thị bên ngoài đều hiện khớp số mét thực trên La Bàn
             local displayDist = (liveM ~= nil) and (liveM * 4.0) or (liveDist * (4.0 / 5.8))
-            onTickStatusFn(seat, Reached10000mOrbit, displayDist, SharedOrbitWpIndex, liveRaw)
+            local quadrantIdx = math.clamp(math.floor(((SharedOrbitWpIndex - 1) / orbitSteps) * 4) + 1, 1, 4)
+            onTickStatusFn(seat, Reached10000mOrbit, displayDist, quadrantIdx, liveRaw)
         end
 
         if tick() - stallCheckAt >= 5.0 then
@@ -5178,7 +5237,7 @@ local function SailForSeaEvents()
             function(_, inOrbit, displayDist, wpIdx, liveRaw)
                 local mStr = liveRaw or (tostring(math.floor(displayDist / 4.0)) .. "m")
                 if inOrbit then
-                    SetDojoStatus(string.format("La bàn %s -> Chạy vòng tìm sự kiện biển (góc %d/4)...", mStr, wpIdx))
+                    SetDojoStatus(string.format("La bàn %s -> Chạy vòng tròn quanh Tiki tìm sự kiện biển (cung %d/4)...", mStr, wpIdx))
                 else
                     SetDojoStatus(string.format("Đang lái thuyền tốc 250 ra 9999+m (La bàn: %s)...", mStr))
                 end
@@ -5192,7 +5251,7 @@ local function SailForSeaEvents()
     activeSailBoat = nil
 end
 
--- ====== ĐAI XANH LÁ (DOJO BELT GREEN): LÁI THUYỀN RA 9999+M (BIỂN 6) CHẠY VÒNG QUANH 10 PHÚT ======
+-- ====== ĐAI XANH LÁ (DOJO BELT GREEN): LÁI THUYỀN RA 9999+M (BIỂN 6) CHẠY VÒNG TRÒN QUANH TIKI 10 PHÚT ======
 getgenv().DojoGreenSailSeconds = tonumber(getgenv().DojoGreenSailSeconds) or 600
 getgenv().DojoSea6Center = Vector3.new(-76706, 20, 474)
 getgenv().DojoSea6Waypoints = {
@@ -5202,24 +5261,38 @@ getgenv().DojoSea6Waypoints = {
     Vector3.new(-74206, 20,  2974),
 }
 
+local LastSea6UiCheckAt = 0
+local CachedSea6UiMatch = false
+
 local function IsInSeaDangerZone6(pos)
     if typeof(pos) ~= "Vector3" then return false end
-    if pos.X <= -42500 then
+    local originPos = getgenv().DojoBoatDealerPos.Position
+    local radialDist = Vector2.new(pos.X - originPos.X, pos.Z - originPos.Z).Magnitude
+    local compassM, is9999Plus = ReadGameCompassMeter(radialDist)
+    if is9999Plus or (compassM ~= nil and compassM >= 9999) then
         return true
     end
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local main = pg and pg:FindFirstChild("Main")
-    if main then
-        for _, obj in ipairs(main:GetDescendants()) do
-            if obj:IsA("TextLabel") and obj.Visible then
-                local t = tostring(obj.Text or "")
-                if t == "???" or t:find("Danger Level 6", 1, true) or t:find("Sea Danger 6", 1, true) then
-                    return true
+    if pos.X <= -42500 or (Reached10000mOrbit and compassM == nil and radialDist >= 45000) then
+        return true
+    end
+    if tick() - LastSea6UiCheckAt >= 1.0 then
+        LastSea6UiCheckAt = tick()
+        CachedSea6UiMatch = false
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        if main then
+            for _, obj in ipairs(main:GetDescendants()) do
+                if obj:IsA("TextLabel") and obj.Visible then
+                    local t = tostring(obj.Text or "")
+                    if t == "???" or t:find("Danger Level 6", 1, true) or t:find("Sea Danger 6", 1, true) then
+                        CachedSea6UiMatch = true
+                        break
+                    end
                 end
             end
         end
     end
-    return false
+    return CachedSea6UiMatch
 end
 
 local function RunGreenBeltSea6(belt, displayBelt)
@@ -12880,7 +12953,7 @@ if getgenv().DojoVolcanoConfigVer ~= 24 then
     getgenv().DojoVolcanoRockCloseAoeDist  = 13.5 -- Cự ly lướt vào riêng cho chiêu nổ quanh người (Dragon Talon C)
     getgenv().DojoVolcanoRockHeightOff     = 3.5  -- Nhích cao nhẹ theo độ dốc sườn núi để không vướng gờ đá dưới
 end
-getgenv().DojoVolcanoHighPressurePct  = tonumber(getgenv().DojoVolcanoHighPressurePct) or 70
+getgenv().DojoVolcanoHighPressurePct  = tonumber(get                 genv().DojoVolcanoHighPressurePct) or 70
 getgenv().DojoVolcanoLowPressurePct   = tonumber(getgenv().DojoVolcanoLowPressurePct) or 60
 getgenv().DojoVolcanoRockStandDist    = tonumber(getgenv().DojoVolcanoRockStandDist) or 22.0
 getgenv().DojoVolcanoRockCloseAoeDist = tonumber(getgenv().DojoVolcanoRockCloseAoeDist) or 13.5
