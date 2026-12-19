@@ -909,11 +909,26 @@ local function HasDragonTalon()
     return FindTool("Dragon Talon") or FindTool("DragonTalon")
 end
 
-local function TweenTo(targetCF, speed)
+local function K4HoldHoverPosition(holdCF)
+    local _, hum, root = K4GetCharacterParts()
+    if not hum or not root or hum.Health <= 0 then return false end
+    local cf = (typeof(holdCF) == "CFrame") and holdCF or CFrame.new(root.Position)
+    return module:topos(cf, {
+        Speed = math.max(tonumber(getgenv().DojoMoveSpeed) or 250, 1),
+        ArrivalDistance = 2,
+        TargetResponsiveness = 30,
+        Acceleration = 950,
+        Deceleration = 1050,
+        Follow = false,
+        ResetVelocity = true,
+    })
+end
+
+local function TweenTo(targetCF, speed, keepHover, stopWhenFn)
     if typeof(targetCF) ~= "CFrame" then return false end
     local root = HumanoidRootPart()
     if not root then return false end
-    local configuredSpeed = math.max(tonumber(getgenv().DojoMoveSpeed) or 250, 1)
+    local configuredSpeed = math.max(tonumber(speed) or tonumber(getgenv().DojoMoveSpeed) or 250, 1)
     local initialDistance = (root.Position - targetCF.Position).Magnitude
     local timeout = math.max(5, initialDistance / configuredSpeed + 10)
     local moveOptions = {
@@ -929,7 +944,16 @@ local function TweenTo(targetCF, speed)
     local lastProgressAt = started
     local lastDistance = initialDistance
     repeat
-        task.wait(0.10)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            root = HumanoidRootPart()
+            if keepHover == true and root then
+                K4HoldHoverPosition(CFrame.new(root.Position))
+            else
+                K4CancelMoveTween(false)
+            end
+            return true
+        end
+        task.wait(0.06)
         root = HumanoidRootPart()
         local humanoid = Humanoid()
         if not root or not humanoid or humanoid.Health <= 0 then
@@ -938,8 +962,12 @@ local function TweenTo(targetCF, speed)
         end
         local distance = (root.Position - targetCF.Position).Magnitude
         if distance <= 7 then
-            K4CancelMoveTween(false)
-            activeMoveTarget = targetCF
+            if keepHover == true then
+                K4HoldHoverPosition(targetCF)
+            else
+                K4CancelMoveTween(false)
+                activeMoveTarget = targetCF
+            end
             return true
         end
         if distance < lastDistance - 1 then
@@ -957,11 +985,19 @@ local function TweenTo(targetCF, speed)
     until tick() - started >= timeout
     root = HumanoidRootPart()
     if root and (root.Position - targetCF.Position).Magnitude <= 15 then
-        K4CancelMoveTween(false)
-        activeMoveTarget = targetCF
+        if keepHover == true then
+            K4HoldHoverPosition(targetCF)
+        else
+            K4CancelMoveTween(false)
+            activeMoveTarget = targetCF
+        end
         return true
     end
-    K4CancelMoveTween()
+    if keepHover == true and root then
+        K4HoldHoverPosition(CFrame.new(root.Position))
+    else
+        K4CancelMoveTween()
+    end
     return false
 end
 
@@ -1986,7 +2022,6 @@ local function goo(mob)
         local hum = Humanoid()
         if not root or not hum or hum.Health <= 0 then break end
         if ShouldInterruptForBlazeEmber and ShouldInterruptForBlazeEmber() then
-            K4CancelMoveTween()
             if CollectBlazeEmbersNow then
                 CollectBlazeEmbersNow()
             end
@@ -2071,8 +2106,15 @@ local function goo(mob)
     end
 
     CombatState.CurrentMob = nil
-    CombatState.ReleaseBrought(true)
-    K4CancelMoveTween()
+    CombatState.ReleaseBrought(not killed)
+    local endRoot = HumanoidRootPart()
+    local endHum = Humanoid()
+    if Farming and endRoot and endHum and endHum.Health > 0 then
+        local holdY = math.max(endRoot.Position.Y, (mobOrigin and mobOrigin.Y or endRoot.Position.Y) + hoverY)
+        K4HoldHoverPosition(CFrame.new(endRoot.Position.X, holdY, endRoot.Position.Z))
+    else
+        K4CancelMoveTween()
+    end
     return killed
 end
 
@@ -3701,7 +3743,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
     end
 
     FetchServerInventory = function(forceFresh)
-        if not forceFresh and ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < 15) then
+        if ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < ((Farming or getgenv().__InZoneMobFarm == true) and 60 or 20)) then
             return CachedServerInv, false
         end
         if not forceFresh and CachedServerInvReady and (LastServerInvFetchTick > 0) and (tick() - LastServerInvFetchTick < 2.2) then
@@ -3784,6 +3826,9 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
             end)
         end
 
+        if getgenv().DojoInventoryAuthoritative == true or Farming or getgenv().__InZoneMobFarm == true then
+            return CachedServerInv, CachedServerInvReady
+        end
         local waitEnd = tick() + (forceFresh and 2.8 or 1.8)
         while ServerInvInFlight and tick() < waitEnd do
             task.wait(0.05)
@@ -4551,16 +4596,24 @@ getgenv().DojoBoatName = "Guardian"
 getgenv().DojoBoatDealerPos = CFrame.new(-16206.564453125, 9.37473201751709, 474.708740234375)
 getgenv().DojoSeaTargetPos = CFrame.new(-35000, 20, 474)
 
-local function SafeFlyTo(targetCF, cruiseY)
+local function SafeFlyTo(targetCF, cruiseY, keepHover, stopWhenFn)
     local root = HumanoidRootPart()
     if not root then return false end
     local safeY = math.max(tonumber(cruiseY) or 350, root.Position.Y, targetCF.Position.Y + 80)
 
     if (root.Position - targetCF.Position).Magnitude > 120 then
-        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200)
-        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200)
+        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200, true, stopWhenFn)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            if keepHover ~= true then K4CancelMoveTween(false) end
+            return true
+        end
+        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200, true, stopWhenFn)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            if keepHover ~= true then K4CancelMoveTween(false) end
+            return true
+        end
     end
-    return TweenTo(targetCF, 200)
+    return TweenTo(targetCF, 200, keepHover == true, stopWhenFn)
 end
 
 getgenv().DojoMoveSpeed = 250
@@ -11044,11 +11097,11 @@ do
                             seen[sp] = true
                             if sp:IsA("BasePart") then
                                 if not (sp.Parent and seen[sp.Parent]) then
-                                    table.insert(list, sp.CFrame * CFrame.new(0, 20, 0))
+                                    table.insert(list, CFrame.new(sp.Position + Vector3.new(0, 20, 0)))
                                 end
                             else
                                 local ok, piv = pcall(function() return sp:GetPivot() end)
-                                if ok and piv then table.insert(list, piv * CFrame.new(0, 20, 0)) end
+                                if ok and piv then table.insert(list, CFrame.new(piv.Position + Vector3.new(0, 20, 0))) end
                             end
                             break
                         end
@@ -11065,7 +11118,7 @@ do
                             for _, kw in ipairs(keywords) do
                                 if low:find(kw, 1, true) then
                                     local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
-                                    if hrp then table.insert(list, hrp.CFrame * CFrame.new(0, 20, 0)) end
+                                    if hrp then table.insert(list, CFrame.new(hrp.Position + Vector3.new(0, 20, 0))) end
                                     break
                                 end
                             end
@@ -11137,13 +11190,65 @@ do
             return out
         end
 
-        -- Đọc số lượng nguyên liệu từ dữ liệu client đang giữ theo check nguyen lieu.txt (không cần mở kho đồ)
+        -- Đọc số lượng nguyên liệu O(1) tức thì (0ms, không đóng băng luồng đánh) qua Weak-Table + quét ngầm getgc
+        local trackedMatTables = setmetatable({}, { __mode = "k" })
+        local tableLastVal     = setmetatable({}, { __mode = "k" })
+        local liveTableByKey   = setmetatable({}, { __mode = "v" })
+
+        local function readTrackedMaterialCountsInstant()
+            local liveGuide = readLiveModuleMaterialCounts()
+            for ck, v in pairs(liveGuide) do
+                resolvedMap[ck] = v
+                liveCountMap[ck] = v
+            end
+            for t in pairs(trackedMatTables) do
+                if type(t) == "table" and rawget(t, "Type") == "Material" then
+                    local nm, cnt = rawget(t, "Name"), rawget(t, "Count")
+                    if type(nm) == "string" and type(cnt) == "number" and cnt >= 0 and cnt <= 999999 then
+                        local ck = canonicalKey(nm)
+                        if ck ~= "" then
+                            local cInt = math.floor(cnt)
+                            local prevTVal = tableLastVal[t]
+                            if prevTVal ~= nil and cInt ~= prevTVal then
+                                tableLastVal[t] = cInt
+                                liveTableByKey[ck] = t
+                                if liveGuide[ck] == nil then
+                                    resolvedMap[ck] = cInt
+                                    liveCountMap[ck] = cInt
+                                end
+                            else
+                                tableLastVal[t] = cInt
+                                if liveGuide[ck] == nil and (liveTableByKey[ck] == t or resolvedMap[ck] == nil) then
+                                    resolvedMap[ck] = cInt
+                                    liveCountMap[ck] = cInt
+                                end
+                            end
+                        end
+                    end
+                else
+                    trackedMatTables[t] = nil
+                    tableLastVal[t] = nil
+                end
+            end
+            for ck, liveT in pairs(liveTableByKey) do
+                if liveGuide[ck] == nil and type(liveT) == "table" and rawget(liveT, "Type") == "Material" then
+                    local cnt = rawget(liveT, "Count")
+                    if type(cnt) == "number" and cnt >= 0 and cnt <= 999999 then
+                        local cInt = math.floor(cnt)
+                        resolvedMap[ck] = cInt
+                        liveCountMap[ck] = cInt
+                    end
+                end
+            end
+        end
+
         local function runGcScan()
             if type(getgc) ~= "function" then
                 firstDone = true
                 return
             end
             local rawSets = {}
+            local singleTableCandidate = {}
             local sawAny, hasAmbiguous = false, false
             local ok, gcList = pcall(getgc, true)
             if ok and type(gcList) == "table" then
@@ -11156,10 +11261,22 @@ do
                             local ck = canonicalKey(name)
                             if ck ~= "" then
                                 local cInt = math.floor(count)
+                                local isNewPtr = (trackedMatTables[t] == nil)
+                                trackedMatTables[t] = true
+                                local prevTVal = tableLastVal[t]
+                                if prevTVal ~= nil and prevTVal ~= cInt then
+                                    liveTableByKey[ck] = t
+                                elseif isNewPtr and firstDone then
+                                    liveTableByKey[ck] = t
+                                end
+                                tableLastVal[t] = cInt
+
                                 local set = rawSets[ck]
                                 if not set then
                                     rawSets[ck] = { [cInt] = 1 }
+                                    singleTableCandidate[ck] = t
                                 else
+                                    singleTableCandidate[ck] = false
                                     if set[cInt] == nil then
                                         hasAmbiguous = true
                                         set[cInt] = 1
@@ -11171,21 +11288,30 @@ do
                             end
                         end
                     end
-                    if (i % 20000 == 0) and (os.clock() - sliceStart >= 0.0025) then
+                    if (i % 15000 == 0) and (os.clock() - sliceStart >= 0.0012) then
                         task.wait()
                         sliceStart = os.clock()
                     end
                 end
             end
 
-            local liveGuide = hasAmbiguous and readLiveModuleMaterialCounts() or nil
+            local liveGuide = (hasAmbiguous or firstDone) and readLiveModuleMaterialCounts() or nil
             local nextResolved = {}
             for ck, set in pairs(rawSets) do
+                if singleTableCandidate[ck] then
+                    liveTableByKey[ck] = singleTableCandidate[ck]
+                end
                 local list = {}
                 for c in pairs(set) do list[#list + 1] = c end
                 local chosen
+                local liveRef = liveTableByKey[ck]
+                local liveRefCnt = (type(liveRef) == "table" and rawget(liveRef, "Type") == "Material") and tonumber(rawget(liveRef, "Count")) or nil
                 if #list == 1 then
                     chosen = list[1]
+                elseif liveGuide and liveGuide[ck] ~= nil and set[liveGuide[ck]] ~= nil then
+                    chosen = liveGuide[ck]
+                elseif liveRefCnt ~= nil and set[math.floor(liveRefCnt)] ~= nil then
+                    chosen = math.floor(liveRefCnt)
                 else
                     table.sort(list)
                     local prev = prevRawSets[ck]
@@ -11199,12 +11325,8 @@ do
                             end
                         end
                     end
-                    if inc and #inc == 1 then
-                        chosen = inc[1]
-                    elseif inc and #inc > 1 then
+                    if inc and #inc >= 1 then
                         chosen = inc[#inc]
-                    elseif liveGuide and liveGuide[ck] ~= nil and set[liveGuide[ck]] ~= nil then
-                        chosen = liveGuide[ck]
                     elseif liveCountMap[ck] ~= nil and set[liveCountMap[ck]] ~= nil then
                         chosen = liveCountMap[ck]
                     else
@@ -11232,30 +11354,38 @@ do
             if ck ~= "" then
                 liveCountMap[ck] = 0
                 resolvedMap[ck] = nil
+                liveTableByKey[ck] = nil
             end
         end
 
         ReadGcMaterialCount = function(itemName, forceFresh)
             if type(getgc) ~= "function" then return 0, false, false end
             local now = os.clock()
-            local needNow = (not firstDone) or forceFresh or (LastGcMatScanAt == 0)
-            if needNow then
-                if firstDone and (now - lastScanClock < 0.15) and not scanning then
-                    if LastGcMatScanAt == 0 then LastGcMatScanAt = tick() end
-                elseif scanning then
-                    local w = os.clock() + 1.5
-                    while scanning and os.clock() < w do task.wait(0.02) end
-                else
+            if not firstDone then
+                if not scanning then
                     scanning = true
                     pcall(runGcScan)
                     scanning = false
+                else
+                    local w = os.clock() + 1.5
+                    while scanning and os.clock() < w do task.wait(0.02) end
                 end
-            elseif (now - lastScanClock >= 1.5) and not scanning then
-                scanning = true
-                task.spawn(function()
-                    pcall(runGcScan)
-                    scanning = false
-                end)
+            else
+                pcall(readTrackedMaterialCountsInstant)
+                local minInterval = forceFresh and 0.85 or 2.0
+                if not scanning and (now - lastScanClock >= minInterval) then
+                    scanning = true
+                    task.spawn(function()
+                        pcall(runGcScan)
+                        scanning = false
+                        if RefreshInventoryCardsUI then
+                            pcall(RefreshInventoryCardsUI, false)
+                        end
+                    end)
+                end
+                if LastGcMatScanAt == 0 then
+                    LastGcMatScanAt = tick()
+                end
             end
 
             local ck = canonicalKey(itemName)
@@ -11360,6 +11490,9 @@ do
         if c1 or c2 then
             CraftedWeaponsSession[norm] = true
             return true
+        end
+        if pop then
+            return false
         end
         local invMap, serverReady = FetchServerInventory(false)
         if serverReady and ((invMap[targetLow] or invMap[norm] or invMap[string.lower(spaced)] or 0) >= 1) then
@@ -11707,15 +11840,16 @@ local function CollectNearbyBlazeEmbers()
                     end
                 end
 
+                local beforeEmber = GetMaterialCount("Blaze Ember", false)
                 local step = 0
-                local deadline = tick() + 1.4
-                while obj.Parent and part.Parent and tick() < deadline do
+                local deadline = tick() + 0.75
+                while obj.Parent and part.Parent and part.Transparency < 0.92 and tick() < deadline do
                     root = HumanoidRootPart()
                     if not root then break end
                     step = step + 1
                     pcall(function() root.CanTouch = true end)
 
-                    -- Bám theo tọa độ thực của Part mỗi frame (kể cả khi đốm lửa đang văng trên không) và nhích nhẹ trục Y để kích hoạt .Touched
+                    -- Bám theo tọa độ thực của Part mỗi frame và thoát ngay khoảnh khắc đốm lửa vừa ghi nhận vào kho
                     local liveCF = part.CFrame
                     local dy = (step % 2 == 0) and 0.15 or -0.15
                     root.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
@@ -11747,24 +11881,29 @@ local function CollectNearbyBlazeEmbers()
                         end)
                     end
 
-                    task.wait(0.05)
+                    task.wait(0.04)
+                    if step >= 2 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
+                        break
+                    end
                 end
 
-                -- Nếu sau 1.4s hiệu ứng đốm lửa vẫn đang mờ dần chưa kịp xoá, tạm bỏ qua 3.5s để không bị kẹt lặp
                 if obj.Parent then
-                    IgnoreEmberUntil[obj] = tick() + 3.5
+                    IgnoreEmberUntil[obj] = tick() + 4.0
                 end
                 pickedAny = true
             end
         end
 
-        InvalidateInventoryCache()
-        CachedServiceTables = nil
-        LastGcMatScanAt = 0
         GetMaterialCount("Blaze Ember", true)
-        task.wait(0.15)
+        task.wait(0.04)
     end
 
+    if pickedAny then
+        local rEnd = HumanoidRootPart()
+        if rEnd then
+            K4HoldHoverPosition(CFrame.new(rEnd.Position + Vector3.new(0, 12, 0)))
+        end
+    end
     Farming = wasFarming
     return pickedAny
 end
@@ -12049,10 +12188,12 @@ local EnsureVolcanicMagnet
 
     local function RunZoneMobFarmWithAutoHop(opts)
         LoadAttack()
+        getgenv().__InZoneMobFarm = true
         local prevInterruptFn = ShouldInterruptForBlazeEmber
         local prevCollectFn   = CollectBlazeEmbersNow
         local spottedMidPlr, spottedMidDist = nil, nil
         local lastNearPollAt  = 0
+        local lastDonePollAt  = 0
         local sIdx            = 1
         local spawnList       = (type(opts.spawns) == "table" and #opts.spawns > 0) and opts.spawns or { opts.fallbackCF }
 
@@ -12061,10 +12202,13 @@ local EnsureVolcanicMagnet
             if type(opts.extraInterruptCheck) == "function" and opts.extraInterruptCheck() then
                 return true
             end
-            if opts.isDone() == true then
-                return true
-            end
             local now = os.clock()
+            if now - lastDonePollAt >= 0.6 then
+                lastDonePollAt = now
+                if opts.isDone() == true then
+                    return true
+                end
+            end
             local checkInterval = math.clamp(tonumber(getgenv().CraftMatNearCheckEvery) or tonumber(getgenv().NearCheckEvery) or 0.5, 0.2, 2.0)
             if now - lastNearPollAt >= checkInterval then
                 lastNearPollAt = now
@@ -12077,6 +12221,13 @@ local EnsureVolcanicMagnet
                 end
             end
             return false
+        end
+
+        local function hasLiveTargetMobNear()
+            local m = GetNearestMob(opts.filter)
+            local r = HumanoidRootPart()
+            local mHRP = m and m:FindFirstChild("HumanoidRootPart")
+            return (r ~= nil and mHRP ~= nil and (r.Position - mHRP.Position).Magnitude <= 260)
         end
 
         local okRun, errRun = pcall(function()
@@ -12147,14 +12298,19 @@ local EnsureVolcanicMagnet
                             sIdx = (sIdx % #spawnList) + 1
                             local rNow = HumanoidRootPart()
                             if opts.useSafeFly and rNow and (rNow.Position - cf.Position).Magnitude > 450 then
-                                SafeFlyTo(cf, math.max(cf.Position.Y + 180, tonumber(opts.safeCruiseY) or 680))
+                                SafeFlyTo(cf, math.max(cf.Position.Y + 180, tonumber(opts.safeCruiseY) or 680), true, hasLiveTargetMobNear)
                             else
-                                TweenTo(cf, tonumber(opts.roamSpeed) or 230)
+                                TweenTo(cf, tonumber(opts.roamSpeed) or 230, true, hasLiveTargetMobNear)
                             end
-                            K4CancelMoveTween()
+                            if not hasLiveTargetMobNear() then
+                                K4HoldHoverPosition(cf)
+                            end
 
-                            local waitSpawn = tick() + (tonumber(opts.roamWaitSec) or 0.75)
+                            local waitSpawn = tick() + (tonumber(opts.roamWaitSec) or 0.55)
                             while tick() < waitSpawn do
+                                if GetNearestMob(opts.filter) ~= nil then
+                                    break
+                                end
                                 if type(opts.onTick) == "function" then
                                     opts.onTick()
                                 end
@@ -12171,18 +12327,16 @@ local EnsureVolcanicMagnet
                                     end
                                     break
                                 end
-                                if GetNearestMob(opts.filter) ~= nil then
-                                    break
-                                end
-                                task.wait(0.15)
+                                task.wait(0.08)
                             end
                         end
                     end
                 end
-                task.wait(0.08)
+                task.wait(0.03)
             end
         end)
 
+        getgenv().__InZoneMobFarm = false
         Farming = false
         CurrentTargetFilter = nil
         CombatState.CurrentMob = nil
@@ -12210,20 +12364,25 @@ local EnsureVolcanicMagnet
             if GetMaterialCount("Scrap Metal") < scrapNeed then
                 SetDojoStatus("Đang đi cày 10 Scrap Metal để chế tạo Volcanic Magnet (Auto Hop Near)...")
                 local scrapSpawns = GetMobSpawnCFrames({ "pirate millionaire", "pistol billionaire" })
-                local lastScrapFreshAt = 0
-                SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350)
+                local lastScrapFreshAt = os.clock()
+                local function isScrapMob(mob)
+                    local n = string.lower(tostring(mob and mob.Name or ""))
+                    return n:find("pirate millionaire", 1, true) ~= nil or n:find("pistol billionaire", 1, true) ~= nil
+                end
+                SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 350, true, function()
+                    local m = GetNearestMob(isScrapMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+                end)
 
                 RunZoneMobFarmWithAutoHop({
                     zoneKind    = "scrap",
                     hopTag      = "Scrap Metal",
                     spawns      = scrapSpawns,
                     fallbackCF  = SCRAP_FARM_POS,
-                    roamSpeed   = 220,
-                    roamWaitSec = 0.8,
-                    filter = function(mob)
-                        local n = string.lower(tostring(mob and mob.Name or ""))
-                        return n:find("pirate millionaire", 1, true) ~= nil or n:find("pistol billionaire", 1, true) ~= nil
-                    end,
+                    roamSpeed   = 235,
+                    roamWaitSec = 0.5,
+                    filter      = isScrapMob,
                     isDone = function()
                         local forceNow = (os.clock() - lastScrapFreshAt >= 2.5)
                         if forceNow then lastScrapFreshAt = os.clock() end
@@ -12632,13 +12791,20 @@ local EnsureVolcanicMagnet
         end
 
         local function SweepFinalEmbersAfterQuest()
-            for _ = 1, 4 do
-                task.wait(0.30)
-                CollectNearbyBlazeEmbers()
-                local c = GetMaterialCount("Blaze Ember", true)
+            local sweepEnd = tick() + 0.30
+            while tick() < sweepEnd do
+                if HasCollectibleBlazeEmber() then
+                    CollectNearbyBlazeEmbers()
+                end
+                local c = GetMaterialCount("Blaze Ember", false)
                 SetDojoProgress(emberQuestTitle, c, emberNeed)
-                if c >= emberNeed then break end
+                if c >= emberNeed or (c >= roundTargetEmber and not HasCollectibleBlazeEmber()) then
+                    break
+                end
+                task.wait(0.05)
             end
+            local finalC = GetMaterialCount("Blaze Ember", true)
+            SetDojoProgress(emberQuestTitle, finalC, emberNeed)
         end
 
         while GetMaterialCount("Blaze Ember", true) < emberNeed do
@@ -12988,7 +13154,11 @@ local EnsureVolcanicMagnet
                 end
 
                 SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái (Auto Hop Near)...")
-                TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240)
+                TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240, true, function()
+                    local m = GetNearestMob(IsTargetHunterMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+                end)
                 local questStart = tick()
 
                 RunZoneMobFarmWithAutoHop({
@@ -12996,8 +13166,8 @@ local EnsureVolcanicMagnet
                     hopTag              = emberHopTag,
                     spawns              = targetSpawns,
                     fallbackCF          = HYDRA_MOB_POS,
-                    roamSpeed           = 230,
-                    roamWaitSec         = 0.5,
+                    roamSpeed           = 240,
+                    roamWaitSec         = 0.35,
                     filter              = IsTargetHunterMob,
                     collectFn           = CollectNearbyBlazeEmbers,
                     extraInterruptCheck = BaseEmberInterruptCheck,
@@ -13014,7 +13184,9 @@ local EnsureVolcanicMagnet
                     end,
                     shouldSkipRoam = function()
                         ScanDeadTargetMobs()
-                        CollectNearbyBlazeEmbers()
+                        if HasCollectibleBlazeEmber() then
+                            CollectNearbyBlazeEmbers()
+                        end
                         return CheckHunterScreenCompleted(false) or deadTargetCount >= 3
                     end,
                     isDone = function()
@@ -13022,26 +13194,36 @@ local EnsureVolcanicMagnet
                         if HasCollectibleBlazeEmber() then
                             CollectNearbyBlazeEmbers()
                         end
-                        local c = GetMaterialCount("Blaze Ember", true)
+                        local c = GetMaterialCount("Blaze Ember", false)
                         SetDojoProgress(emberQuestTitle, c, emberNeed)
 
                         if c >= emberNeed then
                             return true
                         end
                         if CheckHunterScreenCompleted(false) then
+                            if HasCollectibleBlazeEmber() then
+                                CollectNearbyBlazeEmbers()
+                            end
                             return true
                         end
                         if c >= roundTargetEmber and not HasCollectibleBlazeEmber() then
                             return true
                         end
                         if deadTargetCount >= 3 then
-                            for _ = 1, 3 do
-                                task.wait(0.3)
-                                CollectNearbyBlazeEmbers()
+                            local waitEmber = tick() + 0.35
+                            while tick() < waitEmber do
+                                if HasCollectibleBlazeEmber() then
+                                    CollectNearbyBlazeEmbers()
+                                    break
+                                end
+                                if CheckHunterScreenCompleted(false) then
+                                    break
+                                end
+                                task.wait(0.05)
                             end
                             c = GetMaterialCount("Blaze Ember", true)
                             SetDojoProgress(emberQuestTitle, c, emberNeed)
-                            if c >= emberNeed or CheckHunterScreenCompleted(false) or c >= roundTargetEmber or deadTargetCount >= 4 then
+                            if c >= emberNeed or CheckHunterScreenCompleted(false) or c >= roundTargetEmber or deadTargetCount >= 3 then
                                 return true
                             end
                         end
@@ -13053,15 +13235,20 @@ local EnsureVolcanicMagnet
                             deadTargetCount = deadTargetCount + 1
                         end
                         ScanDeadTargetMobs()
-                        SetDojoStatus(string.format("Đã hạ %d/3 %s -> Chờ nhặt Blaze Ember...", math.min(deadTargetCount, 3), mobLabel))
-                        for _ = 1, 3 do
-                            task.wait(0.3)
-                            if HasCollectibleBlazeEmber() then
-                                CollectNearbyBlazeEmbers()
+                        if HasCollectibleBlazeEmber() then
+                            CollectNearbyBlazeEmbers()
+                        elseif deadTargetCount >= 3 or CheckHunterScreenCompleted(false) then
+                            SetDojoStatus(string.format("Đã hạ đủ 3/3 %s -> Nhặt nhanh Blaze Ember...", mobLabel))
+                            local waitDrop = tick() + 0.40
+                            while tick() < waitDrop do
+                                if HasCollectibleBlazeEmber() then
+                                    CollectNearbyBlazeEmbers()
+                                    break
+                                end
+                                task.wait(0.05)
                             end
-                            if CheckHunterScreenCompleted(false) then
-                                break
-                            end
+                        else
+                            SetDojoStatus(string.format("⚔️ Đã hạ %d/3 %s -> Chuyển đánh con kế tiếp ngay!", deadTargetCount, mobLabel))
                         end
                     end,
                 })
@@ -13229,8 +13416,16 @@ local EnsureVolcanicMagnet
             if #scaleSpawns == 0 then
                 scaleSpawns = { DRAGON_CREW_FALLBACK_1, DRAGON_CREW_FALLBACK_2 }
             end
-            local lastScaleFreshAt = 0
-            SafeFlyTo(scaleSpawns[1], 1320)
+            local lastScaleFreshAt = os.clock()
+            local function isScaleMob(mob)
+                local n = string.lower(tostring(mob and mob.Name or ""))
+                return n:find("dragon crew warrior", 1, true) ~= nil or n:find("dragon crew archer", 1, true) ~= nil
+            end
+            SafeFlyTo(scaleSpawns[1], 1320, true, function()
+                local m = GetNearestMob(isScaleMob)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+            end)
 
             RunZoneMobFarmWithAutoHop({
                 zoneKind    = "dragon_scale",
@@ -13239,12 +13434,9 @@ local EnsureVolcanicMagnet
                 fallbackCF  = DRAGON_CREW_FALLBACK_1,
                 useSafeFly  = true,
                 safeCruiseY = 680,
-                roamSpeed   = 230,
-                roamWaitSec = 0.6,
-                filter = function(mob)
-                    local n = string.lower(tostring(mob and mob.Name or ""))
-                    return n:find("dragon crew warrior", 1, true) ~= nil or n:find("dragon crew archer", 1, true) ~= nil
-                end,
+                roamSpeed   = 240,
+                roamWaitSec = 0.45,
+                filter      = isScaleMob,
                 isDone = function()
                     local forceNow = (os.clock() - lastScaleFreshAt >= 2.5)
                     if forceNow then lastScaleFreshAt = os.clock() end
@@ -15703,466 +15895,6 @@ local RunBlackBeltVolcano = (function()
         local directDist = (standPos - rootPos).Magnitude
         local routeDist = directDist
 
-        if volcanoCenter then
-            local myFlat = Vector2.new(rootPos.X - volcanoCenter.X, rootPos.Z - volcanoCenter.Z)
-            local rkFlat = Vector2.new(standPos.X - volcanoCenter.X, standPos.Z - volcanoCenter.Z)
-            if myFlat.Magnitude > 18 and rkFlat.Magnitude > 18 then
-                local cosAng = math.clamp(myFlat.Unit:Dot(rkFlat.Unit), -1, 1)
-                local ang = math.acos(cosAng)
-                local avgR = (myFlat.Magnitude + rkFlat.Magnitude) * 0.5
-                local arcHoriz = avgR * ang
-                local dy = math.abs(standPos.Y - rootPos.Y)
-                local arc3D = math.sqrt(arcHoriz * arcHoriz + dy * dy)
-                routeDist = math.max(directDist, arc3D * 0.88)
-            end
-        end
-
-        return routeDist, directDist
-    end
-
-    local VolcanoKillAuraKillCount = 0
-
-    local function ExpandVolcanoSimulationRadius()
-        if type(sethiddenproperty) == "function" then
-            pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge)
-            pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", math.huge)
-        end
-        if type(setsimulationradius) == "function" then
-            pcall(setsimulationradius, math.huge, math.huge)
-        end
-        pcall(function()
-            LocalPlayer.MaximumSimulationRadius = math.huge
-        end)
-    end
-
-    local function DetectExecutorNetOwnerMode(myRoot)
-        local now = os.clock()
-        if NetOwnerCapabilityMode ~= nil and (now - NetOwnerLastProbeAt < 5.0) then
-            return NetOwnerCapabilityMode
-        end
-        NetOwnerLastProbeAt = now
-        if type(isnetworkowner) ~= "function" or not myRoot or myRoot.Anchored then
-            NetOwnerCapabilityMode = "fallback"
-            return NetOwnerCapabilityMode
-        end
-
-        local okSelf, resSelf = pcall(isnetworkowner, myRoot)
-        if not okSelf or resSelf ~= true then
-            NetOwnerCapabilityMode = "fallback"
-            return NetOwnerCapabilityMode
-        end
-
-        -- Kiểm tra thêm trên 1 BasePart Anchored để phát hiện Executor làm giả isnetworkowner = function() return true end
-        local anchoredPart = nil
-        if GolemAuraIslandRef and GolemAuraIslandRef.Parent then
-            for _, d in ipairs(GolemAuraIslandRef:GetDescendants()) do
-                if d:IsA("BasePart") and d.Anchored then
-                    anchoredPart = d
-                    break
-                end
-            end
-        end
-        if anchoredPart then
-            local okAnc, resAnc = pcall(isnetworkowner, anchoredPart)
-            if okAnc and resAnc == true then
-                NetOwnerCapabilityMode = "fallback"
-                return NetOwnerCapabilityMode
-            end
-        end
-
-        NetOwnerCapabilityMode = "accurate"
-        return NetOwnerCapabilityMode
-    end
-
-    local function IsClosestPlayerToGolem(golemPos, myDist)
-        for _, otherPlr in ipairs(Players:GetPlayers()) do
-            if otherPlr ~= LocalPlayer and otherPlr.Character then
-                local oHRP = otherPlr.Character:FindFirstChild("HumanoidRootPart")
-                local oHum = otherPlr.Character:FindFirstChildOfClass("Humanoid")
-                if oHRP and (not oHum or oHum.Health > 0) then
-                    if (oHRP.Position - golemPos).Magnitude + 4 < myDist then
-                        return false
-                    end
-                end
-            end
-        end
-        return true
-    end
-
-    local function GetGolemAliveAge(mob)
-        local t0 = mob and GolemFirstSeenAt[mob]
-        return t0 and math.max(0, os.clock() - t0) or 0
-    end
-
-    local function PulseVolcanoGolemKillAura(relicPosOverride)
-        if getgenv().DojoVolcanoKillAuraGolem == false then
-            return 0
-        end
-        local now = os.clock()
-        if now - GolemAuraLastPulseAt < 0.045 then
-            return 0
-        end
-        GolemAuraLastPulseAt = now
-
-        local char = LocalPlayer.Character
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        local myHum = char and char:FindFirstChildOfClass("Humanoid")
-        if not root or not myHum or myHum.Health <= 0 then
-            return 0
-        end
-
-        local refPos = relicPosOverride or GolemAuraRelicPos
-        if refPos and (root.Position - refPos).Magnitude > 1800 then
-            return 0
-        end
-
-        if now - GolemAuraLastSimAt >= 0.35 then
-            GolemAuraLastSimAt = now
-            ExpandVolcanoSimulationRadius()
-        end
-
-        local enemies = Workspace:FindFirstChild("Enemies")
-        if not enemies then
-            return 0
-        end
-
-        local ownerMode = DetectExecutorNetOwnerMode(root)
-        local auraRange = math.max(tonumber(getgenv().DojoVolcanoKillAuraRange) or 550, 220)
-        local killedThisPulse = 0
-        local auraTargets = {}
-        local gunHitParts = {}
-        local anchorClusterPos = nil
-        local anchorDist = math.huge
-
-        for _, mob in ipairs(enemies:GetChildren()) do
-            local isCand, hum, hrp = IsVolcanoGolemCandidate(mob, refPos, auraRange)
-            if isCand and hum and hrp then
-                local dRoot = (hrp.Position - root.Position).Magnitude
-                local dRelic = refPos and (hrp.Position - refPos).Magnitude or dRoot
-                if dRoot <= auraRange or dRelic <= auraRange then
-                    GolemFirstSeenAt[mob] = GolemFirstSeenAt[mob] or now
-
-                    if dRoot <= 72 then
-                        GolemCloseSince[mob] = GolemCloseSince[mob] or now
-                    else
-                        GolemCloseSince[mob] = nil
-                    end
-                    local closeElapsed = GolemCloseSince[mob] and (now - GolemCloseSince[mob]) or 0
-
-                    local killedStamp = GolemAuraKilledAt[mob]
-                    if hum.Health <= 0 then
-                        pcall(function()
-                            hrp.CanCollide = false
-                        end)
-                        if not GolemCountedDead[mob] then
-                            GolemCountedDead[mob] = true
-                            VolcanoKillAuraKillCount = VolcanoKillAuraKillCount + 1
-                        end
-
-                        -- Bồi thêm M1 trong 0.8s đầu nếu đang đứng sát <= 75 studs (không gửi xa tránh kẹt cooldown vá lỗ)
-                        if killedStamp and (now - killedStamp <= 0.80) and dRoot <= 75 then
-                            auraTargets[#auraTargets + 1] = { mob, hrp, dRoot }
-                            gunHitParts[#gunHitParts + 1] = hrp
-                        end
-
-                        -- Chống Ghost chuẩn xác 100%: xác Golem chết thật nằm yên chờ Debris xóa (3.5-5.5s),
-                        -- CHỈ khi Server vẫn điều khiển Golem đi bộ ngang > 7.5 studs (sau >= 0.95s) hoặc quá 7.0s chưa xóa mới là chết ảo!
-                        if killedStamp then
-                            local oldPos = GolemAuraKillPos[mob]
-                            local flatMoved = oldPos
-                                and Vector2.new(hrp.Position.X - oldPos.X, hrp.Position.Z - oldPos.Z).Magnitude
-                                or 0
-                            local elapsedDead = now - killedStamp
-                            local walkedOnServer = (elapsedDead >= 0.95) and (flatMoved > 7.5)
-                            local neverDespawned = (elapsedDead >= 7.0) and (mob.Parent == enemies)
-
-                            if walkedOnServer or neverDespawned then
-                                local prevKillDist = GolemAuraKilledDist[mob] or dRoot
-                                GolemAuraKilledAt[mob] = nil
-                                if GolemCountedDead[mob] then
-                                    GolemCountedDead[mob] = nil
-                                    VolcanoKillAuraKillCount = math.max(0, VolcanoKillAuraKillCount - 1)
-                                end
-
-                                if prevKillDist > 68 then
-                                    -- Chết ảo do thử hạ từ quá xa ngoài bán kính Ownership thực -> thu hẹp cự ly yêu cầu để hạ lại khi tới gần
-                                    local tighter = math.max(math.min(prevKillDist * 0.58, 95), 52)
-                                    GolemRequireCloserRange[mob] = tighter
-                                    if ownerMode == "fallback" then
-                                        LearnedFallbackAuraRadius = math.max(math.min(prevKillDist * 0.68, LearnedFallbackAuraRadius), 68)
-                                    end
-                                else
-                                    local strikes = (GolemCloseFailStrikes[mob] or 0) + 1
-                                    GolemCloseFailStrikes[mob] = strikes
-                                    if strikes >= 2 then
-                                        GolemHealthZeroImmune[mob] = true
-                                        if ownerMode == "fallback" then
-                                            FallbackCloseInstaKillBlocked = true
-                                        end
-                                    end
-                                end
-
-                                pcall(function()
-                                    hum.Health = GolemPreZeroHp[mob] or math.max(hum.MaxHealth, 100)
-                                end)
-                            end
-                        end
-                    else
-                        GolemPreZeroHp[mob] = hum.Health
-                        if dRoot < anchorDist and dRoot <= 82 then
-                            anchorDist = dRoot
-                            anchorClusterPos = hrp.Position
-                        end
-
-                        -- Chỉ gom vào danh sách M1/Cleaves khi nằm trong tầm hợp lệ của Server (<= 115 studs, mục tiêu chính <= 82 studs)
-                        if dRoot <= 115 then
-                            auraTargets[#auraTargets + 1] = { mob, hrp, dRoot }
-                            if dRoot <= 85 then
-                                gunHitParts[#gunHitParts + 1] = hrp
-                            end
-                        end
-
-                        local maxAllowedDist = GolemRequireCloserRange[mob] or auraRange
-                        local hasOwner = false
-                        if dRoot <= maxAllowedDist then
-                            if ownerMode == "accurate" then
-                                -- Không giới hạn 145 studs: hễ Roblox xác nhận Network Ownership ở bất kỳ cự ly nào (kể cả 300-550 studs) là hạ ngay!
-                                local okOwn, resOwn = pcall(isnetworkowner, hrp)
-                                hasOwner = (okOwn and resOwn == true)
-                            elseif not FallbackCloseInstaKillBlocked then
-                                local effRad = math.min(maxAllowedDist, LearnedFallbackAuraRadius)
-                                if dRoot <= effRad and (dRoot <= 68 and closeElapsed >= 0.12 or dRoot > 68) and IsClosestPlayerToGolem(hrp.Position, dRoot) then
-                                    hasOwner = true
-                                end
-                            end
-                        end
-
-                        if hasOwner then
-                            pcall(function()
-                                hrp.CanCollide = false
-                                hrp.AssemblyLinearVelocity = Vector3.zero
-                                hrp.AssemblyAngularVelocity = Vector3.zero
-                                hum.WalkSpeed = 0
-                                hum.JumpPower = 0
-                                hum.PlatformStand = true
-                                local anim = hum:FindFirstChildOfClass("Animator")
-                                if anim then anim:Destroy() end
-                                if anchorClusterPos and dRoot <= 95 and (hrp.Position - anchorClusterPos).Magnitude > 4.0 and (hrp.Position - anchorClusterPos).Magnitude <= 85 then
-                                    hrp.CFrame = CFrame.new(anchorClusterPos)
-                                end
-                            end)
-
-                            if not GolemHealthZeroImmune[mob] then
-                                GolemAuraKilledAt[mob] = now
-                                GolemAuraKillPos[mob] = hrp.Position
-                                GolemAuraKilledDist[mob] = dRoot
-                                pcall(function()
-                                    hum:ChangeState(Enum.HumanoidStateType.Dead)
-                                    hum.Health = 0
-                                end)
-                                if not GolemCountedDead[mob] then
-                                    GolemCountedDead[mob] = true
-                                    VolcanoKillAuraKillCount = VolcanoKillAuraKillCount + 1
-                                end
-                                killedThisPulse = killedThisPulse + 1
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
-        -- Xả sát thương M1 Kill Aura khi có Golem đứng gần <= 82 studs mà không tranh chấp gói tin với luồng vá lỗ ở xa
-        if #auraTargets > 0 then
-            if #auraTargets > 1 then
-                table.sort(auraTargets, function(a, b) return a[3] < b[3] end)
-            end
-            if auraTargets[1][3] <= 82 then
-                local tool = char:FindFirstChildWhichIsA("Tool")
-                if not Farming and tool and (tool.ToolTip == "Melee" or tool.ToolTip == "Sword") then
-                    if type(CombatState.FireKillAuraHits) == "function" then
-                        CombatState.FireKillAuraHits(auraTargets)
-                    end
-                elseif tool and tool.ToolTip == "Gun" and #gunHitParts > 0 and (now - GolemAuraLastGunAt >= 0.16) then
-                    GolemAuraLastGunAt = now
-                    local shootRE = GetVolcanoShootGunEvent()
-                    if shootRE and gunHitParts[1] then
-                        pcall(function()
-                            shootRE:FireServer(gunHitParts[1].Position, gunHitParts)
-                        end)
-                    end
-                end
-            end
-        end
-
-        return killedThisPulse
-    end
-
-    local function BindVolcanoGolemKillAura(initialRelicPos, islandModelRef)
-        GolemAuraRelicPos = initialRelicPos or GolemAuraRelicPos
-        GolemAuraIslandRef = islandModelRef or GolemAuraIslandRef
-        if GolemAuraConn or getgenv().DojoVolcanoKillAuraGolem == false then
-            return
-        end
-        ExpandVolcanoSimulationRadius()
-        GolemAuraConn = RunService.Heartbeat:Connect(function()
-            PulseVolcanoGolemKillAura(nil)
-        end)
-    end
-
-    local function UnbindVolcanoGolemKillAura()
-        if GolemAuraConn then
-            pcall(function() GolemAuraConn:Disconnect() end)
-            GolemAuraConn = nil
-        end
-        GolemAuraRelicPos = nil
-        GolemAuraIslandRef = nil
-    end
-
-    local LastRsGolemScanAt = 0
-    local CachedRsGolem = nil
-
-    local function FindPriorityLavaGolem(relicPos, preferredMob)
-        local root = HumanoidRootPart()
-        if not root then return nil, math.huge, false, 0, 0 end
-        local best, bestMetric, bestRelicDist, bestUnstreamed = nil, math.huge, math.huge, false
-        local totalAlive = 0
-        local now = os.clock()
-
-        local enemies = Workspace:FindFirstChild("Enemies")
-        if enemies then
-            for _, mob in ipairs(enemies:GetChildren()) do
-                if IsVolcanoMob(mob, relicPos) then
-                    local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
-                    if hrp and (not relicPos or (hrp.Position - relicPos).Magnitude <= 1500) then
-                        GolemFirstSeenAt[mob] = GolemFirstSeenAt[mob] or now
-                        totalAlive = totalAlive + 1
-                        local dRoot = (hrp.Position - root.Position).Magnitude
-                        local dRelic = relicPos and (hrp.Position - relicPos).Magnitude or dRoot
-                        -- Ưu tiên Golem sát Relic nhất, kết hợp hệ số gần người chơi & giữ mục tiêu đang đánh để không bay qua lại
-                        local stickyBonus = (preferredMob ~= nil and mob == preferredMob) and -18 or 0
-                        local metric = dRelic + (dRoot * 0.22) + stickyBonus
-                        if metric < bestMetric then
-                            bestMetric = metric
-                            bestRelicDist = dRelic
-                            best = mob
-                            bestUnstreamed = false
-                        end
-                    end
-                end
-            end
-        end
-
-        if not best then
-            if now - LastRsGolemScanAt >= 0.8 then
-                LastRsGolemScanAt = now
-                CachedRsGolem = nil
-                for _, mob in ipairs(ReplicatedStorage:GetChildren()) do
-                    if mob:IsA("Model") and IsVolcanoMob(mob, relicPos) then
-                        local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
-                        if hrp and (not relicPos or (hrp.Position - relicPos).Magnitude <= 1500) then
-                            CachedRsGolem = mob
-                            break
-                        end
-                    end
-                end
-            end
-            if CachedRsGolem and CachedRsGolem.Parent == ReplicatedStorage and IsVolcanoMob(CachedRsGolem, relicPos) then
-                local hrp = CachedRsGolem:FindFirstChild("HumanoidRootPart") or CachedRsGolem.PrimaryPart
-                if hrp then
-                    GolemFirstSeenAt[CachedRsGolem] = GolemFirstSeenAt[CachedRsGolem] or now
-                    totalAlive = totalAlive + 1
-                    best = CachedRsGolem
-                    bestRelicDist = relicPos and (hrp.Position - relicPos).Magnitude or (hrp.Position - root.Position).Magnitude
-                    bestUnstreamed = true
-                end
-            end
-        end
-
-        local bestAge = best and GetGolemAliveAge(best) or 0
-        return best, bestRelicDist, bestUnstreamed, totalAlive, bestAge
-    end
-
-    local RockCooldownUntil = setmetatable({}, { __mode = "k" })
-    local RockFolderCache = { model = nil, list = {}, at = 0 }
-
-    local function CheckSingleVolcanoRock(rock)
-        if not rock or not rock.Parent then return nil, 0 end
-        local attrActive = rock:GetAttribute("Active")
-        local attrHp = tonumber(rock:GetAttribute("Health"))
-        if attrActive == false or (attrHp ~= nil and attrHp <= 0) then
-            return nil, 0
-        end
-
-        local vRock = nil
-        if rock:IsA("BasePart") and string.lower(rock.Name) == "volcanorock" then
-            vRock = rock
-        else
-            vRock = rock:FindFirstChild("volcanorock")
-            if not vRock then
-                for _, ch in ipairs(rock:GetDescendants()) do
-                    if ch:IsA("BasePart") and string.lower(ch.Name):find("volcanorock", 1, true) then
-                        vRock = ch
-                        break
-                    end
-                end
-            end
-        end
-
-        local lava = rock:FindFirstChild("Lava") or rock:FindFirstChild("Crack")
-        local part = (vRock and vRock:IsA("BasePart") and vRock)
-            or (lava and lava:IsA("BasePart") and lava)
-            or (rock:IsA("BasePart") and rock)
-            or rock:FindFirstChildWhichIsA("BasePart", true)
-
-        if not part or part.Transparency >= 0.98 then
-            return nil, 0
-        end
-
-        if IsEruptingRockColor(part.Color) then
-            return part, 2
-        end
-        for _, desc in ipairs(rock:GetDescendants()) do
-            if desc:IsA("BasePart") and desc.Transparency < 0.65 and IsEruptingRockColor(desc.Color) then
-                return part, 2
-            end
-        end
-
-        if attrActive == true or (attrHp ~= nil and attrHp > 0) or rock:GetAttribute("Attracted") == true then
-            return part, 2
-        end
-
-        if vRock then
-            return nil, 0
-        end
-
-        for _, desc in ipairs(rock:GetDescendants()) do
-            if (desc:IsA("Fire") or desc:IsA("Highlight") or desc:IsA("ProximityPrompt") or desc:IsA("ParticleEmitter") or desc:IsA("Beam")) and desc.Enabled then
-                return part, 1
-            end
-        end
-
-        return nil, 0
-    end
-
-    local function EstimateVentRouteDistance(part, rootPos, volcanoCenter)
-        if not rootPos then return 0, 0 end
-        local standPos
-        local cachedGeo = RockGeoCache[part]
-        if cachedGeo and cachedGeo.standCF then
-            standPos = cachedGeo.standCF.Position
-        elseif volcanoCenter then
-            local fv = Vector3.new(part.Position.X - volcanoCenter.X, 0, part.Position.Z - volcanoCenter.Z)
-            local od = (fv.Magnitude > 1) and fv.Unit or Vector3.new(0, 0, 1)
-            standPos = part.Position + od * 20.0 + Vector3.new(0, 5.0, 0)
-        else
-            standPos = part.Position
-        end
-
-        local directDist = (standPos - rootPos).Magnitude
-        local routeDist = directDist
-
-        -- Cộng quãng đường bay vòng quanh nón núi lửa để miệng núi lửa cùng sườn ở gần LUÔN được chọn trước miệng bên kia núi
         if volcanoCenter then
             local myFlat = Vector2.new(rootPos.X - volcanoCenter.X, rootPos.Z - volcanoCenter.Z)
             local rkFlat = Vector2.new(standPos.X - volcanoCenter.X, standPos.Z - volcanoCenter.Z)
@@ -19973,15 +19705,20 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         root = HumanoidRootPart()
         if not root then return false end
+        local function hasForestPirateNear()
+            local m = GetNearestMob(IsDracoV2FarmMob)
+            local r = HumanoidRootPart()
+            return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+        end
         local dAfter = (root.Position - targetCF.Position).Magnitude
         if dAfter > 260 then
-            SafeFlyTo(targetCF, 455)
-            K4CancelMoveTween()
+            SafeFlyTo(targetCF, 455, true, hasForestPirateNear)
         elseif dAfter > 10 then
             SetDojoStatus(string.format("🌲 Chờ Forest Pirate hồi sinh (20s) & quét Fire Flower | Hoa: %d/%d | Storm Mas: %d",
                 tonumber(curFlowers) or 0, tonumber(flowerGoal) or 5, tonumber(curMas) or 0))
-            TweenTo(targetCF, 235)
-            K4CancelMoveTween()
+            TweenTo(targetCF, 235, true, hasForestPirateNear)
+        elseif not hasForestPirateNear() then
+            K4HoldHoverPosition(targetCF)
         end
         return true
     end
@@ -20322,7 +20059,12 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         if cam and cam.CameraType == Enum.CameraType.Scriptable then
             cam.CameraType = Enum.CameraType.Custom
         end
-        K4CancelMoveTween()
+        local endHum = Humanoid()
+        if root and endHum and endHum.Health > 0 and FindNearbyPlayerAtForestPirateZone() == nil and not HasCollectibleFireFlower() then
+            K4HoldHoverPosition(CFrame.new(root.Position))
+        else
+            K4CancelMoveTween()
+        end
 
         if not mob.Parent or not mobHum.Parent or mobHum.Health <= 0 then
             killed = true
@@ -22676,19 +22418,31 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         task.wait(0.45)
                     end
                 end
+                local function hasHauntedMobNear()
+                    local m = GetNearestMob(IsHauntedBoneMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+                end
                 root = HumanoidRootPart()
                 if root then
                     SetDojoStatus(string.format("🏰 Bay về Haunted Castle farm Mastery (Storm %d/%d | Heart %d/%d)...",
                         stormMas, stormGoal, heartMas, heartGoal))
-                    SafeFlyTo(targetCF, 430)
-                    K4CancelMoveTween()
+                    SafeFlyTo(targetCF, 430, true, hasHauntedMobNear)
                 end
             elseif dist > 240 then
-                SafeFlyTo(targetCF, 340)
-                K4CancelMoveTween()
+                SafeFlyTo(targetCF, 340, true, function()
+                    local m = GetNearestMob(IsHauntedBoneMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+                end)
             elseif dist > 12 then
-                TweenTo(targetCF, 240)
-                K4CancelMoveTween()
+                TweenTo(targetCF, 240, true, function()
+                    local m = GetNearestMob(IsHauntedBoneMob)
+                    local r = HumanoidRootPart()
+                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+                end)
+            else
+                K4HoldHoverPosition(targetCF)
             end
             return true
         end
@@ -23096,7 +22850,13 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             CombatState.CurrentMob = nil
             CombatState.ReleaseBrought(false)
             RestoreNormalCameraAndGyro()
-            K4CancelMoveTween()
+            local endRoot = HumanoidRootPart()
+            local endHum = Humanoid()
+            if not spottedNearPlr and endRoot and endHum and endHum.Health > 0 then
+                K4HoldHoverPosition(CFrame.new(endRoot.Position))
+            else
+                K4CancelMoveTween()
+            end
 
             if not mob.Parent or not mobHum.Parent or mobHum.Health <= 0 then
                 killed = true
@@ -23839,18 +23599,30 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 150
                     task.wait(0.45)
                 end
             end
+            local function hasBoneMobNear()
+                local m = GetNearestMob(IsBoneMonster)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+            end
             root = HumanoidRootPart()
             if root then
                 SetDojoStatus(string.format("🐉 Bay tới Haunted Castle cày Dragon Talon (%d/500 Mas)...", curMas))
-                SafeFlyTo(targetCF, 430)
-                K4CancelMoveTween()
+                SafeFlyTo(targetCF, 430, true, hasBoneMobNear)
             end
         elseif dist > 240 then
-            SafeFlyTo(targetCF, 340)
-            K4CancelMoveTween()
+            SafeFlyTo(targetCF, 340, true, function()
+                local m = GetNearestMob(IsBoneMonster)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+            end)
         elseif dist > 12 then
-            TweenTo(targetCF, 240)
-            K4CancelMoveTween()
+            TweenTo(targetCF, 240, true, function()
+                local m = GetNearestMob(IsBoneMonster)
+                local r = HumanoidRootPart()
+                return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+            end)
+        else
+            K4HoldHoverPosition(targetCF)
         end
         return true
     end
