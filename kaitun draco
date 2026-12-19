@@ -837,11 +837,16 @@ function module:topos(targetCF, moveOptions)
     local character, humanoid, root = K4GetCharacterParts()
     if not character or not humanoid or not root or humanoid.Health <= 0 then return false end
     moveOptions = type(moveOptions) == "table" and moveOptions or {}
-    moveOptions.Speed = tonumber(getgenv().DojoMoveSpeed) or 250
+    if moveOptions.AllowBoostSpeed == true and tonumber(moveOptions.Speed) then
+        moveOptions.Speed = tonumber(moveOptions.Speed)
+    else
+        moveOptions.Speed = tonumber(getgenv().DojoMoveSpeed) or 250
+    end
     local targetPosition = targetCF.Position
     targetCF = CFrame.new(targetPosition) * (targetCF - targetCF.Position)
     local wasActive = activeMoveEnabled
     local previousTarget = activeMoveTarget
+    local previousFollowPart = activeMoveOptions and activeMoveOptions.FollowPart or nil
     activeMoveTarget = targetCF
     activeMoveOptions = moveOptions
     activeMoveEnabled = true
@@ -851,6 +856,9 @@ function module:topos(targetCF, moveOptions)
         activeMoveSmoothedPosition = targetPosition
     elseif moveOptions.ResetVelocity == true then
         activeMoveVelocity = Vector3.zero
+        activeMoveSmoothedPosition = targetPosition
+    elseif moveOptions.FollowPart ~= previousFollowPart then
+        activeMoveSmoothedPosition = targetPosition
     elseif moveOptions.Follow ~= true and previousTarget and (previousTarget.Position - targetPosition).Magnitude > 250 then
         activeMoveSmoothedPosition = targetPosition
     end
@@ -1583,14 +1591,15 @@ local function LoadAttack()
             local ignoreExp = CombatState.IgnoreUntil[enemy]
             if not (ignoreExp and now < ignoreExp) then
                 local hum = enemy:FindFirstChildOfClass("Humanoid")
-                local hrp = enemy:FindFirstChild("HumanoidRootPart")
+                local hrp = enemy:FindFirstChild("HumanoidRootPart") or enemy.PrimaryPart
                 local head = enemy:FindFirstChild("Head")
 
                 if hum and hrp and hum.Health > 0 and CurrentTargetFilter and CurrentTargetFilter(enemy) then
                     CombatState.TrackOrigin(enemy)
                     local lowName = string.lower(enemy.Name)
                     local isGolemTarget = string.find(lowName, "golem", 1, true) ~= nil
-                    local maxRange = (isGolemTarget and 82)
+                        or string.find(lowName, "magma", 1, true) ~= nil
+                    local maxRange = (isGolemTarget and 125)
                         or ((enemy:GetAttribute("IsBoss") == true
                             or string.find(lowName, "terrorshark", 1, true)
                             or string.find(lowName, "diablo", 1, true)
@@ -1602,11 +1611,14 @@ local function LoadAttack()
 
                     local dist = (hrp.Position - rootPos).Magnitude
                     if dist <= maxRange then
-                        local sortMetric = (enemy == focusMob) and -1 or dist
+                        local canFocusLead = (enemy == focusMob) and (not isGolemTarget or dist <= 84)
+                        local sortMetric = canFocusLead and -1 or dist
                         targets[#targets + 1] = {
                             enemy,
                             hrp or head,
-                            sortMetric
+                            sortMetric,
+                            dist,
+                            isGolemTarget
                         }
                     end
                 end
@@ -1619,22 +1631,27 @@ local function LoadAttack()
             end)
         end
 
+        -- Giữ mục tiêu chính hitData[1] của Golem trong tầm M1 hợp lệ (<= 84 studs), còn Golem phụ <= 125 studs vẫn ăn trọn dame lan
+        while #targets > 0 and targets[1][5] == true and (targets[1][4] or 999) > 84 do
+            table.remove(targets, 1)
+        end
+
         return targets
     end
 
     local cachedXorBucket = -1
     local cachedEncodedHitName = ""
 
-    local function encryptedRegisterHit(hitData)
+    local function prepareEncryptedHitArgs()
         if not seed then
             pcall(function()
                 seed = Net:WaitForChild("seed"):InvokeServer()
             end)
         end
         if not getRemoteAttack() or not seed then
-            return false
+            return false, nil, nil
         end
-        local okFire = pcall(function()
+        local okPrep, encName, xorToken = pcall(function()
             local bucket = math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1
             if bucket ~= cachedXorBucket then
                 cachedXorBucket = bucket
@@ -1642,20 +1659,28 @@ local function LoadAttack()
                     return string.char(bit32.bxor(string.byte(c), bucket))
                 end)
             end
-            remoteAttack:FireServer(
-                cachedEncodedHitName,
-                bit32.bxor(idremote + 909090, seed * 2),
-                unpack(hitData)
-            )
+            return cachedEncodedHitName, bit32.bxor(idremote + 909090, seed * 2)
         end)
-        return okFire
+        if not okPrep then
+            return false, nil, nil
+        end
+        return true, encName, xorToken
     end
 
     local function fireAttackBatch(hitData, burstCount)
+        local mainPart = hitData[1]
+        local hitList = hitData[2]
+        if not mainPart or not hitList then return end
+
+        local canEnc, encName, xorToken = prepareEncryptedHitArgs()
+        local remAtk = remoteAttack
+
         for _ = 1, burstCount do
-            pcall(function() RegisterAttack:FireServer(0) end)
-            pcall(function() RegisterHit:FireServer(unpack(hitData)) end)
-            encryptedRegisterHit(hitData)
+            pcall(RegisterAttack.FireServer, RegisterAttack, 0)
+            pcall(RegisterHit.FireServer, RegisterHit, mainPart, hitList)
+            if canEnc and remAtk then
+                pcall(remAtk.FireServer, remAtk, encName, xorToken, mainPart, hitList)
+            end
         end
     end
 
@@ -1678,7 +1703,8 @@ local function LoadAttack()
 
         local now = tick()
         local delayCfg = math.max(tonumber(getgenv().DojoAttackDelay) or 0, 0)
-        if delayCfg > 0 and (now - lastAuraAttack < delayCfg) then
+        local minGap = (delayCfg > 0) and delayCfg or 0.010
+        if now - lastAuraAttack < minGap then
             return false
         end
 
@@ -1692,7 +1718,7 @@ local function LoadAttack()
             local m, p, d = entry[1], entry[2], entry[3]
             if m and m.Parent and p and p.Parent then
                 local dist = d or (p.Position - root.Position).Magnitude
-                if not mainPart and dist <= 82 then
+                if not mainPart and dist <= 84 then
                     mainPart = p
                 end
                 if dist <= 125 then
@@ -1700,7 +1726,7 @@ local function LoadAttack()
                 end
             end
         end
-        -- Bắt buộc mục tiêu chính hitData[1] nằm trong tầm M1 thật (<= 82 studs) để không gửi gói tin ảo gây nghẽn cooldown vá lỗ
+        -- Bắt buộc mục tiêu chính hitData[1] nằm trong tầm M1 thật (<= 84 studs) để không gửi gói tin ảo gây nghẽn cooldown vá lỗ
         if not mainPart or #hitList == 0 then
             return false
         end
@@ -1713,13 +1739,15 @@ local function LoadAttack()
         isFiringAttack = true
         lastAuraAttack = now
 
-        if (now - lastAuraActivate >= 0.20) and (now - lastToolActivate >= 0.18) then
+        local activateGap = (delayCfg <= 0) and 0.07 or 0.18
+        if (now - lastAuraActivate >= activateGap) and (now - lastToolActivate >= activateGap) then
             lastAuraActivate = now
             lastToolActivate = now
-            pcall(function() tool:Activate() end)
+            pcall(tool.Activate, tool)
         end
 
-        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 4, 1, 6)
+        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 12, 6)
+        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 4, 1, maxCap)
         fireAttackBatch(hitData, burstCount)
 
         isFiringAttack = false
@@ -1775,12 +1803,14 @@ local function LoadAttack()
         isFiringAttack = true
         lastAttack = now
 
-        if now - lastToolActivate >= 0.18 then
+        local activateGap = (delayCfg <= 0) and 0.07 or 0.18
+        if now - lastToolActivate >= activateGap then
             lastToolActivate = now
-            pcall(function() tool:Activate() end)
+            pcall(tool.Activate, tool)
         end
 
-        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 4, 1, 6)
+        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 12, 6)
+        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 4, 1, maxCap)
         fireAttackBatch(hitData, burstCount)
 
         isFiringAttack = false
@@ -1791,7 +1821,7 @@ local function LoadAttack()
     task.spawn(function()
         while true do
             local d = tonumber(getgenv().DojoAttackDelay) or 0
-            task.wait(d > 0 and math.max(d, 0.01) or 0.01)
+            task.wait(d > 0 and math.max(d, 0.01) or 0.008)
             if Farming then
                 pcall(FastAttack)
             end
@@ -13480,9 +13510,9 @@ local EnsureVolcanicMagnet
     end
 end)()
 
-if getgenv().DojoVolcanoConfigVer ~= 28 then
-    getgenv().DojoVolcanoConfigVer          = 28
-    getgenv().DojoVolcanoHighPressurePct    = 56   -- Áp suất >= 56% mới ngắt Golem đang đánh để ưu tiên cứu núi lửa
+if getgenv().DojoVolcanoConfigVer ~= 29 then
+    getgenv().DojoVolcanoConfigVer          = 29
+    getgenv().DojoVolcanoHighPressurePct    = 56   -- Áp suất >= 56% mới ngắt Golem đang đánh để ưu tiên cứu núi lửa (khi có chiêu sẵn sàng)
     getgenv().DojoVolcanoLowPressurePct     = 40   -- Hạ áp suất về <= 40% là quay lại dọn Golem ngay
     getgenv().DojoVolcanoRockStandDist      = 34.0 -- Đứng xa hẳn ngoài không trung giống video để ném chiêu vào lỗ
     getgenv().DojoVolcanoRockCloseAoeDist   = 26.5 -- Cự ly tối thiểu cho chiêu AoE rộng (Dragon Talon C), không áp sát vách núi
@@ -13490,6 +13520,9 @@ if getgenv().DojoVolcanoConfigVer ~= 28 then
     getgenv().DojoVolcanoAllowMeleeLungeZ   = false -- Tắt lao người (Talon Z) vào vách dung nham
     getgenv().DojoVolcanoKillAuraGolem      = true
     getgenv().DojoVolcanoKillAuraRange      = 550
+    getgenv().DojoVolcanoGolemAttackBurst   = 9
+    getgenv().DojoVolcanoGolemMoveSpeed     = 315
+    getgenv().DojoMaxAttackBurst            = 12
 end
 getgenv().DojoVolcanoHighPressurePct   = tonumber(getgenv().DojoVolcanoHighPressurePct) or 56
 getgenv().DojoVolcanoLowPressurePct    = tonumber(getgenv().DojoVolcanoLowPressurePct) or 40
@@ -13499,6 +13532,9 @@ getgenv().DojoVolcanoRockHeightOff     = tonumber(getgenv().DojoVolcanoRockHeigh
 getgenv().DojoVolcanoAllowMeleeLungeZ  = (getgenv().DojoVolcanoAllowMeleeLungeZ == true)
 getgenv().DojoVolcanoKillAuraGolem     = (getgenv().DojoVolcanoKillAuraGolem == nil) and true or getgenv().DojoVolcanoKillAuraGolem
 getgenv().DojoVolcanoKillAuraRange     = tonumber(getgenv().DojoVolcanoKillAuraRange) or 550
+getgenv().DojoVolcanoGolemAttackBurst  = tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 9
+getgenv().DojoVolcanoGolemMoveSpeed    = tonumber(getgenv().DojoVolcanoGolemMoveSpeed) or 315
+getgenv().DojoMaxAttackBurst           = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 12, 6)
 getgenv().DojoVolcanoUseMeleeSkills    = (getgenv().DojoVolcanoUseMeleeSkills == nil) and true or getgenv().DojoVolcanoUseMeleeSkills
 getgenv().DojoVolcanoUseGunSkills      = (getgenv().DojoVolcanoUseGunSkills == nil) and true or getgenv().DojoVolcanoUseGunSkills
 getgenv().DojoVolcanoUseSwordSkills    = (getgenv().DojoVolcanoUseSwordSkills == nil) and true or getgenv().DojoVolcanoUseSwordSkills
@@ -15004,23 +15040,38 @@ local RunBlackBeltVolcano = (function()
         GetVolcanoBreakerArsenal(true)
     end
 
+    local lastCooldownTrackedChar = nil
+
     local function SafeEquipVolcanoGolemWeapon()
         if isSwappingBreakerTool or isCastingVolcanoSkill then
             local ch = LocalPlayer.Character
             return ch and ch:FindFirstChildOfClass("Tool") or HasDragonTalon()
         end
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not char or not hum or hum.Health <= 0 then
+            return HasDragonTalon()
+        end
+
         local meleeLv, swordLv = ReadVolcanoMeleeAndSwordStats()
         if swordLv > meleeLv + 300 then
             local _, _, skillSword, _, anySword = GetVolcanoBreakerArsenal(false)
             local swordTool = FindTool("Dragonheart") or FindTool("Dragon Heart") or skillSword or anySword
-            local char = LocalPlayer.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if swordTool and char and hum and hum.Health > 0 then
+            if swordTool then
                 if swordTool.Parent ~= char then
-                    pcall(function() hum:EquipTool(swordTool) end)
+                    pcall(hum.EquipTool, hum, swordTool)
                 end
                 return swordTool
             end
+        end
+
+        -- Trang bị Dragon Talon trực tiếp 0ms delay khi đã khởi tạo đủ thành phần
+        local talon = HasDragonTalon()
+        if talon and #talon:GetChildren() >= 2 then
+            if talon.Parent ~= char then
+                pcall(hum.EquipTool, hum, talon)
+            end
+            return talon
         end
         return EquipDragonTalon()
     end
@@ -15078,6 +15129,32 @@ local RunBlackBeltVolcano = (function()
         return 150
     end
 
+    local function GetVolcanoBaseSkillCooldown(tool, keyStr)
+        local tip = tostring(tool and tool.ToolTip or "")
+        local low = string.lower(tostring(tool and tool.Name or ""))
+        if tip == "Melee" then
+            if low:find("dragon talon", 1, true) or low:find("dragontalon", 1, true) then
+                return (keyStr == "Z" and 7.8) or (keyStr == "X" and 9.5) or 12.5
+            end
+            return (keyStr == "Z" and 7.0) or (keyStr == "X" and 9.2) or 12.0
+        elseif tip == "Sword" then
+            if low == "saber" then
+                return (keyStr == "Z" and 6.5) or 9.5
+            elseif low:find("dragonheart", 1, true) or low:find("dragon heart", 1, true) then
+                return (keyStr == "Z" and 8.0) or 11.0
+            end
+            return (keyStr == "Z" and 7.5) or 10.5
+        elseif tip == "Gun" then
+            if low:find("dragonstorm", 1, true) or low:find("dragon storm", 1, true) then
+                return (keyStr == "Z" and 8.0) or 10.5
+            end
+            return (keyStr == "Z" and 7.5) or 10.5
+        elseif tip == "Blox Fruit" then
+            return (keyStr == "Z" and 6.0) or (keyStr == "X" and 8.5) or (keyStr == "C" and 11.5) or 16.0
+        end
+        return 8.5
+    end
+
     local function IsVolcanoToolSkillUnlocked(tool, keyCode)
         if not tool or not tool.Parent then return false end
         local keyStr = KEY_LABEL_MAP[keyCode]
@@ -15118,7 +15195,10 @@ local RunBlackBeltVolcano = (function()
         return true
     end
 
-    local function IsVolcanoSkillOnUiCooldown(tool, keyStr)
+    local function GetVolcanoLiveUiCooldownState(tool, keyStr)
+        if not tool or not keyStr then
+            return false, false, 0
+        end
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
         local main = pg and pg:FindFirstChild("Main")
         local skillsRoot = main and main:FindFirstChild("Skills")
@@ -15127,29 +15207,105 @@ local RunBlackBeltVolcano = (function()
         end
         local toolFrame = skillsRoot and skillsRoot:FindFirstChild(tool.Name)
         local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
-        local cdBar = keyFrame and keyFrame:FindFirstChild("Cooldown")
+        if not (toolFrame and toolFrame:IsA("GuiObject") and toolFrame.Visible
+            and keyFrame and keyFrame:IsA("GuiObject") and keyFrame.Visible
+            and keyFrame.AbsoluteSize.X > 12 and keyFrame.AbsoluteSize.Y > 8)
+        then
+            return false, false, 0
+        end
+
+        local cdBar = keyFrame:FindFirstChild("Cooldown")
         if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible and cdBar.BackgroundTransparency < 0.95 then
-            local kfW = (keyFrame:IsA("GuiObject") and keyFrame.AbsoluteSize.X > 12) and keyFrame.AbsoluteSize.X or 100
+            local kfW = keyFrame.AbsoluteSize.X
             if cdBar.AbsoluteSize.X > math.max(8, kfW * 0.08) and cdBar.AbsoluteSize.Y > 4 then
-                return true
+                local ratio = math.clamp(cdBar.AbsoluteSize.X / kfW, 0.08, 1.0)
+                return true, true, ratio
             end
         end
-        return false
+        return false, true, 0
+    end
+
+    local function IsVolcanoSkillOnUiCooldown(tool, keyStr)
+        local onCd = GetVolcanoLiveUiCooldownState(tool, keyStr)
+        return onCd
     end
 
     local function IsVolcanoToolSkillReady(tool, keyCode)
+        local char = LocalPlayer.Character
+        if char and char ~= lastCooldownTrackedChar then
+            lastCooldownTrackedChar = char
+            table.clear(SkillLocalCdUntil)
+            table.clear(SkillLastFiredAt)
+        end
         if not IsVolcanoToolSkillUnlocked(tool, keyCode) then
             return false
         end
         local keyStr = KEY_LABEL_MAP[keyCode]
         local cdKey = tostring(tool.Name) .. "_" .. keyStr
-        if tick() < (SkillLocalCdUntil[cdKey] or 0) then
-            return false
+        local now = tick()
+
+        if char and tool.Parent == char then
+            local onUiCd, liveVisible, cdRatio = GetVolcanoLiveUiCooldownState(tool, keyStr)
+            if onUiCd then
+                local baseCd = GetVolcanoBaseSkillCooldown(tool, keyStr)
+                local estRemain = math.max(0.80, baseCd * cdRatio * 0.85)
+                if (SkillLocalCdUntil[cdKey] or 0) < (now + estRemain) then
+                    SkillLocalCdUntil[cdKey] = now + estRemain
+                end
+                return false
+            elseif liveVisible and (now - (SkillLastFiredAt[cdKey] or 0) >= 1.20) then
+                SkillLocalCdUntil[cdKey] = 0
+                return true
+            end
         end
-        if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+
+        if now < (SkillLocalCdUntil[cdKey] or 0) then
             return false
         end
         return true
+    end
+
+    local function BuildVolcanoRotationPlan()
+        local meleeTool, gunTool, swordTool, fruitTool = GetVolcanoBreakerArsenal(false)
+        local rotationPlan = {}
+        if getgenv().DojoVolcanoUseMeleeSkills ~= false and meleeTool then
+            rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.X }, mode = "ranged" }
+        end
+        if getgenv().DojoVolcanoUseGunSkills ~= false and gunTool then
+            rotationPlan[#rotationPlan + 1] = { tool = gunTool, keys = { Enum.KeyCode.Z, Enum.KeyCode.X }, mode = "ranged" }
+        end
+        if getgenv().DojoVolcanoUseSwordSkills ~= false and swordTool then
+            rotationPlan[#rotationPlan + 1] = { tool = swordTool, keys = { Enum.KeyCode.Z, Enum.KeyCode.X }, mode = "ranged" }
+        end
+        if getgenv().DojoVolcanoUseFruitSkills ~= false and fruitTool then
+            local fKeys = GetSafeVolcanoFruitKeys(fruitTool)
+            if #fKeys > 0 then
+                rotationPlan[#rotationPlan + 1] = { tool = fruitTool, keys = fKeys, mode = "ranged" }
+            end
+        end
+        if getgenv().DojoVolcanoUseMeleeSkills ~= false and meleeTool then
+            rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.C }, mode = "close_aoe" }
+            if getgenv().DojoVolcanoAllowMeleeLungeZ == true then
+                rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.Z }, mode = "lunge" }
+            end
+        end
+        return rotationPlan, meleeTool, gunTool, swordTool, fruitTool
+    end
+
+    local function CountReadyVolcanoBreakerSkills()
+        local rotationPlan, meleeTool, gunTool, swordTool, fruitTool = BuildVolcanoRotationPlan()
+        local readyCount = 0
+        for gIdx = 1, #rotationPlan do
+            local grp = rotationPlan[gIdx]
+            if grp.tool and grp.tool.Parent then
+                for kIdx = 1, #grp.keys do
+                    if IsVolcanoToolSkillReady(grp.tool, grp.keys[kIdx]) then
+                        readyCount = readyCount + 1
+                    end
+                end
+            end
+        end
+        return readyCount, rotationPlan, meleeTool, gunTool, swordTool, fruitTool
     end
 
     local function TriggerMobileUseSkillButton(tool, keyStr)
@@ -15191,11 +15347,43 @@ local RunBlackBeltVolcano = (function()
         return true
     end
 
-    -- Đứng xa ~34 studs ngoài sườn núi ném từng chiêu và NGẮT NGAY TỨC THÌ khi lỗ vừa tắt hoặc Pressure vừa giảm
-    local function TryCastSafeVolcanoSkills(aimSource, safeReturnCF, isRockTarget, canCastFn, targetRockPart, closeAoeCF, targetRockObj)
-        if not isRockTarget then return end
-        if isCastingVolcanoSkill or (tick() - lastVolcanoSkillAt < 0.14) then return end
-        if type(canCastFn) == "function" and not canCastFn() then return end
+    local lastIdleStormHoleShotAt = 0
+
+    -- Đứng xa ~34 studs ngoài sườn núi ném từng chiêu đã hồi; khi chiêu chưa hồi mà có Golem thì trả quyền đánh Golem ngay lập tức
+    local function TryCastSafeVolcanoSkills(aimSource, safeReturnCF, isRockTarget, canCastFn, targetRockPart, closeAoeCF, targetRockObj, hasLiveGolemFn)
+        if not isRockTarget then return false end
+        if isCastingVolcanoSkill or (tick() - lastVolcanoSkillAt < 0.10) then return false end
+        if type(canCastFn) == "function" and not canCastFn() then return false end
+
+        local preReadyCount, _, _, preGunTool = CountReadyVolcanoBreakerSkills()
+        local golemWaitingNow = (type(hasLiveGolemFn) == "function") and (hasLiveGolemFn() == true) or false
+
+        if preReadyCount <= 0 then
+            if golemWaitingNow then
+                return false
+            end
+            if preGunTool and preGunTool.Parent
+                and (IsToolMatch(preGunTool, "Dragonstorm") or IsToolMatch(preGunTool, "Dragon Storm"))
+                and (tick() - lastIdleStormHoleShotAt >= 0.20)
+            then
+                lastIdleStormHoleShotAt = tick()
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if char and hum and hum.Health > 0 then
+                    if preGunTool.Parent ~= char then
+                        pcall(hum.EquipTool, hum, preGunTool)
+                    end
+                    local liveAim = (type(aimSource) == "function") and aimSource() or aimSource
+                    local shootRE = GetVolcanoShootGunEvent()
+                    pcall(preGunTool.Activate, preGunTool)
+                    if shootRE and typeof(liveAim) == "Vector3" then
+                        local hitList = (targetRockPart and targetRockPart.Parent) and { targetRockPart } or {}
+                        pcall(shootRE.FireServer, shootRE, liveAim, hitList)
+                    end
+                end
+            end
+            return false
+        end
 
         isCastingVolcanoSkill = true
         isSwappingBreakerTool = true
@@ -15371,15 +15559,15 @@ local RunBlackBeltVolcano = (function()
                     local hum = char and char:FindFirstChildOfClass("Humanoid")
                     if not char or not hum or hum.Health <= 0 then return false end
                     if tool.Parent ~= char then
-                        pcall(function() hum:EquipTool(tool) end)
-                        local waitEq = tick() + 0.28
+                        pcall(hum.EquipTool, hum, tool)
+                        local waitEq = tick() + 0.25
                         while tool.Parent ~= char and tick() < waitEq do
                             if not shouldContinueCasting() then return false end
                             applyFrameAim()
-                            task.wait(0.03)
+                            task.wait(0.025)
                         end
                         if tool.Parent == char then
-                            task.wait(0.05)
+                            task.wait(0.04)
                         end
                     end
                     return tool.Parent == char
@@ -15389,13 +15577,11 @@ local RunBlackBeltVolcano = (function()
                     if not gun or gun.ToolTip ~= "Gun" then return end
                     if not shouldContinueCasting() then return end
                     syncAimAndMouseOnce()
-                    pcall(function() gun:Activate() end)
+                    pcall(gun.Activate, gun)
                     local shootRE = GetVolcanoShootGunEvent()
                     if shootRE and typeof(currentAimVec) == "Vector3" then
                         local hitList = (targetRockPart and targetRockPart.Parent) and { targetRockPart } or {}
-                        pcall(function()
-                            shootRE:FireServer(currentAimVec, hitList)
-                        end)
+                        pcall(shootRE.FireServer, shootRE, currentAimVec, hitList)
                     end
                 end
 
@@ -15407,6 +15593,9 @@ local RunBlackBeltVolcano = (function()
 
                 local function fireWeaponSkillAtHole(tool, keyCode, castMode)
                     if not shouldContinueCasting() then return false end
+                    if not IsVolcanoToolSkillReady(tool, keyCode) then
+                        return false
+                    end
                     local keyStr = KEY_LABEL_MAP[keyCode] or "?"
                     local cdKey = tostring(tool.Name) .. "_" .. keyStr
                     lastVolcanoCastTag = string.format("%s [%s]", tostring(tool.Name), keyStr)
@@ -15427,8 +15616,9 @@ local RunBlackBeltVolcano = (function()
                     allowLungeNow = false
                     for _ = 1, 2 do
                         if not shouldContinueCasting() then return false end
+                        if not IsVolcanoToolSkillReady(tool, keyCode) then return false end
                         syncAimAndMouseOnce()
-                        task.wait(0.03)
+                        task.wait(0.025)
                     end
 
                     if tool.ToolTip == "Gun" then
@@ -15444,40 +15634,55 @@ local RunBlackBeltVolcano = (function()
                     allowLungeNow = isLunge
                     local lowTool = string.lower(tostring(tool.Name or ""))
                     local isStormZ = (keyCode == Enum.KeyCode.Z) and (lowTool:find("dragonstorm", 1, true) ~= nil or lowTool:find("dragon storm", 1, true) ~= nil)
-                    local holdSec = isStormZ and 0.24 or 0.13
+                    local holdSec = isStormZ and 0.22 or 0.12
 
                     VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
                     local holdEnd = tick() + holdSec
                     while tick() < holdEnd do
                         if not shouldContinueCasting() then break end
                         syncAimAndMouseOnce()
-                        task.wait(0.03)
+                        task.wait(0.025)
                     end
                     VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
 
                     for _ = 1, 2 do
                         if isCurrentHoleSealedNow(false) then break end
                         syncAimAndMouseOnce()
-                        task.wait(0.03)
+                        task.wait(0.025)
                     end
 
-                    if shouldContinueCasting() then
-                        local energyAfter = readCharEnergy()
-                        local chNow = LocalPlayer.Character
-                        local isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
-                        local usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
-                        if not usedEnergy and not isBusy and not IsVolcanoSkillOnUiCooldown(tool, keyStr) then
-                            syncAimAndMouseOnce()
-                            TriggerMobileUseSkillButton(tool, keyStr)
+                    local energyAfter = readCharEnergy()
+                    local chNow = LocalPlayer.Character
+                    local isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
+                    local usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
+                    local uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
+
+                    if shouldContinueCasting() and not usedEnergy and not isBusy and not uiCdNow then
+                        syncAimAndMouseOnce()
+                        if TriggerMobileUseSkillButton(tool, keyStr) then
+                            task.wait(0.04)
+                            energyAfter = readCharEnergy()
+                            chNow = LocalPlayer.Character
+                            isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
+                            usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
+                            uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
                         end
                     end
 
-                    SkillLocalCdUntil[cdKey] = tick() + 2.2
-                    SkillLastFiredAt[cdKey] = tick()
+                    if not usedEnergy and not isBusy and not uiCdNow and not isCurrentHoleSealedNow(false) then
+                        SkillLocalCdUntil[cdKey] = tick() + 3.2
+                        allowLungeNow = false
+                        snapToHoverSpot(safeReturnCF)
+                        return false
+                    end
 
-                    -- Chờ đạn bay từ cự ly xa 34 studs tới miệng núi lửa (~0.35s-0.55s); hễ đá tắt đỏ hoặc Pressure tụt là khóa lỗ & ngắt ngay!
+                    local baseCd = GetVolcanoBaseSkillCooldown(tool, keyStr)
+                    SkillLastFiredAt[cdKey] = tick()
+                    SkillLocalCdUntil[cdKey] = tick() + baseCd
+
+                    -- Chờ đạn bay từ cự ly 34 studs tới miệng núi lửa; nếu hết chiêu sẵn sàng và có Golem thì ngắt ngay sau khi đạn rời tay
                     local castDoneAt = tick()
-                    local postWindow = isLunge and 0.38 or (isCloseAoe and 0.50 or 0.62)
+                    local postWindow = isLunge and 0.34 or (isCloseAoe and 0.45 or 0.56)
                     local postEnd = castDoneAt + postWindow
                     while tick() < postEnd do
                         if isCurrentHoleSealedNow(true) then
@@ -15486,12 +15691,18 @@ local RunBlackBeltVolcano = (function()
                         if type(canCastFn) == "function" and not canCastFn() then
                             break
                         end
-                        if tick() - castDoneAt <= 0.18 then
+                        local postElapsed = tick() - castDoneAt
+                        if postElapsed <= 0.14 then
                             syncAimAndMouseOnce()
                         else
+                            if type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true then
+                                if (CountReadyVolcanoBreakerSkills()) <= 0 then
+                                    break
+                                end
+                            end
                             applyFrameAim()
                         end
-                        task.wait(0.03)
+                        task.wait(0.025)
                     end
 
                     allowLungeNow = false
@@ -15507,34 +15718,13 @@ local RunBlackBeltVolcano = (function()
                 end)
 
                 snapToHoverSpot(safeReturnCF)
-                local meleeTool, gunTool, swordTool, fruitTool = GetVolcanoBreakerArsenal(false)
+                local _, rotationPlan = CountReadyVolcanoBreakerSkills()
 
-                local rotationPlan = {}
-                if getgenv().DojoVolcanoUseMeleeSkills ~= false and meleeTool then
-                    rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.X }, mode = "ranged" }
-                end
-                if getgenv().DojoVolcanoUseGunSkills ~= false and gunTool then
-                    rotationPlan[#rotationPlan + 1] = { tool = gunTool, keys = { Enum.KeyCode.Z, Enum.KeyCode.X }, mode = "ranged" }
-                end
-                if getgenv().DojoVolcanoUseSwordSkills ~= false and swordTool then
-                    rotationPlan[#rotationPlan + 1] = { tool = swordTool, keys = { Enum.KeyCode.Z, Enum.KeyCode.X }, mode = "ranged" }
-                end
-                if getgenv().DojoVolcanoUseFruitSkills ~= false and fruitTool then
-                    local fKeys = GetSafeVolcanoFruitKeys(fruitTool)
-                    if #fKeys > 0 then
-                        rotationPlan[#rotationPlan + 1] = { tool = fruitTool, keys = fKeys, mode = "ranged" }
-                    end
-                end
-                if getgenv().DojoVolcanoUseMeleeSkills ~= false and meleeTool then
-                    rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.C }, mode = "close_aoe" }
-                    if getgenv().DojoVolcanoAllowMeleeLungeZ == true then
-                        rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.Z }, mode = "lunge" }
-                    end
-                end
-
-                local firedCount = 0
                 for gIdx = 1, #rotationPlan do
                     if not shouldContinueCasting() then
+                        break
+                    end
+                    if type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true and (CountReadyVolcanoBreakerSkills()) <= 0 then
                         break
                     end
                     local grp = rotationPlan[gIdx]
@@ -15553,41 +15743,11 @@ local RunBlackBeltVolcano = (function()
                             end
                             local kc = readyKeys[rIdx]
                             if IsVolcanoToolSkillReady(grp.tool, kc) then
-                                if fireWeaponSkillAtHole(grp.tool, kc, grp.mode) then
-                                    firedCount = firedCount + 1
-                                end
+                                fireWeaponSkillAtHole(grp.tool, kc, grp.mode)
                             end
-                        end
-                    end
-                end
-
-                if firedCount == 0 and shouldContinueCasting() then
-                    if gunTool and gunTool.Parent and (IsToolMatch(gunTool, "Dragonstorm") or IsToolMatch(gunTool, "Dragon Storm")) and equipBreakerToolFast(gunTool) then
-                        fireGunBurstAtHole(gunTool)
-                    end
-                    if shouldContinueCasting() then
-                        local oldestTool, oldestKey, oldestMode, oldestAt = nil, nil, "ranged", math.huge
-                        for gIdx = 1, #rotationPlan do
-                            local grp = rotationPlan[gIdx]
-                            if grp.tool and grp.tool.Parent then
-                                for kIdx = 1, #grp.keys do
-                                    local kc = grp.keys[kIdx]
-                                    if IsVolcanoToolSkillUnlocked(grp.tool, kc) then
-                                        local kStr = KEY_LABEL_MAP[kc]
-                                        local lastT = kStr and (SkillLastFiredAt[tostring(grp.tool.Name) .. "_" .. kStr] or 0) or 0
-                                        if (tick() - lastT >= 1.25) and lastT < oldestAt then
-                                            oldestAt = lastT
-                                            oldestTool = grp.tool
-                                            oldestKey = kc
-                                            oldestMode = grp.mode
-                                        end
-                                    end
-                                end
+                            if type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true and (CountReadyVolcanoBreakerSkills()) <= 0 then
+                                break
                             end
-                        end
-                        if oldestTool and oldestKey and equipBreakerToolFast(oldestTool) then
-                            SkillLocalCdUntil[tostring(oldestTool.Name) .. "_" .. (KEY_LABEL_MAP[oldestKey] or "")] = 0
-                            fireWeaponSkillAtHole(oldestTool, oldestKey, oldestMode)
                         end
                     end
                 end
@@ -15597,7 +15757,11 @@ local RunBlackBeltVolcano = (function()
             lastVolcanoSkillAt = tick()
             isSwappingBreakerTool = false
             isCastingVolcanoSkill = false
+            if type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true then
+                pcall(SafeEquipVolcanoGolemWeapon)
+            end
         end)
+        return true
     end
 
     local function IsVolcanoGolemCandidate(mob, centerPos, maxRadius)
@@ -15634,6 +15798,7 @@ local RunBlackBeltVolcano = (function()
 
     -- ====== GOM CỤM, KHÓA CHÂN & XẢ DAME THẬT TỐC ĐỘ CAO LÊN LAVA GOLEM (KHÔNG SET HEALTH=0 GÂY GHOST CHẶN FASTATTACK) ======
     local GolemAuraConn = nil
+    local GolemAuraStepConn = nil
     local GolemAuraRelicPos = nil
     local GolemAuraIslandRef = nil
     local GolemAuraLastPulseAt = 0
@@ -15656,6 +15821,19 @@ local RunBlackBeltVolcano = (function()
         end)
     end
 
+    local function IsVolcanoGolemOwned(hrp, dRoot)
+        if not hrp or not hrp.Parent or dRoot > 235 then
+            return false
+        end
+        if type(isnetworkowner) == "function" then
+            local ok, res = pcall(isnetworkowner, hrp)
+            if ok and type(res) == "boolean" then
+                return res
+            end
+        end
+        return dRoot <= 180
+    end
+
     local function GetGolemAliveAge(mob)
         local t0 = mob and GolemFirstSeenAt[mob]
         return t0 and math.max(0, os.clock() - t0) or 0
@@ -15666,7 +15844,7 @@ local RunBlackBeltVolcano = (function()
             return 0
         end
         local now = os.clock()
-        if now - GolemAuraLastPulseAt < 0.035 then
+        if now - GolemAuraLastPulseAt < 0.012 then
             return 0
         end
         GolemAuraLastPulseAt = now
@@ -15683,7 +15861,7 @@ local RunBlackBeltVolcano = (function()
             return 0
         end
 
-        if now - GolemAuraLastSimAt >= 0.35 then
+        if now - GolemAuraLastSimAt >= 0.30 then
             GolemAuraLastSimAt = now
             ExpandVolcanoSimulationRadius()
         end
@@ -15703,7 +15881,7 @@ local RunBlackBeltVolcano = (function()
         if focusMob and focusMob.Parent == enemies then
             local fHum = focusMob:FindFirstChildOfClass("Humanoid")
             local fHRP = focusMob:FindFirstChild("HumanoidRootPart") or focusMob.PrimaryPart
-            if fHum and fHRP and fHum.Health > 0 and (fHRP.Position - root.Position).Magnitude <= 82 then
+            if fHum and fHRP and fHum.Health > 0 and (fHRP.Position - root.Position).Magnitude <= 84 then
                 anchorClusterPos = fHRP.Position
                 anchorDist = -1
             end
@@ -15726,15 +15904,15 @@ local RunBlackBeltVolcano = (function()
                     else
                         local ignoreExp = CombatState.IgnoreUntil[mob]
                         if not (ignoreExp and tick() < ignoreExp) then
-                            if anchorDist >= 0 and dRoot <= 82 and dRoot < anchorDist then
+                            if anchorDist >= 0 and dRoot <= 84 and dRoot < anchorDist then
                                 anchorDist = dRoot
                                 anchorClusterPos = hrp.Position
                             end
                             liveNearEntries[#liveNearEntries + 1] = { mob, hum, hrp, dRoot }
-                            if dRoot <= 115 then
+                            if dRoot <= 125 then
                                 local sortKey = (mob == focusMob) and -1 or dRoot
                                 auraTargets[#auraTargets + 1] = { mob, hrp, dRoot, sortKey }
-                                if dRoot <= 85 then
+                                if dRoot <= 88 then
                                     gunHitParts[#gunHitParts + 1] = hrp
                                 end
                             end
@@ -15744,10 +15922,10 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        -- Khóa cứng vận tốc Golem để không tiến về Relic & gom các Golem lân cận vào chung hitbox M1
+        -- Khóa cứng vận tốc Golem trong bán kính 225 studs & gom sát vào chung tâm hitbox M1 (<= 1.6 studs) từ cự ly 165 studs
         for i = 1, #liveNearEntries do
             local mob, hum, hrp, dRoot = liveNearEntries[i][1], liveNearEntries[i][2], liveNearEntries[i][3], liveNearEntries[i][4]
-            if dRoot <= 145 and CombatState.IsOwner(hrp) then
+            if dRoot <= 225 and IsVolcanoGolemOwned(hrp, dRoot) then
                 pcall(function()
                     hrp.CanCollide = false
                     hrp.AssemblyLinearVelocity = Vector3.zero
@@ -15756,7 +15934,7 @@ local RunBlackBeltVolcano = (function()
                     hum.JumpPower = 0
                     if anchorClusterPos and mob ~= focusMob and not CombatState.NoBring[mob] then
                         local clusterDist = (hrp.Position - anchorClusterPos).Magnitude
-                        if clusterDist > 3.5 and clusterDist <= 95 then
+                        if clusterDist > 1.6 and clusterDist <= 165 then
                             hrp.CFrame = CFrame.new(anchorClusterPos)
                         end
                     end
@@ -15768,19 +15946,17 @@ local RunBlackBeltVolcano = (function()
             if #auraTargets > 1 then
                 table.sort(auraTargets, function(a, b) return a[4] < b[4] end)
             end
-            if auraTargets[1][3] <= 82 then
+            if auraTargets[1][3] <= 84 then
                 local tool = char:FindFirstChildWhichIsA("Tool")
-                if not Farming and tool and (tool.ToolTip == "Melee" or tool.ToolTip == "Sword") then
+                if tool and (tool.ToolTip == "Melee" or tool.ToolTip == "Sword") then
                     if type(CombatState.FireKillAuraHits) == "function" then
                         CombatState.FireKillAuraHits(auraTargets)
                     end
-                elseif tool and tool.ToolTip == "Gun" and #gunHitParts > 0 and (now - GolemAuraLastGunAt >= 0.14) then
+                elseif tool and tool.ToolTip == "Gun" and #gunHitParts > 0 and (now - GolemAuraLastGunAt >= 0.10) then
                     GolemAuraLastGunAt = now
                     local shootRE = GetVolcanoShootGunEvent()
                     if shootRE and gunHitParts[1] then
-                        pcall(function()
-                            shootRE:FireServer(gunHitParts[1].Position, gunHitParts)
-                        end)
+                        pcall(shootRE.FireServer, shootRE, gunHitParts[1].Position, gunHitParts)
                     end
                 end
             end
@@ -15792,16 +15968,27 @@ local RunBlackBeltVolcano = (function()
     local function BindVolcanoGolemKillAura(initialRelicPos, islandModelRef)
         GolemAuraRelicPos = initialRelicPos or GolemAuraRelicPos
         GolemAuraIslandRef = islandModelRef or GolemAuraIslandRef
-        if GolemAuraConn or getgenv().DojoVolcanoKillAuraGolem == false then
+        if getgenv().DojoVolcanoKillAuraGolem == false then
             return
         end
         ExpandVolcanoSimulationRadius()
-        GolemAuraConn = RunService.Heartbeat:Connect(function()
-            PulseVolcanoGolemKillAura(nil)
-        end)
+        if not GolemAuraStepConn then
+            GolemAuraStepConn = RunService.Stepped:Connect(function()
+                PulseVolcanoGolemKillAura(nil)
+            end)
+        end
+        if not GolemAuraConn then
+            GolemAuraConn = RunService.Heartbeat:Connect(function()
+                PulseVolcanoGolemKillAura(nil)
+            end)
+        end
     end
 
     local function UnbindVolcanoGolemKillAura()
+        if GolemAuraStepConn then
+            pcall(function() GolemAuraStepConn:Disconnect() end)
+            GolemAuraStepConn = nil
+        end
         if GolemAuraConn then
             pcall(function() GolemAuraConn:Disconnect() end)
             GolemAuraConn = nil
@@ -15848,7 +16035,7 @@ local RunBlackBeltVolcano = (function()
         end
 
         if not best then
-            if now - LastRsGolemScanAt >= 0.8 then
+            if now - LastRsGolemScanAt >= 0.35 then
                 LastRsGolemScanAt = now
                 CachedRsGolem = nil
                 for _, mob in ipairs(ReplicatedStorage:GetChildren()) do
@@ -16709,6 +16896,8 @@ local RunBlackBeltVolcano = (function()
                 RockPeakRedValue = setmetatable({}, { __mode = "k" })
                 RockCooldownUntil = setmetatable({}, { __mode = "k" })
                 RockFolderCache.model = nil
+                table.clear(SkillLocalCdUntil)
+                table.clear(SkillLastFiredAt)
 
                 local relicTriggeredConfirmed = false
                 local promptTrigConn = ProximityPromptService.PromptTriggered:Connect(function(trigPrompt, playerWhoTriggered)
@@ -16788,12 +16977,13 @@ local RunBlackBeltVolcano = (function()
                 local savedVolcanoAtkDelay = getgenv().DojoAttackDelay
                 local savedVolcanoAtkBurst = getgenv().DojoAttackBurst
                 getgenv().DojoAttackDelay = 0
-                getgenv().DojoAttackBurst = 6
+                getgenv().DojoAttackBurst = math.clamp(tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 9, 6, 12)
 
                 local evadeBelow = math.clamp(tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.38, 0.25, 0.65)
                 local resumeAt   = math.clamp(tonumber(getgenv().DojoBlackResumeAtPct) or 0.78, evadeBelow + 0.18, 0.96)
                 local highPressurePct = math.clamp(tonumber(getgenv().DojoVolcanoHighPressurePct) or 56, 40, 90)
                 local lowPressurePct  = math.clamp(tonumber(getgenv().DojoVolcanoLowPressurePct) or 40, 10, highPressurePct - 5)
+                local golemChaseSpeed = math.clamp(tonumber(getgenv().DojoVolcanoGolemMoveSpeed) or 315, 250, 330)
                 local prioritizeLeakMode = false
                 local lastLeakSeenInPriorityAt = 0
 
@@ -16806,12 +16996,12 @@ local RunBlackBeltVolcano = (function()
                 local trackedGolemLastHp = 0
                 local trackedGolemNoDmgSec = 0
                 local trackedGolemQuickFixed = false
-                local golemHoverY = 14.5
+                local golemHoverY = 11.0
                 local lastCombatTick = tick()
 
                 while islandModel and islandModel.Parent and (isEggMode or not HasDojoItem(belt.itemName)) do
                     local nowTick = tick()
-                    local dtLoop = math.clamp(nowTick - lastCombatTick, 0.01, 0.25)
+                    local dtLoop = math.clamp(nowTick - lastCombatTick, 0.008, 0.25)
                     lastCombatTick = nowTick
 
                     local root, curHum = HumanoidRootPart(), Humanoid()
@@ -16821,7 +17011,7 @@ local RunBlackBeltVolcano = (function()
                         CurrentTargetFilter = nil
                         CombatState.CurrentMob = nil
                         getgenv().VolcanoExtraHitTarget = nil
-                        task.wait(0.35)
+                        task.wait(0.25)
                     else
                         PreloadVolcanoArsenalOnce()
                         skullObj, skullPrompt, skullClick, standCF, anchorCF, probeList = FindVolcanoRelicData(islandModel, false)
@@ -16835,7 +17025,7 @@ local RunBlackBeltVolcano = (function()
                         local relicPos = anchorCF and anchorCF.Position
                         local hudShown, pressurePct, relicHpPct, hudFailed = ReadVolcanoHudStats(false)
 
-                        if os.clock() - lastRewardCheckAt >= 1.0 then
+                        if os.clock() - lastRewardCheckAt >= 0.80 then
                             lastRewardCheckAt = os.clock()
                             if HasQuickVolcanoRewards(islandModel, relicPos, isEggMode) then
                                 SetDojoStatus("Hoàn thành Đảo Núi Lửa! Chuyển sang nhặt phần thưởng...")
@@ -16940,25 +17130,47 @@ local RunBlackBeltVolcano = (function()
                                 lastLeakSeenInPriorityAt = nowTick
                             end
 
-                            -- Nhịp đánh chuẩn như video:
-                            -- 1) Khi Áp suất an toàn (< 56%), hễ có Lava Golem là lao xuống xả M1 dứt điểm ~3s trước rồi mới bay ra xa ném 1 chiêu vá lỗ!
-                            -- 2) Nếu đang đứng đúng tầm ném chiêu trước miệng lỗ (hoặc đang vung chiêu) và Golem chưa áp sát Relic (<= 55m), ném nốt 1 chiêu (< 0.6s) rồi quay xuống dọn Golem.
-                            -- 3) Khi Áp suất >= 56% (prioritizeLeakMode), ưu tiên đứng xa vá hạ áp suất về <= 40% (trừ khi Golem sát Relic <= 55m).
+                            local readySkillCount = CountReadyVolcanoBreakerSkills()
+                            local hasReadyVolcanoSkill = (readySkillCount > 0)
+
                             local relicCriticalGolem = (golem ~= nil)
                                 and (not golemUnstreamed)
-                                and ((golemRelicDist or math.huge) <= 55)
+                                and ((golemRelicDist or math.huge) <= 60)
+
+                            -- Ưu tiên tuyệt đối: hễ chiêu vá lỗ CHƯA HỒI mà có Lava Golem xuất hiện là lập tức lao xuống đánh Golem trước!
+                            local cooldownFightGolemFirst = (golem ~= nil) and (not hasReadyVolcanoSkill)
+                            if cooldownFightGolemFirst and not isCastingVolcanoSkill then
+                                currentRockTarget, rockCloseHitSince = nil, nil
+                            end
+
+                            -- Nếu đang đánh dở Golem còn dưới 45% HP ở sát bên (<= 32 studs) và áp suất chưa quá 72% thì dứt điểm nốt
+                            local finishingLowHpGolem = false
+                            if golem ~= nil and not golemUnstreamed and trackedGolemMob == golem and pressurePct < 72 then
+                                local gCheckHRP = golem:FindFirstChild("HumanoidRootPart") or golem.PrimaryPart
+                                local gCheckHum = golem:FindFirstChildOfClass("Humanoid")
+                                if gCheckHRP and gCheckHum and gCheckHum.Health > 0 then
+                                    local gRatio = gCheckHum.Health / math.max(gCheckHum.MaxHealth, 1)
+                                    if gRatio <= 0.45 and (root.Position - gCheckHRP.Position).Magnitude <= 32 then
+                                        finishingLowHpGolem = true
+                                    end
+                                end
+                            end
+
                             local finishingCurrentVent = (leakPart ~= nil)
                                 and (not relicCriticalGolem)
                                 and (
                                     isCastingVolcanoSkill
-                                    or (currentRockTarget ~= nil and leakRock == currentRockTarget and ((leakDirectDist or math.huge) <= 12.0 and rockCloseHitSince ~= nil and (nowTick - rockCloseHitSince) < 1.8))
+                                    or (hasReadyVolcanoSkill and currentRockTarget ~= nil and leakRock == currentRockTarget and ((leakDirectDist or math.huge) <= 12.0 and rockCloseHitSince ~= nil and (nowTick - rockCloseHitSince) < 1.1))
                                 )
+
                             local shouldFightGolemNow = (golem ~= nil) and (
                                 relicCriticalGolem
+                                or (cooldownFightGolemFirst and not isCastingVolcanoSkill)
+                                or (finishingLowHpGolem and not isCastingVolcanoSkill)
                                 or (not prioritizeLeakMode and not finishingCurrentVent)
                             )
                             local shouldPatchFirst = (leakPart ~= nil) and (not shouldFightGolemNow)
-                            local holdCraterWatch = (leakPart == nil) and prioritizeLeakMode and (nowTick - lastLeakSeenInPriorityAt < 2.0) and (not shouldFightGolemNow)
+                            local holdCraterWatch = (leakPart == nil) and (golem == nil) and prioritizeLeakMode and (nowTick - lastLeakSeenInPriorityAt < 2.0)
 
                             if evading then
                                 Farming = false
@@ -17038,20 +17250,32 @@ local RunBlackBeltVolcano = (function()
                                             end
                                             PulseVolcanoGolemKillAura(relicPos)
                                             local remGolem, remDist, remUnstreamed = FindPriorityLavaGolem(relicPos, CombatState.CurrentMob)
-                                            if remGolem ~= nil and not remUnstreamed and (remDist or math.huge) <= 55 then
-                                                return false
+                                            if remGolem ~= nil then
+                                                if not remUnstreamed and (remDist or math.huge) <= 60 then
+                                                    return false
+                                                end
+                                                if (CountReadyVolcanoBreakerSkills()) <= 0 then
+                                                    return false
+                                                end
                                             end
                                             return CheckSingleVolcanoRock(boundRock or boundPart) ~= nil
                                         end,
                                         boundPart,
                                         closeAoeCF,
-                                        boundRock
+                                        boundRock,
+                                        function()
+                                            local remGolem = FindPriorityLavaGolem(relicPos, CombatState.CurrentMob)
+                                            return remGolem ~= nil
+                                        end
                                     )
                                 end
 
                                 local castNote = (lastVolcanoCastTag ~= "") and (" [" .. lastVolcanoCastTag .. "]") or ""
                                 local nearMeters = math.floor((root.Position - rockAimPos).Magnitude)
-                                if prioritizeLeakMode then
+                                if not hasReadyVolcanoSkill then
+                                    SetDojoStatus(string.format("⏳ Chờ hồi chiêu vá lỗ (%dm | còn %d lỗ | Áp suất: %d%%) | Relic: %d%%",
+                                        nearMeters, activeLeakCount, pressurePct, relicHpPct))
+                                elseif prioritizeLeakMode then
                                     SetDojoStatus(string.format("🔥 Áp suất %d%% -> Đứng xa %dm ném chiêu vá lỗ (còn %d lỗ)%s | Relic: %d%%",
                                         pressurePct, nearMeters, activeLeakCount, castNote, relicHpPct))
                                 else
@@ -17086,7 +17310,7 @@ local RunBlackBeltVolcano = (function()
                                         trackedGolemLastHp = gHum.Health
                                         trackedGolemNoDmgSec = 0
                                         trackedGolemQuickFixed = false
-                                        golemHoverY = 14.5
+                                        golemHoverY = 11.0
                                     end
 
                                     local golemOffset = Vector3.new(0, golemHoverY, 0)
@@ -17095,8 +17319,11 @@ local RunBlackBeltVolcano = (function()
                                         Farming = false
                                         CombatState.CurrentMob = nil
                                         SafeEquipVolcanoGolemWeapon()
-                                        MoveVolcanoSafe(CFrame.new(gHRP.Position + golemOffset), volcanoCenter, peakY, 250)
-                                        SetDojoStatus(string.format("Bay tới nạp %s (còn %d Golem) | Áp suất: %d%%",
+                                        MoveVolcanoSafe(CFrame.new(gHRP.Position + golemOffset), volcanoCenter, peakY, golemChaseSpeed, {
+                                            Speed = golemChaseSpeed,
+                                            AllowBoostSpeed = true,
+                                        })
+                                        SetDojoStatus(string.format("Bay tốc độ cao tới nạp %s (còn %d Golem) | Áp suất: %d%%",
                                             tostring(golem.Name), aliveGolemCount, pressurePct))
                                     else
                                         pcall(function()
@@ -17115,17 +17342,17 @@ local RunBlackBeltVolcano = (function()
                                             trackedGolemLastHp = curGolemHp
                                             trackedGolemNoDmgSec = 0
                                             trackedGolemQuickFixed = false
-                                        elseif distToGolem <= 30 and not isCastingVolcanoSkill then
+                                        elseif distToGolem <= 28 and not isCastingVolcanoSkill then
                                             trackedGolemNoDmgSec = trackedGolemNoDmgSec + dtLoop
-                                            if trackedGolemNoDmgSec >= 1.8 and not trackedGolemQuickFixed then
+                                            if trackedGolemNoDmgSec >= 0.70 and not trackedGolemQuickFixed then
                                                 trackedGolemQuickFixed = true
-                                                golemHoverY = 11.5
+                                                golemHoverY = 9.5
                                                 golemOffset = Vector3.new(0, golemHoverY, 0)
                                                 if type(CombatState.RefreshAttackFn) == "function" then
                                                     pcall(CombatState.RefreshAttackFn)
                                                 end
-                                            elseif trackedGolemNoDmgSec >= 6.0 then
-                                                CombatState.IgnoreUntil[golem] = nowTick + 4.0
+                                            elseif trackedGolemNoDmgSec >= 4.5 then
+                                                CombatState.IgnoreUntil[golem] = nowTick + 3.5
                                                 trackedGolemMob = nil
                                             end
                                         end
@@ -17134,25 +17361,67 @@ local RunBlackBeltVolcano = (function()
                                             Farming = true
                                             local tool = SafeEquipVolcanoGolemWeapon()
                                             if tool and trackedGolemQuickFixed then
-                                                pcall(function() tool:Activate() end)
+                                                pcall(tool.Activate, tool)
+                                            end
+                                            if type(getgenv().DragonTalonFastAttack) == "function" then
+                                                pcall(getgenv().DragonTalonFastAttack)
                                             end
                                         end
 
-                                        MoveVolcanoSafe(CFrame.new(gHRP.Position + golemOffset), volcanoCenter, peakY, 250, {
-                                            Follow = true,
-                                            FollowPart = gHRP,
-                                            FollowOffset = golemOffset,
-                                            FollowDeadZone = 0.65,
-                                            FollowGain = 12,
-                                            TargetResponsiveness = 36,
-                                            Acceleration = 1150,
-                                            Deceleration = 1200,
-                                        })
+                                        local golemTargetPos = gHRP.Position + golemOffset
+                                        local needCraterSkirt = false
+                                        if volcanoCenter and distToGolem > 24 and root.Position.Y < (peakY + 8) and golemTargetPos.Y < (peakY + 8) then
+                                            local curFlat = Vector2.new(root.Position.X - volcanoCenter.X, root.Position.Z - volcanoCenter.Z)
+                                            local tgtFlat = Vector2.new(golemTargetPos.X - volcanoCenter.X, golemTargetPos.Z - volcanoCenter.Z)
+                                            local seg = tgtFlat - curFlat
+                                            local segLenSq = seg.X * seg.X + seg.Y * seg.Y
+                                            if segLenSq > 36 and curFlat.Magnitude > 58 and tgtFlat.Magnitude > 58 then
+                                                local tProj = math.clamp(-(curFlat.X * seg.X + curFlat.Y * seg.Y) / segLenSq, 0, 1)
+                                                local closestPt = curFlat + seg * tProj
+                                                if tProj > 0.08 and tProj < 0.92 and closestPt.Magnitude < 62 then
+                                                    needCraterSkirt = true
+                                                    local curAng = math.atan2(curFlat.Y, curFlat.X)
+                                                    local tgtAng = math.atan2(tgtFlat.Y, tgtFlat.X)
+                                                    local dAng = (tgtAng - curAng + math.pi) % (math.pi * 2) - math.pi
+                                                    local stepAng = curAng + math.clamp((math.abs(dAng) < 0.15 and 0.85 or dAng), -1.05, 1.05)
+                                                    local skirtPos = Vector3.new(
+                                                        volcanoCenter.X + math.cos(stepAng) * 76,
+                                                        math.max(root.Position.Y, golemTargetPos.Y, volcanoCenter.Y + 34),
+                                                        volcanoCenter.Z + math.sin(stepAng) * 76
+                                                    )
+                                                    module:topos(SafeLookCFrame(skirtPos, golemTargetPos), {
+                                                        Speed = golemChaseSpeed,
+                                                        AllowBoostSpeed = true,
+                                                        ArrivalDistance = 2,
+                                                        Acceleration = 2200,
+                                                        Deceleration = 2400,
+                                                    })
+                                                end
+                                            end
+                                        end
+
+                                        if not needCraterSkirt then
+                                            module:topos(CFrame.new(golemTargetPos), {
+                                                Speed = golemChaseSpeed,
+                                                AllowBoostSpeed = true,
+                                                Follow = true,
+                                                FollowPart = gHRP,
+                                                FollowOffset = golemOffset,
+                                                FollowDeadZone = 0.30,
+                                                FollowGain = 20,
+                                                PredictionTime = 0.04,
+                                                TargetVelocityCap = 165,
+                                                TargetResponsiveness = 55,
+                                                Acceleration = 2200,
+                                                Deceleration = 2400,
+                                            })
+                                        end
 
                                         PulseVolcanoGolemKillAura(relicPos)
                                         local gHpPct = math.clamp(math.floor((curGolemHp / math.max(gHum.MaxHealth, 1)) * 100 + 0.5), 0, 100)
-                                        SetDojoStatus(string.format("⚡ Đánh nhanh Lava Golem (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
-                                            gHpPct, aliveGolemCount, VolcanoKillAuraKillCount, pressurePct, relicHpPct))
+                                        local cdTag = (cooldownFightGolemFirst and leakPart ~= nil) and " [Chiêu đang hồi -> Đánh Golem]" or ""
+                                        SetDojoStatus(string.format("⚡ Đánh nhanh Lava Golem%s (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
+                                            cdTag, gHpPct, aliveGolemCount, VolcanoKillAuraKillCount, pressurePct, relicHpPct))
                                     end
                                 end
 
@@ -17175,7 +17444,7 @@ local RunBlackBeltVolcano = (function()
 
                         if nowTick - eventStart > 420 then break end
                     end
-                    task.wait(0.05)
+                    task.wait(eventActive and 0.015 or 0.05)
                 end
                 getgenv().DojoAttackDelay = savedVolcanoAtkDelay
                 getgenv().DojoAttackBurst = savedVolcanoAtkBurst
