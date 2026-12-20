@@ -14215,12 +14215,14 @@ local EnsureVolcanicMagnet
     end
 end)()
 
-if getgenv().DojoVolcanoConfigVer ~= 31 then
-    getgenv().DojoVolcanoConfigVer          = 31
+if getgenv().DojoVolcanoConfigVer ~= 32 then
+    getgenv().DojoVolcanoConfigVer          = 32
     getgenv().DojoBlackEvadeBelowPct        = 0.52
     getgenv().DojoBlackResumeAtPct          = 0.82
-    getgenv().DojoVolcanoHighPressurePct    = 56   -- Áp suất >= 56% mới ngắt Golem đang đánh để ưu tiên cứu núi lửa (khi có chiêu sẵn sàng)
-    getgenv().DojoVolcanoLowPressurePct     = 40   -- Hạ áp suất về <= 40% là quay lại dọn Golem ngay
+    getgenv().DojoVolcanoGolemFirstBelowPct = 50   -- Khi Volcano Pressure < 50%: có Golem là đánh Golem trước rồi mới vá lỗ
+    getgenv().DojoVolcanoHighPressurePct    = 50   -- Áp suất >= 50% mới ưu tiên vá lỗ trước khi có Golem
+    getgenv().DojoVolcanoLowPressurePct     = 49   -- Hạ áp suất xuống < 50% (<= 49%) là quay lại ưu tiên đánh Golem ngay
+    getgenv().DojoVolcanoPostXWaitSec       = 1.05 -- Sau khi dùng chiêu X đợi ~1s kiểm tra lỗ đã vá xong chưa rồi mới quyết định dùng chiêu C
     getgenv().DojoVolcanoRockStandDist      = 24.0 -- Tầm ném chiêu xa vừa đủ ngoài dung nham và giữ tia ngắm chuẩn
     getgenv().DojoVolcanoRockCloseAoeDist   = 17.5 -- Đủ gần để Dragon Talon [C] nổ trúng hitbox volcanorock
     getgenv().DojoVolcanoRockHeightOff      = 5.5  -- Nhấc thoáng trên sườn dốc mà không đẩy quá cao
@@ -14231,8 +14233,10 @@ if getgenv().DojoVolcanoConfigVer ~= 31 then
     getgenv().DojoVolcanoGolemMoveSpeed     = 315
     getgenv().DojoMaxAttackBurst            = 12
 end
-getgenv().DojoVolcanoHighPressurePct   = tonumber(getgenv().DojoVolcanoHighPressurePct) or 56
-getgenv().DojoVolcanoLowPressurePct    = tonumber(getgenv().DojoVolcanoLowPressurePct) or 40
+getgenv().DojoVolcanoGolemFirstBelowPct = tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 50
+getgenv().DojoVolcanoHighPressurePct    = tonumber(getgenv().DojoVolcanoHighPressurePct) or 50
+getgenv().DojoVolcanoLowPressurePct     = tonumber(getgenv().DojoVolcanoLowPressurePct) or 49
+getgenv().DojoVolcanoPostXWaitSec       = math.max(tonumber(getgenv().DojoVolcanoPostXWaitSec) or 1.05, 1.0)
 getgenv().DojoVolcanoRockStandDist     = tonumber(getgenv().DojoVolcanoRockStandDist) or 24.0
 getgenv().DojoVolcanoRockCloseAoeDist  = tonumber(getgenv().DojoVolcanoRockCloseAoeDist) or 17.5
 getgenv().DojoVolcanoRockHeightOff     = tonumber(getgenv().DojoVolcanoRockHeightOff) or 5.5
@@ -14999,7 +15003,10 @@ local RunBlackBeltVolcano = (function()
                             local pNm = string.lower(tostring(pObj and pObj.Name or ""))
                             local gpNm = string.lower(tostring(pObj and pObj.Parent and pObj.Parent.Name or ""))
                             if not (oppositeKeyword and (nm:find(oppositeKeyword, 1, true) or pNm:find(oppositeKeyword, 1, true) or gpNm:find(oppositeKeyword, 1, true))) then
-                                if nm:find("fill", 1, true) or nm:find("bar", 1, true) or nm:find("progress", 1, true) or nm:find("inner", 1, true) or nm:find("meter", 1, true) then
+                                local isBgContainer = nm:find("bg", 1, true) or nm:find("back", 1, true) or nm:find("holder", 1, true) or nm:find("container", 1, true)
+                                local hasChildFrame = sib:FindFirstChildOfClass("Frame") ~= nil
+                                local isFillName = nm:find("fill", 1, true) or nm:find("inner", 1, true) or nm:find("progress", 1, true) or nm:find("meter", 1, true)
+                                if not isBgContainer and not hasChildFrame and (isFillName or nm:find("bar", 1, true)) then
                                     if sib.Size.X.Scale >= 0 and sib.Size.X.Scale <= 1 and sib.Size.X.Offset == 0 then
                                         bestBarDy = dy
                                         bestBarPct = math.clamp(math.floor(sib.Size.X.Scale * 100 + 0.5), 0, 100)
@@ -16485,9 +16492,24 @@ local RunBlackBeltVolcano = (function()
 
                 local _, pressureAtEngage = ReadVolcanoHudStats(true)
                 local peakPressureSeen = pressureAtEngage or 0
-                local initialRed255 = (targetRockPart and targetRockPart:IsA("BasePart"))
+                local peakRed255 = (targetRockPart and targetRockPart:IsA("BasePart"))
                     and math.floor(targetRockPart.Color.R * 255 + 0.5)
                     or 185
+                local lastXSkillCastDoneAt = 0
+
+                local function hasActiveEruptionEmitter(rockNode)
+                    if not rockNode or not rockNode.Parent then return false end
+                    for _, d in ipairs(rockNode:GetDescendants()) do
+                        if (d:IsA("ParticleEmitter") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Beam")) and d.Enabled then
+                            return true
+                        end
+                    end
+                    return false
+                end
+
+                local rockRootForFx = targetRockObj or targetRockPart
+                local sawActiveRockEmitter = hasActiveEruptionEmitter(rockRootForFx)
+                local emitterOffSince = nil
 
                 local function isCurrentHoleSealedNow(forceHud)
                     if targetRockObj and SealedRockUntil[targetRockObj] and tick() < SealedRockUntil[targetRockObj] then
@@ -16501,15 +16523,28 @@ local RunBlackBeltVolcano = (function()
                         return true
                     end
                     local curR = math.floor(targetRockPart.Color.R * 255 + 0.5)
-                    if initialRed255 >= 164 and curR <= (initialRed255 - 14) then
+                    if curR > peakRed255 then
+                        peakRed255 = curR
+                    end
+                    if (peakRed255 >= 164 and curR <= (peakRed255 - 10)) or not IsEruptingRockColor(targetRockPart.Color) then
                         MarkRockSealedNow(targetRockObj or targetRockPart, targetRockPart)
                         return true
+                    end
+                    if hasActiveEruptionEmitter(rockRootForFx) then
+                        sawActiveRockEmitter = true
+                        emitterOffSince = nil
+                    elseif sawActiveRockEmitter then
+                        emitterOffSince = emitterOffSince or tick()
+                        if (tick() - emitterOffSince) >= 0.15 then
+                            MarkRockSealedNow(targetRockObj or targetRockPart, targetRockPart)
+                            return true
+                        end
                     end
                     local hudVis, liveP = ReadVolcanoHudStats(forceHud == true)
                     if hudVis and type(liveP) == "number" then
                         if liveP > peakPressureSeen then
                             peakPressureSeen = liveP
-                        elseif peakPressureSeen >= 6 and liveP <= (peakPressureSeen - 4) then
+                        elseif peakPressureSeen >= 4 and liveP <= (peakPressureSeen - 3) then
                             MarkRockSealedNow(targetRockObj or targetRockPart, targetRockPart)
                             return true
                         end
@@ -16783,6 +16818,26 @@ local RunBlackBeltVolcano = (function()
                     if not IsVolcanoToolSkillReady(tool, keyCode) then
                         return false
                     end
+
+                    -- Nếu chuẩn bị dùng chiêu C ngay sau khi đã ném chiêu X: bắt buộc đợi đủ >= 1s từ lúc ném X rồi kiểm tra lại lỗ
+                    if keyCode == Enum.KeyCode.C and lastXSkillCastDoneAt > 0 then
+                        local postXWait = math.max(tonumber(getgenv().DojoVolcanoPostXWaitSec) or 1.05, 1.0)
+                        local waitEnd = lastXSkillCastDoneAt + postXWait
+                        while tick() < waitEnd do
+                            if isCurrentHoleSealedNow(true) then
+                                return false
+                            end
+                            if not shouldContinueCasting() then
+                                return false
+                            end
+                            applyFrameAim()
+                            task.wait(0.03)
+                        end
+                        if isCurrentHoleSealedNow(true) or not shouldContinueCasting() then
+                            return false
+                        end
+                    end
+
                     local keyStr = KEY_LABEL_MAP[keyCode] or "?"
                     local cdKey = tostring(tool.Name) .. "_" .. keyStr
                     lastVolcanoCastTag = string.format("%s [%s]", tostring(tool.Name), keyStr)
@@ -16790,6 +16845,9 @@ local RunBlackBeltVolcano = (function()
                     local isLunge = (castMode == "lunge")
                     local isCloseAoe = (castMode == "close_aoe")
                     if isCloseAoe and typeof(closeAoeCF) == "CFrame" then
+                        if isCurrentHoleSealedNow(true) or not shouldContinueCasting() then
+                            return false
+                        end
                         snapToHoverSpot(closeAoeCF)
                     else
                         snapToHoverSpot(safeReturnCF)
@@ -16866,7 +16924,12 @@ local RunBlackBeltVolcano = (function()
                     SkillLocalCdUntil[cdKey] = tick() + baseCd
 
                     local castDoneAt = tick()
-                    local postWindow = isLunge and 0.34 or (isCloseAoe and 0.45 or 0.56)
+                    local isKeyX = (keyCode == Enum.KeyCode.X)
+                    if isKeyX then
+                        lastXSkillCastDoneAt = castDoneAt
+                    end
+                    local postXWait = math.max(tonumber(getgenv().DojoVolcanoPostXWaitSec) or 1.05, 1.0)
+                    local postWindow = isKeyX and postXWait or (isLunge and 0.34 or (isCloseAoe and 0.45 or 0.62))
                     local postEnd = castDoneAt + postWindow
                     while tick() < postEnd do
                         if isCurrentHoleSealedNow(true) then
@@ -16879,7 +16942,7 @@ local RunBlackBeltVolcano = (function()
                         if postElapsed <= 0.14 then
                             syncAimAndMouseOnce(false)
                         else
-                            if type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true then
+                            if not isKeyX and type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true then
                                 if (CountReadyVolcanoBreakerSkills()) <= 0 then
                                     break
                                 end
@@ -16888,6 +16951,9 @@ local RunBlackBeltVolcano = (function()
                         end
                         task.wait(0.025)
                     end
+
+                    -- Kiểm tra chốt sau khi hết thời gian chờ 1s của chiêu X: nếu lỗ đã vá xong thì khóa ngay để không dùng tiếp chiêu C
+                    isCurrentHoleSealedNow(true)
 
                     allowLungeNow = false
                     snapToHoverSpot(safeReturnCF)
@@ -18155,8 +18221,9 @@ local RunBlackBeltVolcano = (function()
                 local evadeBelow = math.clamp(math.max(tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.52, 0.50), 0.45, 0.72)
                 local resumeAt   = math.clamp(tonumber(getgenv().DojoBlackResumeAtPct) or 0.82, evadeBelow + 0.18, 0.96)
                 local lastBurnCheckAt, lastBurnCheckHp = tick(), nil
-                local highPressurePct = math.clamp(tonumber(getgenv().DojoVolcanoHighPressurePct) or 56, 40, 90)
-                local lowPressurePct  = math.clamp(tonumber(getgenv().DojoVolcanoLowPressurePct) or 40, 10, highPressurePct - 5)
+                local golemFirstBelowPct = math.clamp(tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 50, 15, 85)
+                local highPressurePct    = math.clamp(tonumber(getgenv().DojoVolcanoHighPressurePct) or golemFirstBelowPct, 25, 90)
+                local lowPressurePct     = math.clamp(tonumber(getgenv().DojoVolcanoLowPressurePct) or (golemFirstBelowPct - 1), 10, highPressurePct)
                 local golemChaseSpeed = math.clamp(tonumber(getgenv().DojoVolcanoGolemMoveSpeed) or 315, 250, 330)
                 local prioritizeLeakMode = false
                 local lastLeakSeenInPriorityAt = 0
@@ -18225,7 +18292,9 @@ local RunBlackBeltVolcano = (function()
                             end
                         end
 
-                        if pressurePct >= highPressurePct then
+                        if pressurePct < golemFirstBelowPct then
+                            prioritizeLeakMode = false
+                        elseif pressurePct >= highPressurePct then
                             if not prioritizeLeakMode then
                                 prioritizeLeakMode = true
                                 lastLeakSeenInPriorityAt = nowTick
@@ -18325,9 +18394,12 @@ local RunBlackBeltVolcano = (function()
                                 and (not golemUnstreamed)
                                 and ((golemRelicDist or math.huge) <= 60)
 
-                            -- Ưu tiên tuyệt đối: hễ chiêu vá lỗ CHƯA HỒI mà có Lava Golem xuất hiện là lập tức lao xuống đánh Golem trước!
+                            -- Khi Volcano Pressure < 50%: hễ có Golem xuất hiện là ưu tiên đánh Golem trước rồi mới quay lên vá lỗ
+                            local lowPressureGolemFirst = (golem ~= nil) and (pressurePct < golemFirstBelowPct)
+
+                            -- Hễ chiêu vá lỗ CHƯA HỒI hoặc Áp suất < 50% mà có Lava Golem xuất hiện là lập tức lao xuống đánh Golem trước!
                             local cooldownFightGolemFirst = (golem ~= nil) and (not hasReadyVolcanoSkill)
-                            if cooldownFightGolemFirst and not isCastingVolcanoSkill then
+                            if (lowPressureGolemFirst or cooldownFightGolemFirst) and not isCastingVolcanoSkill then
                                 currentRockTarget, rockCloseHitSince = nil, nil
                             end
 
@@ -18346,6 +18418,7 @@ local RunBlackBeltVolcano = (function()
 
                             local finishingCurrentVent = (leakPart ~= nil)
                                 and (not relicCriticalGolem)
+                                and (not lowPressureGolemFirst)
                                 and (
                                     isCastingVolcanoSkill
                                     or (hasReadyVolcanoSkill and currentRockTarget ~= nil and leakRock == currentRockTarget and ((leakDirectDist or math.huge) <= 12.0 and rockCloseHitSince ~= nil and (nowTick - rockCloseHitSince) < 1.1))
@@ -18353,6 +18426,7 @@ local RunBlackBeltVolcano = (function()
 
                             local shouldFightGolemNow = (golem ~= nil) and (
                                 relicCriticalGolem
+                                or (lowPressureGolemFirst and not isCastingVolcanoSkill)
                                 or (cooldownFightGolemFirst and not isCastingVolcanoSkill)
                                 or (finishingLowHpGolem and not isCastingVolcanoSkill)
                                 or (not prioritizeLeakMode and not finishingCurrentVent)
@@ -18441,7 +18515,9 @@ local RunBlackBeltVolcano = (function()
                                                 return false
                                             end
                                             local _, livePress = ReadVolcanoHudStats(false)
-                                            if livePress >= highPressurePct then
+                                            if livePress < golemFirstBelowPct then
+                                                prioritizeLeakMode = false
+                                            elseif livePress >= highPressurePct then
                                                 prioritizeLeakMode = true
                                                 lastLeakSeenInPriorityAt = tick()
                                             elseif prioritizeLeakMode and livePress <= lowPressurePct then
@@ -18450,6 +18526,9 @@ local RunBlackBeltVolcano = (function()
                                             PulseVolcanoGolemKillAura(relicPos)
                                             local remGolem, remDist, remUnstreamed = FindPriorityLavaGolem(relicPos, CombatState.CurrentMob)
                                             if remGolem ~= nil then
+                                                if livePress < golemFirstBelowPct then
+                                                    return false
+                                                end
                                                 if not remUnstreamed and (remDist or math.huge) <= 60 then
                                                     return false
                                                 end
@@ -18595,7 +18674,8 @@ local RunBlackBeltVolcano = (function()
 
                                         PulseVolcanoGolemKillAura(relicPos)
                                         local gHpPct = math.clamp(math.floor((curGolemHp / math.max(gHum.MaxHealth, 1)) * 100 + 0.5), 0, 100)
-                                        local cdTag = (cooldownFightGolemFirst and leakPart ~= nil) and " [Chiêu đang hồi -> Đánh Golem]" or ""
+                                        local cdTag = (lowPressureGolemFirst and leakPart ~= nil) and " [Áp suất <50% -> Đánh Golem trước]"
+                                            or ((cooldownFightGolemFirst and leakPart ~= nil) and " [Chiêu đang hồi -> Đánh Golem]" or "")
                                         SetDojoStatus(string.format("⚡ Đánh nhanh Lava Golem%s (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
                                             cdTag, gHpPct, aliveGolemCount, VolcanoKillAuraKillCount, pressurePct, relicHpPct))
                                     end
