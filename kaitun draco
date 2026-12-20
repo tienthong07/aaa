@@ -1322,20 +1322,93 @@ do
         end)
     end
 
+    getgenv().DojoBringMob        = (getgenv().DojoBringMob == nil) and true or getgenv().DojoBringMob
+    getgenv().DojoBringRadius     = tonumber(getgenv().DojoBringRadius) or 360
+    getgenv().DojoBringLeash      = tonumber(getgenv().DojoBringLeash) or 245
+    getgenv().DojoBringSameFilter = (getgenv().DojoBringSameFilter == nil) and true or getgenv().DojoBringSameFilter
+
+    CombatState.PreparedMobs     = setmetatable({}, { __mode = "k" })
+    CombatState.ActiveClusterPos = nil
+    CombatState.LastSimExpandAt  = 0
+    CombatState.LastStreamReqAt  = 0
+    CombatState.SpawnPointsCache = { at = 0, list = {} }
+
+    function CombatState.ExpandSimRadius()
+        local now = os.clock()
+        if now - CombatState.LastSimExpandAt < 0.25 then
+            return
+        end
+        CombatState.LastSimExpandAt = now
+        if type(sethiddenproperty) == "function" then
+            pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge)
+            pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", math.huge)
+        end
+        if type(setsimulationradius) == "function" then
+            pcall(setsimulationradius, math.huge, math.huge)
+        end
+        pcall(function()
+            LocalPlayer.MaximumSimulationRadius = math.huge
+        end)
+    end
+
+    local function RefreshEnemySpawnsLookup()
+        local now = os.clock()
+        if now - CombatState.SpawnPointsCache.at < 8.0 and #CombatState.SpawnPointsCache.list > 0 then
+            return CombatState.SpawnPointsCache.list
+        end
+        CombatState.SpawnPointsCache.at = now
+        table.clear(CombatState.SpawnPointsCache.list)
+        local wo = Workspace:FindFirstChild("_WorldOrigin")
+        local spawns = wo and wo:FindFirstChild("EnemySpawns")
+        if spawns then
+            for _, sp in ipairs(spawns:GetDescendants()) do
+                if sp:IsA("BasePart") then
+                    local clean = string.lower(sp.Name):gsub("%s*%b[]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if clean ~= "" then
+                        CombatState.SpawnPointsCache.list[#CombatState.SpawnPointsCache.list + 1] = {
+                            name = clean,
+                            pos = sp.Position,
+                        }
+                    end
+                end
+            end
+        end
+        return CombatState.SpawnPointsCache.list
+    end
+
+    -- Khóa tọa độ gốc (OrigPos) đúng 1 lần duy nhất lúc quái mới xuất hiện để không bao giờ bị ghi đè khi gom liên hoàn
     function CombatState.TrackOrigin(mob)
         if not mob or not mob.Parent then return nil end
+        if CombatState.OrigPos[mob] then
+            return CombatState.OrigPos[mob]
+        end
         local hrp = mob:FindFirstChild("HumanoidRootPart")
-        if hrp and (not CombatState.OrigPos[mob] or not CombatState.Brought[mob]) then
-            CombatState.OrigPos[mob] = hrp.Position
+        if hrp then
+            local bestPos = hrp.Position
+            local cleanMob = string.lower(tostring(mob.Name or "")):gsub("%s*%b[]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            local spList = RefreshEnemySpawnsLookup()
+            local bestDist = 75
+            for i = 1, #spList do
+                local entry = spList[i]
+                if entry.name == cleanMob or string.find(entry.name, cleanMob, 1, true) or string.find(cleanMob, entry.name, 1, true) then
+                    local d = (entry.pos - hrp.Position).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        bestPos = Vector3.new(entry.pos.X, hrp.Position.Y, entry.pos.Z)
+                    end
+                end
+            end
+            CombatState.OrigPos[mob] = bestPos
         end
         return CombatState.OrigPos[mob]
     end
 
-    function CombatState.IsOwner(part)
+    function CombatState.IsOwner(part, maxDistOverride)
         if not part or not part.Parent then return false end
         local char = LocalPlayer.Character
         local root = char and char:FindFirstChild("HumanoidRootPart")
-        if not root or (part.Position - root.Position).Magnitude > 145 then
+        local maxD = tonumber(maxDistOverride) or 385
+        if not root or (part.Position - root.Position).Magnitude > maxD then
             return false
         end
         if type(isnetworkowner) == "function" then
@@ -1347,7 +1420,158 @@ do
         return true
     end
 
+    function CombatState.IsBringableMob(mob)
+        if not mob or not mob.Parent then return false end
+        if mob:GetAttribute("IsBoss") == true then return false end
+        local low = string.lower(tostring(mob.Name or ""))
+        if low:find("terrorshark", 1, true)
+            or low:find("sea beast", 1, true)
+            or low:find("seabeast", 1, true)
+            or low:find("brigade", 1, true)
+            or low:find("ghost ship", 1, true)
+            or low:find("pirategrandbrigade", 1, true)
+            or low:find("piratebrigade", 1, true)
+            or low:find("fishboat", 1, true)
+            or low:find("diablo", 1, true)
+            or low:find("deandre", 1, true)
+            or low:find("urban", 1, true)
+            or low:find("hydra leader", 1, true)
+            or low:find("island empress", 1, true)
+            or low:find("kilo admiral", 1, true)
+            or low:find("captain elephant", 1, true)
+            or low:find("beautiful pirate", 1, true)
+            or low == "stone"
+            or low:find("stone [", 1, true)
+            or low:find("rip_indra", 1, true)
+            or low:find("dough king", 1, true)
+            or low:find("cake prince", 1, true)
+        then
+            return false
+        end
+        return true
+    end
+
+    function CombatState.PrepareBroughtMob(mob, hum, hrp)
+        if not mob or not hum or not hrp then return end
+        if not CombatState.PreparedMobs[mob] then
+            CombatState.PreparedMobs[mob] = true
+            pcall(function()
+                local anim = hum:FindFirstChildOfClass("Animator")
+                if anim then anim:Destroy() end
+                for _, d in ipairs(mob:GetDescendants()) do
+                    if d:IsA("BasePart") and d.CanCollide then
+                        d.CanCollide = false
+                    end
+                end
+            end)
+        end
+        pcall(function()
+            hrp.CanCollide = false
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hum.WalkSpeed = 0
+            hum.JumpPower = 0
+            if hum.Sit then hum.Sit = false end
+        end)
+    end
+
+    function CombatState.CanGroupWithFocus(v, focusMob)
+        if not v or not focusMob or v == focusMob then return false end
+        if not CombatState.IsBringableMob(v) then return false end
+        if v.Name == focusMob.Name then return true end
+        if getgenv().DojoBringSameFilter ~= false and type(CurrentTargetFilter) == "function" then
+            return CurrentTargetFilter(v) == true
+        end
+        return false
+    end
+
+    -- Tính tâm hội tụ (Centroid) của cả bãi quái để gom được toàn bộ quái trong đường kính 360 studs mà không con nào vượt quá Leash nhận sát thương của Server
+    function CombatState.ComputeClusterCenter(focusMob)
+        if not focusMob or not focusMob.Parent then return nil, false end
+        local focusHRP = focusMob:FindFirstChild("HumanoidRootPart")
+        local focusHum = focusMob:FindFirstChildOfClass("Humanoid")
+        if not focusHRP or not focusHum or focusHum.Health <= 0 then return nil, false end
+
+        if getgenv().DojoBringMob == false or CombatState.NoBring[focusMob] or not CombatState.IsBringableMob(focusMob) then
+            CombatState.ActiveClusterPos = nil
+            return focusHRP.Position, false
+        end
+
+        local anchorOrigin = CombatState.TrackOrigin(focusMob) or focusHRP.Position
+        local bringRadius  = math.clamp(tonumber(getgenv().DojoBringRadius) or 360, 140, 480)
+        local maxLeash     = math.clamp(tonumber(getgenv().DojoBringLeash) or 245, 130, 275)
+        local enemiesFolder = Workspace:FindFirstChild("Enemies")
+        if not enemiesFolder then
+            return anchorOrigin, false
+        end
+
+        local now = tick()
+        -- Giữ cố định tâm cục quái đang đánh dở để đống quái không bị dịch chuyển mỗi khi 1 con trong đống vừa chết
+        if CombatState.ActiveClusterPos then
+            local prevC = CombatState.ActiveClusterPos
+            if math.abs(anchorOrigin.Y - prevC.Y) <= 85 and (anchorOrigin - prevC).Magnitude <= maxLeash then
+                local aliveNearPrev = 0
+                for _, v in ipairs(enemiesFolder:GetChildren()) do
+                    if (v == focusMob or CombatState.CanGroupWithFocus(v, focusMob)) and not CombatState.NoBring[v] then
+                        local ignoreExp = CombatState.IgnoreUntil[v]
+                        if not (ignoreExp and now < ignoreExp) then
+                            local vh = v:FindFirstChildOfClass("Humanoid")
+                            local vr = v:FindFirstChild("HumanoidRootPart")
+                            if vh and vr and vh.Health > 0 then
+                                local vo = CombatState.TrackOrigin(v) or vr.Position
+                                if math.abs(vo.Y - prevC.Y) <= 85 and (vo - prevC).Magnitude <= maxLeash then
+                                    aliveNearPrev = aliveNearPrev + 1
+                                end
+                            end
+                        end
+                    end
+                end
+                if aliveNearPrev >= 2 then
+                    return prevC, true
+                elseif aliveNearPrev == 1 and (focusHRP.Position - prevC).Magnitude <= 18 then
+                    return prevC, true
+                end
+            end
+        end
+
+        local sumPos = anchorOrigin
+        local count = 1
+        for _, v in ipairs(enemiesFolder:GetChildren()) do
+            if v ~= focusMob and CombatState.CanGroupWithFocus(v, focusMob) and not CombatState.NoBring[v] then
+                local ignoreExp = CombatState.IgnoreUntil[v]
+                if not (ignoreExp and now < ignoreExp) then
+                    local vh = v:FindFirstChildOfClass("Humanoid")
+                    local vr = v:FindFirstChild("HumanoidRootPart")
+                    if vh and vr and vh.Health > 0 then
+                        local vOrig = CombatState.TrackOrigin(v) or vr.Position
+                        local dOrig = (vOrig - anchorOrigin).Magnitude
+                        if dOrig <= bringRadius and math.abs(vOrig.Y - anchorOrigin.Y) <= 85 then
+                            sumPos = sumPos + vOrig
+                            count = count + 1
+                        end
+                    end
+                end
+            end
+        end
+
+        if count <= 1 then
+            CombatState.ActiveClusterPos = nil
+            return focusHRP.Position, false
+        end
+
+        local centroid = sumPos / count
+        local fromAnchor = centroid - anchorOrigin
+        local safeAnchorLeash = math.max(maxLeash - 15, 120)
+        if fromAnchor.Magnitude > safeAnchorLeash then
+            centroid = anchorOrigin + fromAnchor.Unit * safeAnchorLeash
+        end
+        centroid = Vector3.new(centroid.X, anchorOrigin.Y, centroid.Z)
+        CombatState.ActiveClusterPos = centroid
+        return centroid, true
+    end
+
     function CombatState.ReleaseBrought(snapUnscathed)
+        CombatState.ActiveClusterPos = nil
         for m in pairs(CombatState.Brought) do
             local startHp = CombatState.BroughtStartHp[m]
             CombatState.Brought[m] = nil
@@ -1902,10 +2126,71 @@ local function GetMobPosition(name)
     return pos / count
 end
 
+local EquipBestFarmWeapon
+do
+    local lastSwordPreloadChar = nil
+
+    EquipBestFarmWeapon = function()
+        local talon = HasDragonTalon()
+        if not talon or mas(talon) < 500 then
+            return EquipDragonTalon()
+        end
+
+        local meleeLv, swordLv = 1, 1
+        pcall(function()
+            local data = LocalPlayer:FindFirstChild("Data")
+            local stats = data and data:FindFirstChild("Stats")
+            if stats then
+                local m = stats:FindFirstChild("Melee")
+                local s = stats:FindFirstChild("Sword")
+                meleeLv = tonumber(m and m:FindFirstChild("Level") and m.Level.Value) or 1
+                swordLv = tonumber(s and s:FindFirstChild("Level") and s.Level.Value) or 1
+            end
+        end)
+
+        if swordLv > meleeLv + 300 then
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if char and hum and hum.Health > 0 then
+                local swordTool = FindTool("Dragonheart") or FindTool("Dragon Heart")
+                if not swordTool and lastSwordPreloadChar ~= char then
+                    lastSwordPreloadChar = char
+                    local commf = CommF()
+                    if commf then
+                        pcall(function() commf:InvokeServer("LoadItem", "Dragonheart") end)
+                        swordTool = FindTool("Dragonheart") or FindTool("Dragon Heart")
+                    end
+                end
+                if not swordTool then
+                    for _, cont in ipairs({ char, Backpack() }) do
+                        if cont then
+                            for _, item in ipairs(cont:GetChildren()) do
+                                if item:IsA("Tool") and item.ToolTip == "Sword" then
+                                    swordTool = item
+                                    break
+                                end
+                            end
+                        end
+                        if swordTool then break end
+                    end
+                end
+                if swordTool then
+                    if swordTool.Parent ~= char then
+                        pcall(function() hum:EquipTool(swordTool) end)
+                    end
+                    return swordTool
+                end
+            end
+        end
+
+        return EquipDragonTalon()
+    end
+end
+
 local function BringMob()
-    if not Farming then return end
+    if not Farming or getgenv().DojoBringMob == false then return end
     local now = tick()
-    if now - CombatState.LastBringAt < 0.05 then return end
+    if now - CombatState.LastBringAt < 0.025 then return end
     CombatState.LastBringAt = now
 
     local char = plr.Character
@@ -1917,7 +2202,7 @@ local function BringMob()
 
     local focusMob = CombatState.CurrentMob
     if not (focusMob and focusMob.Parent) then
-        local bestDist = 125
+        local bestDist = 260
         for _, v in ipairs(enemiesFolder:GetChildren()) do
             if not CurrentTargetFilter or CurrentTargetFilter(v) then
                 local hum = v:FindFirstChildOfClass("Humanoid")
@@ -1932,55 +2217,56 @@ local function BringMob()
             end
         end
     end
-    if not focusMob or not focusMob.Parent then return end
+    if not focusMob or not focusMob.Parent or not CombatState.IsBringableMob(focusMob) then return end
 
     local focusHum = focusMob:FindFirstChildOfClass("Humanoid")
     local focusHRP = focusMob:FindFirstChild("HumanoidRootPart")
     if not focusHum or not focusHRP or focusHum.Health <= 0 then return end
-    if (focusHRP.Position - hrpChar.Position).Magnitude > 70 then return end
 
-    pcall(function()
-        sethiddenproperty(plr, "SimulationRadius", math.huge)
-    end)
+    CombatState.ExpandSimRadius()
 
-    local anchorOrigin = CombatState.TrackOrigin(focusMob) or focusHRP.Position
-    local anchorLivePos = focusHRP.Position
+    local clusterPos, isClustered = CombatState.ComputeClusterCenter(focusMob)
+    if not clusterPos then return end
 
-    if CombatState.IsOwner(focusHRP) then
-        pcall(function()
-            focusHRP.CanCollide = false
-            focusHRP.AssemblyLinearVelocity = Vector3.zero
-            focusHRP.AssemblyAngularVelocity = Vector3.zero
-            focusHum.WalkSpeed = 0
-            focusHum.JumpPower = 0
-        end)
+    local distCharToFocus = (focusHRP.Position - hrpChar.Position).Magnitude
+    local distCharToCluster = (clusterPos - hrpChar.Position).Magnitude
+    if math.min(distCharToFocus, distCharToCluster) > 320 then
+        return
+    end
+
+    local maxLeash = math.clamp(tonumber(getgenv().DojoBringLeash) or 245, 130, 275)
+
+    -- Kéo cả focusMob về đúng tâm hội tụ clusterPos để toàn bộ 6-8 quái xung quanh chụm khít dưới chân nhân vật
+    if not CombatState.NoBring[focusMob] and CombatState.IsOwner(focusHRP, 385) then
+        CombatState.PrepareBroughtMob(focusMob, focusHum, focusHRP)
+        if isClustered and (focusHRP.Position - clusterPos).Magnitude > 1.5 then
+            pcall(function()
+                focusHRP.CFrame = CFrame.new(clusterPos)
+            end)
+        end
     end
 
     for _, v in ipairs(enemiesFolder:GetChildren()) do
-        if v ~= focusMob and v.Name == focusMob.Name and not CombatState.NoBring[v] then
+        if v ~= focusMob and CombatState.CanGroupWithFocus(v, focusMob) and not CombatState.NoBring[v] then
             local ignoreExp = CombatState.IgnoreUntil[v]
             if not (ignoreExp and now < ignoreExp) and (not CurrentTargetFilter or CurrentTargetFilter(v)) then
                 local hum = v:FindFirstChildOfClass("Humanoid")
                 local hrp = v:FindFirstChild("HumanoidRootPart")
                 if hum and hrp and hum.Health > 0 then
                     local vOrig = CombatState.TrackOrigin(v) or hrp.Position
-                    local origDist = (vOrig - anchorOrigin).Magnitude
-                    local liveDist = (hrp.Position - anchorLivePos).Magnitude
-                    if origDist <= 135 and liveDist <= 155 and CombatState.IsOwner(hrp) then
+                    local leashDist = (vOrig - clusterPos).Magnitude
+                    local liveDist = (hrp.Position - clusterPos).Magnitude
+                    if leashDist <= maxLeash and math.abs(vOrig.Y - clusterPos.Y) <= 90 and liveDist <= 385 and CombatState.IsOwner(hrp, 385) then
                         if not CombatState.Brought[v] then
                             CombatState.Brought[v] = true
                             CombatState.BroughtStartHp[v] = hum.Health
                         end
-                        pcall(function()
-                            hrp.CanCollide = false
-                            hrp.AssemblyLinearVelocity = Vector3.zero
-                            hrp.AssemblyAngularVelocity = Vector3.zero
-                            hum.WalkSpeed = 0
-                            hum.JumpPower = 0
-                            if liveDist > 3.5 then
-                                hrp.CFrame = CFrame.new(anchorLivePos)
-                            end
-                        end)
+                        CombatState.PrepareBroughtMob(v, hum, hrp)
+                        if liveDist > 1.5 then
+                            pcall(function()
+                                hrp.CFrame = CFrame.new(clusterPos)
+                            end)
+                        end
                     end
                 end
             end
@@ -2013,9 +2299,6 @@ local function goo(mob)
     end
 
     local mobOrigin = CombatState.TrackOrigin(mob) or mobHRP.Position
-    if CombatState.Brought[mob] then
-        CombatState.ReleaseBrought(true)
-    end
 
     local lowMobName = string.lower(tostring(mob.Name or ""))
     local isSeaMob = lowMobName:find("shark", 1, true) ~= nil
@@ -2025,6 +2308,7 @@ local function goo(mob)
         or lowMobName:find("ghost", 1, true) ~= nil
 
     CombatState.CurrentMob = mob
+    CombatState.ExpandSimRadius()
     local hoverY = GetHoverHeight(mob)
     local stuckTick = tick()
     local lastLoopTick = tick()
@@ -2034,6 +2318,23 @@ local function goo(mob)
     local baseResetSec = math.max(tonumber(getgenv().DojoNoDamageResetSec) or 4.0, 2.5)
     local noDmgLimit = isSeaMob and (baseResetSec + 3.0) or baseResetSec
     local killed = false
+
+    local clusterPos, isClustered = nil, false
+    if not isSeaMob then
+        clusterPos, isClustered = CombatState.ComputeClusterCenter(mob)
+        if isClustered and clusterPos and (os.clock() - CombatState.LastStreamReqAt >= 2.5) then
+            CombatState.LastStreamReqAt = os.clock()
+            local streamTarget = clusterPos
+            task.spawn(function()
+                pcall(function()
+                    LocalPlayer:RequestStreamAroundAsync(streamTarget, 2)
+                end)
+            end)
+        end
+    end
+
+    local arrivedClusterAt = nil
+    local forceDirectFollow = (not isClustered) or isSeaMob
 
     local followOpts = {
         Speed = 250,
@@ -2050,8 +2351,24 @@ local function goo(mob)
         ResetVelocity = true
     }
 
-    module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
-    followOpts.ResetVelocity = nil
+    local clusterMoveOpts = {
+        Speed = 250,
+        ArrivalDistance = 2,
+        TargetResponsiveness = 32,
+        Acceleration = 1050,
+        Deceleration = 1100,
+        Follow = false,
+    }
+
+    Farming = true
+    pcall(BringMob)
+
+    if not forceDirectFollow and clusterPos and (mobHRP.Position - clusterPos).Magnitude > 10 then
+        module:topos(CFrame.new(clusterPos + Vector3.new(0, hoverY, 0)), clusterMoveOpts)
+    else
+        module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
+        followOpts.ResetVelocity = nil
+    end
 
     while mob.Parent and mobHum.Parent and mobHRP.Parent and mobHum.Health > 0 do
         local now = tick()
@@ -2069,9 +2386,39 @@ local function goo(mob)
         end
 
         Farming = true
-        local tool = EquipDragonTalon()
-        if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
-            module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
+        local tool = EquipBestFarmWeapon()
+
+        if not isSeaMob and not CombatState.NoBring[mob] then
+            clusterPos, isClustered = CombatState.ComputeClusterCenter(mob)
+        else
+            isClustered = false
+        end
+
+        -- Bay thẳng ra giữa tâm bãi quái (clusterPos) để hút toàn bộ quái hai đầu bãi vào chung 1 điểm;
+        -- nếu sau 0.75s tại tâm mà con mục tiêu không chịu bay vào tâm thì tự bám trực tiếp lên đầu nó
+        if isClustered and clusterPos and not forceDirectFollow then
+            local mobDistFromCluster = (mobHRP.Position - clusterPos).Magnitude
+            local myFlatDistToCluster = Vector2.new(root.Position.X - clusterPos.X, root.Position.Z - clusterPos.Z).Magnitude
+            if mobDistFromCluster <= 12 then
+                arrivedClusterAt = nil
+                if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
+                    module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
+                    followOpts.ResetVelocity = nil
+                end
+            else
+                if myFlatDistToCluster <= 22 then
+                    arrivedClusterAt = arrivedClusterAt or now
+                    if now - arrivedClusterAt >= 0.75 then
+                        forceDirectFollow = true
+                    end
+                end
+                module:topos(CFrame.new(clusterPos + Vector3.new(0, hoverY, 0)), clusterMoveOpts)
+            end
+        else
+            if not activeMoveEnabled or activeMoveRoot ~= root or activeMoveOptions.FollowPart ~= mobHRP then
+                module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
+                followOpts.ResetVelocity = nil
+            end
         end
 
         local curHp = mobHum.Health
@@ -2094,8 +2441,10 @@ local function goo(mob)
 
                 if inRangeNoDmgSec >= 1.6 and not triedQuickFix then
                     triedQuickFix = true
+                    forceDirectFollow = true
                     CombatState.NoBring[mob] = true
                     CombatState.Brought[mob] = nil
+                    CombatState.ActiveClusterPos = nil
                     if type(CombatState.RefreshAttackFn) == "function" then
                         pcall(CombatState.RefreshAttackFn)
                     end
@@ -2117,6 +2466,7 @@ local function goo(mob)
                 elseif inRangeNoDmgSec >= noDmgLimit then
                     CombatState.NoBring[mob] = true
                     CombatState.IgnoreUntil[mob] = tick() + 18.0
+                    CombatState.ActiveClusterPos = nil
                     local orig = CombatState.OrigPos[mob]
                     if orig and (mobHRP.Position - orig).Magnitude > 8 then
                         pcall(function()
@@ -2138,7 +2488,7 @@ local function goo(mob)
             CombatState.IgnoreUntil[mob] = tick() + 10.0
             break
         end
-        task.wait(0.03)
+        task.wait(0.025)
     end
 
     if not mob.Parent or not mobHum.Parent or mobHum.Health <= 0 then
@@ -2146,11 +2496,15 @@ local function goo(mob)
     end
 
     CombatState.CurrentMob = nil
-    CombatState.ReleaseBrought(not killed)
+    -- Giữ nguyên đống quái đã gom (KHÔNG gọi ReleaseBrought khi đang farm tiếp) để dọn sạch các con còn lại trong tích tắc
+    if not Farming then
+        CombatState.ReleaseBrought(false)
+    end
     local endRoot = HumanoidRootPart()
     local endHum = Humanoid()
     if Farming and endRoot and endHum and endHum.Health > 0 then
-        local holdY = math.max(endRoot.Position.Y, (mobOrigin and mobOrigin.Y or endRoot.Position.Y) + hoverY)
+        local holdBase = CombatState.ActiveClusterPos or mobOrigin or endRoot.Position
+        local holdY = math.max(endRoot.Position.Y, holdBase.Y + hoverY)
         K4HoldHoverPosition(CFrame.new(endRoot.Position.X, holdY, endRoot.Position.Z))
     else
         K4CancelMoveTween()
@@ -2166,7 +2520,8 @@ local function GetNearestMob(filter)
     local root = HumanoidRootPart()
     if not enemies or not root then return nil end
     local now = tick()
-    local nearest, nearestDistance = nil, math.huge
+    local activeCluster = CombatState.ActiveClusterPos
+    local nearest, bestScore = nil, math.huge
 
     for _, v in ipairs(enemies:GetChildren()) do
         local hum = v:FindFirstChildOfClass("Humanoid")
@@ -2177,8 +2532,12 @@ local function GetNearestMob(filter)
                 local ignoreExp = CombatState.IgnoreUntil[v]
                 if not (ignoreExp and now < ignoreExp) then
                     local dist = (root.Position - hrp.Position).Magnitude
-                    if dist < nearestDistance then
-                        nearestDistance = dist
+                    local score = dist
+                    if activeCluster and (hrp.Position - activeCluster).Magnitude <= 18 then
+                        score = dist - 60
+                    end
+                    if score < bestScore then
+                        bestScore = score
                         nearest = v
                     end
                 end
@@ -12410,9 +12769,35 @@ local EnsureVolcanicMagnet
         local spottedMidPlr, spottedMidDist = nil, nil
         local lastNearPollAt  = 0
         local lastDonePollAt  = 0
-        local sIdx            = 1
-        local hasRealSpawns   = (type(opts.spawns) == "table" and #opts.spawns > 0)
-        local spawnList       = hasRealSpawns and opts.spawns or { opts.fallbackCF }
+        local function buildCenteredSpawns(rawSpawns, fbCF)
+            if type(rawSpawns) ~= "table" or #rawSpawns == 0 then
+                return { fbCF }, false
+            end
+            if #rawSpawns == 1 then
+                return { rawSpawns[1] }, true
+            end
+            local basePos = rawSpawns[1].Position
+            local sumVec = Vector3.zero
+            local cnt = 0
+            for i = 1, #rawSpawns do
+                local p = rawSpawns[i].Position
+                if (p - basePos).Magnitude <= 520 and math.abs(p.Y - basePos.Y) <= 110 then
+                    sumVec = sumVec + p
+                    cnt = cnt + 1
+                end
+            end
+            local out = {}
+            if cnt >= 2 then
+                out[#out + 1] = CFrame.new(sumVec / cnt)
+            end
+            for i = 1, #rawSpawns do
+                out[#out + 1] = rawSpawns[i]
+            end
+            return out, true
+        end
+
+        local sIdx = 1
+        local spawnList, hasRealSpawns = buildCenteredSpawns(opts.spawns, opts.fallbackCF)
 
         local function findUnstreamedZoneMobCF()
             for _, m in ipairs(ReplicatedStorage:GetChildren()) do
@@ -12488,7 +12873,7 @@ local EnsureVolcanicMagnet
                         continue
                     end
 
-                    EquipDragonTalon()
+                    EquipBestFarmWeapon()
                     CurrentTargetFilter = opts.filter
                     local mob = GetNearestMob(opts.filter)
                     if mob then
@@ -12527,8 +12912,7 @@ local EnsureVolcanicMagnet
                             if not hasRealSpawns and type(opts.spawnKeywords) == "table" then
                                 local refreshed = GetMobSpawnCFrames(opts.spawnKeywords)
                                 if #refreshed > 0 then
-                                    spawnList = refreshed
-                                    hasRealSpawns = true
+                                    spawnList, hasRealSpawns = buildCenteredSpawns(refreshed, opts.fallbackCF)
                                     sIdx = 1
                                 end
                             end
@@ -12603,20 +12987,58 @@ local EnsureVolcanicMagnet
 
             local scrapNeed = 10
             if GetMaterialCount("Scrap Metal") < scrapNeed then
-                SetDojoStatus("Đang bay tới bãi Pistol Billionaire cày 10 Scrap Metal (Auto Hop Near)...")
+                SetDojoStatus("Đang bay ra giữa tâm bãi Pistol Billionaire để gom quái cày 10 Scrap Metal...")
                 local scrapSpawns = GetMobSpawnCFrames({ "pistol billionaire" })
                 local lastScrapFreshAt = os.clock()
                 local function isScrapMob(mob)
                     local n = string.lower(tostring(mob and mob.Name or ""))
                     return n:find("pistol billionaire", 1, true) ~= nil
                 end
-                SafeFlyTo(scrapSpawns[1] or SCRAP_FARM_POS, 380, true, function()
-                    local m = GetNearestMob(isScrapMob)
-                    local r = HumanoidRootPart()
-                    return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
+
+                local function calcScrapCenterCF(spList)
+                    if type(spList) == "table" and #spList >= 2 then
+                        local s = Vector3.zero
+                        for i = 1, #spList do s = s + spList[i].Position end
+                        return CFrame.new(s / #spList)
+                    elseif type(spList) == "table" and #spList == 1 then
+                        return spList[1]
+                    end
+                    return CFrame.new(SCRAP_FARM_POS.Position + Vector3.new(0, 18, 0))
+                end
+
+                local scrapCenterCF = calcScrapCenterCF(scrapSpawns)
+                task.spawn(function()
+                    pcall(function()
+                        LocalPlayer:RequestStreamAroundAsync(scrapCenterCF.Position, 3)
+                    end)
                 end)
+
+                -- Bay thẳng vào tâm bãi (<= 65 studs hoặc khi đã nạp >= 4 Pistol Billionaire) để gom trọn cả 6-8 con cùng lúc
+                SafeFlyTo(scrapCenterCF, 380, true, function()
+                    local r = HumanoidRootPart()
+                    if not r then return false end
+                    if (r.Position - scrapCenterCF.Position).Magnitude <= 65 then
+                        return GetNearestMob(isScrapMob) ~= nil
+                    end
+                    local enemies = Workspace:FindFirstChild("Enemies")
+                    if enemies then
+                        local cnt = 0
+                        for _, v in ipairs(enemies:GetChildren()) do
+                            if isScrapMob(v) then
+                                local vh = v:FindFirstChildOfClass("Humanoid")
+                                if vh and vh.Health > 0 then
+                                    cnt = cnt + 1
+                                    if cnt >= 4 then return true end
+                                end
+                            end
+                        end
+                    end
+                    return false
+                end)
+
                 if #scrapSpawns == 0 then
                     scrapSpawns = GetMobSpawnCFrames({ "pistol billionaire" })
+                    scrapCenterCF = calcScrapCenterCF(scrapSpawns)
                 end
 
                 RunZoneMobFarmWithAutoHop({
@@ -12624,11 +13046,11 @@ local EnsureVolcanicMagnet
                     hopTag        = "Scrap Metal (Pistol Billionaire)",
                     spawns        = scrapSpawns,
                     spawnKeywords = { "pistol billionaire" },
-                    fallbackCF    = scrapSpawns[1] or SCRAP_FARM_POS,
+                    fallbackCF    = scrapCenterCF,
                     useSafeFly    = true,
                     safeCruiseY   = 380,
-                    roamSpeed     = 235,
-                    roamWaitSec   = 0.5,
+                    roamSpeed     = 240,
+                    roamWaitSec   = 0.45,
                     filter        = isScrapMob,
                     isDone = function()
                         local forceNow = (os.clock() - lastScrapFreshAt >= 2.5)
@@ -12641,7 +13063,7 @@ local EnsureVolcanicMagnet
                         lastScrapFreshAt = os.clock()
                         local cur = GetMaterialCount("Scrap Metal", true)
                         SetDojoProgress("Cày Scrap Metal - Pistol Billionaire (Volcanic Magnet)", cur, scrapNeed)
-                        SetDojoStatus(string.format("🔩 [Auto Hop] Đánh Pistol Billionaire cày Scrap Metal: %d/%d...", cur, scrapNeed))
+                        SetDojoStatus(string.format("🔩 [Gom Quái + Auto Hop] Pistol Billionaire -> Scrap Metal: %d/%d...", cur, scrapNeed))
                     end,
                 })
             end
@@ -20511,43 +20933,34 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         local enemies = Workspace:FindFirstChild("Enemies")
         if not enemies then return { anchorMob:FindFirstChild("HumanoidRootPart") } end
 
-        pcall(function()
-            sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
-        end)
+        CombatState.ExpandSimRadius()
 
         local hitParts = {}
         local aHRP = anchorMob:FindFirstChild("HumanoidRootPart")
         local aHum = anchorMob:FindFirstChildOfClass("Humanoid")
         if aHRP and aHum then
             hitParts[#hitParts + 1] = aHRP
-            if CombatState.IsOwner(aHRP) then
-                pcall(function()
-                    aHRP.CanCollide = false
-                    aHRP.AssemblyLinearVelocity = Vector3.zero
-                    aHRP.AssemblyAngularVelocity = Vector3.zero
-                    aHum.WalkSpeed = 0
-                    aHum.JumpPower = 0
-                end)
+            if CombatState.IsOwner(aHRP, 385) then
+                CombatState.PrepareBroughtMob(anchorMob, aHum, aHRP)
             end
         end
 
+        local maxLeash = math.clamp(tonumber(getgenv().DojoBringLeash) or 245, 130, 275)
         for _, v in ipairs(enemies:GetChildren()) do
             if v ~= anchorMob and IsDracoV2FarmMob(v) and not CombatState.NoBring[v] then
                 local hum = v:FindFirstChildOfClass("Humanoid")
                 local hrp = v:FindFirstChild("HumanoidRootPart")
                 if hum and hrp and hum.Health > 0 then
+                    local vOrig = CombatState.TrackOrigin(v) or hrp.Position
+                    local origDist = (vOrig - anchorPos).Magnitude
                     local d = (hrp.Position - anchorPos).Magnitude
-                    if d <= 145 and CombatState.IsOwner(hrp) then
-                        pcall(function()
-                            hrp.CanCollide = false
-                            hrp.AssemblyLinearVelocity = Vector3.zero
-                            hrp.AssemblyAngularVelocity = Vector3.zero
-                            hum.WalkSpeed = 0
-                            hum.JumpPower = 0
-                            if d > 3.5 then
+                    if origDist <= maxLeash and d <= 340 and CombatState.IsOwner(hrp, 385) then
+                        CombatState.PrepareBroughtMob(v, hum, hrp)
+                        if d > 1.5 then
+                            pcall(function()
                                 hrp.CFrame = CFrame.new(anchorPos)
-                            end
-                        end)
+                            end)
+                        end
                         hitParts[#hitParts + 1] = hrp
                     end
                 end
@@ -23218,8 +23631,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             return true
         end
 
-        local lastClusterSimSetAt = 0
-
         local function ClusterMasteryMobs(anchorMob, anchorPos)
             local enemies = Workspace:FindFirstChild("Enemies")
             local aHRP = anchorMob and anchorMob:FindFirstChild("HumanoidRootPart")
@@ -23227,13 +23638,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 return aHRP and { aHRP } or {}
             end
 
-            local nowClock = os.clock()
-            if nowClock - lastClusterSimSetAt >= 2.5 then
-                lastClusterSimSetAt = nowClock
-                if type(sethiddenproperty) == "function" then
-                    pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 175)
-                end
-            end
+            CombatState.ExpandSimRadius()
 
             local hitParts = {}
             local aHum = anchorMob:FindFirstChildOfClass("Humanoid")
@@ -23241,17 +23646,12 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
             if aHRP and aHum then
                 hitParts[#hitParts + 1] = aHRP
-                if CombatState.IsOwner(aHRP) then
-                    pcall(function()
-                        aHRP.CanCollide = false
-                        aHRP.AssemblyLinearVelocity = Vector3.zero
-                        aHRP.AssemblyAngularVelocity = Vector3.zero
-                        aHum.WalkSpeed = 0
-                        aHum.JumpPower = 0
-                    end)
+                if CombatState.IsOwner(aHRP, 360) then
+                    CombatState.PrepareBroughtMob(anchorMob, aHum, aHRP)
                 end
             end
 
+            local maxLeash = math.clamp(tonumber(getgenv().DojoBringLeash) or 245, 130, 265)
             for _, v in ipairs(enemies:GetChildren()) do
                 if v ~= anchorMob and IsHauntedBoneMob(v) and not CombatState.NoBring[v] then
                     local hum = v:FindFirstChildOfClass("Humanoid")
@@ -23260,17 +23660,13 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         local vOrig = CombatState.TrackOrigin(v) or hrp.Position
                         local origDist = (vOrig - anchorOrigin).Magnitude
                         local liveDist = (hrp.Position - anchorPos).Magnitude
-                        if origDist <= 135 and liveDist <= 145 and CombatState.IsOwner(hrp) then
-                            pcall(function()
-                                hrp.CanCollide = false
-                                hrp.AssemblyLinearVelocity = Vector3.zero
-                                hrp.AssemblyAngularVelocity = Vector3.zero
-                                hum.WalkSpeed = 0
-                                hum.JumpPower = 0
-                                if liveDist > 3.5 then
+                        if origDist <= maxLeash and math.abs(vOrig.Y - anchorOrigin.Y) <= 75 and liveDist <= 320 and CombatState.IsOwner(hrp, 360) then
+                            CombatState.PrepareBroughtMob(v, hum, hrp)
+                            if liveDist > 1.5 then
+                                pcall(function()
                                     hrp.CFrame = CFrame.new(anchorPos)
-                                end
-                            end)
+                                end)
+                            end
                             hitParts[#hitParts + 1] = hrp
                         end
                     end
