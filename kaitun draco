@@ -16182,8 +16182,24 @@ local RunBlackBeltVolcano = (function()
         return readyCount, rotationPlan, meleeTool, gunTool, swordTool, fruitTool
     end
 
+    local function IsSkillUiChainVisible(node, stopParent)
+        local cur = node
+        while cur and cur ~= game do
+            if cur:IsA("GuiObject") and not cur.Visible then
+                return false
+            elseif cur:IsA("ScreenGui") and not cur.Enabled then
+                return false
+            end
+            if cur == stopParent then
+                break
+            end
+            cur = cur.Parent
+        end
+        return true
+    end
+
     local function FindMobileUseButtonForSkill(tool, keyStr)
-        if not tool or not keyStr then return nil end
+        if not tool or not keyStr then return nil, nil, false end
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
         local main = pg and pg:FindFirstChild("Main")
         local skillsRoot = main and main:FindFirstChild("Skills")
@@ -16192,58 +16208,106 @@ local RunBlackBeltVolcano = (function()
         end
         local toolFrame = skillsRoot and skillsRoot:FindFirstChild(tool.Name)
         local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
-        if not toolFrame or not keyFrame then return nil end
+        if not toolFrame or not keyFrame then return nil, nil, false end
 
-        local bestBtn, bestScore = nil, -1
-        local function considerNode(d, inKeyFrame)
-            if not d:IsA("GuiObject") or not d.Visible or d.AbsoluteSize.X <= 8 or d.AbsoluteSize.Y <= 8 then
+        local slotBtn = nil
+        if keyFrame:IsA("GuiButton") and IsSkillUiChainVisible(keyFrame, skillsRoot) then
+            slotBtn = keyFrame
+        else
+            for _, d in ipairs(keyFrame:GetDescendants()) do
+                if d:IsA("GuiButton") and IsSkillUiChainVisible(d, skillsRoot) and d.AbsoluteSize.X > 8 and d.AbsoluteSize.Y > 8 then
+                    local dt = d:IsA("TextButton") and string.lower(tostring(d.Text or "")) or ""
+                    local dn = string.lower(tostring(d.Name or ""))
+                    if not dt:find("use", 1, true) and not dn:find("use", 1, true) then
+                        slotBtn = d
+                        break
+                    end
+                end
+            end
+            if not slotBtn and keyFrame:IsA("GuiObject") and IsSkillUiChainVisible(keyFrame, skillsRoot) and keyFrame.AbsoluteSize.X > 12 then
+                slotBtn = keyFrame
+            end
+        end
+
+        local bestUseBtn, bestScore, bestIsDedicated = nil, -1, false
+        local seenUseTargets = {}
+        local totalUseTargets = 0
+        local kfCy = keyFrame.AbsolutePosition.Y + keyFrame.AbsoluteSize.Y * 0.5
+
+        local function scanUseNode(d, inKeyFrame)
+            if not d:IsA("GuiObject") or d.AbsoluteSize.X <= 8 or d.AbsoluteSize.Y <= 8 then
+                return
+            end
+            if not IsSkillUiChainVisible(d, skillsRoot) then
                 return
             end
             local txt = (d:IsA("TextButton") or d:IsA("TextLabel")) and string.lower(tostring(d.Text or "")) or ""
             local nm = string.lower(tostring(d.Name or ""))
-            local hasUseWord = txt:find("use", 1, true) ~= nil or nm:find("use", 1, true) ~= nil or nm:find("mobile", 1, true) ~= nil
-            if not hasUseWord and not (inKeyFrame and d:IsA("GuiButton")) then
+            local hasUseWord = (txt == "use") or (txt:find("use", 1, true) ~= nil) or (nm:find("use", 1, true) ~= nil)
+            if not hasUseWord then
                 return
             end
+
             local target = d:IsA("GuiButton") and d
                 or d:FindFirstAncestorWhichIsA("GuiButton")
-                or ((d.Parent and d.Parent:IsA("GuiObject") and d.Parent ~= keyFrame and d.Parent ~= toolFrame) and d.Parent or d)
-            if not target or target == toolFrame or not target.Visible then
+                or ((d.Parent and d.Parent:IsA("GuiObject") and d.Parent ~= toolFrame and d.Parent ~= skillsRoot) and d.Parent or d)
+            if not target or target == toolFrame or target == skillsRoot or not IsSkillUiChainVisible(target, skillsRoot) then
                 return
             end
-            if not inKeyFrame then
-                local kfCy = keyFrame.AbsolutePosition.Y + keyFrame.AbsoluteSize.Y * 0.5
-                local tgCy = target.AbsolutePosition.Y + target.AbsoluteSize.Y * 0.5
-                if math.abs(kfCy - tgCy) > 26 then
-                    return
-                end
+
+            if not seenUseTargets[target] then
+                seenUseTargets[target] = true
+                totalUseTargets = totalUseTargets + 1
             end
-            local score = (txt == "use" and 100 or (hasUseWord and 80 or 30)) + (target:IsA("GuiButton") and 15 or 0)
+
+            local tgCy = target.AbsolutePosition.Y + target.AbsoluteSize.Y * 0.5
+            local dy = math.abs(kfCy - tgCy)
+            local dyPenalty = math.min(dy * 0.15, 25)
+            local score = (txt == "use" and 110 or 85)
+                + (inKeyFrame and 25 or 0)
+                + (target:IsA("GuiButton") and 10 or 0)
+                - dyPenalty
+
             if score > bestScore then
                 bestScore = score
-                bestBtn = target
+                bestUseBtn = target
+                bestIsDedicated = inKeyFrame or (dy <= 20)
             end
         end
 
         for _, d in ipairs(keyFrame:GetDescendants()) do
-            considerNode(d, true)
+            scanUseNode(d, true)
         end
-        if bestScore < 80 then
+        if not bestUseBtn then
             for _, d in ipairs(toolFrame:GetDescendants()) do
-                considerNode(d, false)
+                scanUseNode(d, false)
             end
         end
-        return bestBtn
+        if not bestUseBtn and skillsRoot then
+            for _, ch in ipairs(skillsRoot:GetChildren()) do
+                if ch == toolFrame then
+                    -- đã quét ở trên
+                elseif ch:IsA("GuiObject") and IsSkillUiChainVisible(ch, skillsRoot) then
+                    local chLow = string.lower(ch.Name)
+                    if chLow:find("use", 1, true) or chLow:find("mobile", 1, true) or chLow:find("button", 1, true) then
+                        scanUseNode(ch, false)
+                        for _, sub in ipairs(ch:GetDescendants()) do
+                            scanUseNode(sub, false)
+                        end
+                    end
+                end
+            end
+        end
+
+        local dedicatedRowUse = bestUseBtn ~= nil and (bestUseBtn:IsDescendantOf(keyFrame) or (totalUseTargets >= 2 and bestIsDedicated))
+        return bestUseBtn, slotBtn, dedicatedRowUse
     end
 
-    local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onHoldStepFn)
-        local useBtn = FindMobileUseButtonForSkill(tool, keyStr)
-        if not useBtn then return false end
-
-        -- AbsolutePosition luôn tính từ dưới Topbar nên VirtualInputManager bắt buộc cộng GuiInset.Y
+    local function TapGuiObjectSingle(guiObj, holdSec, onHoldStepFn)
+        if not guiObj or not guiObj.Parent or not guiObj:IsA("GuiObject") then return false end
         local insetY = GuiService:GetGuiInset().Y
-        local tapX = math.floor(useBtn.AbsolutePosition.X + useBtn.AbsoluteSize.X * 0.5)
-        local tapY = math.floor(useBtn.AbsolutePosition.Y + useBtn.AbsoluteSize.Y * 0.5 + insetY)
+        local tapX = math.floor(guiObj.AbsolutePosition.X + guiObj.AbsoluteSize.X * 0.5)
+        local tapY = math.floor(guiObj.AbsolutePosition.Y + guiObj.AbsoluteSize.Y * 0.5 + insetY)
         local cam = Workspace.CurrentCamera
         if cam and cam.ViewportSize.X > 0 then
             if tapX < 2 or tapY < 2 or tapX > (cam.ViewportSize.X - 2) or tapY > (cam.ViewportSize.Y - 2) then
@@ -16251,20 +16315,10 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        local dur = math.max(tonumber(holdSec) or 0.12, 0.08)
-        local usedTouch = false
-        if UserInputService.TouchEnabled then
-            usedTouch = pcall(function()
-                VirtualInputManager:SendTouchEvent(77, 0, tapX, tapY)
-            end)
-        end
+        local dur = math.max(tonumber(holdSec) or 0.12, 0.05)
         pcall(function()
             VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
         end)
-        if type(firesignal) == "function" and useBtn:IsA("GuiButton") then
-            pcall(firesignal, useBtn.MouseButton1Down)
-        end
-
         local holdEnd = tick() + dur
         while tick() < holdEnd do
             if type(onHoldStepFn) == "function" then
@@ -16272,20 +16326,77 @@ local RunBlackBeltVolcano = (function()
             end
             task.wait(0.025)
         end
-
-        if usedTouch then
-            pcall(function()
-                VirtualInputManager:SendTouchEvent(77, 2, tapX, tapY)
-            end)
-        end
         pcall(function()
             VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
         end)
-        if type(firesignal) == "function" and useBtn:IsA("GuiButton") then
-            pcall(firesignal, useBtn.MouseButton1Up)
-            pcall(firesignal, useBtn.Activated)
-            pcall(firesignal, useBtn.MouseButton1Click)
+        return true
+    end
+
+    local function DidMobileSkillActivateNow(tool, keyStr, energyBefore)
+        local ch = LocalPlayer.Character
+        if ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true then
+            return true
         end
+        local enObj = ch and ch:FindFirstChild("Energy")
+        local enNow = enObj and tonumber(enObj.Value) or nil
+        if energyBefore ~= nil and enNow ~= nil and enNow < energyBefore then
+            return true
+        end
+        if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+            return true
+        end
+        return false
+    end
+
+    local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onHoldStepFn)
+        local useBtn, slotBtn, dedicatedRowUse = FindMobileUseButtonForSkill(tool, keyStr)
+        if not useBtn and not slotBtn then return false end
+
+        local ch0 = LocalPlayer.Character
+        local enObj0 = ch0 and ch0:FindFirstChild("Energy")
+        local enBefore = enObj0 and tonumber(enObj0.Value) or nil
+
+        -- Nếu mỗi chiêu có nút Use riêng ngay trên dòng chiêu thì bấm thẳng;
+        -- nếu dùng nút Use chung trên Mobile UI LDPlayer thì chọn đúng ô chiêu (Z/X/C) trước rồi mới bấm giữ nút Use
+        if dedicatedRowUse and useBtn then
+            TapGuiObjectSingle(useBtn, holdSec, onHoldStepFn)
+        else
+            if slotBtn and slotBtn ~= useBtn then
+                TapGuiObjectSingle(slotBtn, 0.05, onHoldStepFn)
+                local waitReveal = tick() + 0.06
+                while tick() < waitReveal do
+                    if type(onHoldStepFn) == "function" then
+                        onHoldStepFn()
+                    end
+                    task.wait(0.025)
+                end
+                if DidMobileSkillActivateNow(tool, keyStr, enBefore) then
+                    return true
+                end
+                local refreshedUseBtn = FindMobileUseButtonForSkill(tool, keyStr)
+                if refreshedUseBtn then
+                    useBtn = refreshedUseBtn
+                end
+            end
+
+            local finalTarget = useBtn or slotBtn
+            if not finalTarget then
+                return false
+            end
+            if finalTarget ~= slotBtn or not slotBtn then
+                TapGuiObjectSingle(finalTarget, holdSec, onHoldStepFn)
+            end
+        end
+
+        -- Dự phòng tuần tự (không bắn chồng cùng lúc) nếu vùng chạm bị che bởi lớp UI khác
+        if not DidMobileSkillActivateNow(tool, keyStr, enBefore) then
+            local sigBtn = (useBtn and useBtn:IsA("GuiButton") and useBtn) or (slotBtn and slotBtn:IsA("GuiButton") and slotBtn) or nil
+            if sigBtn and type(firesignal) == "function" then
+                pcall(firesignal, sigBtn.Activated)
+                pcall(firesignal, sigBtn.MouseButton1Click)
+            end
+        end
+
         return true
     end
 
@@ -16526,17 +16637,38 @@ local RunBlackBeltVolcano = (function()
                             applyFrameAim()
                             task.wait(0.025)
                         end
-                        local uiWait = tick() + 0.24
+                        local eqReadyAt = tick()
+                        local uiWait = eqReadyAt + 0.42
                         while tick() < uiWait do
                             if not shouldContinueCasting() then return false end
                             applyFrameAim()
                             local pg = LocalPlayer:FindFirstChild("PlayerGui")
                             local skills = pg and pg:FindFirstChild("Main") and pg.Main:FindFirstChild("Skills")
+                            if skills and not skills.Visible then
+                                pcall(function() skills.Visible = true end)
+                            end
                             local tf = skills and skills:FindFirstChild(tool.Name)
-                            if tf and tf.Visible and (tick() >= uiWait - 0.10) then
+                            if tf and tf.Visible and (tick() - eqReadyAt >= 0.28) then
                                 break
                             end
                             task.wait(0.03)
+                        end
+                    else
+                        -- Nếu vũ khí đã cầm sẵn trên tay ngay sau đòn đánh thường M1 vào Golem, đợi hết trạng thái Busy để chiêu X đầu chuỗi không bị nuốt phím
+                        local busyEnd = tick() + 0.26
+                        while tick() < busyEnd do
+                            if not shouldContinueCasting() then return false end
+                            applyFrameAim()
+                            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+                            local skills = pg and pg:FindFirstChild("Main") and pg.Main:FindFirstChild("Skills")
+                            if skills and not skills.Visible then
+                                pcall(function() skills.Visible = true end)
+                            end
+                            local isBusyNow = char:FindFirstChild("Busy") and char.Busy.Value == true
+                            if not isBusyNow then
+                                break
+                            end
+                            task.wait(0.025)
                         end
                     end
                     return tool.Parent == char
@@ -16620,11 +16752,12 @@ local RunBlackBeltVolcano = (function()
                     local usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
                     local uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
 
-                    -- Nếu phím ảo không kích hoạt trên Mobile UI LDPlayer, bấm giữ trực tiếp nút Use chuẩn tọa độ GuiInset
+                    -- Nếu phím ảo không kích hoạt trên Mobile UI LDPlayer, chọn đúng ô chiêu rồi bấm giữ nút Use chuẩn tọa độ GuiInset
                     if shouldContinueCasting() and not usedEnergy and not isBusy and not uiCdNow then
                         if TriggerMobileUseSkillButton(tool, keyStr, holdSec, function()
                             syncAimAndMouseOnce(true)
                         end) then
+                            syncAimAndMouseOnce(false)
                             task.wait(0.05)
                             syncAimAndMouseOnce(false)
                             energyAfter = readCharEnergy()
