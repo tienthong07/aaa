@@ -4140,7 +4140,11 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
         return 0
     end
 
+    local LastInvalidateClock = 0
+    local InvRequestClock = 0
+
     InvalidateInventoryCache = function()
+        LastInvalidateClock = os.clock()
         LastServerInvFetchTick = 0
         TilesSnapshotClock = -999
         ServiceTablesClock = -999
@@ -4149,27 +4153,16 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
         LastGcMatScanAt = 0
     end
 
-    FetchServerInventory = function(forceFresh)
-        if ServerInvEmptyInBFNew and not CachedServerInvReady and (os.clock() - ServerInvEmptyConfirmedAt < ((Farming or getgenv().__InZoneMobFarm == true) and 60 or 20)) then
-            return CachedServerInv, false
-        end
-        if not forceFresh and CachedServerInvReady and (LastServerInvFetchTick > 0) and (tick() - LastServerInvFetchTick < 2.2) then
-            return CachedServerInv, true
-        end
-
-        local commf = CommF()
-        if not commf then
-            return CachedServerInv, CachedServerInvReady
-        end
-
-        if not ServerInvInFlight then
-            ServerInvInFlight = true
-            LastServerInvFetchTick = tick()
-            task.spawn(function()
-                local ok, inv = pcall(function()
-                    return commf:InvokeServer("getInventory")
-                end)
-                if ok and type(inv) == "table" and next(inv) ~= nil then
+    local function StartServerInvFetchAsync(commf)
+        ServerInvInFlight = true
+        InvRequestClock = os.clock()
+        LastServerInvFetchTick = tick()
+        task.spawn(function()
+            local ok, inv = pcall(function()
+                return commf:InvokeServer("getInventory")
+            end)
+            if ok and type(inv) == "table" then
+                if next(inv) ~= nil then
                     local newMap = {}
                     local newExplicit = {}
                     local sawMatOrStack = false
@@ -4190,7 +4183,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
                                 explicitC = (explicitC > 0) and math.floor(explicitC) or 0
                                 local c = (explicitC > 0) and explicitC or 1
                                 local itemType = tostring(rawget(item, "Type") or item.Type or "")
-                                if itemType == "Material" or explicitC > 1 then
+                                if itemType == "Material" or explicitC > 1 or (itemType ~= "" and explicitC >= 1) then
                                     sawMatOrStack = true
                                 end
                                 RegisterNormalizedCount(newMap, nm, c)
@@ -4213,34 +4206,68 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
                             RegisterNormalizedCount(newExplicit, k, item)
                         end
                     end
-                    if next(newMap) ~= nil then
+                    if next(newMap) ~= nil or CachedServerInvReady then
                         CachedServerInv = newMap
                         CachedServerExplicit = newExplicit
-                        CachedServerHasStackCounts = sawMatOrStack
+                        CachedServerHasStackCounts = sawMatOrStack or CachedServerHasStackCounts
                         CachedServerInvReady = true
                         ServerInvEmptyInBFNew = false
                         getgenv().DojoInventoryAuthoritative = true
-                    elseif LocalPlayer:FindFirstChild("DataLoaded") then
+                    elseif not CachedServerInvReady and LocalPlayer:FindFirstChild("DataLoaded") then
                         ServerInvEmptyInBFNew = true
                         ServerInvEmptyConfirmedAt = os.clock()
                     end
-                elseif ok and LocalPlayer:FindFirstChild("DataLoaded") then
+                elseif not CachedServerInvReady and LocalPlayer:FindFirstChild("DataLoaded") then
                     ServerInvEmptyInBFNew = true
                     ServerInvEmptyConfirmedAt = os.clock()
                 end
-                LastServerInvFetchTick = tick()
-                ServerInvInFlight = false
-            end)
+            end
+            LastServerInvFetchTick = tick()
+            ServerInvInFlight = false
+        end)
+    end
+
+    FetchServerInventory = function(forceFresh)
+        local activeM1Combat = (Farming == true)
+        if ServerInvEmptyInBFNew and not CachedServerInvReady then
+            local emptyTtl = forceFresh and 5.0 or (activeM1Combat and 25.0 or 10.0)
+            if os.clock() - ServerInvEmptyConfirmedAt < emptyTtl then
+                return CachedServerInv, false, CachedServerExplicit, CachedServerHasStackCounts
+            end
         end
 
-        if getgenv().DojoInventoryAuthoritative == true or Farming or getgenv().__InZoneMobFarm == true then
-            return CachedServerInv, CachedServerInvReady
+        local minAge = forceFresh and (activeM1Combat and 0.45 or 0.20) or 1.35
+        if CachedServerInvReady and (LastServerInvFetchTick > 0) and (tick() - LastServerInvFetchTick < minAge) and (InvRequestClock >= LastInvalidateClock) then
+            return CachedServerInv, true, CachedServerExplicit, CachedServerHasStackCounts
         end
-        local waitEnd = tick() + (forceFresh and 2.8 or 1.8)
+
+        local commf = CommF()
+        if not commf then
+            return CachedServerInv, CachedServerInvReady, CachedServerExplicit, CachedServerHasStackCounts
+        end
+
+        -- Nếu đang có request gửi từ TRƯỚC lúc Invalidate (vừa nhặt đồ / vừa Craft) và không đang chém quái, đợi request cũ xong rồi gửi request mới chuẩn xác
+        if forceFresh and not activeM1Combat and ServerInvInFlight and (InvRequestClock < LastInvalidateClock) then
+            local drainEnd = tick() + 1.1
+            while ServerInvInFlight and tick() < drainEnd do
+                task.wait(0.03)
+            end
+        end
+
+        if not ServerInvInFlight then
+            StartServerInvFetchAsync(commf)
+        end
+
+        if not forceFresh and (getgenv().DojoInventoryAuthoritative == true or activeM1Combat) then
+            return CachedServerInv, CachedServerInvReady, CachedServerExplicit, CachedServerHasStackCounts
+        end
+
+        local waitBudget = activeM1Combat and 0.28 or (forceFresh and 1.9 or 1.5)
+        local waitEnd = tick() + waitBudget
         while ServerInvInFlight and tick() < waitEnd do
-            task.wait(0.05)
+            task.wait(0.03)
         end
-        return CachedServerInv, CachedServerInvReady
+        return CachedServerInv, CachedServerInvReady, CachedServerExplicit, CachedServerHasStackCounts
     end
 
     do
@@ -4369,7 +4396,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
                     local okT, tiles = pcall(function() return InventoryController:GetTiles() end)
                     if okT and type(tiles) == "table" then
                         if next(tiles) ~= nil then
-                            local srvWait = math.min(deadline, tick() + 1.2)
+                            local srvWait = math.min(deadline, tick() + 2.8)
                             while ServerInvInFlight and tick() < srvWait do
                                 task.wait(0.05)
                             end
@@ -4669,13 +4696,13 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
         if getgenv().DojoInventoryAuthoritative ~= true then
             WaitInventoryReady(12.0)
         end
-        local ctrlExists, _, _, tilesPopulated = ScanControllerItem(itemName, false)
+        local ctrlExists = ScanControllerItem(itemName, false)
         if ctrlExists then return true end
-        if tilesPopulated then
-            return CachedServerInvReady and (LookupNormalizedCount(CachedServerInv, nil, itemName) >= 1) or false
-        end
         local invMap, serverReady = FetchServerInventory(false)
-        return serverReady and (LookupNormalizedCount(invMap, nil, itemName) >= 1) or false
+        if serverReady and (LookupNormalizedCount(invMap, nil, itemName) >= 1) then
+            return true
+        end
+        return false
     end
 
     return InvalidateInventoryCache, ScanControllerItem, HasDojoItem
@@ -11713,17 +11740,19 @@ do
         return list
     end
 
-    local ReadGcMaterialCount, ClearGcMaterialKey
+    local ReadGcMaterialCount, ClearGcMaterialKey, ResetGcMaterialPostCraft
     do
         local prevRawSets = {}
         local resolvedMap = {}
         local liveCountMap = {}
+        local sessionFreshVal = {}
         local hasAnyMat = false
         local firstDone = false
         local scanning = false
         local lastScanClock = -999
         local guideDataRef = nil
         local guideDataChecked = false
+        local seenGcTables = setmetatable({}, { __mode = "k" })
 
         local function canonicalKey(rawStr)
             if type(rawStr) ~= "string" or rawStr == "" then return "" end
@@ -11749,7 +11778,7 @@ do
             end
             local seen, visited = {}, 0
             local function walk(tbl, depth)
-                if depth > 5 or type(tbl) ~= "table" or tbl == ItemConfig or seen[tbl] or visited > 1500 then return end
+                if depth > 6 or type(tbl) ~= "table" or tbl == ItemConfig or seen[tbl] or visited > 2500 then return end
                 seen[tbl] = true
                 visited = visited + 1
                 if rawget(tbl, "Type") == "Material" then
@@ -11764,7 +11793,7 @@ do
                 local n = 0
                 for _, sub in pairs(tbl) do
                     n = n + 1
-                    if n > 200 then break end
+                    if n > 240 then break end
                     if type(sub) == "table" then walk(sub, depth + 1) end
                 end
             end
@@ -11773,7 +11802,6 @@ do
             return out
         end
 
-        -- Đọc số lượng nguyên liệu O(1) tức thì (0ms, không đóng băng luồng đánh) qua Weak-Table + quét ngầm getgc
         local trackedMatTables = setmetatable({}, { __mode = "k" })
         local tableLastVal     = setmetatable({}, { __mode = "k" })
         local liveTableByKey   = setmetatable({}, { __mode = "v" })
@@ -11783,6 +11811,7 @@ do
             for ck, v in pairs(liveGuide) do
                 resolvedMap[ck] = v
                 liveCountMap[ck] = v
+                sessionFreshVal[ck] = v
             end
             for t in pairs(trackedMatTables) do
                 if type(t) == "table" and rawget(t, "Type") == "Material" then
@@ -11795,6 +11824,7 @@ do
                             if prevTVal ~= nil and cInt ~= prevTVal then
                                 tableLastVal[t] = cInt
                                 liveTableByKey[ck] = t
+                                sessionFreshVal[ck] = cInt
                                 if liveGuide[ck] == nil then
                                     resolvedMap[ck] = cInt
                                     liveCountMap[ck] = cInt
@@ -11832,6 +11862,7 @@ do
             end
             local rawSets = {}
             local singleTableCandidate = {}
+            local newlyAllocatedVal = {}
             local sawAny, hasAmbiguous = false, false
             local ok, gcList = pcall(getgc, true)
             if ok and type(gcList) == "table" then
@@ -11844,13 +11875,19 @@ do
                             local ck = canonicalKey(name)
                             if ck ~= "" then
                                 local cInt = math.floor(count)
-                                local isNewPtr = (trackedMatTables[t] == nil)
+                                local isBrandNewPtr = (seenGcTables[t] == nil)
+                                seenGcTables[t] = true
                                 trackedMatTables[t] = true
+
                                 local prevTVal = tableLastVal[t]
                                 if prevTVal ~= nil and prevTVal ~= cInt then
                                     liveTableByKey[ck] = t
-                                elseif isNewPtr and firstDone then
+                                    newlyAllocatedVal[ck] = cInt
+                                    sessionFreshVal[ck] = cInt
+                                elseif isBrandNewPtr and firstDone then
                                     liveTableByKey[ck] = t
+                                    newlyAllocatedVal[ck] = cInt
+                                    sessionFreshVal[ck] = cInt
                                 end
                                 tableLastVal[t] = cInt
 
@@ -11871,7 +11908,7 @@ do
                             end
                         end
                     end
-                    if (i % 15000 == 0) and (os.clock() - sliceStart >= 0.0012) then
+                    if (i % 10000 == 0) and (os.clock() - sliceStart >= 0.0007) then
                         task.wait()
                         sliceStart = os.clock()
                     end
@@ -11880,6 +11917,7 @@ do
 
             local liveGuide = (hasAmbiguous or firstDone) and readLiveModuleMaterialCounts() or nil
             local nextResolved = {}
+            local anyChanged = false
             for ck, set in pairs(rawSets) do
                 if singleTableCandidate[ck] then
                     liveTableByKey[ck] = singleTableCandidate[ck]
@@ -11891,6 +11929,8 @@ do
                 local liveRefCnt = (type(liveRef) == "table" and rawget(liveRef, "Type") == "Material") and tonumber(rawget(liveRef, "Count")) or nil
                 if #list == 1 then
                     chosen = list[1]
+                elseif newlyAllocatedVal[ck] ~= nil and set[newlyAllocatedVal[ck]] ~= nil then
+                    chosen = newlyAllocatedVal[ck]
                 elseif liveGuide and liveGuide[ck] ~= nil and set[liveGuide[ck]] ~= nil then
                     chosen = liveGuide[ck]
                 elseif liveRefCnt ~= nil and set[math.floor(liveRefCnt)] ~= nil then
@@ -11916,12 +11956,18 @@ do
                         chosen = list[#list]
                     end
                 end
+                if resolvedMap[ck] ~= chosen then
+                    anyChanged = true
+                end
                 liveCountMap[ck] = chosen
                 nextResolved[ck] = chosen
             end
 
             for ck in pairs(liveCountMap) do
-                if not rawSets[ck] then liveCountMap[ck] = nil end
+                if not rawSets[ck] then
+                    liveCountMap[ck] = nil
+                    anyChanged = true
+                end
             end
 
             prevRawSets = rawSets
@@ -11930,6 +11976,11 @@ do
             firstDone = true
             lastScanClock = os.clock()
             LastGcMatScanAt = tick()
+            if anyChanged and RefreshInventoryCardsUI then
+                task.defer(function()
+                    pcall(RefreshInventoryCardsUI, false)
+                end)
+            end
         end
 
         ClearGcMaterialKey = function(rawName)
@@ -11938,13 +11989,26 @@ do
                 liveCountMap[ck] = 0
                 resolvedMap[ck] = nil
                 liveTableByKey[ck] = nil
+                sessionFreshVal[ck] = nil
             end
         end
 
+        ResetGcMaterialPostCraft = function()
+            table.clear(sessionFreshVal)
+            table.clear(liveTableByKey)
+            lastScanClock = -999
+            LastGcMatScanAt = 0
+        end
+
         ReadGcMaterialCount = function(itemName, forceFresh)
-            if type(getgc) ~= "function" then return 0, false, false end
+            if type(getgc) ~= "function" then return 0, false, false, false end
+            if LastGcMatScanAt == 0 then
+                lastScanClock = -999
+            end
             local now = os.clock()
             local ck = canonicalKey(itemName)
+            local activeM1 = (Farming == true)
+
             if not firstDone then
                 if not scanning then
                     scanning = true
@@ -11956,31 +12020,48 @@ do
                 end
             else
                 pcall(readTrackedMaterialCountsInstant)
-                local inCombat = (Farming == true) or (getgenv().__InZoneMobFarm == true)
-                local minInterval = inCombat and 45.0 or (forceFresh and 12.0 or 25.0)
-                if not scanning and (not inCombat or resolvedMap[ck] == nil) and (now - lastScanClock >= minInterval) then
+                local minInterval = activeM1 and (forceFresh and 1.1 or 2.0) or (forceFresh and 0.45 or 1.6)
+                if not scanning and (now - lastScanClock >= minInterval) then
                     scanning = true
                     task.spawn(function()
                         pcall(runGcScan)
                         scanning = false
                     end)
                 end
-                if LastGcMatScanAt == 0 then
-                    LastGcMatScanAt = tick()
+                if forceFresh and not activeM1 and scanning then
+                    local w = os.clock() + 0.55
+                    while scanning and os.clock() < w do
+                        task.wait(0.02)
+                    end
                 end
             end
 
+            local hasSessionFresh = (ck ~= "" and sessionFreshVal[ck] ~= nil)
             if ck ~= "" and resolvedMap[ck] ~= nil then
-                return resolvedMap[ck], true, hasAnyMat
+                return resolvedMap[ck], true, hasAnyMat, hasSessionFresh
             end
-            return 0, false, hasAnyMat
+            return 0, false, hasAnyMat, false
         end
+    end
+
+    local function LookupServerCountVariants(mapTbl, itemName)
+        if type(mapTbl) ~= "table" or type(itemName) ~= "string" then return 0 end
+        local low = string.lower(itemName):gsub("^%s+", ""):gsub("%s+$", "")
+        if low == "" then return 0 end
+        local sing = (low:sub(-1) == "s" and low:sub(-2) ~= "ss" and #low > 3) and low:sub(1, -2) or low
+        local plur = sing .. "s"
+        local best = 0
+        for _, form in ipairs({ low, sing, plur }) do
+            local c1 = mapTbl[form] or 0
+            local c2 = mapTbl[form:gsub("%s+", "")] or 0
+            local c3 = mapTbl[form:gsub("[^%w]", "")] or 0
+            best = math.max(best, c1, c2, c3)
+        end
+        return best
     end
 
     local function ReadSingleMaterialCount(itemName, forceFresh)
         local targetLow = string.lower(tostring(itemName or ""))
-        local targetCompact = targetLow:gsub("%s+", "")
-        local targetAlpha = targetLow:gsub("[^%w]", "")
         if targetLow == "" then return 0 end
         if targetLow == "volcanic magnet" and CraftedMagnetSessionFlag then return 1 end
 
@@ -11989,17 +12070,43 @@ do
         end
 
         local isStackable = STACKABLE_MATERIALS[targetLow] == true
-        local ctrlExists, _, _, tilesPopulated = ScanControllerItem(itemName, false)
 
-        if tilesPopulated and not ctrlExists then
+        -- Ưu tiên 1: Đọc trực tiếp kho Server qua getInventory (chuẩn 100% cả khi tăng mới từ 0 lẫn khi trừ sau Craft mà không cần thoát game vào lại)
+        local invMap, serverReady, explicitMap, serverHasStacks = FetchServerInventory(forceFresh == true)
+        if serverReady and serverHasStacks then
+            local srvExplicit = LookupServerCountVariants(explicitMap, itemName)
+            if srvExplicit > 0 then
+                return isStackable and srvExplicit or 1
+            end
+            local srvAny = LookupServerCountVariants(invMap, itemName)
+            if srvAny > 0 then
+                return isStackable and srvAny or 1
+            end
             ClearGcMaterialKey(itemName)
             return 0
         end
+
+        -- Ưu tiên 2 (Dự phòng BFNew khi getInventory rỗng): Kiểm tra Controller Tile + GC thời gian thực
+        local ctrlExists, _, _, tilesPopulated = ScanControllerItem(itemName, false)
         if ctrlExists and not isStackable then
             return 1
         end
+        if ctrlExists then
+            local _, ctrlCount = ScanControllerItem(itemName, true)
+            if ctrlCount > 0 then
+                return ctrlCount
+            end
+        end
 
-        local gcCount, gcFound, gcHasAny = ReadGcMaterialCount(itemName, forceFresh == true)
+        local gcCount, gcFound, gcHasAny, gcSessionFresh = ReadGcMaterialCount(itemName, forceFresh == true)
+        if tilesPopulated and not ctrlExists then
+            if gcFound and gcSessionFresh and gcCount > 0 then
+                return gcCount
+            end
+            ClearGcMaterialKey(itemName)
+            return 0
+        end
+
         if gcFound then
             return gcCount
         end
@@ -12007,34 +12114,24 @@ do
             return 0
         end
 
-        if ctrlExists then
-            local _, ctrlCount = ScanControllerItem(itemName, true)
-            if ctrlCount > 0 then return ctrlCount end
-            local invMap, serverReady = FetchServerInventory(forceFresh == true)
-            if serverReady then
-                local serverCount = invMap[targetLow] or invMap[targetCompact] or invMap[targetAlpha] or 0
-                return (serverCount > 0) and serverCount or 1
-            end
-            return 1
-        end
-
-        local invMap, serverReady = FetchServerInventory(forceFresh == true)
         if serverReady then
-            return invMap[targetLow] or invMap[targetCompact] or invMap[targetAlpha] or 0
+            local serverCount = LookupServerCountVariants(invMap, itemName)
+            if serverCount > 0 then return serverCount end
         end
-        return 0
+        return ctrlExists and 1 or 0
     end
 
     ReadExactInventoryCount = function(itemName, forceFresh)
         local targetLow = string.lower(tostring(itemName or ""))
         if targetLow == "" then return 0 end
         if forceFresh then
-            if Farming or getgenv().__InZoneMobFarm == true then
-                FetchServerInventory(false)
+            if Farming == true then
+                FetchServerInventory(true)
             else
                 CachedServiceTables = nil
                 InvalidateInventoryCache()
                 LastGcMatScanAt = 0
+                FetchServerInventory(true)
             end
         end
 
@@ -12049,8 +12146,14 @@ do
             end
         end
 
-        if targetLow == "dragon egg" and (tonumber(MaterialCountCache.__minDragonEggs) or 0) > bestCount then
-            bestCount = tonumber(MaterialCountCache.__minDragonEggs) or bestCount
+        if targetLow == "dragon egg" then
+            local minEggVal = tonumber(MaterialCountCache.__minDragonEggs) or 0
+            local minEggExp = tonumber(MaterialCountCache.__minDragonEggsUntil) or 0
+            if minEggVal > bestCount and tick() < minEggExp then
+                bestCount = minEggVal
+            elseif tick() >= minEggExp then
+                MaterialCountCache.__minDragonEggs = nil
+            end
         end
         MaterialCountCache[targetLow] = bestCount
         return bestCount
@@ -12070,22 +12173,16 @@ do
         else
             InitInventoryModules(0.5)
         end
-        local c1, _, _, pop = ScanControllerItem(weaponName, false)
+        local c1 = ScanControllerItem(weaponName, false)
         local c2 = (not c1 and spaced ~= weaponName) and select(1, ScanControllerItem(spaced, false)) or false
         if c1 or c2 then
             CraftedWeaponsSession[norm] = true
             return true
         end
-        if pop then
-            return false
-        end
         local invMap, serverReady = FetchServerInventory(false)
         if serverReady and ((invMap[targetLow] or invMap[norm] or invMap[string.lower(spaced)] or 0) >= 1) then
             CraftedWeaponsSession[norm] = true
             return true
-        end
-        if pop or serverReady then
-            return false
         end
         return false
     end
@@ -12222,7 +12319,13 @@ do
     end
 
     RefreshInventoryCardsUI = function(forceFresh)
-        local scrap  = ReadExactInventoryCount("Scrap Metal", forceFresh)
+        if forceFresh then
+            if Farming ~= true then
+                InvalidateInventoryCache()
+            end
+            FetchServerInventory(true)
+        end
+        local scrap  = ReadExactInventoryCount("Scrap Metal", false)
         local ember  = ReadExactInventoryCount("Blaze Ember", false)
         local magnet = ReadExactInventoryCount("Volcanic Magnet", false)
         local egg    = ReadExactInventoryCount("Dragon Egg", false)
@@ -12466,6 +12569,9 @@ local function CollectNearbyBlazeEmbers()
                         end)
                     end
 
+                    if step == 6 or step == 12 then
+                        FetchServerInventory(false)
+                    end
                     task.wait(0.04)
                     if step >= 2 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
                         break
@@ -13100,17 +13206,17 @@ local EnsureVolcanicMagnet
                     roamWaitSec   = 0.45,
                     filter        = isScrapMob,
                     isDone = function()
-                        if os.clock() - lastScrapFreshAt >= 3.0 then
+                        local forceNow = (os.clock() - lastScrapFreshAt >= 1.6)
+                        if forceNow then
                             lastScrapFreshAt = os.clock()
-                            FetchServerInventory(false)
                         end
-                        local cur = GetMaterialCount("Scrap Metal", false)
+                        local cur = GetMaterialCount("Scrap Metal", forceNow)
                         SetDojoProgress("Cày Scrap Metal - Jungle Pirate (Volcanic Magnet)", cur, scrapNeed)
                         return cur >= scrapNeed
                     end,
                     onKill = function()
-                        FetchServerInventory(false)
-                        local cur = GetMaterialCount("Scrap Metal", false)
+                        lastScrapFreshAt = os.clock()
+                        local cur = GetMaterialCount("Scrap Metal", true)
                         SetDojoProgress("Cày Scrap Metal - Jungle Pirate (Volcanic Magnet)", cur, scrapNeed)
                         SetDojoStatus(string.format("🔩 [Gom Quái + Auto Hop] Jungle Pirate -> Scrap Metal: %d/%d...", cur, scrapNeed))
                     end,
@@ -14043,6 +14149,7 @@ local EnsureVolcanicMagnet
                         end
                     end
 
+                    if ResetGcMaterialPostCraft then ResetGcMaterialPostCraft() end
                     InvalidateInventoryCache()
                     CachedServiceTables = nil
                     LastGcMatScanAt = 0
@@ -14090,6 +14197,8 @@ local EnsureVolcanicMagnet
                     local craftOk, craftRes = pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
                     print("[CRAFT WEAPON]", keyName, "->", craftOk, craftRes)
                     MaterialCountCache.__minDragonEggs = nil
+                    MaterialCountCache.__minDragonEggsUntil = nil
+                    if ResetGcMaterialPostCraft then ResetGcMaterialPostCraft() end
                     InvalidateInventoryCache()
                     CachedServiceTables = nil
                     LastGcMatScanAt = 0
@@ -14171,17 +14280,17 @@ local EnsureVolcanicMagnet
                 roamWaitSec = 0.45,
                 filter      = isScaleMob,
                 isDone = function()
-                    if os.clock() - lastScaleFreshAt >= 3.0 then
+                    local forceNow = (os.clock() - lastScaleFreshAt >= 1.6)
+                    if forceNow then
                         lastScaleFreshAt = os.clock()
-                        FetchServerInventory(false)
                     end
-                    local c = GetMaterialCount("Dragon Scale", false)
+                    local c = GetMaterialCount("Dragon Scale", forceNow)
                     SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
                     return c >= needScales
                 end,
                 onKill = function()
-                    FetchServerInventory(false)
-                    local c = GetMaterialCount("Dragon Scale", false)
+                    lastScaleFreshAt = os.clock()
+                    local c = GetMaterialCount("Dragon Scale", true)
                     SetDojoProgress("Cày Dragon Scale [Black]", c, needScales)
                     SetDojoStatus(string.format("🐉 [Gom Quái + Auto Hop] Đang cày Dragon Scale: %d/%d...", c, needScales))
                 end,
@@ -17815,6 +17924,7 @@ local RunBlackBeltVolcano = (function()
                                 if newEggCnt > baseEggs or fb == "obtained" or (eggPromptTriggered and promptGone and not fb) then
                                     gotEggThisIsland = true
                                     MaterialCountCache.__minDragonEggs = math.max(tonumber(MaterialCountCache.__minDragonEggs) or 0, baseEggs + 1)
+                                    MaterialCountCache.__minDragonEggsUntil = tick() + 8.0
                                     RefreshInventoryCardsUI(true)
                                     SetDojoStatus("🥚 Đã nhặt thành công Dragon Egg! Tiếp tục nhặt hết Xương khủng long...")
                                     break
@@ -17872,6 +17982,7 @@ local RunBlackBeltVolcano = (function()
                         end
                     end
                 end
+                GetMaterialCount("Dinosaur Bones", true)
             end
 
             local remainBones = FindDinosaurBones(islandModel, relicPos)
@@ -24535,6 +24646,7 @@ local function StartLiveDojoUiSync()
         end
         while task.wait(4.5) do
             if getgenv().ManualJoiningJobId ~= true and getgenv().DojoInventoryAuthoritative == true then
+                pcall(FetchServerInventory, false)
                 pcall(RefreshAllBeltsUI, false)
             end
         end
