@@ -27,7 +27,152 @@ repeat task.wait()
 until game.Players.LocalPlayer
 
 local Players = game:GetService("Players")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualInputManager, SafeFireSignal
+do
+    local RawVIM = nil
+    pcall(function()
+        RawVIM = game:GetService("VirtualInputManager")
+    end)
+
+    local SetThreadIdFn = (type(setthreadidentity) == "function" and setthreadidentity)
+        or (type(setidentity) == "function" and setidentity)
+        or (type(set_thread_identity) == "function" and set_thread_identity)
+        or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
+        or nil
+    local GetThreadIdFn = (type(getthreadidentity) == "function" and getthreadidentity)
+        or (type(getidentity) == "function" and getidentity)
+        or (type(get_thread_identity) == "function" and get_thread_identity)
+        or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
+        or nil
+
+    local InitialThreadId = 8
+    if GetThreadIdFn then
+        local okId, curId = pcall(GetThreadIdFn)
+        if okId and type(curId) == "number" and curId >= 6 then
+            InitialThreadId = curId
+        end
+    end
+
+    -- Cô lập firesignal sang luồng phụ dùng 1 lần để không làm tụt SecurityCapabilities của luồng chính trên Roblox v30 / LDPlayer
+    SafeFireSignal = function(sig, ...)
+        if type(firesignal) ~= "function" or not sig then
+            return false
+        end
+        local args = table.pack(...)
+        local done, okCall = false, false
+        task.spawn(function()
+            okCall = pcall(function()
+                firesignal(sig, table.unpack(args, 1, args.n))
+            end)
+            done = true
+        end)
+        local deadline = os.clock() + 0.08
+        while not done and os.clock() < deadline do
+            task.wait()
+        end
+        if SetThreadIdFn then
+            pcall(SetThreadIdFn, InitialThreadId)
+        end
+        return okCall
+    end
+    getgenv().DojoSafeFireSignal = SafeFireSignal
+
+    local VK_BY_KEYCODE = {
+        [Enum.KeyCode.Z] = 0x5A,
+        [Enum.KeyCode.X] = 0x58,
+        [Enum.KeyCode.C] = 0x43,
+        [Enum.KeyCode.V] = 0x56,
+        [Enum.KeyCode.F] = 0x46,
+        [Enum.KeyCode.E] = 0x45,
+        [Enum.KeyCode.Space] = 0x20,
+    }
+
+    -- Khởi tạo sẵn Coroutine giữ nguyên quyền RobloxScript từ đầu phiên chạy (không bao giờ gọi firesignal bên trong Coroutine này)
+    local VIM_Coroutine = coroutine.create(function(cmd, a, b, c, d, e, f)
+        while true do
+            local ok = false
+            if cmd ~= "noop" and RawVIM then
+                if SetThreadIdFn then
+                    pcall(SetThreadIdFn, InitialThreadId)
+                end
+                if cmd == "key" then
+                    ok = pcall(RawVIM.SendKeyEvent, RawVIM, a, b, c, d)
+                elseif cmd == "mousebtn" then
+                    ok = pcall(RawVIM.SendMouseButtonEvent, RawVIM, a, b, c, d, e, f)
+                elseif cmd == "mousemove" then
+                    ok = pcall(RawVIM.SendMouseMoveEvent, RawVIM, a, b, c)
+                end
+            end
+            cmd, a, b, c, d, e, f = coroutine.yield(ok)
+        end
+    end)
+    pcall(coroutine.resume, VIM_Coroutine, "noop")
+
+    VirtualInputManager = {}
+
+    function VirtualInputManager:SendKeyEvent(isDown, keyCode, isRepeated, layer)
+        if VIM_Coroutine and coroutine.status(VIM_Coroutine) == "suspended" then
+            local coOk, vimOk = coroutine.resume(VIM_Coroutine, "key", isDown, keyCode, isRepeated, layer)
+            if coOk and vimOk then
+                return true
+            end
+        end
+        if SetThreadIdFn then pcall(SetThreadIdFn, InitialThreadId) end
+        if RawVIM and pcall(RawVIM.SendKeyEvent, RawVIM, isDown, keyCode, isRepeated, layer) then
+            return true
+        end
+        local vk = VK_BY_KEYCODE[keyCode]
+        if vk then
+            if isDown and type(keypress) == "function" then
+                return pcall(keypress, vk)
+            elseif (not isDown) and type(keyrelease) == "function" then
+                return pcall(keyrelease, vk)
+            end
+        end
+        return false
+    end
+
+    function VirtualInputManager:SendMouseMoveEvent(x, y, layer)
+        if VIM_Coroutine and coroutine.status(VIM_Coroutine) == "suspended" then
+            local coOk, vimOk = coroutine.resume(VIM_Coroutine, "mousemove", x, y, layer)
+            if coOk and vimOk then
+                return true
+            end
+        end
+        if SetThreadIdFn then pcall(SetThreadIdFn, InitialThreadId) end
+        if RawVIM and pcall(RawVIM.SendMouseMoveEvent, RawVIM, x, y, layer) then
+            return true
+        end
+        if type(mousemoveabs) == "function" then
+            return pcall(mousemoveabs, x, y)
+        end
+        return false
+    end
+
+    function VirtualInputManager:SendMouseButtonEvent(x, y, button, isDown, layer, repeatCount)
+        if VIM_Coroutine and coroutine.status(VIM_Coroutine) == "suspended" then
+            local coOk, vimOk = coroutine.resume(VIM_Coroutine, "mousebtn", x, y, button, isDown, layer, repeatCount)
+            if coOk and vimOk then
+                return true
+            end
+        end
+        if SetThreadIdFn then pcall(SetThreadIdFn, InitialThreadId) end
+        if RawVIM and pcall(RawVIM.SendMouseButtonEvent, RawVIM, x, y, button, isDown, layer, repeatCount) then
+            return true
+        end
+        if type(mousemoveabs) == "function" then
+            pcall(mousemoveabs, x, y)
+        end
+        if button == 0 then
+            if isDown and type(mouse1press) == "function" then
+                return pcall(mouse1press)
+            elseif (not isDown) and type(mouse1release) == "function" then
+                return pcall(mouse1release)
+            end
+        end
+        return false
+    end
+end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
@@ -73,8 +218,8 @@ do
                     or obj:FindFirstAncestorWhichIsA("GuiButton")
                     or obj:FindFirstChildWhichIsA("GuiButton", true)
                 if btn and type(firesignal) == "function" then
-                    pcall(firesignal, btn.Activated)
-                    pcall(firesignal, btn.MouseButton1Click)
+                    SafeFireSignal(btn.Activated)
+                    SafeFireSignal(btn.MouseButton1Click)
                     return true
                 end
             end
@@ -150,8 +295,8 @@ do
                 local btn = FindChooseTeamButton(SelectedTeam)
                 if btn then
                     if type(firesignal) == "function" then
-                        pcall(firesignal, btn.Activated)
-                        pcall(firesignal, btn.MouseButton1Click)
+                        SafeFireSignal(btn.Activated)
+                        SafeFireSignal(btn.MouseButton1Click)
                     end
                     pcall(function() btn:Activate() end)
                 elseif TeamRemote then
@@ -1498,27 +1643,73 @@ do
     end
 end
 
+local NON_MASTERY_VALUE_NAMES = {
+    ["ammo"] = true, ["maxammo"] = true, ["cooldown"] = true, ["damage"] = true,
+    ["range"] = true, ["speed"] = true, ["price"] = true, ["cost"] = true,
+    ["id"] = true, ["itemid"] = true, ["reload"] = true, ["reloadtime"] = true,
+}
+
 local function mas(tool)
     if not tool then
         return 0
     end
+    local k3 = string.lower(tostring(tool.Name or "")):gsub("[^%w]", "")
+    local function syncMap(val)
+        if k3 ~= "" and val > 0 then
+            getgenv().DojoWeaponMasteryMap = getgenv().DojoWeaponMasteryMap or {}
+            if val > (tonumber(getgenv().DojoWeaponMasteryMap[k3]) or 0) then
+                getgenv().DojoWeaponMasteryMap[k3] = val
+            end
+        end
+        return val
+    end
+
     local lv = tool:FindFirstChild("Level") or tool:FindFirstChild("Mastery")
     if lv and (lv:IsA("IntValue") or lv:IsA("NumberValue")) then
-        return tonumber(lv.Value) or 0
+        return syncMap(tonumber(lv.Value) or 0)
     end
-    for _, ch in ipairs(tool:GetChildren()) do
-        if ch:IsA("IntValue") or ch:IsA("NumberValue") then
-            return tonumber(ch.Value) or 0
-        end
-    end
-    for _, v in ipairs(tool:GetDescendants()) do
-        if (v:IsA("IntValue") or v:IsA("NumberValue")) and string.lower(v.Name) == "level" then
-            return tonumber(v.Value) or 0
-        end
+    local attrLv = tonumber(tool:GetAttribute("Level") or tool:GetAttribute("Mastery"))
+    if attrLv and attrLv > 0 then
+        return syncMap(attrLv)
     end
     for _, v in ipairs(tool:GetDescendants()) do
         if v:IsA("IntValue") or v:IsA("NumberValue") then
-            return tonumber(v.Value) or 0
+            local low = string.lower(v.Name)
+            if low == "level" or low == "mastery" then
+                return syncMap(tonumber(v.Value) or 0)
+            end
+        end
+    end
+
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local skills = pg and pg:FindFirstChild("Main") and pg.Main:FindFirstChild("Skills")
+    local tf = skills and skills:FindFirstChild(tool.Name)
+    if tf then
+        for _, nodeName in ipairs({ "Mastery", "Title", "Level" }) do
+            local node = tf:FindFirstChild(nodeName)
+            local lbl = node and (node:IsA("TextLabel") and node or node:FindFirstChildWhichIsA("TextLabel", true))
+            if lbl then
+                local txt = tostring(lbl.Text or "")
+                local n = tonumber(txt:match("[Mm]astery%s*:?%s*(%d+)")) or tonumber(txt:match("^%s*(%d+)%s*$"))
+                if n and n >= 1 and n <= 600 then
+                    return syncMap(n)
+                end
+            end
+        end
+    end
+
+    local mapTbl = getgenv().DojoWeaponMasteryMap
+    if type(mapTbl) == "table" and k3 ~= "" and tonumber(mapTbl[k3]) then
+        return tonumber(mapTbl[k3]) or 0
+    end
+
+    -- Dự phòng cuối chỉ xét IntValue con trực tiếp của Tool (1..600), tuyệt đối không quét NumberValue/GetDescendants tránh đọc nhầm súng Mastery 1
+    for _, ch in ipairs(tool:GetChildren()) do
+        if ch:IsA("IntValue") and not NON_MASTERY_VALUE_NAMES[string.lower(ch.Name)] then
+            local v = tonumber(ch.Value) or 0
+            if v >= 1 and v <= 600 then
+                return v
+            end
         end
     end
     return 0
@@ -4439,6 +4630,10 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
                                 local k3 = string.lower(nm):gsub("[^%w]", "")
                                 local itemMas = tonumber(item.Mastery or item.Level or 0) or 0
                                 if itemMas > 0 then
+                                    getgenv().DojoWeaponMasteryMap = getgenv().DojoWeaponMasteryMap or {}
+                                    if itemMas > (tonumber(getgenv().DojoWeaponMasteryMap[k3]) or 0) then
+                                        getgenv().DojoWeaponMasteryMap[k3] = itemMas
+                                    end
                                     if k3 == "dragonheart" then
                                         getgenv().CurrentDragonheartMastery = math.max(tonumber(getgenv().CurrentDragonheartMastery) or 0, itemMas)
                                     elseif k3 == "dragonstorm" then
@@ -5171,10 +5366,10 @@ local function ClickGuiButton(btn)
         or btn
 
     if targetBtn:IsA("GuiButton") and type(firesignal) == "function" then
-        -- Dùng trực tiếp firesignal của Delta để truyền đủ InputObject, KHÔNG dùng conn:Fire() tránh làm sập khung '+' thành ô đen
-        local ok = pcall(firesignal, targetBtn.Activated)
+        -- Gọi qua SafeFireSignal trên luồng phụ để không làm mất quyền SendKeyEvent của luồng chính
+        local ok = SafeFireSignal(targetBtn.Activated)
         if ok then return end
-        local ok2 = pcall(firesignal, targetBtn.MouseButton1Click)
+        local ok2 = SafeFireSignal(targetBtn.MouseButton1Click)
         if ok2 then return end
     end
 
@@ -14326,16 +14521,20 @@ local EnsureVolcanicMagnet
             local pg = LocalPlayer:FindFirstChild("PlayerGui")
             local main = pg and pg:FindFirstChild("Main")
             local skills = main and main:FindFirstChild("Skills")
+            if skills and not skills.Visible then
+                pcall(function() skills.Visible = true end)
+            end
             local tf = skills and skills:FindFirstChild(tool.Name)
             local kf = tf and tf:FindFirstChild(keyStr)
             if tf and not kf and tf:FindFirstChild("Z") then
                 return false
             end
-            local cdBar = kf and kf:FindFirstChild("Cooldown")
-            if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible and cdBar.BackgroundTransparency < 0.95 then
-                local kfW = (kf:IsA("GuiObject") and kf.AbsoluteSize.X > 12) and kf.AbsoluteSize.X or 100
-                if cdBar.AbsoluteSize.X > math.max(8, kfW * 0.08) and cdBar.AbsoluteSize.Y > 4 then
-                    return false
+            if tf and tf:IsA("GuiObject") and tf.Visible and kf and kf:IsA("GuiObject") and kf.Visible and kf.AbsoluteSize.X > 12 then
+                local cdBar = kf:FindFirstChild("Cooldown")
+                if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible and cdBar.BackgroundTransparency < 0.95 then
+                    if cdBar.AbsoluteSize.X > math.max(8, kf.AbsoluteSize.X * 0.08) and cdBar.AbsoluteSize.Y > 4 then
+                        return false
+                    end
                 end
             end
             return true
@@ -14658,16 +14857,19 @@ local EnsureVolcanicMagnet
 
                                         SetTreeAimLockActive(true)
                                         lockTreeAim(true)
-                                        VirtualInputManager:SendKeyEvent(true, kInfo.code, false, game)
-                                        task.wait(0.12)
-                                        lockTreeAim(true)
-                                        VirtualInputManager:SendKeyEvent(false, kInfo.code, false, game)
-                                        task.wait(0.05)
+                                        local sentTreeKey = VirtualInputManager:SendKeyEvent(true, kInfo.code, false, game)
+                                        if sentTreeKey then
+                                            task.wait(0.12)
+                                            lockTreeAim(true)
+                                            VirtualInputManager:SendKeyEvent(false, kInfo.code, false, game)
+                                            task.wait(0.05)
+                                        end
 
                                         local enAfter = enObj and tonumber(enObj.Value) or nil
                                         local isBusy = ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true
-                                        if not isBusy and not (enBefore and enAfter and enAfter < enBefore) and type(getgenv().DojoTriggerMobileSkill) == "function" then
-                                            getgenv().DojoTriggerMobileSkill(tool, kInfo.str, 0.12, function()
+                                        local treeBrokeNow = not IsTreeEntryIntact(targetEntry)
+                                        if not treeBrokeNow and not isBusy and not (enBefore and enAfter and enAfter < enBefore) and type(getgenv().DojoTriggerMobileSkill) == "function" then
+                                            getgenv().DojoTriggerMobileSkill(tool, kInfo.str, 0.13, function()
                                                 lockTreeAim(false)
                                             end)
                                         end
@@ -17254,9 +17456,10 @@ local RunBlackBeltVolcano = (function()
         end
 
         local dur = math.max(tonumber(holdSec) or 0.12, 0.05)
-        pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
-        end)
+        local sentDown = VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
+        if not sentDown then
+            return false
+        end
         local holdEnd = tick() + dur
         while tick() < holdEnd do
             if type(onHoldStepFn) == "function" then
@@ -17264,9 +17467,7 @@ local RunBlackBeltVolcano = (function()
             end
             task.wait(0.025)
         end
-        pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
-        end)
+        VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
         return true
     end
 
@@ -17293,14 +17494,21 @@ local RunBlackBeltVolcano = (function()
         local ch0 = LocalPlayer.Character
         local enObj0 = ch0 and ch0:FindFirstChild("Energy")
         local enBefore = enObj0 and tonumber(enObj0.Value) or nil
+        local dur = math.max(tonumber(holdSec) or 0.12, 0.06)
 
         -- Nếu mỗi chiêu có nút Use riêng ngay trên dòng chiêu thì bấm thẳng;
         -- nếu dùng nút Use chung trên Mobile UI LDPlayer thì chọn đúng ô chiêu (Z/X/C) trước rồi mới bấm giữ nút Use
         if dedicatedRowUse and useBtn then
-            TapGuiObjectSingle(useBtn, holdSec, onHoldStepFn)
+            TapGuiObjectSingle(useBtn, dur, onHoldStepFn)
         else
             if slotBtn and slotBtn ~= useBtn then
-                TapGuiObjectSingle(slotBtn, 0.05, onHoldStepFn)
+                local tappedSlot = TapGuiObjectSingle(slotBtn, 0.05, onHoldStepFn)
+                if not tappedSlot and slotBtn:IsA("GuiButton") then
+                    SafeFireSignal(slotBtn.MouseButton1Down)
+                    SafeFireSignal(slotBtn.MouseButton1Up)
+                    SafeFireSignal(slotBtn.Activated)
+                    SafeFireSignal(slotBtn.MouseButton1Click)
+                end
                 local waitReveal = tick() + 0.06
                 while tick() < waitReveal do
                     if type(onHoldStepFn) == "function" then
@@ -17322,16 +17530,30 @@ local RunBlackBeltVolcano = (function()
                 return false
             end
             if finalTarget ~= slotBtn or not slotBtn then
-                TapGuiObjectSingle(finalTarget, holdSec, onHoldStepFn)
+                TapGuiObjectSingle(finalTarget, dur, onHoldStepFn)
             end
         end
 
-        -- Dự phòng tuần tự (không bắn chồng cùng lúc) nếu vùng chạm bị che bởi lớp UI khác
+        -- Dự phòng giữ/nhả MouseButton1Down -> MouseButton1Up qua SafeFireSignal khi Executor chặn SendKeyEvent / SendMouseButtonEvent
         if not DidMobileSkillActivateNow(tool, keyStr, enBefore) then
-            local sigBtn = (useBtn and useBtn:IsA("GuiButton") and useBtn) or (slotBtn and slotBtn:IsA("GuiButton") and slotBtn) or nil
-            if sigBtn and type(firesignal) == "function" then
-                pcall(firesignal, sigBtn.Activated)
-                pcall(firesignal, sigBtn.MouseButton1Click)
+            local sigBtn = (useBtn and useBtn:IsA("GuiButton") and useBtn)
+                or (slotBtn and slotBtn:IsA("GuiButton") and slotBtn)
+                or nil
+            if sigBtn then
+                SafeFireSignal(sigBtn.MouseButton1Down)
+                local holdEnd = tick() + dur
+                while tick() < holdEnd do
+                    if type(onHoldStepFn) == "function" then
+                        onHoldStepFn()
+                    end
+                    task.wait(0.025)
+                end
+                SafeFireSignal(sigBtn.MouseButton1Up)
+                task.wait(0.03)
+                if not DidMobileSkillActivateNow(tool, keyStr, enBefore) then
+                    SafeFireSignal(sigBtn.Activated)
+                    SafeFireSignal(sigBtn.MouseButton1Click)
+                end
             end
         end
 
@@ -20146,8 +20368,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             or obj
 
         if targetBtn:IsA("GuiButton") and type(firesignal) == "function" then
-            pcall(firesignal, targetBtn.Activated)
-            pcall(firesignal, targetBtn.MouseButton1Click)
+            SafeFireSignal(targetBtn.Activated)
+            SafeFireSignal(targetBtn.MouseButton1Click)
             task.wait(0.15)
         end
 
@@ -20328,8 +20550,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 or obj:FindFirstAncestorWhichIsA("GuiButton")
                                 or (obj.Parent and obj.Parent:FindFirstChildWhichIsA("GuiButton", true))
                             if btn and type(firesignal) == "function" then
-                                pcall(firesignal, btn.Activated)
-                                pcall(firesignal, btn.MouseButton1Click)
+                                SafeFireSignal(btn.Activated)
+                                SafeFireSignal(btn.MouseButton1Click)
                                 triggered = true
                             end
                             local clickTarget = btn or obj
@@ -20632,6 +20854,32 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     local hum = Humanoid()
                     if not root or not hum or hum.Health <= 0 or (root.Position - DRAGON_WIZARD_POS.Position).Magnitude > 22 then
                         if not GoToDragonWizard() then break end
+                    end
+
+                    if rf and attempt == 1 then
+                        local fastSpOk, fastSpRes = pcall(function()
+                            return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" })
+                        end)
+                        local fastState = fastSpOk and InspectWizardRemoteData(fastSpRes) or nil
+                        if fastState == "already_learned" then
+                            SetWizardUiCompactMode(false)
+                            getgenv().DragonTetherCompleted = true
+                            SetDojoProgress("Dragon Tether (Dragon Wizard)", 2, 2)
+                            SetDojoStatus("✅ Đã có sẵn Dragon Tether -> Đi tìm Đảo Núi Lửa!")
+                            return true
+                        elseif fastSpOk and fastSpRes ~= false then
+                            task.wait(0.25)
+                            local fastLearnOk, fastLearnRes = pcall(function()
+                                return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "LearnTether" })
+                            end)
+                            if fastLearnOk and IsExplicitLearnSuccess(fastLearnRes) then
+                                SetWizardUiCompactMode(false)
+                                getgenv().DragonTetherCompleted = true
+                                SetDojoProgress("Dragon Tether (Dragon Wizard)", 2, 2)
+                                SetDojoStatus("✅ Đã học thành công Dragon Tether!")
+                                return true
+                            end
+                        end
                     end
 
                     local preLearned, _, preTetherBtn, _, preDraco, preNevermind = ScanDragonWizardGui()
@@ -21562,8 +21810,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         end
 
         if targetBtn and targetBtn:IsA("GuiButton") and targetBtn.AbsoluteSize.Y <= 105 and type(firesignal) == "function" then
-            pcall(firesignal, targetBtn.Activated)
-            pcall(firesignal, targetBtn.MouseButton1Click)
+            SafeFireSignal(targetBtn.Activated)
+            SafeFireSignal(targetBtn.MouseButton1Click)
             task.wait(0.08)
         end
 
@@ -22659,17 +22907,32 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             AimCharacterAndCameraAt(aimPos)
                             SyncToolMousePos(eqStorm, aimPos)
 
-                            VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
-                            local skillHoldEnd = tick() + holdKeySec
-                            while tick() < skillHoldEnd and mob.Parent and mobHum.Health > 0 do
-                                if mobHRP.Parent then
-                                    local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
-                                    AimCharacterAndCameraAt(liveAim)
-                                    SyncToolMousePos(eqStorm, liveAim)
+                            local keyStrV2 = (chosenKey == Enum.KeyCode.X) and "X" or "Z"
+                            local sentV2Key = VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
+                            if sentV2Key then
+                                local skillHoldEnd = tick() + holdKeySec
+                                while tick() < skillHoldEnd and mob.Parent and mobHum.Health > 0 do
+                                    if mobHRP.Parent then
+                                        local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
+                                        AimCharacterAndCameraAt(liveAim)
+                                        SyncToolMousePos(eqStorm, liveAim)
+                                    end
+                                    task.wait(0.05)
                                 end
-                                task.wait(0.05)
+                                VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
                             end
-                            VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
+                            if (not sentV2Key or not IsDragonstormSkillOnUiCooldown(eqStorm, keyStrV2))
+                                and mob.Parent and mobHum.Health > 0
+                                and type(getgenv().DojoTriggerMobileSkill) == "function"
+                            then
+                                getgenv().DojoTriggerMobileSkill(eqStorm, keyStrV2, holdKeySec, function()
+                                    if mobHRP.Parent then
+                                        local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
+                                        AimCharacterAndCameraAt(liveAim)
+                                        SyncToolMousePos(eqStorm, liveAim)
+                                    end
+                                end)
+                            end
                             holdBurstStartedAt = 0
                         end
                     end
@@ -24887,13 +25150,16 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if cachedLv and cachedLv.Parent then
                 return tonumber(cachedLv.Value) or 0
             end
-            local lv = tool:FindFirstChild("Level")
+            local lv = tool:FindFirstChild("Level") or tool:FindFirstChild("Mastery")
             if not (lv and (lv:IsA("IntValue") or lv:IsA("NumberValue"))) then
                 lv = nil
                 for _, ch in ipairs(tool:GetChildren()) do
-                    if ch:IsA("IntValue") or ch:IsA("NumberValue") then
-                        lv = ch
-                        break
+                    if ch:IsA("IntValue") and not NON_MASTERY_VALUE_NAMES[string.lower(ch.Name)] then
+                        local v = tonumber(ch.Value) or 0
+                        if v >= 1 and v <= 600 then
+                            lv = ch
+                            break
+                        end
                     end
                 end
             end
@@ -25418,16 +25684,34 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     skillToggle = 2
                                 end
 
+                                local keyStrH = (chosenKey == Enum.KeyCode.X) and "X" or "Z"
                                 AimCharacterAndCameraAt(aimPos)
-                                VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
-                                local skillHoldEnd = tick() + holdKeySec
-                                while tick() < skillHoldEnd and mob.Parent and mobHum.Health > 0 do
-                                    if mobHRP.Parent then
-                                        AimCharacterAndCameraAt(mobHRP.Position + Vector3.new(0, 1.0, 0))
+                                SyncToolMousePos(eqStorm, aimPos)
+                                local sentHKey = VirtualInputManager:SendKeyEvent(true, chosenKey, false, game)
+                                if sentHKey then
+                                    local skillHoldEnd = tick() + holdKeySec
+                                    while tick() < skillHoldEnd and mob.Parent and mobHum.Health > 0 do
+                                        if mobHRP.Parent then
+                                            local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
+                                            AimCharacterAndCameraAt(liveAim)
+                                            SyncToolMousePos(eqStorm, liveAim)
+                                        end
+                                        task.wait(0.05)
                                     end
-                                    task.wait(0.05)
+                                    VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
                                 end
-                                VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
+                                if (not sentHKey or not IsDragonstormSkillOnUiCooldown(eqStorm, keyStrH))
+                                    and mob.Parent and mobHum.Health > 0
+                                    and type(getgenv().DojoTriggerMobileSkill) == "function"
+                                then
+                                    getgenv().DojoTriggerMobileSkill(eqStorm, keyStrH, holdKeySec, function()
+                                        if mobHRP.Parent then
+                                            local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
+                                            AimCharacterAndCameraAt(liveAim)
+                                            SyncToolMousePos(eqStorm, liveAim)
+                                        end
+                                    end)
+                                end
                                 holdBurstStartedAt = 0
                             end
 
