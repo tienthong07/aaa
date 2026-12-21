@@ -12753,6 +12753,10 @@ do
     end
 end
 
+getgenv().AutoMagnetBlazeEmber       = (getgenv().AutoMagnetBlazeEmber == nil) and true or getgenv().AutoMagnetBlazeEmber
+getgenv().BlazeEmberMagnetRange      = tonumber(getgenv().BlazeEmberMagnetRange) or 42
+getgenv().BlazeEmberMagnetGraceSec   = tonumber(getgenv().BlazeEmberMagnetGraceSec) or 0.35
+
 local IgnoreEmberUntil = {}
 local NON_EMBER_CONTAINERS = {
     ["Characters"] = true,
@@ -12789,171 +12793,392 @@ local function IsBlazeEmberObjectName(lowName, isDirectWorkspaceChild)
     return false
 end
 
-local function FindAllBlazeEmberPickups(fullScan)
-    local root = HumanoidRootPart()
-    if not root then return {} end
+local FindAllBlazeEmberPickups, HasCollectibleBlazeEmber, CollectNearbyBlazeEmbers
+do
+    local EmberRealPosCache   = setmetatable({}, { __mode = "k" })
+    local EmberPullingFlag    = setmetatable({}, { __mode = "k" })
+    local EmberLastPullPos    = setmetatable({}, { __mode = "k" })
+    local EmberFirstSeenAt    = setmetatable({}, { __mode = "k" })
+    local ActiveMagnetEmbers  = {}
+    local isCollectingByFlight = false
+    local lastMagnetTickAt    = 0
+    local lastMagnetInvSyncAt = 0
+    local magnetInvSyncQueued = false
 
-    local now = tick()
-    local char = LocalPlayer.Character
-    local candidates = {}
-    local seen = {}
-
-    local function tryAdd(obj, isDirect)
-        if not obj or seen[obj] then return end
-        if NON_EMBER_CONTAINERS[obj.Name] then return end
-        if char and (obj == char or obj:IsDescendantOf(char)) then return end
-        if Players:GetPlayerFromCharacter(obj) then return end
-        if obj:FindFirstAncestorOfClass("Tool") then return end
-
-        local topObj = obj
-        if obj.Parent and obj.Parent ~= Workspace and obj.Parent:IsA("Model") then
-            local pLow = string.lower(obj.Parent.Name)
-            if IsBlazeEmberObjectName(pLow, obj.Parent.Parent == Workspace) then
-                topObj = obj.Parent
+    local function GetTrueEmberCFrame(part, rootPos)
+        if not part or not part.Parent then return nil end
+        if not EmberPullingFlag[part] then
+            local curCF = part.CFrame
+            local pullPos = EmberLastPullPos[part]
+            if not EmberRealPosCache[part] then
+                EmberRealPosCache[part] = curCF
+            elseif (not pullPos or (curCF.Position - pullPos).Magnitude > 2.5)
+                and (not rootPos or (curCF.Position - rootPos).Magnitude > 3.5)
+            then
+                EmberRealPosCache[part] = curCF
             end
         end
-        if seen[topObj] then return end
-        if IgnoreEmberUntil[topObj] and now < IgnoreEmberUntil[topObj] then return end
+        return EmberRealPosCache[part] or part.CFrame
+    end
 
-        local part = ExtractEmberPart(topObj)
-        if part and part.Parent and part.Position.Y > -50 and (part.Position - root.Position).Magnitude <= 1600 then
-            seen[topObj] = true
-            table.insert(candidates, { obj = topObj, part = part })
+    local function TriggerEmberTouchAndPrompt(root, topObj, part)
+        if type(firetouchinterest) == "function" then
+            pcall(function()
+                firetouchinterest(root, part, 0)
+                firetouchinterest(root, part, 1)
+                if topObj and topObj:IsA("Model") then
+                    for _, d in ipairs(topObj:GetDescendants()) do
+                        if d:IsA("BasePart") and d ~= part then
+                            firetouchinterest(root, d, 0)
+                            firetouchinterest(root, d, 1)
+                        end
+                    end
+                end
+            end)
+        end
+        local prompt = (topObj and topObj:FindFirstChildWhichIsA("ProximityPrompt", true))
+            or part:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if prompt and prompt.Enabled then
+            pcall(function()
+                prompt.HoldDuration = 0
+                prompt.RequiresLineOfSight = false
+                if type(fireproximityprompt) == "function" then
+                    fireproximityprompt(prompt)
+                end
+            end)
         end
     end
 
-    -- Quét trực tiếp con của Workspace (nơi EmberTemplate xuất hiện, tốc độ tức thì O(1))
-    for _, ch in ipairs(Workspace:GetChildren()) do
-        if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
-            local low = string.lower(ch.Name)
-            if IsBlazeEmberObjectName(low, true) then
-                tryAdd(ch, true)
-            end
+    local function QueueMagnetInventorySync()
+        if magnetInvSyncQueued then return end
+        local now = os.clock()
+        if now - lastMagnetInvSyncAt < 0.20 then
+            magnetInvSyncQueued = true
+            task.delay(0.22, function()
+                magnetInvSyncQueued = false
+                lastMagnetInvSyncAt = os.clock()
+                pcall(GetMaterialCount, "Blaze Ember", true)
+            end)
+        else
+            lastMagnetInvSyncAt = now
+            task.spawn(function()
+                pcall(GetMaterialCount, "Blaze Ember", true)
+            end)
         end
     end
 
-    -- Quét dự phòng trong các thư mục con (trừ Characters, Enemies, NPCs, Boats, _WorldOrigin)
-    if fullScan and #candidates == 0 then
+    local function PulseSingleEmberMagnet(root, topObj, part)
+        if not root or not topObj or not part or not part.Parent or part.Transparency >= 0.92 then
+            return false
+        end
+        EmberFirstSeenAt[topObj] = EmberFirstSeenAt[topObj] or tick()
+        local realCF = GetTrueEmberCFrame(part, root.Position)
+        if not realCF then return false end
+
+        local dist = (realCF.Position - root.Position).Magnitude
+        local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 42, 12)
+
+        if dist <= maxPull then
+            ActiveMagnetEmbers[topObj] = part
+            pcall(function()
+                root.CanTouch = true
+                part.CanCollide = false
+                part.CanTouch = true
+            end)
+            TriggerEmberTouchAndPrompt(root, topObj, part)
+
+            if not isCollectingByFlight and not EmberPullingFlag[part] and part.Parent and part.Transparency < 0.92 then
+                EmberPullingFlag[part] = true
+                local targetPullCF = root.CFrame
+                EmberLastPullPos[part] = targetPullCF.Position
+                pcall(function()
+                    part.AssemblyLinearVelocity = Vector3.zero
+                    part.CFrame = targetPullCF
+                end)
+                TriggerEmberTouchAndPrompt(root, topObj, part)
+                task.delay(0.03, function()
+                    if part and part.Parent and EmberRealPosCache[part] and not isCollectingByFlight then
+                        pcall(function()
+                            if part.Transparency < 0.92 then
+                                part.CFrame = EmberRealPosCache[part]
+                            end
+                        end)
+                    end
+                    EmberPullingFlag[part] = nil
+                end)
+            end
+            return true
+        elseif dist <= 125 then
+            ActiveMagnetEmbers[topObj] = part
+            TriggerEmberTouchAndPrompt(root, topObj, part)
+            return true
+        end
+        return false
+    end
+
+    -- Bắt tức thì ngay khoảnh khắc EmberTemplate vừa xuất hiện trong Workspace để lưu tọa độ gốc chuẩn 100%
+    Workspace.ChildAdded:Connect(function(ch)
+        if getgenv().AutoMagnetBlazeEmber == false then return end
+        if not ch or NON_EMBER_CONTAINERS[ch.Name] then return end
+        if IsBlazeEmberObjectName(string.lower(ch.Name), true) then
+            EmberFirstSeenAt[ch] = EmberFirstSeenAt[ch] or tick()
+            task.defer(function()
+                if not ch or not ch.Parent then return end
+                local part = ExtractEmberPart(ch)
+                if part and part.Parent then
+                    EmberRealPosCache[part] = EmberRealPosCache[part] or part.CFrame
+                    local root = HumanoidRootPart()
+                    if root then
+                        PulseSingleEmberMagnet(root, ch, part)
+                    end
+                end
+            end)
+        end
+    end)
+
+    -- Luồng ngầm tự hút Blaze Ember trong tầm gần (Hybrid Magnet) mà không cần ngắt đòn đánh
+    RunService.Heartbeat:Connect(function()
+        if getgenv().AutoMagnetBlazeEmber == false then return end
+        local now = os.clock()
+        if now - lastMagnetTickAt < 0.045 then return end
+        lastMagnetTickAt = now
+
+        local absorbedAny = false
+        for obj, part in pairs(ActiveMagnetEmbers) do
+            if not obj or not obj.Parent or not part or not part.Parent or part.Transparency >= 0.92 then
+                ActiveMagnetEmbers[obj] = nil
+                absorbedAny = true
+            end
+        end
+        if absorbedAny then
+            QueueMagnetInventorySync()
+        end
+
+        local root = HumanoidRootPart()
+        if not root then return end
+        local nowTick = tick()
+
         for _, ch in ipairs(Workspace:GetChildren()) do
-            if not NON_EMBER_CONTAINERS[ch.Name] and ch ~= Workspace.Terrain and not ch:IsA("Camera") then
-                for _, desc in ipairs(ch:GetDescendants()) do
-                    if desc:IsA("Model") or desc:IsA("BasePart") then
-                        local low = string.lower(desc.Name)
-                        if IsBlazeEmberObjectName(low, false) then
-                            tryAdd(desc, false)
+            if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
+                if not (IgnoreEmberUntil[ch] and nowTick < IgnoreEmberUntil[ch]) then
+                    if IsBlazeEmberObjectName(string.lower(ch.Name), true) then
+                        local part = ExtractEmberPart(ch)
+                        if part and part.Parent and part.Transparency < 0.92 and part.Position.Y > -50 then
+                            PulseSingleEmberMagnet(root, ch, part)
                         end
                     end
                 end
             end
         end
-    end
-
-    table.sort(candidates, function(a, b)
-        return (a.part.Position - root.Position).Magnitude < (b.part.Position - root.Position).Magnitude
     end)
-    return candidates
-end
 
-local function HasCollectibleBlazeEmber()
-    return #FindAllBlazeEmberPickups(false) > 0
-end
+    FindAllBlazeEmberPickups = function(fullScan)
+        local root = HumanoidRootPart()
+        if not root then return {} end
 
-local function CollectNearbyBlazeEmbers()
-    local root = HumanoidRootPart()
-    if not root then return false end
-    local pickedAny = false
+        local now = tick()
+        local rootPos = root.Position
+        local char = LocalPlayer.Character
+        local candidates = {}
+        local seen = {}
 
-    local wasFarming = Farming
-    for pass = 1, 4 do
-        local candidates = FindAllBlazeEmberPickups(pass == 1)
-        if #candidates == 0 then break end
+        local function tryAdd(obj)
+            if not obj or seen[obj] then return end
+            if NON_EMBER_CONTAINERS[obj.Name] then return end
+            if char and (obj == char or obj:IsDescendantOf(char)) then return end
+            if Players:GetPlayerFromCharacter(obj) then return end
+            if obj:FindFirstAncestorOfClass("Tool") then return end
 
-        Farming = false
-        K4CancelMoveTween()
-
-        for _, item in ipairs(candidates) do
-            local obj, part = item.obj, item.part
-            if obj and obj.Parent and part and part.Parent then
-                SetDojoStatus("Phát hiện Blaze Ember (EmberTemplate) -> Đang lao tới nhặt...")
-
-                root = HumanoidRootPart()
-                if root then
-                    pcall(function() root.CanTouch = true end)
-                    if (root.Position - part.Position).Magnitude > 14 then
-                        TweenTo(part.CFrame, 300)
-                        K4CancelMoveTween()
-                    end
+            local topObj = obj
+            if obj.Parent and obj.Parent ~= Workspace and obj.Parent:IsA("Model") then
+                local pLow = string.lower(obj.Parent.Name)
+                if IsBlazeEmberObjectName(pLow, obj.Parent.Parent == Workspace) then
+                    topObj = obj.Parent
                 end
+            end
+            if seen[topObj] then return end
+            if IgnoreEmberUntil[topObj] and now < IgnoreEmberUntil[topObj] then return end
 
-                local beforeEmber = GetMaterialCount("Blaze Ember", false)
-                local step = 0
-                local deadline = tick() + 0.75
-                while obj.Parent and part.Parent and part.Transparency < 0.92 and tick() < deadline do
-                    root = HumanoidRootPart()
-                    if not root then break end
-                    step = step + 1
-                    pcall(function() root.CanTouch = true end)
-
-                    -- Bám theo tọa độ thực của Part mỗi frame và thoát ngay khoảnh khắc đốm lửa vừa ghi nhận vào kho
-                    local liveCF = part.CFrame
-                    local dy = (step % 2 == 0) and 0.15 or -0.15
-                    root.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
-                    root.CFrame = liveCF * CFrame.new(0, dy, 0)
-
-                    if type(firetouchinterest) == "function" then
-                        pcall(function()
-                            firetouchinterest(root, part, 0)
-                            firetouchinterest(root, part, 1)
-                            if obj:IsA("Model") then
-                                for _, d in ipairs(obj:GetDescendants()) do
-                                    if d:IsA("BasePart") then
-                                        firetouchinterest(root, d, 0)
-                                        firetouchinterest(root, d, 1)
-                                    end
-                                end
-                            end
-                        end)
-                    end
-
-                    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true) or part:FindFirstChildWhichIsA("ProximityPrompt", true)
-                    if prompt and prompt.Enabled then
-                        pcall(function()
-                            prompt.HoldDuration = 0
-                            prompt.RequiresLineOfSight = false
-                            if type(fireproximityprompt) == "function" then
-                                fireproximityprompt(prompt)
-                            end
-                        end)
-                    end
-
-                    if step == 6 or step == 12 then
-                        FetchServerInventory(false)
-                    end
-                    task.wait(0.04)
-                    if step >= 2 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
-                        break
-                    end
+            local part = ExtractEmberPart(topObj)
+            if part and part.Parent and part.Transparency < 0.92 then
+                EmberFirstSeenAt[topObj] = EmberFirstSeenAt[topObj] or now
+                local realCF = GetTrueEmberCFrame(part, rootPos) or part.CFrame
+                local dist = (realCF.Position - rootPos).Magnitude
+                if realCF.Position.Y > -50 and dist <= 1600 then
+                    seen[topObj] = true
+                    table.insert(candidates, {
+                        obj = topObj,
+                        part = part,
+                        realCF = realCF,
+                        dist = dist,
+                        age = math.max(0, now - (EmberFirstSeenAt[topObj] or now)),
+                    })
                 end
-
-                if obj.Parent then
-                    IgnoreEmberUntil[obj] = tick() + 4.0
-                end
-                pickedAny = true
             end
         end
 
-        GetMaterialCount("Blaze Ember", true)
-        task.wait(0.04)
+        for _, ch in ipairs(Workspace:GetChildren()) do
+            if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
+                local low = string.lower(ch.Name)
+                if IsBlazeEmberObjectName(low, true) then
+                    tryAdd(ch)
+                end
+            end
+        end
+
+        if fullScan and #candidates == 0 then
+            for _, ch in ipairs(Workspace:GetChildren()) do
+                if not NON_EMBER_CONTAINERS[ch.Name] and ch ~= Workspace.Terrain and not ch:IsA("Camera") then
+                    for _, desc in ipairs(ch:GetDescendants()) do
+                        if desc:IsA("Model") or desc:IsA("BasePart") then
+                            local low = string.lower(desc.Name)
+                            if IsBlazeEmberObjectName(low, false) then
+                                tryAdd(desc)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        table.sort(candidates, function(a, b)
+            return a.dist < b.dist
+        end)
+        return candidates
     end
 
-    if pickedAny then
-        local rEnd = HumanoidRootPart()
-        if rEnd then
-            K4HoldHoverPosition(CFrame.new(rEnd.Position + Vector3.new(0, 12, 0)))
+    -- Khi onlyNeedingFlight == true: nếu Blaze Ember đang ở trong tầm hút và mới xuất hiện (< graceSec) thì để luồng ngầm tự hút, không ngắt đòn đánh!
+    HasCollectibleBlazeEmber = function(onlyNeedingFlight)
+        local list = FindAllBlazeEmberPickups(false)
+        if #list == 0 then return false end
+        if not onlyNeedingFlight or getgenv().AutoMagnetBlazeEmber == false then
+            return true
         end
+
+        local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 42, 12)
+        local graceSec = math.clamp(tonumber(getgenv().BlazeEmberMagnetGraceSec) or 0.35, 0.12, 1.2)
+        for i = 1, #list do
+            local item = list[i]
+            if item.dist > maxPull then
+                if item.dist > 125 or item.age >= 0.12 then
+                    return true
+                end
+            elseif item.age >= graceSec then
+                return true
+            end
+        end
+        return false
     end
-    Farming = wasFarming
-    return pickedAny
+
+    CollectNearbyBlazeEmbers = function()
+        local root = HumanoidRootPart()
+        if not root then return false end
+        local pickedAny = false
+        local movedByFlight = false
+        local wasFarming = Farming
+
+        for pass = 1, 4 do
+            local candidates = FindAllBlazeEmberPickups(pass == 1)
+            if #candidates == 0 then break end
+
+            local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 42, 12)
+            local graceSec = math.clamp(tonumber(getgenv().BlazeEmberMagnetGraceSec) or 0.35, 0.12, 1.2)
+
+            for _, item in ipairs(candidates) do
+                local obj, part = item.obj, item.part
+                if obj and obj.Parent and part and part.Parent and part.Transparency < 0.92 then
+                    local beforeEmber = GetMaterialCount("Blaze Ember", false)
+                    root = HumanoidRootPart()
+
+                    -- Ưu tiên 1: Tự hút nhanh tại chỗ nếu đốm lửa nằm trong bán kính MagnetRange
+                    if root and getgenv().AutoMagnetBlazeEmber ~= false then
+                        local initCF = GetTrueEmberCFrame(part, root.Position) or item.realCF or part.CFrame
+                        if (initCF.Position - root.Position).Magnitude <= maxPull then
+                            local magnetWaitEnd = tick() + math.clamp(graceSec - (item.age or 0), 0.10, 0.24)
+                            while obj.Parent and part.Parent and part.Transparency < 0.92 and tick() < magnetWaitEnd do
+                                root = HumanoidRootPart()
+                                if not root then break end
+                                PulseSingleEmberMagnet(root, obj, part)
+                                task.wait(0.035)
+                                if GetMaterialCount("Blaze Ember", false) > beforeEmber then
+                                    break
+                                end
+                            end
+                        end
+                    end
+
+                    -- Ưu tiên 2 (Fallback): Nếu đốm lửa văng xa ngoài tầm Server cho phép -> bay tới đúng tọa độ gốc EmberRealPosCache để nhặt bù
+                    if obj.Parent and part.Parent and part.Transparency < 0.92 and GetMaterialCount("Blaze Ember", false) <= beforeEmber then
+                        isCollectingByFlight = true
+                        EmberPullingFlag[part] = nil
+                        if EmberRealPosCache[part] then
+                            pcall(function() part.CFrame = EmberRealPosCache[part] end)
+                        end
+
+                        Farming = false
+                        K4CancelMoveTween()
+                        movedByFlight = true
+
+                        local targetOriginCF = EmberRealPosCache[part] or item.realCF or part.CFrame
+                        SetDojoStatus("🔥 Blaze Ember ở xa tầm hút -> Đang lướt tới tọa độ gốc nhặt bù...")
+
+                        root = HumanoidRootPart()
+                        if root then
+                            pcall(function() root.CanTouch = true end)
+                            if (root.Position - targetOriginCF.Position).Magnitude > 14 then
+                                TweenTo(targetOriginCF, 300)
+                                K4CancelMoveTween()
+                            end
+                        end
+
+                        local step = 0
+                        local deadline = tick() + 0.75
+                        while obj.Parent and part.Parent and part.Transparency < 0.92 and tick() < deadline do
+                            root = HumanoidRootPart()
+                            if not root then break end
+                            step = step + 1
+                            pcall(function() root.CanTouch = true end)
+
+                            local liveCF = EmberRealPosCache[part] or part.CFrame
+                            local dy = (step % 2 == 0) and 0.15 or -0.15
+                            root.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+                            root.CFrame = liveCF * CFrame.new(0, dy, 0)
+
+                            TriggerEmberTouchAndPrompt(root, obj, part)
+
+                            if step == 6 or step == 12 then
+                                FetchServerInventory(false)
+                            end
+                            task.wait(0.04)
+                            if step >= 2 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
+                                break
+                            end
+                        end
+
+                        isCollectingByFlight = false
+                    end
+
+                    if obj.Parent and part.Parent and part.Transparency < 0.92 then
+                        IgnoreEmberUntil[obj] = tick() + 3.5
+                    end
+                    pickedAny = true
+                end
+            end
+
+            GetMaterialCount("Blaze Ember", true)
+            task.wait(0.04)
+        end
+
+        isCollectingByFlight = false
+        if movedByFlight then
+            local rEnd = HumanoidRootPart()
+            if rEnd then
+                K4HoldHoverPosition(CFrame.new(rEnd.Position + Vector3.new(0, 12, 0)))
+            end
+        end
+        Farming = wasFarming
+        return pickedAny
+    end
 end
 
 CollectBlazeEmbersNow = CollectNearbyBlazeEmbers
@@ -13684,7 +13909,7 @@ local EnsureVolcanicMagnet
         end)
 
         local function BaseEmberInterruptCheck()
-            if HasCollectibleBlazeEmber() then return true end
+            if HasCollectibleBlazeEmber(true) then return true end
             if CheckHunterScreenCompleted(true) then return true end
             local cachedEmber = tonumber(MaterialCountCache["blaze ember"]) or 0
             if cachedEmber >= roundTargetEmber then return true end
@@ -13972,14 +14197,14 @@ local EnsureVolcanicMagnet
         end
 
         local function SweepFinalEmbersAfterQuest()
-            local sweepEnd = tick() + 0.30
+            local sweepEnd = tick() + 0.45
             while tick() < sweepEnd do
-                if HasCollectibleBlazeEmber() then
+                if HasCollectibleBlazeEmber(false) then
                     CollectNearbyBlazeEmbers()
                 end
                 local c = GetMaterialCount("Blaze Ember", false)
                 SetDojoProgress(emberQuestTitle, c, emberNeed)
-                if c >= emberNeed or (c >= roundTargetEmber and not HasCollectibleBlazeEmber()) then
+                if c >= emberNeed or (c >= roundTargetEmber and not HasCollectibleBlazeEmber(false)) then
                     break
                 end
                 task.wait(0.05)
@@ -14114,11 +14339,11 @@ local EnsureVolcanicMagnet
                 local patrolIdx = 1
 
                 while not hunterTaskCompleted and not hoppedOnTrees and (tick() - questStart < 55) do
-                    if HasCollectibleBlazeEmber() then
+                    if HasCollectibleBlazeEmber(true) then
                         CollectNearbyBlazeEmbers()
                         local newC = GetMaterialCount("Blaze Ember", true)
                         SetDojoProgress(emberQuestTitle, newC, emberNeed)
-                        if newC >= emberNeed or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber()) then
+                        if newC >= emberNeed or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber(false)) then
                             hunterTaskCompleted = true
                             break
                         end
@@ -14180,14 +14405,14 @@ local EnsureVolcanicMagnet
                         local skillsFiredOnTree = 0
 
                         for gIdx = 1, #rotation do
-                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber() or hoppedOnTrees then
+                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) or hoppedOnTrees then
                                 break
                             end
                             local grp = rotation[gIdx]
                             local tool = grp.tool
                             if tool and tool.Parent then
                                 for kIdx = 1, #grp.keys do
-                                    if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber() or hoppedOnTrees then
+                                    if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) or hoppedOnTrees then
                                         break
                                     end
                                     if CheckAndHopNearWhileTrees(tPart) then
@@ -14257,7 +14482,7 @@ local EnsureVolcanicMagnet
 
                                         local checkEnd = tick() + 0.32
                                         while tick() < checkEnd do
-                                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber() then
+                                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) then
                                                 break
                                             end
                                             task.wait(0.04)
@@ -14297,12 +14522,15 @@ local EnsureVolcanicMagnet
                             end
                         end
 
-                        if CheckHunterScreenCompleted(false) or HasCollectibleBlazeEmber() then
+                        if CheckHunterScreenCompleted(false) or HasCollectibleBlazeEmber(true) then
                             CollectNearbyBlazeEmbers()
                             if CheckHunterScreenCompleted(false) or GetMaterialCount("Blaze Ember", true) >= roundTargetEmber then
                                 hunterTaskCompleted = true
                                 break
                             end
+                        elseif GetMaterialCount("Blaze Ember", false) >= roundTargetEmber and not HasCollectibleBlazeEmber(false) then
+                            hunterTaskCompleted = true
+                            break
                         end
                     end
                 end
@@ -14369,46 +14597,48 @@ local EnsureVolcanicMagnet
                     extraInterruptCheck = BaseEmberInterruptCheck,
                     onTick = function()
                         ScanDeadTargetMobs()
-                        if HasCollectibleBlazeEmber() then
+                        if HasCollectibleBlazeEmber(true) then
                             CollectNearbyBlazeEmbers()
                         end
                     end,
                     beforeHop = function()
-                        if HasCollectibleBlazeEmber() then
+                        if HasCollectibleBlazeEmber(false) then
                             CollectNearbyBlazeEmbers()
                         end
                     end,
                     shouldSkipRoam = function()
                         ScanDeadTargetMobs()
-                        if HasCollectibleBlazeEmber() then
+                        local finishedNow = CheckHunterScreenCompleted(false) or deadTargetCount >= 3
+                        if HasCollectibleBlazeEmber(not finishedNow) then
                             CollectNearbyBlazeEmbers()
                         end
-                        return CheckHunterScreenCompleted(false) or deadTargetCount >= 3
+                        return finishedNow
                     end,
                     isDone = function()
                         ScanDeadTargetMobs()
-                        if HasCollectibleBlazeEmber() then
+                        local finishedNow = CheckHunterScreenCompleted(false) or deadTargetCount >= 3
+                        if HasCollectibleBlazeEmber(not finishedNow) then
                             CollectNearbyBlazeEmbers()
                         end
                         local c = GetMaterialCount("Blaze Ember", false)
                         SetDojoProgress(emberQuestTitle, c, emberNeed)
 
-                        if c >= emberNeed then
+                        if c >= emberNeed and not HasCollectibleBlazeEmber(false) then
                             return true
                         end
                         if CheckHunterScreenCompleted(false) then
-                            if HasCollectibleBlazeEmber() then
+                            if HasCollectibleBlazeEmber(false) then
                                 CollectNearbyBlazeEmbers()
                             end
                             return true
                         end
-                        if c >= roundTargetEmber and not HasCollectibleBlazeEmber() then
+                        if c >= roundTargetEmber and not HasCollectibleBlazeEmber(false) then
                             return true
                         end
                         if deadTargetCount >= 3 then
-                            local waitEmber = tick() + 0.35
+                            local waitEmber = tick() + 0.40
                             while tick() < waitEmber do
-                                if HasCollectibleBlazeEmber() then
+                                if HasCollectibleBlazeEmber(false) then
                                     CollectNearbyBlazeEmbers()
                                     break
                                 end
@@ -14431,20 +14661,21 @@ local EnsureVolcanicMagnet
                             deadTargetCount = deadTargetCount + 1
                         end
                         ScanDeadTargetMobs()
-                        if HasCollectibleBlazeEmber() then
+                        local finishedNow = (deadTargetCount >= 3) or CheckHunterScreenCompleted(false)
+                        if HasCollectibleBlazeEmber(not finishedNow) then
                             CollectNearbyBlazeEmbers()
-                        elseif deadTargetCount >= 3 or CheckHunterScreenCompleted(false) then
-                            SetDojoStatus(string.format("Đã hạ đủ 3/3 %s -> Nhặt nhanh Blaze Ember...", mobLabel))
-                            local waitDrop = tick() + 0.40
+                        elseif finishedNow then
+                            SetDojoStatus(string.format("🔥 Đã hạ đủ 3/3 %s -> Tự hút / quét nhanh Blaze Ember...", mobLabel))
+                            local waitDrop = tick() + 0.45
                             while tick() < waitDrop do
-                                if HasCollectibleBlazeEmber() then
+                                if HasCollectibleBlazeEmber(false) then
                                     CollectNearbyBlazeEmbers()
                                     break
                                 end
                                 task.wait(0.05)
                             end
                         else
-                            SetDojoStatus(string.format("⚔️ Đã hạ %d/3 %s -> Chuyển đánh con kế tiếp ngay!", deadTargetCount, mobLabel))
+                            SetDojoStatus(string.format("⚔️ Đã hạ %d/3 %s (Magnet tự hút Ember) -> Đánh con kế tiếp!", deadTargetCount, mobLabel))
                         end
                     end,
                 })
