@@ -2220,14 +2220,29 @@ local function LoadAttack()
         return remoteAttack ~= nil and idremote ~= nil
     end
 
+    local forceResetXorCache = false
+
     CombatState.RefreshAttackFn = function()
         remoteAttack = nil
         idremote = nil
+        forceResetXorCache = true
         getRemoteAttack()
-        if not seed then
-            pcall(function()
-                seed = Net:WaitForChild("seed"):InvokeServer()
+        local doneSeed, freshSeed = false, nil
+        task.spawn(function()
+            local okS, valS = pcall(function()
+                return Net:WaitForChild("seed"):InvokeServer()
             end)
+            if okS and valS ~= nil then
+                freshSeed = valS
+            end
+            doneSeed = true
+        end)
+        local waitS = tick() + 0.65
+        while not doneSeed and tick() < waitS do
+            task.wait(0.03)
+        end
+        if freshSeed ~= nil then
+            seed = freshSeed
         end
     end
 
@@ -2321,6 +2336,10 @@ local function LoadAttack()
     local cachedEncodedHitName = ""
 
     local function prepareEncryptedHitArgs()
+        if forceResetXorCache then
+            forceResetXorCache = false
+            cachedXorBucket = -1
+        end
         if not seed then
             pcall(function()
                 seed = Net:WaitForChild("seed"):InvokeServer()
@@ -2767,8 +2786,9 @@ local function goo(mob)
     local lastHp = mobHum.Health
     local inRangeNoDmgSec = 0
     local triedQuickFix = false
-    local baseResetSec = math.max(tonumber(getgenv().DojoNoDamageResetSec) or 4.0, 2.5)
-    local noDmgLimit = isSeaMob and (baseResetSec + 3.0) or baseResetSec
+    local triedSecondFix = false
+    local baseResetSec = math.max(tonumber(getgenv().DojoNoDamageResetSec) or 5.2, 4.2)
+    local noDmgLimit = isSeaMob and (baseResetSec + 3.0) or math.max(baseResetSec, 5.2)
     local killed = false
 
     local clusterPos, isClustered = nil, false
@@ -2874,6 +2894,7 @@ local function goo(mob)
             lastHp = curHp
             inRangeNoDmgSec = 0
             triedQuickFix = false
+            triedSecondFix = false
         end
 
         local distance = (root.Position - mobHRP.Position).Magnitude
@@ -2882,16 +2903,13 @@ local function goo(mob)
             if curHp >= lastHp - 0.1 then
                 inRangeNoDmgSec = inRangeNoDmgSec + dt
 
-                if inRangeNoDmgSec >= 1.6 and not triedQuickFix then
+                if inRangeNoDmgSec >= 1.35 and not triedQuickFix then
                     triedQuickFix = true
                     forceDirectFollow = true
                     CombatState.ForceFocusAnchor = true
                     CombatState.NoBring[mob] = true
                     CombatState.Brought[mob] = nil
                     CombatState.ActiveClusterPos = nil
-                    if type(CombatState.RefreshAttackFn) == "function" then
-                        pcall(CombatState.RefreshAttackFn)
-                    end
                     local orig = CombatState.OrigPos[mob]
                     if orig and (mobHRP.Position - orig).Magnitude > 8 then
                         pcall(function()
@@ -2900,12 +2918,40 @@ local function goo(mob)
                             mobHum.WalkSpeed = 16
                         end)
                     end
+                    Farming = false
+                    pcall(function() hum:UnequipTools() end)
+                    if type(CombatState.RefreshAttackFn) == "function" then
+                        pcall(CombatState.RefreshAttackFn)
+                    end
+                    if LocalPlayer.Character and not LocalPlayer.Character:FindFirstChild("HasBuso") then
+                        local commf = CommF()
+                        if commf then pcall(function() commf:InvokeServer("Buso") end) end
+                    end
+                    task.wait(0.12)
+                    tool = EquipBestFarmWeapon()
+                    Farming = true
                     hoverY = math.max(9, hoverY - 3)
                     followOpts.FollowOffset = Vector3.new(0, hoverY, 0)
                     followOpts.ResetVelocity = true
                     module:topos(mobHRP.CFrame * CFrame.new(0, hoverY, 0), followOpts)
                     followOpts.ResetVelocity = nil
                     if tool then pcall(function() tool:Activate() end) end
+                    lastLoopTick = tick()
+
+                elseif inRangeNoDmgSec >= 2.85 and not triedSecondFix then
+                    triedSecondFix = true
+                    Farming = false
+                    pcall(function() hum:UnequipTools() end)
+                    task.wait(0.10)
+                    tool = EquipDragonTalon(true) or EquipBestFarmWeapon()
+                    Farming = true
+                    hoverY = math.max(8.5, hoverY - 1.5)
+                    followOpts.FollowOffset = Vector3.new(1.8, hoverY, 0)
+                    followOpts.ResetVelocity = true
+                    module:topos(mobHRP.CFrame * CFrame.new(1.8, hoverY, 0), followOpts)
+                    followOpts.ResetVelocity = nil
+                    if tool then pcall(function() tool:Activate() end) end
+                    lastLoopTick = tick()
 
                 elseif inRangeNoDmgSec >= noDmgLimit then
                     CombatState.NoBring[mob] = true
@@ -4620,7 +4666,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
                                 explicitC = (explicitC > 0) and math.floor(explicitC) or 0
                                 local c = (explicitC > 0) and explicitC or 1
                                 local itemType = tostring(rawget(item, "Type") or item.Type or "")
-                                if itemType == "Material" or explicitC > 1 or (itemType ~= "" and explicitC >= 1) then
+                                if (itemType == "Material" and explicitC >= 1) or (itemType == "" and explicitC > 1) then
                                     sawMatOrStack = true
                                 end
                                 RegisterNormalizedCount(newMap, nm, c)
@@ -12907,16 +12953,12 @@ do
     local EmberOriginCF         = setmetatable({}, { __mode = "k" })
     local EmberPrevSamplePos    = setmetatable({}, { __mode = "k" })
     local EmberSettledFlag      = setmetatable({}, { __mode = "k" })
-    local EmberIsPulled         = setmetatable({}, { __mode = "k" })
-    local EmberLastPulledPos    = setmetatable({}, { __mode = "k" })
     local EmberFirstSeenAt      = setmetatable({}, { __mode = "k" })
     local EmberHadActiveEmitter = setmetatable({}, { __mode = "k" })
     local EmberTouchToggle      = setmetatable({}, { __mode = "k" })
-    local EmberLastMicroSnapAt  = setmetatable({}, { __mode = "k" })
     local TrackedEmberObjects   = setmetatable({}, { __mode = "k" })
     local ActiveMagnetEmbers    = {}
     local isCollectingByFlight  = false
-    local isMicroSnapping       = false
     local isTreeAimLocking      = false
     local lastMagnetTickAt      = 0
     local lastMagnetInvSyncAt   = 0
@@ -12956,6 +12998,18 @@ do
         return topObj
     end
 
+    -- Chặn tuyệt đối tọa độ rơi xuống mặt biển (Y < 55) hoặc rơi khỏi vách núi Hydra (Y < 700 khi đang đứng trên tầng cao Hydra > 760)
+    local function IsSafeHydraEmberPos(pos, refRootPos)
+        if typeof(pos) ~= "Vector3" then return false end
+        if pos.Y < 55 then
+            return false
+        end
+        if typeof(refRootPos) == "Vector3" and refRootPos.Y > 760 and pos.Y < 700 then
+            return false
+        end
+        return true
+    end
+
     -- Không lọc theo part.Transparency vì EmberTemplate.Part có Transparency = 1 (vô hình, hiển thị bằng ParticleEmitter)
     local function IsEmberPickupStillActive(topObj, part)
         if not topObj or not topObj.Parent or not part or not part.Parent then
@@ -12983,70 +13037,33 @@ do
         end
 
         if hasEnabledEmitter then
-            if age >= 0.16 then
+            if age >= 0.14 then
                 EmberHadActiveEmitter[topObj] = true
             end
             return true
         end
-        if hasAnyEmitter and EmberHadActiveEmitter[topObj] then
+        if hasAnyEmitter and (EmberHadActiveEmitter[topObj] or age >= 0.35) then
             return false
         end
         return true
     end
 
-    local function UpdateTrueEmberOrigin(topObj, part, rootPos, age)
+    -- Tuyệt đối KHÔNG sửa part.CanCollide hay kéo part.CFrame phía Client (tránh làm Ember rơi xuyên sàn núi xuống biển và lệch vị trí Server)
+    local function SampleNativeEmberCF(topObj, part, rootPos, age)
         if not part or not part.Parent then return nil end
         local curCF = part.CFrame
-        if not EmberIsPulled[topObj] then
-            local prevPos = EmberPrevSamplePos[topObj]
-            if prevPos and age and age >= 0.22 then
-                local flatMove = Vector2.new(curCF.Position.X - prevPos.X, curCF.Position.Z - prevPos.Z).Magnitude
-                if flatMove <= 0.16 then
-                    EmberSettledFlag[topObj] = true
-                end
-            end
-            EmberPrevSamplePos[topObj] = curCF.Position
-            EmberOriginCF[topObj] = curCF
-        else
-            local pulledPos = EmberLastPulledPos[topObj]
-            if (not pulledPos or (curCF.Position - pulledPos).Magnitude > 4.0)
-                and (not rootPos or (curCF.Position - rootPos).Magnitude > 4.5)
-            then
-                EmberOriginCF[topObj] = curCF
+        if not IsSafeHydraEmberPos(curCF.Position, rootPos) then
+            return nil
+        end
+        local prevPos = EmberPrevSamplePos[topObj]
+        if prevPos and age and age >= 0.25 then
+            if (curCF.Position - prevPos).Magnitude <= 0.32 then
+                EmberSettledFlag[topObj] = true
             end
         end
-        return EmberOriginCF[topObj] or curCF
-    end
-
-    local function PullEmberVisualAndPartsToCF(topObj, part, targetCF)
-        EmberIsPulled[topObj] = true
-        EmberLastPulledPos[topObj] = targetCF.Position
-        pcall(function()
-            if topObj:IsA("Model") then
-                for _, d in ipairs(topObj:GetDescendants()) do
-                    if d:IsA("BasePart") then
-                        d.CanCollide = false
-                        d.CanTouch = true
-                        d.AssemblyLinearVelocity = Vector3.zero
-                    end
-                end
-                topObj:PivotTo(targetCF)
-            end
-            part.CanCollide = false
-            part.CanTouch = true
-            part.AssemblyLinearVelocity = Vector3.zero
-            part.CFrame = targetCF
-            if not topObj:IsA("Model") then
-                for _, d in ipairs(topObj:GetDescendants()) do
-                    if d:IsA("BasePart") then
-                        d.CanCollide = false
-                        d.CanTouch = true
-                        d.AssemblyLinearVelocity = Vector3.zero
-                        d.CFrame = targetCF
-                    end
-                end
-            end
-        end)
+        EmberPrevSamplePos[topObj] = curCF.Position
+        EmberOriginCF[topObj] = curCF
+        return curCF
     end
 
     local function TriggerEmberTouchAndPrompt(root, topObj, part)
@@ -13120,77 +13137,21 @@ do
         EmberFirstSeenAt[topObj] = EmberFirstSeenAt[topObj] or nowTick
         local age = math.max(0, nowTick - EmberFirstSeenAt[topObj])
 
-        local originCF = UpdateTrueEmberOrigin(topObj, part, root.Position, age)
-        if not originCF or originCF.Position.Y <= -50 then
+        local liveCF = SampleNativeEmberCF(topObj, part, root.Position, age)
+        if not liveCF then
             return false
         end
 
-        local dist = (originCF.Position - root.Position).Magnitude
+        local dist = (liveCF.Position - root.Position).Magnitude
         local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 160, 20)
-        local microRange = math.max(tonumber(getgenv().BlazeEmberMagnetMicroRange) or 58, 18)
-
         if dist > maxPull then
             return false
         end
 
         ActiveMagnetEmbers[topObj] = part
-
-        -- Giai đoạn 1 (0.00s - 0.34s hoặc tới khi đốm lửa đáp xong quỹ đạo văng): ghi chuẩn tọa độ đáp gốc trên Server + bắn chạm
-        if age < 0.34 and not EmberSettledFlag[topObj] then
+        if dist <= 38 then
             TriggerEmberTouchAndPrompt(root, topObj, part)
-            return true
         end
-
-        -- Giai đoạn 2: Kéo toàn bộ Model & Part của EmberTemplate dính thẳng vào người mỗi frame
-        if not isCollectingByFlight then
-            PullEmberVisualAndPartsToCF(topObj, part, root.CFrame)
-        end
-        TriggerEmberTouchAndPrompt(root, topObj, part)
-
-        -- Giai đoạn 3 (từ 0.50s): Nếu Server yêu cầu đồng bộ vị trí HumanoidRootPart ở cự ly gần (<= 58 studs), nháy Micro-Touch 0.08s
-        if age >= 0.50
-            and dist <= microRange
-            and not isCollectingByFlight
-            and not isMicroSnapping
-            and not isTreeAimLocking
-            and Farming ~= true
-            and ShouldInterruptForBlazeEmber ~= nil
-            and (nowTick - (EmberLastMicroSnapAt[topObj] or 0) >= 0.26)
-        then
-            EmberLastMicroSnapAt[topObj] = nowTick
-            isMicroSnapping = true
-            task.spawn(function()
-                local rNow = HumanoidRootPart()
-                if rNow and IsEmberPickupStillActive(topObj, part) and not isCollectingByFlight and not isTreeAimLocking then
-                    local returnCF = rNow.CFrame
-                    local touchEnd = tick() + 0.08
-                    while tick() < touchEnd and IsEmberPickupStillActive(topObj, part) and not isCollectingByFlight and not isTreeAimLocking do
-                        local rStep = HumanoidRootPart()
-                        if not rStep then break end
-                        pcall(function()
-                            rStep.CanTouch = true
-                            rStep.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
-                            rStep.CFrame = originCF
-                        end)
-                        PullEmberVisualAndPartsToCF(topObj, part, originCF)
-                        TriggerEmberTouchAndPrompt(rStep, topObj, part)
-                        RunService.Heartbeat:Wait()
-                    end
-                    local rAfter = HumanoidRootPart()
-                    if rAfter and not isCollectingByFlight and not isTreeAimLocking then
-                        pcall(function()
-                            rAfter.AssemblyLinearVelocity = Vector3.zero
-                            rAfter.CFrame = returnCF
-                        end)
-                        if IsEmberPickupStillActive(topObj, part) then
-                            PullEmberVisualAndPartsToCF(topObj, part, returnCF)
-                        end
-                    end
-                end
-                isMicroSnapping = false
-            end)
-        end
-
         return true
     end
 
@@ -13209,14 +13170,11 @@ do
         task.defer(function()
             if not topObj or not topObj.Parent then return end
             local part = ExtractEmberPart(topObj)
+            local root = HumanoidRootPart()
             if part and part.Parent and IsEmberPickupStillActive(topObj, part) then
-                EmberOriginCF[topObj] = EmberOriginCF[topObj] or part.CFrame
-                EmberPrevSamplePos[topObj] = EmberPrevSamplePos[topObj] or part.Position
-                if getgenv().AutoMagnetBlazeEmber ~= false then
-                    local root = HumanoidRootPart()
-                    if root then
-                        PulseSingleEmberMagnet(root, topObj, part)
-                    end
+                SampleNativeEmberCF(topObj, part, root and root.Position or nil, 0)
+                if root and getgenv().AutoMagnetBlazeEmber ~= false then
+                    PulseSingleEmberMagnet(root, topObj, part)
                 end
             end
         end)
@@ -13235,7 +13193,7 @@ do
     RunService.Heartbeat:Connect(function()
         if getgenv().AutoMagnetBlazeEmber == false then return end
         local now = os.clock()
-        if now - lastMagnetTickAt < 0.035 then return end
+        if now - lastMagnetTickAt < 0.04 then return end
         lastMagnetTickAt = now
 
         local absorbedAny = false
@@ -13296,17 +13254,23 @@ do
                 TrackedEmberObjects[topObj] = true
                 EmberFirstSeenAt[topObj] = EmberFirstSeenAt[topObj] or now
                 local age = math.max(0, now - (EmberFirstSeenAt[topObj] or now))
-                local originCF = UpdateTrueEmberOrigin(topObj, part, rootPos, age) or part.CFrame
-                local dist = (originCF.Position - rootPos).Magnitude
-                if originCF.Position.Y > -50 and dist <= 1600 then
-                    seen[topObj] = true
-                    table.insert(candidates, {
-                        obj = topObj,
-                        part = part,
-                        realCF = originCF,
-                        dist = dist,
-                        age = age,
-                    })
+                local liveCF = SampleNativeEmberCF(topObj, part, rootPos, age)
+                if liveCF then
+                    local dist = (liveCF.Position - rootPos).Magnitude
+                    if dist <= 1600 then
+                        seen[topObj] = true
+                        table.insert(candidates, {
+                            obj = topObj,
+                            part = part,
+                            realCF = liveCF,
+                            dist = dist,
+                            age = age,
+                            settled = (EmberSettledFlag[topObj] == true),
+                        })
+                    end
+                else
+                    -- Nếu đốm lửa rơi xuống vực / xuống biển (Y thấp bất thường), khóa bỏ qua ngay để không lao xuống nước
+                    IgnoreEmberUntil[topObj] = now + 30.0
                 end
             end
         end
@@ -13343,109 +13307,125 @@ do
         return candidates
     end
 
-    HasCollectibleBlazeEmber = function(onlyNeedingFlight)
+    HasCollectibleBlazeEmber = function(onlyReadyToFly)
         local list = FindAllBlazeEmberPickups(false)
         if #list == 0 then return false end
-        if not onlyNeedingFlight or getgenv().AutoMagnetBlazeEmber == false then
+        if not onlyReadyToFly then
             return true
         end
-
-        local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 160, 20)
-        local graceSec = math.clamp(tonumber(getgenv().BlazeEmberMagnetGraceSec) or 0.72, 0.35, 1.50)
+        -- Đợi ~0.40s cho đốm lửa văng xong quỹ đạo đáp xuống mặt đất thật trên Server rồi mới bay tới chạm nhặt
         for i = 1, #list do
             local item = list[i]
-            if item.dist > maxPull or item.age >= graceSec then
+            if item.settled or (item.age or 0) >= 0.40 then
                 return true
             end
         end
         return false
     end
 
+    local TOUCH_SWEEP_OFFSETS = {
+        Vector3.new(0, 0.35, 0),
+        Vector3.new(0.55, 0.15, 0),
+        Vector3.new(-0.55, 0.15, 0),
+        Vector3.new(0, 0.75, 0.55),
+        Vector3.new(0, 0.20, -0.55),
+    }
+
     CollectNearbyBlazeEmbers = function()
+        if isCollectingByFlight or isTreeAimLocking then return false end
         local root = HumanoidRootPart()
         if not root then return false end
         local pickedAny = false
         local movedByFlight = false
         local wasFarming = Farming
 
+        isCollectingByFlight = true
+        EnsureCharacterCanTouch()
+
         for pass = 1, 4 do
             local candidates = FindAllBlazeEmberPickups(pass == 1)
             if #candidates == 0 then break end
-
-            local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 160, 20)
-            local graceSec = math.clamp(tonumber(getgenv().BlazeEmberMagnetGraceSec) or 0.72, 0.35, 1.50)
 
             for _, item in ipairs(candidates) do
                 local obj, part = item.obj, item.part
                 if IsEmberPickupStillActive(obj, part) then
                     local beforeEmber = GetMaterialCount("Blaze Ember", false)
                     root = HumanoidRootPart()
+                    local refRootPos = root and root.Position or nil
 
-                    -- Ưu tiên 1: Tự hút tại chỗ nếu đốm lửa còn trong thời gian Magnet
-                    if root and getgenv().AutoMagnetBlazeEmber ~= false and item.dist <= maxPull and (item.age or 0) < graceSec then
-                        local magnetWaitEnd = tick() + math.clamp(graceSec - (item.age or 0), 0.16, 0.45)
-                        while IsEmberPickupStillActive(obj, part) and tick() < magnetWaitEnd do
+                    -- Nếu đốm lửa vừa mới văng ra chưa chạm đất (< 0.40s), chờ nhẹ cho đáp hẳn xuống mặt cỏ
+                    local seenAt = EmberFirstSeenAt[obj] or tick()
+                    local curAge = math.max(0, tick() - seenAt)
+                    if not EmberSettledFlag[obj] and curAge < 0.40 then
+                        local settleWait = tick() + math.clamp(0.42 - curAge, 0.08, 0.42)
+                        while IsEmberPickupStillActive(obj, part) and not EmberSettledFlag[obj] and tick() < settleWait do
                             root = HumanoidRootPart()
-                            if not root then break end
-                            PulseSingleEmberMagnet(root, obj, part)
-                            task.wait(0.04)
-                            if GetMaterialCount("Blaze Ember", false) > beforeEmber then
-                                break
+                            SampleNativeEmberCF(obj, part, root and root.Position or refRootPos, tick() - seenAt)
+                            if root and (part.Position - root.Position).Magnitude <= 35 then
+                                TriggerEmberTouchAndPrompt(root, obj, part)
                             end
+                            task.wait(0.04)
                         end
                     end
 
-                    -- Ưu tiên 2: Lướt thẳng tới tọa độ gốc EmberOriginCF để gom dứt điểm (không lọc Transparency < 0.92)
-                    if IsEmberPickupStillActive(obj, part) and GetMaterialCount("Blaze Ember", false) <= beforeEmber then
-                        isCollectingByFlight = true
-                        EmberIsPulled[obj] = nil
-                        local targetOriginCF = EmberOriginCF[obj] or item.realCF or part.CFrame
-                        PullEmberVisualAndPartsToCF(obj, part, targetOriginCF)
+                    root = HumanoidRootPart()
+                    refRootPos = root and root.Position or refRootPos
+                    local liveCF = SampleNativeEmberCF(obj, part, refRootPos, tick() - seenAt)
 
+                    if not liveCF then
+                        IgnoreEmberUntil[obj] = tick() + 30.0
+                    elseif IsEmberPickupStillActive(obj, part) then
                         Farming = false
                         K4CancelMoveTween()
                         movedByFlight = true
+                        EnsureCharacterCanTouch()
 
-                        SetDojoStatus("🔥 Đang lướt nhanh tới tọa độ gốc gom Blaze Ember...")
+                        SetDojoStatus("🔥 Đang lướt tới chạm nhặt Blaze Ember trên mặt đất...")
                         root = HumanoidRootPart()
-                        if root then
-                            pcall(function() root.CanTouch = true end)
-                            if (root.Position - targetOriginCF.Position).Magnitude > 10 then
-                                TweenTo(targetOriginCF, 300)
-                                K4CancelMoveTween()
-                            end
+                        if root and (root.Position - liveCF.Position).Magnitude > 6.5 then
+                            TweenTo(CFrame.new(liveCF.Position + Vector3.new(0, 1.0, 0)), 285, false, function()
+                                if not IsEmberPickupStillActive(obj, part) then return true end
+                                local rChk = HumanoidRootPart()
+                                if not rChk then return true end
+                                if not IsSafeHydraEmberPos(part.Position, refRootPos) then return true end
+                                return (rChk.Position - part.Position).Magnitude <= 5.0
+                            end)
+                            K4CancelMoveTween()
                         end
 
                         local step = 0
-                        local deadline = tick() + 0.80
+                        local deadline = tick() + 1.35
                         while IsEmberPickupStillActive(obj, part) and tick() < deadline do
                             root = HumanoidRootPart()
                             if not root then break end
+                            local curPartPos = part.Position
+                            if not IsSafeHydraEmberPos(curPartPos, refRootPos) then
+                                IgnoreEmberUntil[obj] = tick() + 30.0
+                                break
+                            end
                             step = step + 1
-                            local liveCF = EmberOriginCF[obj] or targetOriginCF
-                            local dy = (step % 2 == 0) and 0.15 or -0.15
-                            root.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
-                            root.CFrame = liveCF * CFrame.new(0, dy, 0)
+                            local off = TOUCH_SWEEP_OFFSETS[((step - 1) % #TOUCH_SWEEP_OFFSETS) + 1]
+                            local safePos = Vector3.new(curPartPos.X + off.X, math.max(curPartPos.Y + off.Y, 55), curPartPos.Z + off.Z)
+                            pcall(function() root.CanTouch = true end)
+                            root.AssemblyLinearVelocity = Vector3.new(0, -1.5, 0)
+                            root.CFrame = CFrame.new(safePos)
 
-                            PullEmberVisualAndPartsToCF(obj, part, root.CFrame)
                             TriggerEmberTouchAndPrompt(root, obj, part)
 
-                            if step == 5 or step == 11 then
+                            if step == 6 or step == 14 or step == 24 then
                                 FetchServerInventory(false)
                             end
                             task.wait(0.04)
-                            if step >= 2 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
+                            if step >= 3 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
                                 break
                             end
                         end
 
-                        isCollectingByFlight = false
+                        if IsEmberPickupStillActive(obj, part) then
+                            IgnoreEmberUntil[obj] = tick() + 2.5
+                        end
+                        pickedAny = true
                     end
-
-                    if IsEmberPickupStillActive(obj, part) then
-                        IgnoreEmberUntil[obj] = tick() + 3.0
-                    end
-                    pickedAny = true
                 end
             end
 
@@ -13457,7 +13437,8 @@ do
         if movedByFlight then
             local rEnd = HumanoidRootPart()
             if rEnd then
-                K4HoldHoverPosition(CFrame.new(rEnd.Position + Vector3.new(0, 12, 0)))
+                local holdY = (rEnd.Position.Y > 750) and math.max(rEnd.Position.Y + 10, 795) or math.max(rEnd.Position.Y + 10, 65)
+                K4HoldHoverPosition(CFrame.new(rEnd.Position.X, holdY, rEnd.Position.Z))
             end
         end
         Farming = wasFarming
@@ -14165,7 +14146,16 @@ local EnsureVolcanicMagnet
                 if StatusGui and obj:IsDescendantOf(StatusGui) then return end
 
                 local function evaluate()
-                    if (tick() - questAcceptedAt >= 0.8) and not preExistingDoneLabels[obj] and IsHunterDoneText(obj.Text) then
+                    local rawTxt = tostring(obj.Text or "")
+                    if rawTxt == "" then return end
+                    local lowTxt = string.lower(rawTxt):gsub("<[^>]->", "")
+                    if lowTxt:find("obtained", 1, true) and lowTxt:find("blaze ember", 1, true) then
+                        InvalidateInventoryCache()
+                        task.spawn(function()
+                            pcall(GetMaterialCount, "Blaze Ember", true)
+                        end)
+                    end
+                    if (tick() - questAcceptedAt >= 0.8) and not preExistingDoneLabels[obj] and IsHunterDoneText(rawTxt) then
                         hunterTaskCompleted = true
                     end
                 end
@@ -14268,60 +14258,182 @@ local EnsureVolcanicMagnet
         local TreeFailStrikes = setmetatable({}, { __mode = "k" })
         local CachedHydraTrees = { map = nil, at = 0, list = {} }
 
-        local function IsRealTreeModel(obj)
-            if not obj or not obj:IsA("Model") then return false end
-            local low = string.lower(obj.Name)
-            if low == "trees" or low == "foliage" or low == "forest"
-                or low:find("street", 1, true) or low:find("light", 1, true)
-                or low:find("lamp", 1, true) or low:find("pole", 1, true)
-                or low:find("lantern", 1, true) or low:find("torch", 1, true)
-                or low:find("pillar", 1, true)
-            then
-                return false
-            end
+        local ALLOWED_TREE_CONTAINERS = {
+            ["map"] = true, ["waterfall"] = true, ["trees"] = true, ["tree"] = true,
+            ["forest"] = true, ["foliage"] = true, ["plants"] = true, ["nature"] = true,
+            ["island"] = true, ["hydraisland"] = true, ["hydra"] = true,
+        }
+        local BLOCKED_ARCH_KEYWORDS = {
+            "dojo", "house", "home", "building", "hut", "cabin", "shop", "inn",
+            "temple", "shrine", "pagoda", "palace", "castle", "arena", "town", "village",
+            "gate", "torii", "arch", "pillar", "column", "wall", "fence", "railing",
+            "roof", "floor", "stairs", "bridge", "tower", "watchtower", "lamp", "lantern",
+            "light", "torch", "pole", "post", "sign", "banner", "rope", "statue", "rock", "cliff",
+        }
+        local ALLOWED_TREE_SUBMODELS = {
+            ["leaves"] = true, ["leaf"] = true, ["foliage"] = true,
+            ["trunk"] = true, ["wood"] = true, ["branches"] = true, ["branch"] = true, ["top"] = true,
+        }
 
-            -- Loại bỏ các Model gom nhóm chứa nhiều cây con bên trong (ví dụ Map.Waterfall.Trees)
-            local childModelWithPart = 0
-            for _, ch in ipairs(obj:GetChildren()) do
-                if ch:IsA("Model") and ch:FindFirstChildWhichIsA("BasePart", true) then
-                    childModelWithPart = childModelWithPart + 1
-                    if childModelWithPart >= 2 then
-                        return false
+        local function IsBlockedHydraArchitecture(obj)
+            local cur = obj
+            local mapRoot = Workspace:FindFirstChild("Map")
+            while cur and cur ~= Workspace and cur ~= mapRoot and cur ~= game do
+                local low = string.lower(cur.Name)
+                if not ALLOWED_TREE_CONTAINERS[low] then
+                    for i = 1, #BLOCKED_ARCH_KEYWORDS do
+                        if low:find(BLOCKED_ARCH_KEYWORDS[i], 1, true) ~= nil then
+                            return true
+                        end
                     end
                 end
-            end
-
-            local pLow = obj.Parent and string.lower(obj.Parent.Name) or ""
-            if pLow == "trees" or pLow == "tree" then
-                return true
-            end
-            if low == "tree" or low:match("^tree[%d_%s]*$") or low:find("pinetree", 1, true) or low:find("palmtree", 1, true) or low:match("%f[%a]tree%f[%A]") then
-                return true
-            end
-            if obj:FindFirstChild("Trunk", true) or obj:FindFirstChild("Leaves", true) or obj:FindFirstChild("Foliage", true) then
-                return true
+                cur = cur.Parent
             end
             return false
         end
 
-        local function FindTreeTrunkPart(treeModel)
-            local explicit = treeModel:FindFirstChild("Trunk", true) or treeModel:FindFirstChild("Wood", true)
-            if explicit then
-                local p = explicit:IsA("BasePart") and explicit or explicit:FindFirstChildWhichIsA("BasePart", true)
-                if p and p.CanCollide and p.Transparency < 0.45 and p.Anchored then
-                    return p
-                end
+        local function GetWorldHorizSize(part)
+            local cf, sz = part.CFrame, part.Size
+            local wx = math.abs(cf.RightVector.X) * sz.X + math.abs(cf.UpVector.X) * sz.Y + math.abs(cf.LookVector.X) * sz.Z
+            local wz = math.abs(cf.RightVector.Z) * sz.X + math.abs(cf.UpVector.Z) * sz.Y + math.abs(cf.LookVector.Z) * sz.Z
+            local wy = math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.LookVector.Y) * sz.Z
+            return wx, wy, wz
+        end
+
+        local function IsCrimsonToriiColor(c)
+            return c.R > 0.54 and c.G < 0.27 and c.B < 0.27
+        end
+
+        local function IsLikelyFoliagePart(part)
+            local low = string.lower(part.Name)
+            local pLow = part.Parent and string.lower(part.Parent.Name) or ""
+            if low:find("leaf", 1, true) or low:find("leaves", 1, true) or low:find("foliage", 1, true)
+                or pLow:find("leaf", 1, true) or pLow:find("leaves", 1, true) or pLow:find("foliage", 1, true)
+            then
+                return true
             end
-            local lowestPart, lowestY = nil, math.huge
-            for _, d in ipairs(treeModel:GetDescendants()) do
-                if d:IsA("BasePart") and d.CanCollide and d.Transparency < 0.45 and d.Anchored then
-                    if d.Position.Y < lowestY then
-                        lowestY = d.Position.Y
-                        lowestPart = d
+            if part.Material == Enum.Material.Grass or part.Material == Enum.Material.LeafyGrass then
+                return true
+            end
+            local c = part.Color
+            -- Tán lá xanh, hồng/trắng hoa anh đào hoặc lá phong đỏ cam trên đảo Hydra
+            local isGreen = (c.G > 0.22 and c.G > c.R * 1.06 and c.G > c.B * 1.10)
+            local isSakura = (c.R > 0.62 and c.B > 0.50 and c.G > 0.35)
+            local isAutumn = (c.R > 0.48 and c.R > c.B * 1.45 and not (c.G < 0.12 and c.B < 0.12))
+            return isGreen or isSakura or isAutumn
+        end
+
+        -- Kiểm tra nghiêm ngặt 1 Model cây đơn lẻ: loại bỏ 100% cổng Torii đỏ, nhà gỗ, tường/mái hiên và các Model gom cả khu phố
+        local function InspectSingleHydraTree(obj)
+            if not obj or not obj:IsA("Model") then return nil end
+            local low = string.lower(obj.Name)
+            if low == "trees" or low == "foliage" or low == "forest" or IsBlockedHydraArchitecture(obj) then
+                return nil
+            end
+
+            for _, ch in ipairs(obj:GetChildren()) do
+                if ch:IsA("Folder") and ch:FindFirstChildWhichIsA("Model", true) then
+                    return nil
+                elseif ch:IsA("Model") then
+                    local chLow = string.lower(ch.Name)
+                    if not ALLOWED_TREE_SUBMODELS[chLow] and ch:FindFirstChildWhichIsA("BasePart", true) then
+                        return nil
                     end
                 end
             end
-            return lowestPart
+
+            local parts = {}
+            local minX, maxX = math.huge, -math.huge
+            local minY, maxY = math.huge, -math.huge
+            local minZ, maxZ = math.huge, -math.huge
+
+            for _, d in ipairs(obj:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    parts[#parts + 1] = d
+                    if #parts > 30 then
+                        return nil
+                    end
+                    if d.Transparency < 0.75 then
+                        local wx, wy, wz = GetWorldHorizSize(d)
+                        local p = d.Position
+                        if p.X - wx * 0.5 < minX then minX = p.X - wx * 0.5 end
+                        if p.X + wx * 0.5 > maxX then maxX = p.X + wx * 0.5 end
+                        if p.Y - wy * 0.5 < minY then minY = p.Y - wy * 0.5 end
+                        if p.Y + wy * 0.5 > maxY then maxY = p.Y + wy * 0.5 end
+                        if p.Z - wz * 0.5 < minZ then minZ = p.Z - wz * 0.5 end
+                        if p.Z + wz * 0.5 > maxZ then maxZ = p.Z + wz * 0.5 end
+                    end
+                end
+            end
+
+            if #parts < 2 or minX == math.huge then
+                return nil
+            end
+
+            local spanX, spanY, spanZ = (maxX - minX), (maxY - minY), (maxZ - minZ)
+            if spanX < 6 or spanX > 68 or spanZ < 6 or spanZ > 68 or spanY < 14 or spanY > 120 then
+                return nil
+            end
+
+            local pLow = obj.Parent and string.lower(obj.Parent.Name) or ""
+            local hasTreeNaming = (pLow == "trees" or pLow == "tree" or pLow == "forest")
+                or (low == "tree" or low:match("^tree[%d_%s]*$") ~= nil or low:find("pinetree", 1, true) ~= nil or low:find("palmtree", 1, true) ~= nil or low:match("%f[%a]tree%f[%A]") ~= nil)
+
+            local trunkPart = nil
+            local explicit = obj:FindFirstChild("Trunk", true)
+            if explicit then
+                local p = explicit:IsA("BasePart") and explicit or explicit:FindFirstChildWhichIsA("BasePart", true)
+                if p and p.CanCollide and p.Transparency < 0.45 and p.Anchored then
+                    local wx, _, wz = GetWorldHorizSize(p)
+                    if wx <= 18 and wz <= 18 and not IsCrimsonToriiColor(p.Color) then
+                        trunkPart = p
+                    end
+                end
+            end
+
+            if not trunkPart then
+                local lowestBottomY = math.huge
+                for i = 1, #parts do
+                    local d = parts[i]
+                    if d.CanCollide and d.Transparency < 0.45 and d.Anchored and not IsCrimsonToriiColor(d.Color) then
+                        local wx, wy, wz = GetWorldHorizSize(d)
+                        local aspect = math.max(wx, wz) / math.max(math.min(wx, wz), 0.4)
+                        local bottomY = d.Position.Y - wy * 0.5
+                        if wx <= 18 and wz <= 18 and aspect <= 2.8 and d.Position.Y <= (minY + spanY * 0.52) then
+                            if bottomY < lowestBottomY then
+                                lowestBottomY = bottomY
+                                trunkPart = d
+                            end
+                        end
+                    end
+                end
+            end
+
+            if not trunkPart then
+                return nil
+            end
+
+            local tWx, _, tWz = GetWorldHorizSize(trunkPart)
+            local trunkMaxW = math.max(tWx, tWz)
+            local hasValidCanopy = false
+
+            for i = 1, #parts do
+                local d = parts[i]
+                if d ~= trunkPart and d.Transparency < 0.65 and d.Position.Y >= (trunkPart.Position.Y + 4.5) then
+                    local dWx, _, dWz = GetWorldHorizSize(d)
+                    if math.max(dWx, dWz) >= math.max(8.0, trunkMaxW * 1.40) and math.min(dWx, dWz) >= 5.5 then
+                        if hasTreeNaming or IsLikelyFoliagePart(d) then
+                            hasValidCanopy = true
+                            break
+                        end
+                    end
+                end
+            end
+
+            if not hasValidCanopy then
+                return nil
+            end
+            return trunkPart
         end
 
         local function IsTreeEntryIntact(entry)
@@ -14340,6 +14452,56 @@ local EnsureVolcanicMagnet
             return true
         end
 
+        local function ComputeClearTreeStandPositions(tModel, tPart, preferredDir)
+            local aimTarget = tPart.Position + Vector3.new(0, 2.2, 0)
+            local baseDir = Vector3.new(preferredDir.X, 0, preferredDir.Z)
+            baseDir = (baseDir.Magnitude > 0.2) and baseDir.Unit or Vector3.new(0, 0, 1)
+
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.IgnoreWater = true
+            local ignore = { tModel }
+            if LocalPlayer.Character then ignore[#ignore + 1] = LocalPlayer.Character end
+            for _, fName in ipairs({ "Characters", "Enemies", "NPCs" }) do
+                local f = Workspace:FindFirstChild(fName)
+                if f then ignore[#ignore + 1] = f end
+            end
+            rp.FilterDescendantsInstances = ignore
+
+            local angles = { 0, 45, -45, 90, -90, 135, -135, 180 }
+            local bestDir = baseDir
+            local bestScore = -1e9
+
+            for idx = 1, #angles do
+                local rad = math.rad(angles[idx])
+                local cs, sn = math.cos(rad), math.sin(rad)
+                local dir = Vector3.new(baseDir.X * cs - baseDir.Z * sn, 0, baseDir.X * sn + baseDir.Z * cs).Unit
+                local candFar = tPart.Position + dir * 6.5 + Vector3.new(0, 2.6, 0)
+
+                local losVec = candFar - aimTarget
+                local losHit = Workspace:Raycast(aimTarget, losVec, rp)
+                local roofHit = Workspace:Raycast(candFar, Vector3.new(0, 22, 0), rp)
+                local backHit = Workspace:Raycast(candFar, dir * 4.5, rp)
+
+                if not losHit then
+                    local score = (roofHit == nil and 200 or -80)
+                        + (backHit == nil and 40 or 0)
+                        - (math.abs(angles[idx]) * 0.25)
+                    if score > bestScore then
+                        bestScore = score
+                        bestDir = dir
+                    end
+                    if roofHit == nil and backHit == nil and idx <= 3 then
+                        break
+                    end
+                end
+            end
+
+            local farStandPos = tPart.Position + bestDir * 6.5 + Vector3.new(0, 2.6, 0)
+            local closeStandPos = tPart.Position + bestDir * 4.4 + Vector3.new(0, 2.6, 0)
+            return farStandPos, closeStandPos, bestDir, aimTarget
+        end
+
         local function GetHydraDestroyableTrees(forceRebuild)
             local map = Workspace:FindFirstChild("Map")
             if not map then return {} end
@@ -14352,11 +14514,8 @@ local EnsureVolcanicMagnet
 
                 local dojoPos = DRAGON_HUNTER_POS.Position
                 for _, obj in ipairs(map:GetDescendants()) do
-                    if obj:IsA("Model")
-                        and not string.lower(obj:GetFullName()):find("dojo", 1, true)
-                        and IsRealTreeModel(obj)
-                    then
-                        local part = FindTreeTrunkPart(obj)
+                    if obj:IsA("Model") then
+                        local part = InspectSingleHydraTree(obj)
                         if part then
                             local pos = part.Position
                             local distDojo = (pos - dojoPos).Magnitude
@@ -14384,7 +14543,7 @@ local EnsureVolcanicMagnet
                 local entry = CachedHydraTrees.list[i]
                 if (not BrokenTreeCooldown[entry.model] or now >= BrokenTreeCooldown[entry.model]) then
                     if not IsTreeEntryIntact(entry) then
-                        local refreshedPart = entry.model and entry.model.Parent and FindTreeTrunkPart(entry.model) or nil
+                        local refreshedPart = entry.model and entry.model.Parent and InspectSingleHydraTree(entry.model) or nil
                         if refreshedPart then
                             entry.part = refreshedPart
                             entry.origPos = refreshedPart.Position
@@ -14485,17 +14644,23 @@ local EnsureVolcanicMagnet
         end
 
         local function SweepFinalEmbersAfterQuest()
-            local sweepEnd = tick() + 0.65
-            while tick() < sweepEnd do
+            local startedSweep = tick()
+            local hardDeadline = startedSweep + 2.50
+            local quietDeadline = startedSweep + 1.45
+            while tick() < hardDeadline and tick() < quietDeadline do
                 if HasCollectibleBlazeEmber(false) then
                     CollectNearbyBlazeEmbers()
+                    quietDeadline = math.min(hardDeadline, tick() + 0.65)
                 end
                 local c = GetMaterialCount("Blaze Ember", false)
                 SetDojoProgress(emberQuestTitle, c, emberNeed)
-                if c >= emberNeed or (c >= roundTargetEmber and not HasCollectibleBlazeEmber(false)) then
+                if c >= emberNeed and not HasCollectibleBlazeEmber(false) then
                     break
                 end
-                task.wait(0.05)
+                if c >= roundTargetEmber and (tick() - startedSweep >= 0.75) and not HasCollectibleBlazeEmber(false) then
+                    break
+                end
+                task.wait(0.06)
             end
             local finalC = GetMaterialCount("Blaze Ember", true)
             SetDojoProgress(emberQuestTitle, finalC, emberNeed)
@@ -14589,9 +14754,12 @@ local EnsureVolcanicMagnet
                 local rStart = HumanoidRootPart()
                 local initTrees = GetHydraDestroyableTrees(true)
                 if #initTrees == 0 or (rStart and rStart.Position.Y > 1165) then
-                    TweenTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 18, 0)), 250)
+                    local entryTreeCF = (#initTrees > 0 and initTrees[1].part)
+                        and CFrame.new(initTrees[1].part.Position + Vector3.new(0, 20, 0))
+                        or CFrame.new(5080, 1020, 235)
+                    TweenTo(entryTreeCF, 250)
                     K4CancelMoveTween()
-                    task.wait(0.30)
+                    task.wait(0.25)
                     initTrees = GetHydraDestroyableTrees(true)
                 end
 
@@ -14619,10 +14787,10 @@ local EnsureVolcanicMagnet
                 end
 
                 local patrolFallbackSpots = {
-                    CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 16, 0)),
-                    CFrame.new(5120, 1006, 260),
-                    CFrame.new(4620, 1006, 585),
-                    CFrame.new(5480, 1006, 540),
+                    CFrame.new(5080, 1006, 235),
+                    CFrame.new(4635, 1006, 580),
+                    CFrame.new(4920, 1006, 710),
+                    CFrame.new(5490, 1006, 540),
                 }
                 local patrolIdx = 1
 
@@ -14677,20 +14845,18 @@ local EnsureVolcanicMagnet
                             end
                         end
 
-                        local aimTarget = tPart.Position + Vector3.new(0, 2.0, 0)
-                        local approachDir
+                        local preferredDir
                         if neighborEntry then
                             local flatLine = Vector3.new(neighborEntry.part.Position.X - tPart.Position.X, 0, neighborEntry.part.Position.Z - tPart.Position.Z)
-                            approachDir = (flatLine.Magnitude > 0.5) and (-flatLine.Unit) or Vector3.new(0, 0, 1)
+                            preferredDir = (flatLine.Magnitude > 0.5) and (-flatLine.Unit) or Vector3.new(0, 0, 1)
                         else
                             local r0 = HumanoidRootPart()
                             local fromMe = r0 and Vector3.new(r0.Position.X - tPart.Position.X, 0, r0.Position.Z - tPart.Position.Z) or Vector3.new(0, 0, 1)
-                            approachDir = (fromMe.Magnitude > 0.5) and fromMe.Unit or Vector3.new(0, 0, 1)
+                            preferredDir = (fromMe.Magnitude > 0.5) and fromMe.Unit or Vector3.new(0, 0, 1)
                         end
 
-                        -- Đứng cách thân cây 4.2 - 6.2 studs để không lọt vào bên trong mesh gốc cây
-                        local farStandPos = tPart.Position + approachDir * 6.2 + Vector3.new(0, 2.5, 0)
-                        local closeStandPos = tPart.Position + approachDir * 4.2 + Vector3.new(0, 2.5, 0)
+                        -- Quét Raycast 8 hướng quanh gốc cây để luôn đứng ở bãi cỏ thoáng ngoài trời, không lùi vào hiên nhà/vách tường
+                        local farStandPos, closeStandPos, approachDir, aimTarget = ComputeClearTreeStandPositions(tModel, tPart, preferredDir)
 
                         SetDojoStatus(string.format("🌲 Đang phá cụm cây Hydra (%d/10 cây)...", math.min(treesDestroyed, 10)))
                         TweenTo(CFrame.new(farStandPos, Vector3.new(aimTarget.X, farStandPos.Y, aimTarget.Z)), 250)
@@ -14819,10 +14985,10 @@ local EnsureVolcanicMagnet
                         if not brokeAny then
                             local strikes = (TreeFailStrikes[tModel] or 0) + 1
                             TreeFailStrikes[tModel] = strikes
-                            if strikes >= 3 then
-                                BrokenTreeCooldown[tModel] = tick() + 14
+                            if strikes >= 2 then
+                                BrokenTreeCooldown[tModel] = tick() + 45
                             else
-                                task.wait(0.12)
+                                task.wait(0.10)
                             end
                         end
 
