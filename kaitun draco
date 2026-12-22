@@ -249,6 +249,9 @@ local plr = TeamPlayer
 getgenv().AutoFastMode = (getgenv().AutoFastMode == nil) and true or getgenv().AutoFastMode
 getgenv().AutoMuteAudio = (getgenv().AutoMuteAudio == nil) and true or getgenv().AutoMuteAudio
 getgenv().AutoLowGraphics = (getgenv().AutoLowGraphics == nil) and true or getgenv().AutoLowGraphics
+getgenv().AutoDisableCameraShake = (getgenv().AutoDisableCameraShake == nil) and true or getgenv().AutoDisableCameraShake
+getgenv().AutoDisableAllyVFX = (getgenv().AutoDisableAllyVFX == nil) and true or getgenv().AutoDisableAllyVFX
+getgenv().AutoDisableDamageCounter = (getgenv().AutoDisableDamageCounter == nil) and true or getgenv().AutoDisableDamageCounter
 
 local ApplyRobloxMenuAudioAndGraphics, TryEnableChooseTeamFastMode, EnableBloxFruitsInGameFastMode
 do
@@ -731,16 +734,305 @@ do
         return fired
     end
 
-    local function ReadFastModeNodeState(node)
+    -- ================= KHÓA TRỰC TIẾP ENGINE: CAMERA SHAKE, DAMAGE COUNTER & ALLY VFX =================
+    local noopShakeFn = function() end
+    local dummyShakeInstance = setmetatable({}, {
+        __index = function()
+            return noopShakeFn
+        end,
+    })
+    local dummyShakeReturnFn = function()
+        return dummyShakeInstance
+    end
+    local silencedShakers = setmetatable({}, { __mode = "k" })
+
+    local function PatchShakerTable(tbl)
+        if type(tbl) ~= "table" then return end
+        pcall(function()
+            if type(tbl.Stop) == "function" then
+                tbl:Stop()
+            end
+        end)
+        for _, fnName in ipairs({ "Start", "Update" }) do
+            if type(tbl[fnName]) == "function" then
+                pcall(function() tbl[fnName] = noopShakeFn end)
+            end
+        end
+        for _, fnName in ipairs({ "Shake", "ShakeOnce", "ShakeSustain", "StartShake", "ShakeCamera" }) do
+            if type(tbl[fnName]) == "function" then
+                pcall(function() tbl[fnName] = dummyShakeReturnFn end)
+            end
+        end
+    end
+
+    local function SilenceCameraShakerModule(mod)
+        if not mod or silencedShakers[mod] or not mod:IsA("ModuleScript") then return end
+        local nm = string.lower(mod.Name)
+        if nm ~= "camerashaker" and nm ~= "screenshaker" then return end
+        silencedShakers[mod] = true
+        local ok, shaker = pcall(require, mod)
+        if ok and type(shaker) == "table" then
+            PatchShakerTable(shaker)
+            local mt = getmetatable(shaker)
+            if type(mt) == "table" and type(mt.__index) == "table" then
+                PatchShakerTable(mt.__index)
+            end
+        end
+    end
+
+    local function ApplyDirectNoCameraShake()
+        if getgenv().AutoDisableCameraShake == false then return end
+        pcall(function()
+            local utilFolder = ReplicatedStorage:FindFirstChild("Util")
+            local cs = utilFolder and utilFolder:FindFirstChild("CameraShaker")
+            if cs then SilenceCameraShakerModule(cs) end
+            for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+                if d:IsA("ModuleScript") then
+                    SilenceCameraShakerModule(d)
+                end
+            end
+        end)
+        if not getgenv().__DojoNoCamShakeHooked then
+            getgenv().__DojoNoCamShakeHooked = true
+            ReplicatedStorage.DescendantAdded:Connect(function(inst)
+                if getgenv().AutoDisableCameraShake ~= false and inst:IsA("ModuleScript") then
+                    task.defer(SilenceCameraShakerModule, inst)
+                end
+            end)
+        end
+    end
+
+    local hookedDmgNodes = setmetatable({}, { __mode = "k" })
+    local function LockDamageCounterNode(inst)
+        if not inst or hookedDmgNodes[inst] then return end
+        local nm = string.lower(inst.Name)
+        if nm ~= "dmgcounter" and nm ~= "damagecounter" then return end
+        if inst:IsA("GuiButton") or inst:FindFirstAncestor("Settings") or inst:FindFirstAncestor("DojoKaitunStatus") then
+            return
+        end
+        hookedDmgNodes[inst] = true
+        if inst:IsA("GuiObject") then
+            pcall(function() inst.Visible = false end)
+            pcall(function()
+                inst:GetPropertyChangedSignal("Visible"):Connect(function()
+                    if getgenv().AutoDisableDamageCounter ~= false and inst.Visible then
+                        pcall(function() inst.Visible = false end)
+                    end
+                end)
+            end)
+        elseif inst:IsA("LayerCollector") then
+            pcall(function() inst.Enabled = false end)
+            pcall(function()
+                inst:GetPropertyChangedSignal("Enabled"):Connect(function()
+                    if getgenv().AutoDisableDamageCounter ~= false and inst.Enabled then
+                        pcall(function() inst.Enabled = false end)
+                    end
+                end)
+            end)
+        end
+    end
+
+    local function Suppress3DDamagePopup(inst)
+        if not inst or not inst.Parent then return end
+        local wo = Workspace:FindFirstChild("_WorldOrigin")
+        if wo and inst:IsDescendantOf(wo) then
+            local locs = wo:FindFirstChild("Locations")
+            local spawns = wo:FindFirstChild("EnemySpawns")
+            if (locs and inst:IsDescendantOf(locs)) or (spawns and inst:IsDescendantOf(spawns)) then
+                return
+            end
+        end
+        if inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+            local nm = string.lower(inst.Name)
+            local pNm = inst.Parent and string.lower(inst.Parent.Name) or ""
+            if nm:find("damagecounter", 1, true) or nm:find("dmgcounter", 1, true)
+                or pNm:find("damagecounter", 1, true) or pNm:find("dmgcounter", 1, true)
+                or (wo and inst:IsDescendantOf(wo) and (nm:find("damage", 1, true) or nm:find("dmg", 1, true)))
+            then
+                pcall(function() inst.Enabled = false end)
+            end
+        elseif inst:IsA("Model") or inst:IsA("BasePart") then
+            local nm = string.lower(inst.Name)
+            if nm == "damagecounter" or nm == "dmgcounter" then
+                for _, d in ipairs(inst:GetDescendants()) do
+                    if d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+                        pcall(function() d.Enabled = false end)
+                    elseif d:IsA("TextLabel") then
+                        pcall(function()
+                            d.Visible = false
+                            d.TextTransparency = 1
+                        end)
+                    elseif d:IsA("BasePart") then
+                        pcall(function()
+                            d.Transparency = 1
+                            d.CanCollide = false
+                            d.CanQuery = false
+                            d.CanTouch = false
+                        end)
+                    end
+                end
+            end
+        end
+    end
+
+    local function ApplyDirectNoDamageCounter()
+        if getgenv().AutoDisableDamageCounter == false then return end
+        pcall(function()
+            local assets = ReplicatedStorage:FindFirstChild("Assets")
+            local guiAssets = assets and (assets:FindFirstChild("GUI") or assets)
+            local dmgTemplate = guiAssets and guiAssets:FindFirstChild("DamageCounter", true)
+            if dmgTemplate then
+                if dmgTemplate:IsA("LayerCollector") then
+                    dmgTemplate.Enabled = false
+                end
+                for _, d in ipairs(dmgTemplate:GetDescendants()) do
+                    if d:IsA("LayerCollector") then
+                        d.Enabled = false
+                    elseif d:IsA("GuiObject") then
+                        d.Visible = false
+                    end
+                end
+            end
+        end)
+
+        local pg = plr:FindFirstChild("PlayerGui")
+        if pg then
+            for _, d in ipairs(pg:GetDescendants()) do
+                LockDamageCounterNode(d)
+            end
+            if not getgenv().__DojoNoDmgCounterGuiHooked then
+                getgenv().__DojoNoDmgCounterGuiHooked = true
+                pg.DescendantAdded:Connect(function(d)
+                    if getgenv().AutoDisableDamageCounter ~= false then
+                        LockDamageCounterNode(d)
+                    end
+                end)
+            end
+        end
+
+        if not getgenv().__DojoNoDmgCounterWorldHooked then
+            getgenv().__DojoNoDmgCounterWorldHooked = true
+            local wo = Workspace:FindFirstChild("_WorldOrigin")
+            if wo then
+                for _, ch in ipairs(wo:GetChildren()) do
+                    Suppress3DDamagePopup(ch)
+                end
+            end
+            Workspace.DescendantAdded:Connect(function(d)
+                if getgenv().AutoDisableDamageCounter ~= false then
+                    Suppress3DDamagePopup(d)
+                end
+            end)
+        end
+    end
+
+    local function IsProtectedQuestVFX(obj)
+        local cur, depth = obj, 0
+        while cur and cur ~= Workspace and cur ~= game and depth < 6 do
+            local low = string.lower(cur.Name)
+            if low:find("ember", 1, true) ~= nil
+                or low:find("fireflower", 1, true) ~= nil
+                or low == "volcanorocks"
+                or (depth <= 1 and (
+                    low:find("eye", 1, true) ~= nil
+                    or low:find("pot", 1, true) ~= nil
+                    or low:find("vessel", 1, true) ~= nil
+                    or low:find("vase", 1, true) ~= nil
+                ))
+            then
+                return true
+            end
+            cur = cur.Parent
+            depth = depth + 1
+        end
+        return false
+    end
+
+    local function ApplyDirectNoAllyVFX()
+        if getgenv().AutoDisableAllyVFX == false or getgenv().__DojoNoAllyVfxHooked then return end
+        getgenv().__DojoNoAllyVfxHooked = true
+
+        local function stripOtherPlayerVFX(obj)
+            if getgenv().AutoDisableAllyVFX == false or not obj or not obj.Parent or IsProtectedQuestVFX(obj) then
+                return
+            end
+            local myChar = plr.Character
+            if myChar and (obj == myChar or obj:IsDescendantOf(myChar)) then
+                return
+            end
+            if obj:FindFirstAncestorOfClass("Tool") then
+                local toolAnc = obj:FindFirstAncestorOfClass("Tool")
+                if myChar and toolAnc and toolAnc.Parent == myChar then
+                    return
+                end
+            end
+
+            local charsF = Workspace:FindFirstChild("Characters")
+            local woF = Workspace:FindFirstChild("_WorldOrigin")
+            local inOtherChar = (charsF ~= nil and obj:IsDescendantOf(charsF))
+            local inWorldVfx = false
+            if woF and obj:IsDescendantOf(woF) then
+                local locs = woF:FindFirstChild("Locations")
+                local spawns = woF:FindFirstChild("EnemySpawns")
+                if not ((locs and obj:IsDescendantOf(locs)) or (spawns and obj:IsDescendantOf(spawns))) then
+                    inWorldVfx = true
+                end
+            end
+            if not inOtherChar and not inWorldVfx then
+                return
+            end
+
+            if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Smoke") or obj:IsA("Sparkles") or obj:IsA("Fire") or obj:IsA("Highlight") then
+                pcall(function()
+                    obj.Enabled = false
+                    if obj:IsA("ParticleEmitter") then obj.Rate = 0 end
+                end)
+            elseif obj:IsA("Explosion") then
+                pcall(function()
+                    obj.BlastPressure = 0
+                    obj.BlastRadius = 0
+                    obj.Visible = false
+                end)
+            end
+        end
+
+        pcall(function()
+            local charsF = Workspace:FindFirstChild("Characters")
+            if charsF then
+                for _, d in ipairs(charsF:GetDescendants()) do stripOtherPlayerVFX(d) end
+            end
+            local woF = Workspace:FindFirstChild("_WorldOrigin")
+            if woF then
+                for _, d in ipairs(woF:GetDescendants()) do stripOtherPlayerVFX(d) end
+            end
+        end)
+        Workspace.DescendantAdded:Connect(function(d)
+            if getgenv().AutoDisableAllyVFX ~= false then
+                task.defer(stripOtherPlayerVFX, d)
+            end
+        end)
+    end
+
+    -- ================= ĐỌC & GẠT SETTINGS BLOX FRUITS (FAST MODE / SHAKE / ALLY VFX / DMG COUNTER) =================
+    local function ReadSettingNodeState(node, wantState)
         if not node or not node.Parent then return "unknown", nil end
-        if node:IsA("GuiButton") and node.Active == false then
+        if node:IsA("GuiButton") and node.Active == false and string.find(string.lower(node.Name), "fast", 1, true) then
             return "on", node
         end
 
-        local explicitOnBtn = nil
+        for _, attrName in ipairs({ "Value", "State", "Toggled", "IsOn", "Checked" }) do
+            local v = node:GetAttribute(attrName)
+            if type(v) == "boolean" then
+                local b = node:IsA("GuiButton") and node or node:FindFirstChildWhichIsA("GuiButton", true)
+                return (v and "on" or "off"), b
+            end
+        end
+
+        local explicitOnBtn, explicitOffBtn = nil, nil
+        local onCount, offCount = 0, 0
         local toggleBtn = node:IsA("GuiButton") and node or nil
         local bestBtnX = toggleBtn and toggleBtn.AbsolutePosition.X or -math.huge
-        local state = "unknown"
+        local inlineState = "unknown"
 
         local list = node:GetDescendants()
         table.insert(list, 1, node)
@@ -750,63 +1042,147 @@ do
                 local t = CleanMenuText(d.Text)
                 if t ~= "" then
                     if t == "on" or t == "enabled" or t == "bật" then
-                        local ancBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
-                        if ancBtn and ancBtn ~= node and ancBtn:IsDescendantOf(node) then
-                            explicitOnBtn = ancBtn
-                        else
-                            state = "on"
+                        onCount = onCount + 1
+                        local anc = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
+                        if anc and (anc == node or anc:IsDescendantOf(node)) then
+                            explicitOnBtn = explicitOnBtn or anc
                         end
                     elseif t == "off" or t == "disabled" or t == "tắt" then
-                        if state == "unknown" then state = "off" end
-                    elseif t:find("fast mode", 1, true) or t:find("chế độ nhanh", 1, true) then
-                        if t:find(": on", 1, true) or t:find("(on)", 1, true) or t:find("enabled", 1, true) or t:find(": bật", 1, true) then
-                            state = "on"
-                        elseif t:find(": off", 1, true) or t:find("(off)", 1, true) or t:find("disabled", 1, true) or t:find(": tắt", 1, true) then
-                            state = "off"
+                        offCount = offCount + 1
+                        local anc = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
+                        if anc and (anc == node or anc:IsDescendantOf(node)) then
+                            explicitOffBtn = explicitOffBtn or anc
                         end
+                    elseif t:find(": on", 1, true) or t:find("(on)", 1, true) or t:find("- on", 1, true)
+                        or t:find(": enabled", 1, true) or t:find("(enabled)", 1, true)
+                        or t:find(": bật", 1, true) or t:find("(bật)", 1, true)
+                    then
+                        inlineState = "on"
+                    elseif t:find(": off", 1, true) or t:find("(off)", 1, true) or t:find("- off", 1, true)
+                        or t:find(": disabled", 1, true) or t:find("(disabled)", 1, true)
+                        or t:find(": tắt", 1, true) or t:find("(tắt)", 1, true)
+                    then
+                        inlineState = "off"
                     end
                 end
             end
             if d:IsA("GuiButton") then
                 local nm = string.lower(d.Name)
-                if not nm:find("close", 1, true) and not nm:find("info", 1, true) and d.AbsolutePosition.X >= bestBtnX then
+                if not nm:find("close", 1, true) and not nm:find("info", 1, true) and not nm:find("help", 1, true) and d.AbsolutePosition.X >= bestBtnX then
                     bestBtnX = d.AbsolutePosition.X
                     toggleBtn = d
                 end
             end
         end
 
-        if explicitOnBtn then
-            local bg = explicitOnBtn.BackgroundColor3
-            if explicitOnBtn.BackgroundTransparency < 0.85 and (bg.G > 0.50 and bg.G > bg.R * 1.25) then
-                return "on", explicitOnBtn
+        if inlineState ~= "unknown" then
+            if not toggleBtn and node.Parent then
+                toggleBtn = node:FindFirstAncestorWhichIsA("GuiButton")
             end
-            return "off", explicitOnBtn
+            return inlineState, toggleBtn
         end
 
-        -- Nhận diện công tắc gạt (Switch Pill) trong tab Quality of Life của UI Blox Fruits mới
-        if state == "unknown" then
-            for _, d in ipairs(node:GetDescendants()) do
-                if d:IsA("GuiObject") and d.Visible and d.BackgroundTransparency < 0.70 then
-                    local sz = d.AbsoluteSize
-                    if sz.X >= 26 and sz.X <= 115 and sz.Y >= 14 and sz.Y <= 48 then
-                        local c = d.BackgroundColor3
-                        if (c.G > 0.55 and c.G > c.R * 1.35) or (c.B > 0.65 and c.B > c.R * 1.5 and c.G > 0.35) then
-                            state = "on"
-                            toggleBtn = d:IsA("GuiButton") and d or d:FindFirstChildWhichIsA("GuiButton", true) or toggleBtn
-                            break
-                        end
-                        for _, knob in ipairs(d:GetChildren()) do
-                            if knob:IsA("GuiObject") and knob.Visible and knob.AbsoluteSize.X >= 8 and knob.AbsoluteSize.X < sz.X * 0.78 then
-                                local trackMid = d.AbsolutePosition.X + sz.X * 0.5
-                                local knobMid = knob.AbsolutePosition.X + knob.AbsoluteSize.X * 0.5
-                                if knobMid > trackMid + 2 then
-                                    state = "on"
-                                elseif knobMid < trackMid - 2 then
-                                    state = "off"
+        if explicitOnBtn and explicitOffBtn and explicitOnBtn ~= explicitOffBtn then
+            local onBg = explicitOnBtn.BackgroundColor3
+            local offBg = explicitOffBtn.BackgroundColor3
+            local onAct = (explicitOnBtn.BackgroundTransparency < 0.85 and ((onBg.G > 0.48 and onBg.G > onBg.R * 1.25) or (onBg.B > 0.60 and onBg.B > onBg.R * 1.40)))
+                or ((explicitOffBtn.BackgroundTransparency - explicitOnBtn.BackgroundTransparency) > 0.22)
+            local offAct = (explicitOffBtn.BackgroundTransparency < 0.85 and (offBg.R > 0.48 and offBg.R > offBg.G * 1.25))
+                or ((explicitOnBtn.BackgroundTransparency - explicitOffBtn.BackgroundTransparency) > 0.22)
+            local pickBtn = (wantState == "off") and explicitOffBtn or explicitOnBtn
+            if onAct and not offAct then return "on", pickBtn end
+            if offAct and not onAct then return "off", pickBtn end
+            return "unknown", pickBtn
+        end
+
+        if onCount > 0 and offCount == 0 then
+            local btn = explicitOnBtn or toggleBtn
+            if btn and btn ~= node and btn.BackgroundTransparency < 0.65 then
+                local bg = btn.BackgroundColor3
+                if (bg.R > 0.52 and bg.R > bg.G * 1.30) or (bg.R < 0.30 and bg.G < 0.30 and bg.B < 0.34) then
+                    return "off", btn
+                end
+            end
+            return "on", btn
+        elseif offCount > 0 and onCount == 0 then
+            return "off", (explicitOffBtn or toggleBtn)
+        end
+
+        local rowMidX = node:IsA("GuiObject") and (node.AbsolutePosition.X + node.AbsoluteSize.X * 0.42) or -math.huge
+        local pillState = "unknown"
+        for _, d in ipairs(node:GetDescendants()) do
+            if d:IsA("GuiObject") and IsGuiChainVisible(d) then
+                local sz = d.AbsoluteSize
+                local cx = d.AbsolutePosition.X + sz.X * 0.5
+                if cx >= rowMidX then
+                    -- Công tắc gạt ngang (Switch Pill)
+                    if sz.X >= 24 and sz.X <= 125 and sz.Y >= 12 and sz.Y <= 52 and sz.X > sz.Y * 1.2 then
+                        for _, knob in ipairs(d:GetDescendants()) do
+                            if knob:IsA("GuiObject") and IsGuiChainVisible(knob) then
+                                local ksz = knob.AbsoluteSize
+                                if ksz.X >= 7 and ksz.X < sz.X * 0.80 and ksz.Y >= 7 and ksz.Y <= sz.Y + 8 then
+                                    local trackMid = d.AbsolutePosition.X + sz.X * 0.5
+                                    local knobMid = knob.AbsolutePosition.X + ksz.X * 0.5
+                                    if knobMid > trackMid + 2 then
+                                        pillState = "on"
+                                    elseif knobMid < trackMid - 2 then
+                                        pillState = "off"
+                                    end
+                                    toggleBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d:FindFirstChildWhichIsA("GuiButton", true) or toggleBtn
+                                    break
                                 end
-                                toggleBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or toggleBtn
+                            end
+                        end
+                        if pillState ~= "unknown" then break end
+
+                        local c = nil
+                        if d.BackgroundTransparency < 0.75 then
+                            c = d.BackgroundColor3
+                        elseif (d:IsA("ImageLabel") or d:IsA("ImageButton")) and d.Image ~= "" and d.ImageTransparency < 0.75 then
+                            c = d.ImageColor3
+                        end
+                        if c then
+                            if (c.G > 0.50 and c.G > c.R * 1.30) or (c.B > 0.60 and c.B > c.R * 1.45 and c.G > 0.30) then
+                                pillState = "on"
+                                toggleBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d:FindFirstChildWhichIsA("GuiButton", true) or toggleBtn
                                 break
+                            elseif (c.R > 0.55 and c.R > c.G * 1.35 and c.R > c.B * 1.35) or (c.R < 0.38 and c.G < 0.38 and c.B < 0.42) then
+                                pillState = "off"
+                                toggleBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d:FindFirstChildWhichIsA("GuiButton", true) or toggleBtn
+                            end
+                        end
+                    -- Ô tích vuông (Checkbox)
+                    elseif d:IsA("GuiButton") and sz.X >= 16 and sz.X <= 52 and sz.Y >= 16 and sz.Y <= 52 and math.abs(sz.X - sz.Y) <= 8 then
+                        local hasCheckChild, checkVisible = false, false
+                        for _, ch in ipairs(d:GetDescendants()) do
+                            if (ch:IsA("ImageLabel") or ch:IsA("ImageButton")) and ch.Image ~= "" then
+                                hasCheckChild = true
+                                if IsGuiChainVisible(ch) and ch.ImageTransparency < 0.55 then
+                                    checkVisible = true
+                                end
+                            elseif (ch:IsA("TextLabel") or ch:IsA("TextButton")) then
+                                local ct = CleanMenuText(ch.Text)
+                                if ct == "✓" or ct == "✔" or ct == "x" then
+                                    hasCheckChild = true
+                                    if IsGuiChainVisible(ch) and ch.TextTransparency < 0.55 then
+                                        checkVisible = true
+                                    end
+                                end
+                            end
+                        end
+                        if hasCheckChild then
+                            pillState = checkVisible and "on" or "off"
+                            toggleBtn = d
+                            break
+                        elseif d.BackgroundTransparency < 0.75 then
+                            local c = d.BackgroundColor3
+                            if (c.G > 0.50 and c.G > c.R * 1.30) or (c.B > 0.60 and c.B > c.R * 1.45) then
+                                pillState = "on"
+                                toggleBtn = d
+                                break
+                            elseif c.R < 0.30 and c.G < 0.30 and c.B < 0.35 then
+                                pillState = "off"
+                                toggleBtn = d
                             end
                         end
                     end
@@ -817,15 +1193,16 @@ do
         if not toggleBtn and node.Parent then
             toggleBtn = node:FindFirstAncestorWhichIsA("GuiButton")
         end
-        return state, toggleBtn
+        return pillState, toggleBtn
     end
 
-    local function TriggerFastModeToggleOnce(node)
-        local initState, btn = ReadFastModeNodeState(node)
-        if initState == "on" then return true end
+    local function TriggerSettingNodeToState(node, wantState, allowUnknownClick)
+        local initState, btn = ReadSettingNodeState(node, wantState)
+        if initState == wantState then return true end
         if not btn then return false end
 
         if initState == "unknown" then
+            if not allowUnknownClick then return false end
             if IsOnViewport(btn) then
                 local cx, cy = GetScreenCenter(btn)
                 TapScreenXY(cx, cy)
@@ -838,6 +1215,7 @@ do
             return true
         end
 
+        local oppState = (wantState == "on") and "off" or "on"
         local methods = {
             function()
                 if IsOnViewport(btn) then
@@ -857,13 +1235,13 @@ do
         for _, runMethod in ipairs(methods) do
             if runMethod() then
                 task.wait(0.22)
-                local newState = ReadFastModeNodeState(node)
-                if newState == "on" or newState ~= "off" then
+                local newState = ReadSettingNodeState(node, wantState)
+                if newState == wantState or newState ~= oppState then
                     return true
                 end
             end
         end
-        return ReadFastModeNodeState(node) == "on"
+        return ReadSettingNodeState(node, wantState) == wantState
     end
 
     TryEnableChooseTeamFastMode = function()
@@ -875,7 +1253,7 @@ do
             local txt = (obj:IsA("TextLabel") or obj:IsA("TextButton")) and CleanMenuText(obj.Text) or ""
             if nmLow:find("fastmode", 1, true) or txt:find("fast mode", 1, true) then
                 local container = obj:IsA("GuiButton") and obj or obj:FindFirstAncestorWhichIsA("GuiButton") or obj
-                if TriggerFastModeToggleOnce(container) then
+                if TriggerSettingNodeToState(container, "on", true) then
                     return true
                 end
             end
@@ -884,9 +1262,72 @@ do
     end
 
     EnableBloxFruitsInGameFastMode = function()
-        if getgenv().AutoFastMode == false then return false end
+        ApplyDirectNoCameraShake()
+        ApplyDirectNoDamageCounter()
+        ApplyDirectNoAllyVFX()
+
         local pg = plr:FindFirstChild("PlayerGui")
         if not pg then return false end
+
+        local targets = {}
+        if getgenv().AutoFastMode ~= false then
+            targets[#targets + 1] = {
+                id = "fast_mode",
+                want = "on",
+                allowUnknown = true,
+                btnNames = { ["fastmodebutton"] = true, ["fastmode"] = true },
+                matchTitle = function(t)
+                    return t == "fast mode" or t:find("^fast mode%s*[:%(%-]") ~= nil
+                        or t == "chế độ nhanh" or t:find("^chế độ nhanh%s*[:%(%-]") ~= nil
+                end,
+            }
+        end
+        if getgenv().AutoDisableCameraShake ~= false then
+            targets[#targets + 1] = {
+                id = "camera_shake",
+                want = "off",
+                allowUnknown = false,
+                btnNames = { ["camerashakebutton"] = true, ["shakebutton"] = true, ["camerashake"] = true, ["screenshakebutton"] = true, ["screenshake"] = true },
+                matchTitle = function(t)
+                    return t == "camera shake" or t:find("^camera shake%s*[:%(%-]") ~= nil
+                        or t == "screen shake" or t:find("^screen shake%s*[:%(%-]") ~= nil
+                        or t == "rung màn hình" or t:find("^rung màn hình%s*[:%(%-]") ~= nil
+                end,
+            }
+        end
+        if getgenv().AutoDisableAllyVFX ~= false then
+            targets[#targets + 1] = {
+                id = "ally_vfx",
+                want = "off",
+                allowUnknown = false,
+                btnNames = { ["allyvfxbutton"] = true, ["allyfxbutton"] = true, ["alliedfxbutton"] = true, ["alliedvfxbutton"] = true, ["allyvfx"] = true, ["allyfx"] = true },
+                matchTitle = function(t)
+                    return t == "ally vfx" or t:find("^ally vfx%s*[:%(%-]") ~= nil
+                        or t == "ally fx" or t:find("^ally fx%s*[:%(%-]") ~= nil
+                        or t == "allied vfx" or t:find("^allied vfx%s*[:%(%-]") ~= nil
+                        or t == "allied fx" or t:find("^allied fx%s*[:%(%-]") ~= nil
+                        or t == "hide ally vfx" or t == "disable ally vfx"
+                        or t == "hiệu ứng đồng minh" or t:find("^hiệu ứng đồng minh%s*[:%(%-]") ~= nil
+                end,
+            }
+        end
+        if getgenv().AutoDisableDamageCounter ~= false then
+            targets[#targets + 1] = {
+                id = "damage_counter",
+                want = "off",
+                allowUnknown = false,
+                btnNames = { ["dmgcounterbutton"] = true, ["damagecounterbutton"] = true, ["showdamagebutton"] = true },
+                matchTitle = function(t)
+                    return t == "damage counter" or t:find("^damage counter%s*[:%(%-]") ~= nil
+                        or t == "dmg counter" or t:find("^dmg counter%s*[:%(%-]") ~= nil
+                        or t == "show damage" or t:find("^show damage%s*[:%(%-]") ~= nil
+                        or t == "bộ đếm sát thương" or t:find("^bộ đếm sát thương%s*[:%(%-]") ~= nil
+                        or t == "hiển thị sát thương"
+                end,
+            }
+        end
+
+        if #targets == 0 then return true end
 
         local waitCloseMenu = os.clock() + 1.5
         while FindSettingsTabInOpenMenu() ~= nil and os.clock() < waitCloseMenu do
@@ -894,71 +1335,148 @@ do
             task.wait(0.10)
         end
 
-        -- 1. Giao diện Classic HUD: PlayerGui.Main.Settings.Buttons.FastModeButton
+        local function EffectiveWant(baseWant, titleTxt)
+            if baseWant == "off" and titleTxt then
+                if titleTxt:find("^hide ") or titleTxt:find("^disable ") or titleTxt:find("^ẩn ") or titleTxt:find("^tắt ") then
+                    return "on"
+                end
+            end
+            return baseWant
+        end
+
+        local done = {}
+        local function PendingCount()
+            local c = 0
+            for _, tg in ipairs(targets) do
+                if not done[tg.id] then c = c + 1 end
+            end
+            return c
+        end
+
+        -- 1. Giao diện Classic HUD: PlayerGui.Main.Settings
         local mainGui = pg:FindFirstChild("Main")
         local mainSettings = mainGui and mainGui:FindFirstChild("Settings")
         if mainSettings and mainSettings:IsA("GuiObject") then
-            local fastBtn = mainSettings:FindFirstChild("FastModeButton", true)
-            if not fastBtn then
-                for _, d in ipairs(mainSettings:GetDescendants()) do
-                    local nm = string.lower(d.Name)
-                    local tx = (d:IsA("TextLabel") or d:IsA("TextButton")) and CleanMenuText(d.Text) or ""
-                    if nm:find("fastmode", 1, true) or tx:find("fast mode", 1, true) then
-                        fastBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d
-                        break
+            local foundClassic = {}
+            for _, d in ipairs(mainSettings:GetDescendants()) do
+                local nm = string.lower(d.Name)
+                local tx = (d:IsA("TextLabel") or d:IsA("TextButton")) and CleanMenuText(d.Text) or ""
+                for _, tg in ipairs(targets) do
+                    if not foundClassic[tg.id] and (tg.btnNames[nm] or (tx ~= "" and #tx <= 38 and tg.matchTitle(tx))) then
+                        local node = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d
+                        foundClassic[tg.id] = { node = node, want = EffectiveWant(tg.want, tx), allowUnknown = tg.allowUnknown }
                     end
                 end
             end
-            if fastBtn then
-                if ReadFastModeNodeState(fastBtn) == "on" then
-                    return true
+
+            if next(foundClassic) ~= nil then
+                local needOpenClassic = false
+                for id, info in pairs(foundClassic) do
+                    if ReadSettingNodeState(info.node, info.want) ~= info.want then
+                        needOpenClassic = true
+                    else
+                        done[id] = true
+                    end
                 end
-                local wasVis = mainSettings.Visible
-                if not wasVis then
-                    pcall(function() mainSettings.Visible = true end)
-                    task.wait(0.14)
+                if needOpenClassic then
+                    local wasVis = mainSettings.Visible
+                    if not wasVis then
+                        pcall(function() mainSettings.Visible = true end)
+                        task.wait(0.14)
+                    end
+                    for id, info in pairs(foundClassic) do
+                        if not done[id] and TriggerSettingNodeToState(info.node, info.want, info.allowUnknown) then
+                            done[id] = true
+                        end
+                    end
+                    if not wasVis then
+                        pcall(function() mainSettings.Visible = false end)
+                    end
                 end
-                local okDone = TriggerFastModeToggleOnce(fastBtn)
-                if not wasVis then
-                    pcall(function() mainSettings.Visible = false end)
-                end
-                if okDone then return true end
             end
         end
 
-        -- 2. Giao diện Settings mới của Blox Fruits (Settings -> Quality of Life -> Fast Mode)
-        local function FindInGameFastModeRow()
+        if PendingCount() == 0 then return true end
+
+        -- 2. Giao diện Settings mới của Blox Fruits (tab Gameplay & Quality of Life)
+        local function IsolateSingleSettingRow(lbl, scroller)
+            local row, cur = lbl.Parent, lbl.Parent
+            local minRightX = lbl.AbsolutePosition.X + 40
+            while cur and cur:IsA("GuiObject") and cur ~= scroller do
+                if cur.AbsoluteSize.Y > 145 then break end
+                local wideChildrenYs = {}
+                local hasRightBtn = false
+                for _, ch in ipairs(cur:GetChildren()) do
+                    if ch:IsA("GuiObject") and ch.Visible and ch.AbsoluteSize.X >= 170 and ch.AbsoluteSize.Y >= 24 then
+                        wideChildrenYs[#wideChildrenYs + 1] = ch.AbsolutePosition.Y
+                    end
+                end
+                if #wideChildrenYs >= 2 and math.abs(wideChildrenYs[1] - wideChildrenYs[#wideChildrenYs]) >= 26 then
+                    break
+                end
+                if cur.AbsoluteSize.X >= 170 then
+                    row = cur
+                    for _, sub in ipairs(cur:GetDescendants()) do
+                        if sub:IsA("GuiButton") and (sub.AbsolutePosition.X + sub.AbsoluteSize.X * 0.5) > minRightX then
+                            hasRightBtn = true
+                            break
+                        end
+                    end
+                    if hasRightBtn or (cur.Parent and (cur.Parent == scroller or cur.Parent:FindFirstChildOfClass("UIListLayout") ~= nil)) then
+                        break
+                    end
+                end
+                cur = cur.Parent
+            end
+            return row
+        end
+
+        local function FindVisibleRowForTarget(tg)
             for _, sGui in ipairs(pg:GetChildren()) do
                 if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
                     for _, d in ipairs(sGui:GetDescendants()) do
                         if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.TextTransparency < 0.85 and IsGuiChainVisible(d) then
                             local t = CleanMenuText(d.Text)
-                            if t == "fast mode" or t:find("^fast mode%s*[:%(]") or t == "chế độ nhanh" then
+                            if t ~= "" and #t <= 38 and tg.matchTitle(t) then
                                 local sc = d:FindFirstAncestorWhichIsA("ScrollingFrame")
-                                local row, cur = d.Parent, d.Parent
-                                while cur and cur:IsA("GuiObject") and cur ~= sc do
-                                    if cur.AbsoluteSize.Y <= 145 and cur.AbsoluteSize.X >= 170 then
-                                        row = cur
-                                    elseif cur.AbsoluteSize.Y > 145 then
-                                        break
-                                    end
-                                    cur = cur.Parent
-                                end
-                                return d, row, sc
+                                local row = IsolateSingleSettingRow(d, sc)
+                                return d, row, sc, t
                             end
                         end
                     end
                 end
             end
-            return nil, nil, nil
+            return nil, nil, nil, nil
         end
 
-        local fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
+        local function FindActiveSettingsScroller()
+            local bestSc = nil
+            for _, sGui in ipairs(pg:GetChildren()) do
+                if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
+                    for _, d in ipairs(sGui:GetDescendants()) do
+                        if d:IsA("ScrollingFrame") and IsOnViewport(d) and d.AbsoluteSize.Y >= 120 and d.AbsoluteSize.X >= 180 then
+                            bestSc = d
+                            break
+                        end
+                    end
+                    if bestSc then break end
+                end
+            end
+            return bestSc
+        end
+
         local openedSettingsWindow = false
         local settingsCtrl = nil
         local hudSettingsBtn = nil
+        local anyRowVisible = false
+        for _, tg in ipairs(targets) do
+            if not done[tg.id] and FindVisibleRowForTarget(tg) ~= nil then
+                anyRowVisible = true
+                break
+            end
+        end
 
-        if not fmRow then
+        if not anyRowVisible then
             pcall(function()
                 local uiFolder = ReplicatedStorage:FindFirstChild("Controllers")
                     and ReplicatedStorage.Controllers:FindFirstChild("UI")
@@ -973,8 +1491,7 @@ do
                 task.wait(0.28)
             end
 
-            fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
-            if not fmRow then
+            if not FindActiveSettingsScroller() then
                 for _, sGui in ipairs(pg:GetChildren()) do
                     if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
                         for _, d in ipairs(sGui:GetDescendants()) do
@@ -1009,56 +1526,92 @@ do
                     task.wait(0.30)
                 end
             end
+        end
 
-            local qolTab, anyScroller = nil, nil
-            for _, sGui in ipairs(pg:GetChildren()) do
-                if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
-                    for _, d in ipairs(sGui:GetDescendants()) do
-                        if not anyScroller and d:IsA("ScrollingFrame") and IsOnViewport(d) and d.AbsoluteSize.Y >= 120 then
-                            anyScroller = d
-                        end
-                        if (d:IsA("TextLabel") or d:IsA("TextButton")) and IsOnViewport(d) then
-                            local t = CleanMenuText(d.Text)
-                            if t:find("quality of life", 1, true) or t == "qol" then
-                                qolTab = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d
+        local lastTouchedWin = nil
+        local function ScanAndApplyInOpenTab()
+            local sc = FindActiveSettingsScroller()
+            if sc then
+                pcall(function() sc.CanvasPosition = Vector2.new(0, 0) end)
+                task.wait(0.10)
+            end
+            for step = 0, 5 do
+                if step > 0 then
+                    sc = FindActiveSettingsScroller() or sc
+                    if not sc or (sc.CanvasPosition.Y + sc.AbsoluteSize.Y >= sc.AbsoluteCanvasSize.Y - 8) then
+                        break
+                    end
+                    pcall(function() sc.CanvasPosition = Vector2.new(0, step * 210) end)
+                    task.wait(0.10)
+                end
+                for _, tg in ipairs(targets) do
+                    if not done[tg.id] then
+                        local lbl, row, rowSc, titleTxt = FindVisibleRowForTarget(tg)
+                        if lbl and row then
+                            lastTouchedWin = row:FindFirstAncestorWhichIsA("ScreenGui") or lastTouchedWin
+                            if rowSc and rowSc.AbsoluteSize.Y > 40 then
+                                local dy = lbl.AbsolutePosition.Y - (rowSc.AbsolutePosition.Y + rowSc.AbsoluteSize.Y * 0.35)
+                                if math.abs(dy) > 20 then
+                                    pcall(function()
+                                        rowSc.CanvasPosition = Vector2.new(0, math.max(0, rowSc.CanvasPosition.Y + dy))
+                                    end)
+                                    task.wait(0.14)
+                                end
+                            end
+                            local effWant = EffectiveWant(tg.want, titleTxt)
+                            if TriggerSettingNodeToState(row, effWant, tg.allowUnknown) then
+                                done[tg.id] = true
                             end
                         end
                     end
                 end
-            end
-            if qolTab then
-                if IsOnViewport(qolTab) then
-                    local qx, qy = GetScreenCenter(qolTab)
-                    TapScreenXY(qx, qy)
-                else
-                    SafeFireSignal(qolTab.Activated)
-                end
-                task.wait(0.25)
-            end
-
-            fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
-            if not fmRow and anyScroller then
-                for step = 1, 5 do
-                    pcall(function() anyScroller.CanvasPosition = Vector2.new(0, step * 220) end)
-                    task.wait(0.10)
-                    fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
-                    if fmRow then break end
-                end
+                if PendingCount() == 0 then break end
             end
         end
 
-        local toggledOk = false
-        if fmLbl and fmRow then
-            if fmScroller and fmScroller.AbsoluteSize.Y > 40 then
-                local dy = fmLbl.AbsolutePosition.Y - (fmScroller.AbsolutePosition.Y + fmScroller.AbsoluteSize.Y * 0.35)
-                if math.abs(dy) > 20 then
-                    pcall(function()
-                        fmScroller.CanvasPosition = Vector2.new(0, math.max(0, fmScroller.CanvasPosition.Y + dy))
-                    end)
-                    task.wait(0.15)
+        -- Quét tab hiện tại trước (Gameplay chứa Camera Shake / Ally VFX / Damage Counter)
+        ScanAndApplyInOpenTab()
+
+        -- Chuyển qua các tab khác (Quality of Life chứa Fast Mode...) nếu còn mục chưa xong
+        if PendingCount() > 0 then
+            local tabKeywords = {
+                "quality of life", "qol", "gameplay", "general",
+                "graphics", "display", "video", "lối chơi", "tiện ích", "đồ họa", "chung"
+            }
+            local visitedTabs = {}
+            for _, kw in ipairs(tabKeywords) do
+                if PendingCount() == 0 then break end
+                local tabNode = nil
+                for _, sGui in ipairs(pg:GetChildren()) do
+                    if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
+                        for _, d in ipairs(sGui:GetDescendants()) do
+                            if (d:IsA("TextLabel") or d:IsA("TextButton")) and IsOnViewport(d) then
+                                local t = CleanMenuText(d.Text)
+                                if #t > 1 and #t <= 30 and (t == kw or t:find(kw, 1, true) ~= nil) then
+                                    local cand = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d
+                                    if not visitedTabs[cand] then
+                                        tabNode = cand
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if tabNode then break end
+                    end
+                end
+                if tabNode then
+                    visitedTabs[tabNode] = true
+                    lastTouchedWin = tabNode:FindFirstAncestorWhichIsA("ScreenGui") or lastTouchedWin
+                    if IsOnViewport(tabNode) then
+                        local tx, ty = GetScreenCenter(tabNode)
+                        TapScreenXY(tx, ty)
+                    elseif tabNode:IsA("GuiButton") then
+                        SafeFireSignal(tabNode.Activated)
+                    end
+                    task.wait(0.24)
+                    ScanAndApplyInOpenTab()
                 end
             end
-            toggledOk = TriggerFastModeToggleOnce(fmRow)
         end
 
         if openedSettingsWindow then
@@ -1068,20 +1621,20 @@ do
                 pcall(function() settingsCtrl:Close() end)
                 task.wait(0.10)
             end
-            if fmRow and IsOnViewport(fmRow) then
-                local win = fmRow:FindFirstAncestorWhichIsA("ScreenGui")
+            local stillOpenSc = FindActiveSettingsScroller()
+            local win = (stillOpenSc and stillOpenSc:FindFirstAncestorWhichIsA("ScreenGui")) or lastTouchedWin
+            if win and stillOpenSc and IsOnViewport(stillOpenSc) then
                 local closedByBtn = false
-                if win then
-                    for _, d in ipairs(win:GetDescendants()) do
-                        if d:IsA("GuiButton") and IsOnViewport(d) then
-                            local nm = string.lower(d.Name)
-                            local tx = d:IsA("TextButton") and CleanMenuText(d.Text) or ""
-                            if nm == "close" or nm == "closebutton" or nm == "exit" or tx == "x" or tx == "×" then
-                                local cx, cy = GetScreenCenter(d)
-                                TapScreenXY(cx, cy)
-                                closedByBtn = true
-                                break
-                            end
+                for _, d in ipairs(win:GetDescendants()) do
+                    if d:IsA("GuiButton") and IsOnViewport(d) then
+                        local nm = string.lower(d.Name)
+                        local tx = d:IsA("TextButton") and CleanMenuText(d.Text) or ""
+                        if nm == "close" or nm == "closebutton" or nm == "exit" or tx == "x" or tx == "×" or tx == "✕" then
+                            local cx, cy = GetScreenCenter(d)
+                            TapScreenXY(cx, cy)
+                            SafeFireSignal(d.Activated)
+                            closedByBtn = true
+                            break
                         end
                     end
                 end
@@ -1090,9 +1643,13 @@ do
                     TapScreenXY(sx, sy)
                 end
             end
+            pcall(function()
+                local skills = mainGui and mainGui:FindFirstChild("Skills")
+                if skills then skills.Visible = true end
+            end)
         end
 
-        return toggledOk
+        return PendingCount() == 0
     end
 
     -- Áp dụng tức thì mức Engine ngay khi nạp script (không mở menu đè lên ChooseTeam)
@@ -1100,6 +1657,11 @@ do
     if getgenv().AutoMuteAudio ~= false then
         task.spawn(LockAllGameSoundsZero)
     end
+    task.spawn(function()
+        ApplyDirectNoCameraShake()
+        ApplyDirectNoDamageCounter()
+        ApplyDirectNoAllyVFX()
+    end)
 end
 
 local TeamRemote = nil
@@ -1243,7 +1805,12 @@ do
         pcall(ApplyRobloxMenuAudioAndGraphics, false)
     end
 
-    if getgenv().AutoFastMode ~= false and EnableBloxFruitsInGameFastMode then
+    if (getgenv().AutoFastMode ~= false
+        or getgenv().AutoDisableCameraShake ~= false
+        or getgenv().AutoDisableAllyVFX ~= false
+        or getgenv().AutoDisableDamageCounter ~= false)
+        and EnableBloxFruitsInGameFastMode
+    then
         pcall(EnableBloxFruitsInGameFastMode)
     end
 
