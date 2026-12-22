@@ -250,7 +250,7 @@ getgenv().AutoFastMode = (getgenv().AutoFastMode == nil) and true or getgenv().A
 getgenv().AutoMuteAudio = (getgenv().AutoMuteAudio == nil) and true or getgenv().AutoMuteAudio
 getgenv().AutoLowGraphics = (getgenv().AutoLowGraphics == nil) and true or getgenv().AutoLowGraphics
 
-local ApplyRobloxMenuAudioAndGraphics
+local ApplyRobloxMenuAudioAndGraphics, TryEnableChooseTeamFastMode, EnableBloxFruitsInGameFastMode
 do
     local GuiSvc = game:GetService("GuiService")
     local CoreGuiSvc = game:GetService("CoreGui")
@@ -712,6 +712,389 @@ do
         VirtualInputManager:ApplyEngineSettings(wantMute, wantLowGfx)
     end
 
+    local function FireButtonConnectionsOnce(btn, sigName)
+        if not btn or type(getconnections) ~= "function" then return false end
+        local okS, sig = pcall(function() return btn[sigName] end)
+        if not okS or not sig then return false end
+        local okC, conns = pcall(getconnections, sig)
+        if not okC or type(conns) ~= "table" or #conns == 0 then return false end
+        local fired = false
+        for _, conn in ipairs(conns) do
+            if type(conn.Fire) == "function" then
+                task.spawn(function() pcall(conn.Fire, conn) end)
+                fired = true
+            elseif type(conn.Function) == "function" then
+                task.spawn(function() pcall(conn.Function) end)
+                fired = true
+            end
+        end
+        return fired
+    end
+
+    local function ReadFastModeNodeState(node)
+        if not node or not node.Parent then return "unknown", nil end
+        if node:IsA("GuiButton") and node.Active == false then
+            return "on", node
+        end
+
+        local explicitOnBtn = nil
+        local toggleBtn = node:IsA("GuiButton") and node or nil
+        local bestBtnX = toggleBtn and toggleBtn.AbsolutePosition.X or -math.huge
+        local state = "unknown"
+
+        local list = node:GetDescendants()
+        table.insert(list, 1, node)
+
+        for _, d in ipairs(list) do
+            if d:IsA("TextLabel") or d:IsA("TextButton") then
+                local t = CleanMenuText(d.Text)
+                if t ~= "" then
+                    if t == "on" or t == "enabled" or t == "bật" then
+                        local ancBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
+                        if ancBtn and ancBtn ~= node and ancBtn:IsDescendantOf(node) then
+                            explicitOnBtn = ancBtn
+                        else
+                            state = "on"
+                        end
+                    elseif t == "off" or t == "disabled" or t == "tắt" then
+                        if state == "unknown" then state = "off" end
+                    elseif t:find("fast mode", 1, true) or t:find("chế độ nhanh", 1, true) then
+                        if t:find(": on", 1, true) or t:find("(on)", 1, true) or t:find("enabled", 1, true) or t:find(": bật", 1, true) then
+                            state = "on"
+                        elseif t:find(": off", 1, true) or t:find("(off)", 1, true) or t:find("disabled", 1, true) or t:find(": tắt", 1, true) then
+                            state = "off"
+                        end
+                    end
+                end
+            end
+            if d:IsA("GuiButton") then
+                local nm = string.lower(d.Name)
+                if not nm:find("close", 1, true) and not nm:find("info", 1, true) and d.AbsolutePosition.X >= bestBtnX then
+                    bestBtnX = d.AbsolutePosition.X
+                    toggleBtn = d
+                end
+            end
+        end
+
+        if explicitOnBtn then
+            local bg = explicitOnBtn.BackgroundColor3
+            if explicitOnBtn.BackgroundTransparency < 0.85 and (bg.G > 0.50 and bg.G > bg.R * 1.25) then
+                return "on", explicitOnBtn
+            end
+            return "off", explicitOnBtn
+        end
+
+        -- Nhận diện công tắc gạt (Switch Pill) trong tab Quality of Life của UI Blox Fruits mới
+        if state == "unknown" then
+            for _, d in ipairs(node:GetDescendants()) do
+                if d:IsA("GuiObject") and d.Visible and d.BackgroundTransparency < 0.70 then
+                    local sz = d.AbsoluteSize
+                    if sz.X >= 26 and sz.X <= 115 and sz.Y >= 14 and sz.Y <= 48 then
+                        local c = d.BackgroundColor3
+                        if (c.G > 0.55 and c.G > c.R * 1.35) or (c.B > 0.65 and c.B > c.R * 1.5 and c.G > 0.35) then
+                            state = "on"
+                            toggleBtn = d:IsA("GuiButton") and d or d:FindFirstChildWhichIsA("GuiButton", true) or toggleBtn
+                            break
+                        end
+                        for _, knob in ipairs(d:GetChildren()) do
+                            if knob:IsA("GuiObject") and knob.Visible and knob.AbsoluteSize.X >= 8 and knob.AbsoluteSize.X < sz.X * 0.78 then
+                                local trackMid = d.AbsolutePosition.X + sz.X * 0.5
+                                local knobMid = knob.AbsolutePosition.X + knob.AbsoluteSize.X * 0.5
+                                if knobMid > trackMid + 2 then
+                                    state = "on"
+                                elseif knobMid < trackMid - 2 then
+                                    state = "off"
+                                end
+                                toggleBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or toggleBtn
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if not toggleBtn and node.Parent then
+            toggleBtn = node:FindFirstAncestorWhichIsA("GuiButton")
+        end
+        return state, toggleBtn
+    end
+
+    local function TriggerFastModeToggleOnce(node)
+        local initState, btn = ReadFastModeNodeState(node)
+        if initState == "on" then return true end
+        if not btn then return false end
+
+        if initState == "unknown" then
+            if IsOnViewport(btn) then
+                local cx, cy = GetScreenCenter(btn)
+                TapScreenXY(cx, cy)
+            elseif not SafeFireSignal(btn.Activated) then
+                if not FireButtonConnectionsOnce(btn, "Activated") then
+                    SafeFireSignal(btn.MouseButton1Click)
+                end
+            end
+            task.wait(0.20)
+            return true
+        end
+
+        local methods = {
+            function()
+                if IsOnViewport(btn) then
+                    local cx, cy = GetScreenCenter(btn)
+                    TapScreenXY(cx, cy)
+                    return true
+                end
+                return false
+            end,
+            function() return SafeFireSignal(btn.Activated) end,
+            function() return SafeFireSignal(btn.MouseButton1Click) end,
+            function()
+                return FireButtonConnectionsOnce(btn, "Activated") or FireButtonConnectionsOnce(btn, "MouseButton1Click")
+            end,
+        }
+
+        for _, runMethod in ipairs(methods) do
+            if runMethod() then
+                task.wait(0.22)
+                local newState = ReadFastModeNodeState(node)
+                if newState == "on" or newState ~= "off" then
+                    return true
+                end
+            end
+        end
+        return ReadFastModeNodeState(node) == "on"
+    end
+
+    TryEnableChooseTeamFastMode = function()
+        local pg = plr:FindFirstChild("PlayerGui")
+        local chooseTeam = pg and pg:FindFirstChild("ChooseTeam", true)
+        if not chooseTeam then return false end
+        for _, obj in ipairs(chooseTeam:GetDescendants()) do
+            local nmLow = string.lower(obj.Name)
+            local txt = (obj:IsA("TextLabel") or obj:IsA("TextButton")) and CleanMenuText(obj.Text) or ""
+            if nmLow:find("fastmode", 1, true) or txt:find("fast mode", 1, true) then
+                local container = obj:IsA("GuiButton") and obj or obj:FindFirstAncestorWhichIsA("GuiButton") or obj
+                if TriggerFastModeToggleOnce(container) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    EnableBloxFruitsInGameFastMode = function()
+        if getgenv().AutoFastMode == false then return false end
+        local pg = plr:FindFirstChild("PlayerGui")
+        if not pg then return false end
+
+        local waitCloseMenu = os.clock() + 1.5
+        while FindSettingsTabInOpenMenu() ~= nil and os.clock() < waitCloseMenu do
+            SetRobloxSettingsMenuOpen(false)
+            task.wait(0.10)
+        end
+
+        -- 1. Giao diện Classic HUD: PlayerGui.Main.Settings.Buttons.FastModeButton
+        local mainGui = pg:FindFirstChild("Main")
+        local mainSettings = mainGui and mainGui:FindFirstChild("Settings")
+        if mainSettings and mainSettings:IsA("GuiObject") then
+            local fastBtn = mainSettings:FindFirstChild("FastModeButton", true)
+            if not fastBtn then
+                for _, d in ipairs(mainSettings:GetDescendants()) do
+                    local nm = string.lower(d.Name)
+                    local tx = (d:IsA("TextLabel") or d:IsA("TextButton")) and CleanMenuText(d.Text) or ""
+                    if nm:find("fastmode", 1, true) or tx:find("fast mode", 1, true) then
+                        fastBtn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d
+                        break
+                    end
+                end
+            end
+            if fastBtn then
+                if ReadFastModeNodeState(fastBtn) == "on" then
+                    return true
+                end
+                local wasVis = mainSettings.Visible
+                if not wasVis then
+                    pcall(function() mainSettings.Visible = true end)
+                    task.wait(0.14)
+                end
+                local okDone = TriggerFastModeToggleOnce(fastBtn)
+                if not wasVis then
+                    pcall(function() mainSettings.Visible = false end)
+                end
+                if okDone then return true end
+            end
+        end
+
+        -- 2. Giao diện Settings mới của Blox Fruits (Settings -> Quality of Life -> Fast Mode)
+        local function FindInGameFastModeRow()
+            for _, sGui in ipairs(pg:GetChildren()) do
+                if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
+                    for _, d in ipairs(sGui:GetDescendants()) do
+                        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.TextTransparency < 0.85 and IsGuiChainVisible(d) then
+                            local t = CleanMenuText(d.Text)
+                            if t == "fast mode" or t:find("^fast mode%s*[:%(]") or t == "chế độ nhanh" then
+                                local sc = d:FindFirstAncestorWhichIsA("ScrollingFrame")
+                                local row, cur = d.Parent, d.Parent
+                                while cur and cur:IsA("GuiObject") and cur ~= sc do
+                                    if cur.AbsoluteSize.Y <= 145 and cur.AbsoluteSize.X >= 170 then
+                                        row = cur
+                                    elseif cur.AbsoluteSize.Y > 145 then
+                                        break
+                                    end
+                                    cur = cur.Parent
+                                end
+                                return d, row, sc
+                            end
+                        end
+                    end
+                end
+            end
+            return nil, nil, nil
+        end
+
+        local fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
+        local openedSettingsWindow = false
+        local settingsCtrl = nil
+        local hudSettingsBtn = nil
+
+        if not fmRow then
+            pcall(function()
+                local uiFolder = ReplicatedStorage:FindFirstChild("Controllers")
+                    and ReplicatedStorage.Controllers:FindFirstChild("UI")
+                local mod = uiFolder and (uiFolder:FindFirstChild("Settings") or uiFolder:FindFirstChild("SettingsWindow"))
+                if mod and mod:IsA("ModuleScript") then
+                    settingsCtrl = require(mod)
+                end
+            end)
+            if type(settingsCtrl) == "table" and type(settingsCtrl.Open) == "function" then
+                pcall(function() settingsCtrl:Open() end)
+                openedSettingsWindow = true
+                task.wait(0.28)
+            end
+
+            fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
+            if not fmRow then
+                for _, sGui in ipairs(pg:GetChildren()) do
+                    if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
+                        for _, d in ipairs(sGui:GetDescendants()) do
+                            if d:IsA("GuiButton") then
+                                local nm = string.lower(d.Name)
+                                local tx = d:IsA("TextButton") and CleanMenuText(d.Text) or ""
+                                if nm == "settings" or nm == "settingsbutton" or nm == "settingbutton" or tx == "settings" then
+                                    hudSettingsBtn = d
+                                    break
+                                end
+                            end
+                        end
+                        if hudSettingsBtn then break end
+                    end
+                end
+                if hudSettingsBtn then
+                    if not IsOnViewport(hudSettingsBtn) and mainGui then
+                        local menuBtn = mainGui:FindFirstChild("MenuButton", true)
+                        if menuBtn and menuBtn:IsA("GuiButton") and IsOnViewport(menuBtn) then
+                            local mx, my = GetScreenCenter(menuBtn)
+                            TapScreenXY(mx, my)
+                            task.wait(0.20)
+                        end
+                    end
+                    if IsOnViewport(hudSettingsBtn) then
+                        local sx, sy = GetScreenCenter(hudSettingsBtn)
+                        TapScreenXY(sx, sy)
+                    elseif not SafeFireSignal(hudSettingsBtn.Activated) then
+                        FireButtonConnectionsOnce(hudSettingsBtn, "Activated")
+                    end
+                    openedSettingsWindow = true
+                    task.wait(0.30)
+                end
+            end
+
+            local qolTab, anyScroller = nil, nil
+            for _, sGui in ipairs(pg:GetChildren()) do
+                if sGui:IsA("LayerCollector") and sGui.Name ~= "DojoKaitunStatus" and sGui.Name ~= "ChooseTeam" then
+                    for _, d in ipairs(sGui:GetDescendants()) do
+                        if not anyScroller and d:IsA("ScrollingFrame") and IsOnViewport(d) and d.AbsoluteSize.Y >= 120 then
+                            anyScroller = d
+                        end
+                        if (d:IsA("TextLabel") or d:IsA("TextButton")) and IsOnViewport(d) then
+                            local t = CleanMenuText(d.Text)
+                            if t:find("quality of life", 1, true) or t == "qol" then
+                                qolTab = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton") or d
+                            end
+                        end
+                    end
+                end
+            end
+            if qolTab then
+                if IsOnViewport(qolTab) then
+                    local qx, qy = GetScreenCenter(qolTab)
+                    TapScreenXY(qx, qy)
+                else
+                    SafeFireSignal(qolTab.Activated)
+                end
+                task.wait(0.25)
+            end
+
+            fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
+            if not fmRow and anyScroller then
+                for step = 1, 5 do
+                    pcall(function() anyScroller.CanvasPosition = Vector2.new(0, step * 220) end)
+                    task.wait(0.10)
+                    fmLbl, fmRow, fmScroller = FindInGameFastModeRow()
+                    if fmRow then break end
+                end
+            end
+        end
+
+        local toggledOk = false
+        if fmLbl and fmRow then
+            if fmScroller and fmScroller.AbsoluteSize.Y > 40 then
+                local dy = fmLbl.AbsolutePosition.Y - (fmScroller.AbsolutePosition.Y + fmScroller.AbsoluteSize.Y * 0.35)
+                if math.abs(dy) > 20 then
+                    pcall(function()
+                        fmScroller.CanvasPosition = Vector2.new(0, math.max(0, fmScroller.CanvasPosition.Y + dy))
+                    end)
+                    task.wait(0.15)
+                end
+            end
+            toggledOk = TriggerFastModeToggleOnce(fmRow)
+        end
+
+        if openedSettingsWindow then
+            task.wait(0.12)
+            if type(settingsCtrl) == "table" and type(settingsCtrl.Close) == "function" then
+                pcall(function() settingsCtrl:Close(true) end)
+                pcall(function() settingsCtrl:Close() end)
+                task.wait(0.10)
+            end
+            if fmRow and IsOnViewport(fmRow) then
+                local win = fmRow:FindFirstAncestorWhichIsA("ScreenGui")
+                local closedByBtn = false
+                if win then
+                    for _, d in ipairs(win:GetDescendants()) do
+                        if d:IsA("GuiButton") and IsOnViewport(d) then
+                            local nm = string.lower(d.Name)
+                            local tx = d:IsA("TextButton") and CleanMenuText(d.Text) or ""
+                            if nm == "close" or nm == "closebutton" or nm == "exit" or tx == "x" or tx == "×" then
+                                local cx, cy = GetScreenCenter(d)
+                                TapScreenXY(cx, cy)
+                                closedByBtn = true
+                                break
+                            end
+                        end
+                    end
+                end
+                if not closedByBtn and hudSettingsBtn and IsOnViewport(hudSettingsBtn) then
+                    local sx, sy = GetScreenCenter(hudSettingsBtn)
+                    TapScreenXY(sx, sy)
+                end
+            end
+        end
+
+        return toggledOk
+    end
+
     -- Áp dụng tức thì mức Engine ngay khi nạp script (không mở menu đè lên ChooseTeam)
     VirtualInputManager:ApplyEngineSettings(getgenv().AutoMuteAudio ~= false, getgenv().AutoLowGraphics ~= false)
     if getgenv().AutoMuteAudio ~= false then
@@ -733,25 +1116,8 @@ do
     end
 
     local function TryClickChooseTeamFastMode()
-        local pg = plr:FindFirstChild("PlayerGui")
-        local chooseTeam = pg and pg:FindFirstChild("ChooseTeam", true)
-        if not chooseTeam then return false end
-        for _, obj in ipairs(chooseTeam:GetDescendants()) do
-            local isFastName = string.find(string.lower(obj.Name), "fastmode", 1, true) ~= nil
-            local rawTxt = (obj:IsA("TextLabel") or obj:IsA("TextButton")) and string.lower(tostring(obj.Text or "")) or ""
-            if isFastName or string.find(rawTxt, "fast mode", 1, true) then
-                if string.find(rawTxt, ": on", 1, true) or string.find(rawTxt, "(on)", 1, true) or string.find(rawTxt, "enabled", 1, true) then
-                    return true
-                end
-                local btn = obj:IsA("GuiButton") and obj
-                    or obj:FindFirstAncestorWhichIsA("GuiButton")
-                    or obj:FindFirstChildWhichIsA("GuiButton", true)
-                if btn and type(firesignal) == "function" then
-                    SafeFireSignal(btn.Activated)
-                    SafeFireSignal(btn.MouseButton1Click)
-                    return true
-                end
-            end
+        if TryEnableChooseTeamFastMode then
+            return TryEnableChooseTeamFastMode()
         end
         return false
     end
@@ -875,6 +1241,10 @@ do
 
     if ApplyRobloxMenuAudioAndGraphics then
         pcall(ApplyRobloxMenuAudioAndGraphics, false)
+    end
+
+    if getgenv().AutoFastMode ~= false and EnableBloxFruitsInGameFastMode then
+        pcall(EnableBloxFruitsInGameFastMode)
     end
 
     if getgenv().AutoFastMode ~= false then
