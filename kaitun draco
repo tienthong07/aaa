@@ -16863,10 +16863,9 @@ local EnsureVolcanicMagnet
     end
 end)()
 
-if getgenv().DojoVolcanoConfigVer ~= 35 then
-    getgenv().DojoVolcanoConfigVer          = 35
-    getgenv().DojoBlackEvadeBelowPct        = 0.52
-    getgenv().DojoBlackResumeAtPct          = 0.82
+if getgenv().DojoVolcanoConfigVer ~= 36 then
+    getgenv().DojoVolcanoConfigVer          = 36
+    getgenv().DojoVolcanoLavaSafeClearance  = 22.0 -- Độ cao bay an toàn phía trên mặt dung nham (không dừng lại đợi hồi máu)
     getgenv().DojoVolcanoGolemFirstBelowPct = 85   -- Khi Volcano Pressure < 85%: ưu tiên đánh Golem chết hết trước sau đó mới vá lỗ
     getgenv().DojoVolcanoHighPressurePct    = 85   -- Áp suất >= 85%: nếu đang đánh Golem dở thì đánh chết hẳn rồi mới vá lỗ gần nhất
     getgenv().DojoVolcanoLowPressurePct     = 84   -- Hạ áp suất xuống < 85% (<= 84%) là quay lại ưu tiên diệt sạch Golem ngay
@@ -16882,6 +16881,7 @@ if getgenv().DojoVolcanoConfigVer ~= 35 then
     getgenv().DojoVolcanoRockMoveSpeed      = 340  -- Tăng tốc độ bay vòng qua đỉnh/sườn núi lửa đi vá lỗ
     getgenv().DojoMaxAttackBurst            = 16
 end
+getgenv().DojoVolcanoLavaSafeClearance  = math.max(tonumber(getgenv().DojoVolcanoLavaSafeClearance) or 22.0, 14.0)
 getgenv().DojoVolcanoGolemFirstBelowPct = tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 85
 getgenv().DojoVolcanoHighPressurePct    = tonumber(getgenv().DojoVolcanoHighPressurePct) or 85
 getgenv().DojoVolcanoLowPressurePct     = tonumber(getgenv().DojoVolcanoLowPressurePct) or 84
@@ -17522,12 +17522,15 @@ local RunBlackBeltVolcano = (function()
                     if not low:find("bone", 1, true) and not low:find("fossil", 1, true) and not low:find("egg", 1, true) and low ~= "molten"
                         and not pLow:find("bone", 1, true) and not pLow:find("fossil", 1, true) and not pLow:find("egg", 1, true)
                     then
-                        local isHotColor = (d.Color.R > 0.65 and d.Color.R > d.Color.B * 1.6)
+                        local c = d.Color
+                        local isHotColor = (c.R > 0.65 and c.R > c.B * 1.6)
+                        local isFastModeLavaColor = (c.R >= 0.68 and c.G >= 0.10 and c.G <= 0.62 and c.B <= 0.24 and (c.R - c.B) >= 0.45)
                         if low:find("lava", 1, true)
                             or low:find("magma", 1, true)
                             or low:find("kill", 1, true)
                             or d.Material == Enum.Material.CrackedLava
                             or (d.Material == Enum.Material.Neon and isHotColor)
+                            or isFastModeLavaColor
                         then
                             LavaProtectState.disabledParts[d] = true
                             pcall(function() d.CanTouch = false end)
@@ -17906,22 +17909,172 @@ local RunBlackBeltVolcano = (function()
     local lavaEscapeUntil = 0
     local lavaEscapeTargetPos = nil
     local climbingOverPeakUntil = 0
+    local ActiveLavaFlightFloorY = 0
+    local ActiveLavaFlightFloorUntil = 0
+    local RockLavaLiftOffset = setmetatable({}, { __mode = "k" })
+    local CachedIslandLavaParts = { model = nil, at = 0, list = {} }
 
-    local function EmergencyEscapeVolcanoLava(islandModel, volcanoCenter, peakY, forceNow)
+    local function RefreshVolcanoLavaParts(islandModel)
+        if not (islandModel and islandModel.Parent) then
+            return CachedIslandLavaParts.list
+        end
+        local now = os.clock()
+        if CachedIslandLavaParts.model == islandModel and #CachedIslandLavaParts.list > 0 and (now - CachedIslandLavaParts.at < 2.5) then
+            return CachedIslandLavaParts.list
+        end
+        CachedIslandLavaParts.model = islandModel
+        CachedIslandLavaParts.at = now
+        table.clear(CachedIslandLavaParts.list)
+        for _, d in ipairs(islandModel:GetDescendants()) do
+            if d:IsA("BasePart") and IsVolcanoLavaHazardPart(d, islandModel, nil, nil) then
+                CachedIslandLavaParts.list[#CachedIslandLavaParts.list + 1] = d
+            end
+        end
+        return CachedIslandLavaParts.list
+    end
+
+    -- Tính chính xác cao độ mặt trên Y của khối/dòng dung nham (kể cả sườn nghiêng hoặc xoay trục) ngay tại tọa độ ngang (x, z)
+    local function GetVolcanoLavaSurfaceYAt(islandModel, x, z, maxAboveY, padXZ)
+        local list = RefreshVolcanoLavaParts(islandModel)
+        if #list == 0 then
+            return nil
+        end
+        local pad = tonumber(padXZ) or 9.5
+        local bestSurfY = nil
+
+        for i = 1, #list do
+            local p = list[i]
+            if p and p.Parent then
+                local cf, sz = p.CFrame, p.Size
+                local cPos = cf.Position
+                local dx0, dz0 = x - cPos.X, z - cPos.Z
+                local maxHalf = (sz.X + sz.Y + sz.Z) * 0.5 + pad
+                if math.abs(dx0) <= maxHalf and math.abs(dz0) <= maxHalf then
+                    local rv, uv, lv = cf.RightVector, cf.UpVector, cf.LookVector
+                    local bx = sz.X * 0.5 + pad * math.sqrt(rv.X * rv.X + rv.Z * rv.Z)
+                    local by = sz.Y * 0.5 + pad * math.sqrt(uv.X * uv.X + uv.Z * uv.Z)
+                    local bz = sz.Z * 0.5 + pad * math.sqrt(lv.X * lv.X + lv.Z * lv.Z)
+
+                    local lx0 = dx0 * rv.X + dz0 * rv.Z
+                    local ly0 = dx0 * uv.X + dz0 * uv.Z
+                    local lz0 = dx0 * lv.X + dz0 * lv.Z
+                    local lo, hi = -1e9, 1e9
+                    local hitCol = true
+
+                    if math.abs(rv.Y) < 1e-4 then
+                        if math.abs(lx0) > bx then hitCol = false end
+                    else
+                        local d1, d2 = (-bx - lx0) / rv.Y, (bx - lx0) / rv.Y
+                        if d1 > d2 then d1, d2 = d2, d1 end
+                        if d1 > lo then lo = d1 end
+                        if d2 < hi then hi = d2 end
+                    end
+
+                    if hitCol then
+                        if math.abs(uv.Y) < 1e-4 then
+                            if math.abs(ly0) > by then hitCol = false end
+                        else
+                            local d1, d2 = (-by - ly0) / uv.Y, (by - ly0) / uv.Y
+                            if d1 > d2 then d1, d2 = d2, d1 end
+                            if d1 > lo then lo = d1 end
+                            if d2 < hi then hi = d2 end
+                        end
+                    end
+
+                    if hitCol then
+                        if math.abs(lv.Y) < 1e-4 then
+                            if math.abs(lz0) > bz then hitCol = false end
+                        else
+                            local d1, d2 = (-bz - lz0) / lv.Y, (bz - lz0) / lv.Y
+                            if d1 > d2 then d1, d2 = d2, d1 end
+                            if d1 > lo then lo = d1 end
+                            if d2 < hi then hi = d2 end
+                        end
+                    end
+
+                    if hitCol and lo <= hi then
+                        local surfY = cPos.Y + hi
+                        if not maxAboveY or surfY <= maxAboveY then
+                            if not bestSurfY or surfY > bestSurfY then
+                                bestSurfY = surfY
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        return bestSurfY
+    end
+
+    local function GetSafeAboveLavaY(islandModel, x, z, refY, padXZ)
+        local clearH = math.max(tonumber(getgenv().DojoVolcanoLavaSafeClearance) or 22.0, 14.0)
+        local surfY = GetVolcanoLavaSurfaceYAt(islandModel, x, z, refY and (refY + 16.0) or nil, padXZ or 9.5)
+        local safeY = surfY and (surfY + clearH) or nil
+        if tick() < ActiveLavaFlightFloorUntil and ActiveLavaFlightFloorY > 0 then
+            if not safeY or ActiveLavaFlightFloorY > safeY then
+                safeY = ActiveLavaFlightFloorY
+            end
+        end
+        return safeY, surfY
+    end
+
+    -- Khi bị lava đốt mất máu: nhấc ngay sàn bay lên phía trên mặt lava và đánh/vá tiếp luôn, KHÔNG bay ra xa đợi hồi máu
+    local function NotifyVolcanoLavaBurnAndLift(islandModel, posVec, volcanoCenter, peakY)
+        if typeof(posVec) ~= "Vector3" then return 0 end
+        local now = tick()
+        local clearH = math.max(tonumber(getgenv().DojoVolcanoLavaSafeClearance) or 22.0, 14.0)
+        local surfY = GetVolcanoLavaSurfaceYAt(islandModel, posVec.X, posVec.Z, posVec.Y + 16.0, 12.5)
+        local maxCapY = (peakY or (posVec.Y + 140.0)) + 34.0
+
+        local desiredSafeY
+        if volcanoCenter and peakY
+            and Vector2.new(posVec.X - volcanoCenter.X, posVec.Z - volcanoCenter.Z).Magnitude < 46
+            and posVec.Y > (volcanoCenter.Y + 34)
+        then
+            desiredSafeY = peakY + 26.0
+        elseif surfY then
+            desiredSafeY = math.max(surfY + clearH, posVec.Y + 12.0)
+        else
+            desiredSafeY = posVec.Y + 14.0
+        end
+        desiredSafeY = math.min(desiredSafeY, maxCapY)
+
+        if now < ActiveLavaFlightFloorUntil and ActiveLavaFlightFloorY > 0 then
+            ActiveLavaFlightFloorY = math.min(math.max(ActiveLavaFlightFloorY + 6.0, desiredSafeY), maxCapY)
+        else
+            ActiveLavaFlightFloorY = desiredSafeY
+        end
+        ActiveLavaFlightFloorUntil = now + 6.5
+
+        local root = HumanoidRootPart()
+        if root and root.Position.Y < ActiveLavaFlightFloorY then
+            if activeMoveVelocity.Y < 28 then
+                activeMoveVelocity = Vector3.new(activeMoveVelocity.X, math.max(activeMoveVelocity.Y, 52), activeMoveVelocity.Z)
+            end
+            if root.AssemblyLinearVelocity.Y < 0 then
+                root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+            end
+        end
+        return ActiveLavaFlightFloorY
+    end
+
+    local function EmergencyEscapeVolcanoLava(islandModel, volcanoCenter, peakY, forceCraterLift)
         local root = HumanoidRootPart()
         if not root then return false end
         local now = tick()
 
-        -- Duy trì bay mượt bằng BodyVelocity cho tới khi thoát hẳn khỏi miệng hố, không gán cứng root.CFrame gây rollback
+        -- Chỉ nhấc thẳng lên trên mặt miệng hố dung nham trung tâm rồi làm tiếp ngay, không bay ra xa đứng đợi
         if lavaEscapeTargetPos and now < lavaEscapeUntil then
-            if (root.Position - lavaEscapeTargetPos).Magnitude > 10 then
+            local clearedCraterY = peakY and (root.Position.Y >= (peakY + 16.0))
+            if not clearedCraterY and (root.Position - lavaEscapeTargetPos).Magnitude > 10 then
                 module:topos(CFrame.new(lavaEscapeTargetPos), {
-                    Speed = 345,
+                    Speed = 355,
                     AllowBoostSpeed = true,
                     ArrivalDistance = 6,
-                    TargetResponsiveness = 48,
-                    Acceleration = 3000,
-                    Deceleration = 3200,
+                    TargetResponsiveness = 52,
+                    Acceleration = 3200,
+                    Deceleration = 3400,
                 })
                 return true
             else
@@ -17930,15 +18083,14 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        local nearLava = (forceNow == true)
-        if not nearLava and volcanoCenter and peakY then
-            -- Chỉ coi là lọt vào miệng dung nham thật ở lõi trên của núi lửa (bán kính < 42 studs), không bắt nhầm sườn ngoài
+        local inCraterLava = (forceCraterLift == true)
+        if not inCraterLava and volcanoCenter and peakY then
             local flatVec = Vector2.new(root.Position.X - volcanoCenter.X, root.Position.Z - volcanoCenter.Z)
-            if flatVec.Magnitude < 42 and root.Position.Y > (volcanoCenter.Y + 36) and root.Position.Y < (peakY + 6) then
-                nearLava = true
+            if flatVec.Magnitude < 42 and root.Position.Y > (volcanoCenter.Y + 36) and root.Position.Y < (peakY + 8) then
+                inCraterLava = true
             end
         end
-        if not nearLava then
+        if not inCraterLava then
             return false
         end
 
@@ -17952,24 +18104,24 @@ local RunBlackBeltVolcano = (function()
                 outUnit = fv.Unit
             end
         end
-        local safeR = math.max(curR + 38, 148)
+        local safeR = math.max(curR + 18, 62)
         local baseCenter = volcanoCenter or root.Position
-        local safeY = math.max(root.Position.Y + 55, (peakY or (baseCenter.Y + 160)) + 36)
+        local safeY = math.max(root.Position.Y + 26, (peakY or (baseCenter.Y + 160)) + 26)
         local escapePos = Vector3.new(
             baseCenter.X + outUnit.X * safeR,
             safeY,
             baseCenter.Z + outUnit.Z * safeR
         )
         lavaEscapeTargetPos = escapePos
-        lavaEscapeUntil = now + 1.35
+        lavaEscapeUntil = now + 0.55
         module:topos(CFrame.new(escapePos), {
-            Speed = 345,
+            Speed = 355,
             AllowBoostSpeed = true,
             ResetVelocity = true,
             ArrivalDistance = 6,
-            TargetResponsiveness = 48,
-            Acceleration = 3000,
-            Deceleration = 3200,
+            TargetResponsiveness = 52,
+            Acceleration = 3200,
+            Deceleration = 3400,
         })
         return true
     end
@@ -18030,7 +18182,8 @@ local RunBlackBeltVolcano = (function()
     local function ComputeSafeOutwardRockCF(leakPart, leakRock, volcanoCenter, islandModel)
         local standDist = math.clamp(tonumber(getgenv().DojoVolcanoRockStandDist) or 24.0, 18.0, 36.0)
         local closeAoeDist = math.clamp(tonumber(getgenv().DojoVolcanoRockCloseAoeDist) or 17.5, 13.5, math.max(standDist - 3.0, 14.5))
-        local heightOff = tonumber(getgenv().DojoVolcanoRockHeightOff) or 5.5
+        local rockLavaLift = math.max((leakRock and RockLavaLiftOffset[leakRock] or 0), (RockLavaLiftOffset[leakPart] or 0))
+        local heightOff = (tonumber(getgenv().DojoVolcanoRockHeightOff) or 5.5) + rockLavaLift
 
         local cached = RockGeoCache[leakPart]
         if cached
@@ -18130,13 +18283,20 @@ local RunBlackBeltVolcano = (function()
         end
 
         local rockAimPos = bestFacePos:Lerp(leakPart.Position, 0.35)
-        local rawStandPos = bestFacePos + bestDir3D * chosenDist + Vector3.new(0, heightOff * 0.25, 0)
-        local standPos = Vector3.new(rawStandPos.X, math.max(rawStandPos.Y, minSafeY), rawStandPos.Z)
+        local clearLavaH = math.max(tonumber(getgenv().DojoVolcanoLavaSafeClearance) or 22.0, 14.0)
+        local maxRockStandY = rockAimPos.Y + 34.0
+
+        local rawStandPos = bestFacePos + bestDir3D * chosenDist + Vector3.new(0, heightOff * 0.25 + rockLavaLift * 0.75, 0)
+        local standLavaSurf = GetVolcanoLavaSurfaceYAt(islandModel, rawStandPos.X, rawStandPos.Z, rawStandPos.Y + 14.0, 9.5)
+        local standMinY = math.max(minSafeY, standLavaSurf and math.min(standLavaSurf + clearLavaH, maxRockStandY) or minSafeY)
+        local standPos = Vector3.new(rawStandPos.X, math.max(rawStandPos.Y, standMinY), rawStandPos.Z)
         local standCF = SafeLookCFrame(standPos, rockAimPos)
 
         local effCloseDist = math.min(closeAoeDist, math.max(chosenDist - 2.5, 13.5))
-        local rawClosePos = bestFacePos + bestDir3D * effCloseDist + Vector3.new(0, heightOff * 0.20, 0)
-        local closePos = Vector3.new(rawClosePos.X, math.max(rawClosePos.Y, minSafeY), rawClosePos.Z)
+        local rawClosePos = bestFacePos + bestDir3D * effCloseDist + Vector3.new(0, heightOff * 0.20 + rockLavaLift * 0.65, 0)
+        local closeLavaSurf = GetVolcanoLavaSurfaceYAt(islandModel, rawClosePos.X, rawClosePos.Z, rawClosePos.Y + 14.0, 8.5)
+        local closeMinY = math.max(minSafeY, closeLavaSurf and math.min(closeLavaSurf + math.max(clearLavaH - 2.0, 16.0), maxRockStandY) or minSafeY)
+        local closePos = Vector3.new(rawClosePos.X, math.max(rawClosePos.Y, closeMinY), rawClosePos.Z)
         if IsPointOverlappingSolidWall(closePos, 3.5, islandModel, leakPart, leakRock)
             or IsPointNearVolcanoLava(closePos, 8.0, islandModel, leakPart, leakRock)
         then
@@ -18168,6 +18328,41 @@ local RunBlackBeltVolcano = (function()
 
         local moveSpd = speed or tonumber(getgenv().DojoVolcanoRockMoveSpeed) or 340
         local allowBoost = (type(extraOpts) ~= "table" or extraOpts.AllowBoostSpeed ~= false)
+        local isFollowMove = (type(extraOpts) == "table" and extraOpts.Follow == true)
+        local maxLavaSafeY = (type(extraOpts) == "table" and tonumber(extraOpts.MaxLavaSafeY)) or nil
+
+        -- Luôn giữ quỹ đạo bay cao hơn bề mặt dung nham bên dưới (không lướt chìm vào lava)
+        if not isFollowMove then
+            local tgtSafeY = GetSafeAboveLavaY(islandRef, targetCF.Position.X, targetCF.Position.Z, targetCF.Position.Y, 9.5)
+            if tgtSafeY then
+                if maxLavaSafeY then tgtSafeY = math.min(tgtSafeY, maxLavaSafeY) end
+                if targetCF.Position.Y < tgtSafeY then
+                    targetCF = CFrame.new(targetCF.Position.X, tgtSafeY, targetCF.Position.Z) * (targetCF - targetCF.Position)
+                end
+            end
+            local curSafeY = GetSafeAboveLavaY(islandRef, root.Position.X, root.Position.Z, root.Position.Y, 10.5)
+            if curSafeY and root.Position.Y < (curSafeY - 2.0) and (root.Position - targetCF.Position).Magnitude > 14 then
+                local glideY = math.max(curSafeY, targetCF.Position.Y)
+                local horizStep = Vector3.new(targetCF.Position.X - root.Position.X, 0, targetCF.Position.Z - root.Position.Z)
+                local stepDir = (horizStep.Magnitude > 1) and horizStep.Unit or Vector3.zero
+                local stepDist = math.min(horizStep.Magnitude, 36.0)
+                local liftPos = Vector3.new(root.Position.X + stepDir.X * stepDist, glideY, root.Position.Z + stepDir.Z * stepDist)
+                local liftOpts = {
+                    Speed = moveSpd,
+                    AllowBoostSpeed = allowBoost,
+                    ArrivalDistance = 4.0,
+                    TargetResponsiveness = 52,
+                    Acceleration = 3000,
+                    Deceleration = 3200,
+                }
+                if type(extraOpts) == "table" and typeof(extraOpts.AimPosition) == "Vector3" then
+                    liftOpts.AimPosition = extraOpts.AimPosition
+                end
+                module:topos(SafeLookCFrame(liftPos, targetCF.Position), liftOpts)
+                return
+            end
+        end
+
         local distToTarget = (root.Position - targetCF.Position).Magnitude
         local safeOverPeakY = (peakY or 190) + 38
 
@@ -19241,8 +19436,9 @@ local RunBlackBeltVolcano = (function()
                     return false
                 end
 
-                local castStartHp = (LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+                local lastCastCheckHp = (LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
                     and LocalPlayer.Character:FindFirstChildOfClass("Humanoid").Health or nil
+                local liftActiveCastStandAboveLava
 
                 local function shouldContinueCasting()
                     local chChk = LocalPlayer.Character
@@ -19250,13 +19446,18 @@ local RunBlackBeltVolcano = (function()
                     if not humChk or humChk.Health <= 0 then
                         return false
                     end
-                    -- Hủy khóa ngắm và vọt lên trời ngay nếu chạm dung nham hoặc sụt máu đột ngột lúc đang ném chiêu
+                    -- Chỉ thoát thẳng lên miệng hố nếu rơi vào đúng lõi miệng núi lửa trung tâm (< 42 studs)
                     if EmergencyEscapeVolcanoLava(CachedIslandLookup.model, CachedVolcanoGeo.center, CachedVolcanoGeo.peakY, false) then
                         return false
                     end
-                    if castStartHp and (castStartHp - humChk.Health) >= (math.max(humChk.MaxHealth, 1) * 0.10) then
-                        EmergencyEscapeVolcanoLava(CachedIslandLookup.model, CachedVolcanoGeo.center, CachedVolcanoGeo.peakY, true)
-                        return false
+                    -- Nếu bị lava đốt mất máu lúc đang đứng ném chiêu: nhấc vị trí bay lên trên mặt lava và ném tiếp luôn, không chạy đi đợi hồi máu
+                    if lastCastCheckHp and humChk.Health < (lastCastCheckHp - 0.5) then
+                        lastCastCheckHp = humChk.Health
+                        if type(liftActiveCastStandAboveLava) == "function" then
+                            liftActiveCastStandAboveLava()
+                        end
+                    else
+                        lastCastCheckHp = humChk.Health
                     end
                     if isCurrentHoleSealedNow(false) then
                         return false
@@ -19290,6 +19491,44 @@ local RunBlackBeltVolcano = (function()
                 local isSlidingHoverSpot = false
                 local activeStandCF = safeReturnCF
                 local currentAimVec = (type(aimSource) == "function") and aimSource() or aimSource
+
+                liftActiveCastStandAboveLava = function()
+                    local rNow = HumanoidRootPart()
+                    if not rNow then return end
+                    local safeFloorY = NotifyVolcanoLavaBurnAndLift(
+                        CachedIslandLookup.model,
+                        rNow.Position,
+                        CachedVolcanoGeo.center,
+                        CachedVolcanoGeo.peakY
+                    )
+                    local rockKey = targetRockObj or targetRockPart
+                    if rockKey then
+                        RockLavaLiftOffset[rockKey] = math.min((RockLavaLiftOffset[rockKey] or 0) + 10.0, 26.0)
+                    end
+                    if targetRockPart then
+                        RockGeoCache[targetRockPart] = nil
+                    end
+                    local liveAim = (type(aimSource) == "function") and aimSource() or currentAimVec
+                    if typeof(liveAim) == "Vector3" then
+                        currentAimVec = liveAim
+                    end
+                    local maxCastY = (typeof(currentAimVec) == "Vector3" and (currentAimVec.Y + 34.0)) or (rNow.Position.Y + 26.0)
+                    local function elevateStandCF(cf)
+                        if typeof(cf) ~= "CFrame" then return cf end
+                        local newY = math.min(math.max(cf.Position.Y + 10.0, safeFloorY), maxCastY)
+                        local newPos = Vector3.new(cf.Position.X, newY, cf.Position.Z)
+                        return (typeof(currentAimVec) == "Vector3") and SafeLookCFrame(newPos, currentAimVec) or CFrame.new(newPos)
+                    end
+                    safeReturnCF = elevateStandCF(safeReturnCF)
+                    if typeof(closeAoeCF) == "CFrame" then
+                        closeAoeCF = elevateStandCF(closeAoeCF)
+                    end
+                    activeStandCF = elevateStandCF(activeStandCF)
+                    if typeof(activeStandCF) == "CFrame" and rNow.Position.Y < activeStandCF.Position.Y then
+                        rNow.AssemblyLinearVelocity = Vector3.zero
+                        rNow.CFrame = activeStandCF
+                    end
+                end
 
                 local function syncToolMousePos(liveAim)
                     local ch = LocalPlayer.Character
@@ -20852,6 +21091,10 @@ local RunBlackBeltVolcano = (function()
                 lavaEscapeUntil = 0
                 lavaEscapeTargetPos = nil
                 climbingOverPeakUntil = 0
+                ActiveLavaFlightFloorY = 0
+                ActiveLavaFlightFloorUntil = 0
+                RockLavaLiftOffset = setmetatable({}, { __mode = "k" })
+                CachedIslandLavaParts.model = nil
                 ResetVolcanoHudCache()
                 SealedRockUntil = setmetatable({}, { __mode = "k" })
                 SealedRockCooledDown = setmetatable({}, { __mode = "k" })
@@ -20942,9 +21185,7 @@ local RunBlackBeltVolcano = (function()
                 getgenv().DojoAttackBurst = math.clamp(tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 14, 6, 16)
 
                 ActiveSeaSailSession = false
-                local evadeBelow = math.clamp(math.max(tonumber(getgenv().DojoBlackEvadeBelowPct) or 0.52, 0.50), 0.45, 0.72)
-                local resumeAt   = math.clamp(tonumber(getgenv().DojoBlackResumeAtPct) or 0.82, evadeBelow + 0.18, 0.96)
-                local lastBurnCheckAt, lastBurnCheckHp = tick(), nil
+                local lastLoopHp = nil
                 local golemFirstBelowPct = math.clamp(tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 85, 15, 96)
                 local highPressurePct    = math.clamp(tonumber(getgenv().DojoVolcanoHighPressurePct) or golemFirstBelowPct, 25, 96)
                 local lowPressurePct     = math.clamp(tonumber(getgenv().DojoVolcanoLowPressurePct) or (golemFirstBelowPct - 1), 10, highPressurePct)
@@ -20953,7 +21194,7 @@ local RunBlackBeltVolcano = (function()
                 local prioritizeLeakMode = false
                 local lastLeakSeenInPriorityAt = 0
 
-                local evading, evadeStartAt, eventStart, lastIdleCheck, lastBuffAt = false, 0, tick(), tick(), 0
+                local eventStart, lastIdleCheck, lastBuffAt = tick(), tick(), 0
                 local sawHudEver, hudGoneSince, currentRockTarget, rockCloseHitSince = false, nil, nil, nil
                 local retryAttempt, respawnedFarAway, eventFailedErupt, deadStaleIsland = 0, false, false, false
                 local lastRewardCheckAt = 0
@@ -20990,6 +21231,7 @@ local RunBlackBeltVolcano = (function()
 
                     local root, curHum = HumanoidRootPart(), Humanoid()
                     if not root or not curHum or curHum.Health <= 0 then
+                        lastLoopHp = nil
                         UnbindVolcanoSkillAim()
                         Farming = false
                         CurrentTargetFilter = nil
@@ -21100,44 +21342,18 @@ local RunBlackBeltVolcano = (function()
                                 EnableVolcanoBuffs()
                             end
 
-                            local hpPct = curHum.Health / math.max(curHum.MaxHealth, 1)
-                            local rapidLavaBurn = false
-                            if lastBurnCheckHp == nil or (nowTick - lastBurnCheckAt >= 0.45) then
-                                if lastBurnCheckHp and (lastBurnCheckHp - curHum.Health) >= (math.max(curHum.MaxHealth, 1) * 0.08) then
-                                    rapidLavaBurn = true
+                            -- Khi bị lava làm mất máu: nhấc ngay độ cao bay lên phía trên mặt lava và tiếp tục đánh/vá luôn (KHÔNG đợi hồi máu)
+                            local tookLavaDamageNow = (lastLoopHp ~= nil) and (curHum.Health < (lastLoopHp - 0.5))
+                            lastLoopHp = curHum.Health
+                            if tookLavaDamageNow then
+                                NotifyVolcanoLavaBurnAndLift(islandModel, root.Position, volcanoCenter, peakY)
+                                if currentRockTarget and not isCastingVolcanoSkill then
+                                    RockLavaLiftOffset[currentRockTarget] = math.min((RockLavaLiftOffset[currentRockTarget] or 0) + 10.0, 26.0)
+                                    if leakPart then RockGeoCache[leakPart] = nil end
                                 end
-                                lastBurnCheckAt = nowTick
-                                lastBurnCheckHp = curHum.Health
-                            elseif (lastBurnCheckHp - curHum.Health) >= (math.max(curHum.MaxHealth, 1) * 0.08) then
-                                rapidLavaBurn = true
                             end
 
-                            local touchedLava = EmergencyEscapeVolcanoLava(islandModel, volcanoCenter, peakY, rapidLavaBurn)
-
-                            if not evading and (hpPct < evadeBelow or rapidLavaBurn) then
-                                evading = true
-                                evadeStartAt = nowTick
-                                UnbindVolcanoSkillAim()
-                                Farming = false
-                                CurrentTargetFilter = nil
-                                CombatState.CurrentMob = nil
-                                getgenv().VolcanoExtraHitTarget = nil
-                                local outEsc = volcanoCenter and Vector3.new(root.Position.X - volcanoCenter.X, 0, root.Position.Z - volcanoCenter.Z) or Vector3.new(0, 0, 1)
-                                local outUnit = (outEsc.Magnitude > 1) and outEsc.Unit or Vector3.new(0, 0, 1)
-                                local baseC = volcanoCenter or root.Position
-                                local escapeY = math.max(root.Position.Y + 95, peakY + 46, (relicPos and relicPos.Y or root.Position.Y) + 135)
-                                local escPos = Vector3.new(baseC.X + outUnit.X * 158, escapeY, baseC.Z + outUnit.Z * 158)
-                                module:topos(CFrame.new(escPos), {
-                                    Speed = 345,
-                                    AllowBoostSpeed = true,
-                                    ResetVelocity = true,
-                                    TargetResponsiveness = 48,
-                                    Acceleration = 3000,
-                                    Deceleration = 3200,
-                                })
-                            elseif evading and (nowTick - evadeStartAt >= 2.5) and not rapidLavaBurn and not touchedLava and (hpPct >= resumeAt or (nowTick - evadeStartAt >= 24)) then
-                                evading = false
-                            end
+                            local inCraterMouth = EmergencyEscapeVolcanoLava(islandModel, volcanoCenter, peakY, false)
 
                             if prioritizeLeakMode and leakPart ~= nil then
                                 lastLeakSeenInPriorityAt = nowTick
@@ -21198,35 +21414,12 @@ local RunBlackBeltVolcano = (function()
                             local shouldPatchFirst = (leakPart ~= nil) and (not shouldFightGolemNow)
                             local holdCraterWatch = (leakPart == nil) and (golem == nil) and prioritizeLeakMode and (nowTick - lastLeakSeenInPriorityAt < 2.0)
 
-                            if evading then
+                            if inCraterMouth then
                                 Farming = false
                                 CurrentTargetFilter = nil
                                 CombatState.CurrentMob = nil
                                 getgenv().VolcanoExtraHitTarget = nil
-                                local outHold = volcanoCenter and Vector3.new(root.Position.X - volcanoCenter.X, 0, root.Position.Z - volcanoCenter.Z) or Vector3.new(0, 0, 1)
-                                local holdUnit = (outHold.Magnitude > 1) and outHold.Unit or Vector3.new(0, 0, 1)
-                                local baseC = volcanoCenter or relicPos or root.Position
-                                local safeHoldPos = Vector3.new(
-                                    baseC.X + holdUnit.X * 158,
-                                    math.max(peakY + 46, (relicPos and relicPos.Y or root.Position.Y) + 135),
-                                    baseC.Z + holdUnit.Z * 158
-                                )
-                                module:topos(CFrame.new(safeHoldPos), {
-                                    Speed = 345,
-                                    AllowBoostSpeed = true,
-                                    TargetResponsiveness = 45,
-                                    Acceleration = 2600,
-                                    Deceleration = 2800,
-                                })
-                                SetDojoStatus(string.format("Hồi máu an toàn (%d%% -> %d%%) | Áp suất: %d%% | Relic: %d%%",
-                                    math.floor(hpPct * 100), math.floor(resumeAt * 100), pressurePct, relicHpPct))
-
-                            elseif touchedLava then
-                                Farming = false
-                                CurrentTargetFilter = nil
-                                CombatState.CurrentMob = nil
-                                getgenv().VolcanoExtraHitTarget = nil
-                                SetDojoStatus(string.format("🌋 Đang bay thoát miệng hố núi lửa | Áp suất: %d%% | Relic: %d%%",
+                                SetDojoStatus(string.format("🌋 Nhấc bay lên trên miệng dung nham | Áp suất: %d%% | Relic: %d%%",
                                     pressurePct, relicHpPct))
 
                             elseif shouldPatchFirst and leakPart then
@@ -21289,7 +21482,7 @@ local RunBlackBeltVolcano = (function()
                                         safeRockCF,
                                         true,
                                         function()
-                                            if evading or not boundPart or not boundPart.Parent then return false end
+                                            if not boundPart or not boundPart.Parent then return false end
                                             if boundRock and SealedRockUntil[boundRock] and tick() < SealedRockUntil[boundRock] then
                                                 return false
                                             end
@@ -21387,7 +21580,22 @@ local RunBlackBeltVolcano = (function()
                                         golemHoverY = 12.5
                                     end
 
-                                    local golemOffset = Vector3.new(0, golemHoverY, 0)
+                                    -- Tự động tính mặt dung nham dưới Golem/nhân vật & sàn bay chống cháy để bay phía trên mặt lava mà vẫn trong tầm M1 (<= 50 < 84 studs)
+                                    local golemSafeLavaY = GetSafeAboveLavaY(islandModel, gHRP.Position.X, gHRP.Position.Z, gHRP.Position.Y + 16.0, 11.0)
+                                    local mySafeLavaY    = GetSafeAboveLavaY(islandModel, root.Position.X, root.Position.Z, root.Position.Y + 12.0, 11.0)
+                                    local reqSafeY = math.max(golemSafeLavaY or -1e9, mySafeLavaY or -1e9)
+
+                                    local function computeEffectiveGolemOffset()
+                                        local effY = golemHoverY
+                                        local aboveLava = false
+                                        if reqSafeY > (gHRP.Position.Y + effY) then
+                                            effY = math.clamp(reqSafeY - gHRP.Position.Y, golemHoverY, 50.0)
+                                            aboveLava = true
+                                        end
+                                        return Vector3.new(0, effY, 0), aboveLava
+                                    end
+
+                                    local golemOffset, flyingAboveLava = computeEffectiveGolemOffset()
 
                                     if golemUnstreamed then
                                         Farming = false
@@ -21396,6 +21604,7 @@ local RunBlackBeltVolcano = (function()
                                         MoveVolcanoSafe(CFrame.new(gHRP.Position + golemOffset), volcanoCenter, peakY, golemChaseSpeed, {
                                             Speed = golemChaseSpeed,
                                             AllowBoostSpeed = true,
+                                            MaxLavaSafeY = gHRP.Position.Y + 50.0,
                                             TargetResponsiveness = 58,
                                             Acceleration = 3200,
                                             Deceleration = 3400,
@@ -21426,19 +21635,23 @@ local RunBlackBeltVolcano = (function()
                                             trackedGolemNoDmgSec = 0
                                             trackedGolemQuickFixed = false
                                             trackedGolemSecondFixed = false
-                                        elseif distToGolem <= 28 and not isCastingVolcanoSkill then
+                                        elseif distToGolem <= 58 and not isCastingVolcanoSkill then
                                             trackedGolemNoDmgSec = trackedGolemNoDmgSec + dtLoop
                                             if trackedGolemNoDmgSec >= 0.50 and not trackedGolemQuickFixed then
                                                 trackedGolemQuickFixed = true
-                                                golemHoverY = 10.8
-                                                golemOffset = Vector3.new(0, golemHoverY, 0)
+                                                if not flyingAboveLava then
+                                                    golemHoverY = 10.8
+                                                end
+                                                golemOffset, flyingAboveLava = computeEffectiveGolemOffset()
                                                 if type(CombatState.RefreshAttackFn) == "function" then
                                                     pcall(CombatState.RefreshAttackFn)
                                                 end
                                             elseif trackedGolemNoDmgSec >= 1.45 and not trackedGolemSecondFixed then
                                                 trackedGolemSecondFixed = true
-                                                golemHoverY = 9.8
-                                                golemOffset = Vector3.new(0, golemHoverY, 0)
+                                                if not flyingAboveLava then
+                                                    golemHoverY = 9.8
+                                                end
+                                                golemOffset, flyingAboveLava = computeEffectiveGolemOffset()
                                                 Farming = false
                                                 pcall(function() curHum:UnequipTools() end)
                                                 if type(CombatState.RefreshAttackFn) == "function" then
@@ -21470,10 +21683,12 @@ local RunBlackBeltVolcano = (function()
                                         end
 
                                         local golemTargetPos = gHRP.Position + golemOffset
-                                        if distToGolem > 24 then
+                                        local distToHoverSpot = (root.Position - golemTargetPos).Magnitude
+                                        if distToHoverSpot > 18 then
                                             MoveVolcanoSafe(CFrame.new(golemTargetPos), volcanoCenter, peakY, golemChaseSpeed, {
                                                 Speed = golemChaseSpeed,
                                                 AllowBoostSpeed = true,
+                                                MaxLavaSafeY = gHRP.Position.Y + 50.0,
                                                 ArrivalDistance = 2,
                                                 TargetResponsiveness = 58,
                                                 Acceleration = 3200,
@@ -21498,11 +21713,12 @@ local RunBlackBeltVolcano = (function()
 
                                         PulseVolcanoGolemKillAura(relicPos)
                                         local gHpPct = math.clamp(math.floor((curGolemHp / math.max(gHum.MaxHealth, 1)) * 100 + 0.5), 0, 100)
+                                        local lavaTag = flyingAboveLava and " [Bay trên mặt Lava]" or ""
                                         local cdTag = (finishingMidwayGolem and pressurePct >= golemFirstBelowPct and leakPart ~= nil)
                                             and " [Đánh chết hẳn Golem đang dở rồi vá lỗ]"
                                             or ((lowPressureGolemFirst and leakPart ~= nil) and string.format(" [Áp suất <%d%% -> Diệt hết Golem trước]", golemFirstBelowPct) or "")
-                                        SetDojoStatus(string.format("⚡ Đánh nhanh Lava Golem%s (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
-                                            cdTag, gHpPct, aliveGolemCount, VolcanoKillAuraKillCount, pressurePct, relicHpPct))
+                                        SetDojoStatus(string.format("⚡ Đánh nhanh Lava Golem%s%s (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
+                                            lavaTag, cdTag, gHpPct, aliveGolemCount, VolcanoKillAuraKillCount, pressurePct, relicHpPct))
                                     end
                                 end
 
@@ -21516,7 +21732,9 @@ local RunBlackBeltVolcano = (function()
                                 if not sawHudEver and (nowTick - lastIdleCheck >= 15) and not IsVolcanoEventActive(islandModel, relicPos, false, skullPrompt, false) then
                                     relicTriggeredConfirmed, eventActive, lastIdleCheck = false, false, nowTick
                                 elseif anchorCF then
-                                    MoveVolcanoSafe(CFrame.new(anchorCF.Position + Vector3.new(0, 22, 0)), volcanoCenter, peakY, volcanoRockSpeed, {
+                                    local relicLavaSafeY = GetSafeAboveLavaY(islandModel, anchorCF.Position.X, anchorCF.Position.Z, anchorCF.Position.Y + 22, 10.5)
+                                    local relicHoverY = math.max(anchorCF.Position.Y + 22, relicLavaSafeY or -1e9)
+                                    MoveVolcanoSafe(CFrame.new(anchorCF.Position.X, relicHoverY, anchorCF.Position.Z), volcanoCenter, peakY, volcanoRockSpeed, {
                                         Speed = volcanoRockSpeed,
                                         AllowBoostSpeed = true,
                                     })
