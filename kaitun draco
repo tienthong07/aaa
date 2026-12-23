@@ -19818,8 +19818,22 @@ local RunBlackBeltVolcano = (function()
                 if ch == toolFrame then
                     -- đã quét ở trên
                 elseif ch:IsA("GuiObject") and IsSkillUiChainVisible(ch, skillsRoot) then
+                    -- Bỏ qua khung chiêu của vũ khí khác (có ô con tên Z), quét toàn bộ nút Use chung trên Mobile UI
+                    local isOtherWeaponFrame = (ch:FindFirstChild("Z") ~= nil)
+                    if not isOtherWeaponFrame then
+                        scanUseNode(ch, false)
+                        for _, sub in ipairs(ch:GetDescendants()) do
+                            scanUseNode(sub, false)
+                        end
+                    end
+                end
+            end
+        end
+        if not bestUseBtn and main then
+            for _, ch in ipairs(main:GetChildren()) do
+                if ch ~= skillsRoot and ch:IsA("GuiObject") and ch.Visible then
                     local chLow = string.lower(ch.Name)
-                    if chLow:find("use", 1, true) or chLow:find("mobile", 1, true) or chLow:find("button", 1, true) then
+                    if chLow:find("use", 1, true) or chLow:find("skill", 1, true) or chLow:find("mobile", 1, true) then
                         scanUseNode(ch, false)
                         for _, sub in ipairs(ch:GetDescendants()) do
                             scanUseNode(sub, false)
@@ -19833,48 +19847,157 @@ local RunBlackBeltVolcano = (function()
         return bestUseBtn, slotBtn, dedicatedRowUse
     end
 
-    local function TapGuiObjectSingle(guiObj, holdSec, onHoldStepFn)
-        if not guiObj or not guiObj.Parent or not guiObj:IsA("GuiObject") then return false end
+    local KEYCODE_BY_STR = {
+        ["Z"] = Enum.KeyCode.Z,
+        ["X"] = Enum.KeyCode.X,
+        ["C"] = Enum.KeyCode.C,
+        ["V"] = Enum.KeyCode.V,
+    }
+
+    local function ComputeGuiObjectTapXY(guiObj)
+        if not guiObj or not guiObj.Parent or not guiObj:IsA("GuiObject") then
+            return nil, nil
+        end
         local insetY = GuiService:GetGuiInset().Y
-        local tapX = math.floor(guiObj.AbsolutePosition.X + guiObj.AbsoluteSize.X * 0.5)
-        local tapY = math.floor(guiObj.AbsolutePosition.Y + guiObj.AbsoluteSize.Y * 0.5 + insetY)
+        local tx = math.floor(guiObj.AbsolutePosition.X + guiObj.AbsoluteSize.X * 0.5)
+        local ty = math.floor(guiObj.AbsolutePosition.Y + guiObj.AbsoluteSize.Y * 0.5 + insetY)
         local cam = Workspace.CurrentCamera
         if cam and cam.ViewportSize.X > 0 then
-            if tapX < 2 or tapY < 2 or tapX > (cam.ViewportSize.X - 2) or tapY > (cam.ViewportSize.Y - 2) then
-                return false
+            if tx < 2 or ty < 2 or tx > (cam.ViewportSize.X - 2) or ty > (cam.ViewportSize.Y - 2) then
+                return nil, nil
             end
         end
+        return tx, ty
+    end
 
-        local dur = math.max(tonumber(holdSec) or 0.12, 0.05)
+    local function TapGuiObjectSingle(guiObj, holdSec, onHoldStepFn, waitBusyArmMaxSec)
+        local tapX, tapY = ComputeGuiObjectTapXY(guiObj)
+        if not tapX or not tapY then return false end
+
+        local minDur = math.max(tonumber(holdSec) or 0.12, 0.04)
+        local armCap = math.max(tonumber(waitBusyArmMaxSec) or minDur, minDur)
+        pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(tapX, tapY, game)
+        end)
         local sentDown = VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
         if not sentDown then
             return false
         end
-        local holdEnd = tick() + dur
-        while tick() < holdEnd do
-            if type(onHoldStepFn) == "function" then
-                onHoldStepFn()
+
+        local pressStartedAt = tick()
+        local busyArmedAt = nil
+        pcall(function()
+            while true do
+                local now = tick()
+                local elapsed = now - pressStartedAt
+                local ch = LocalPlayer.Character
+                if ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true then
+                    busyArmedAt = busyArmedAt or now
+                end
+                if elapsed >= minDur then
+                    if busyArmedAt and (now - busyArmedAt) >= 0.045 then
+                        break
+                    elseif elapsed >= armCap then
+                        break
+                    end
+                end
+                if type(onHoldStepFn) == "function" then
+                    pcall(onHoldStepFn)
+                end
+                task.wait(0.025)
             end
-            task.wait(0.025)
-        end
-        VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
+        end)
+
+        -- Luôn đảm bảo nhả MouseButton1Up thật qua VirtualInputManager để kích hoạt UserInputService.InputEnded (không bị kẹt gồng chiêu X)
+        local relX, relY = ComputeGuiObjectTapXY(guiObj)
+        relX = relX or tapX
+        relY = relY or tapY
+        pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(relX, relY, game)
+        end)
+        VirtualInputManager:SendMouseButtonEvent(relX, relY, 0, false, game, 1)
         return true
     end
 
-    local function DidMobileSkillActivateNow(tool, keyStr, energyBefore)
-        local ch = LocalPlayer.Character
-        if ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true then
-            return true
-        end
-        local enObj = ch and ch:FindFirstChild("Energy")
-        local enNow = enObj and tonumber(enObj.Value) or nil
-        if energyBefore ~= nil and enNow ~= nil and enNow < energyBefore then
-            return true
-        end
+    local function DidMobileSkillReleaseOrCooldown(tool, keyStr, energyBefore)
         if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
             return true
         end
+        local ch = LocalPlayer.Character
+        local enObj = ch and ch:FindFirstChild("Energy")
+        local enNow = enObj and tonumber(enObj.Value) or nil
+        if energyBefore ~= nil and enNow ~= nil and enNow < energyBefore then
+            local isBusy = ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true
+            if not isBusy then
+                return true
+            end
+        end
         return false
+    end
+
+    local function IsCharacterStuckHoldingSkill(tool, keyStr)
+        local ch = LocalPlayer.Character
+        local isBusy = ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true
+        if not isBusy then
+            return false
+        end
+        if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+            return false
+        end
+        return true
+    end
+
+    local function FlushStuckHeldSkillInput(tool, keyCode, keyStr, onAimStepFn)
+        local kc = keyCode or KEYCODE_BY_STR[tostring(keyStr or "")]
+        if type(onAimStepFn) == "function" then
+            pcall(onAimStepFn)
+        end
+
+        -- Bước 1: Gửi xung KeyDown -> KeyUp cực ngắn (0.03s) để ép C++ VirtualInputManager phát UserInputService.InputEnded(keyCode)
+        -- (Khi Busy == true, Blox Fruits bỏ qua InputBegan mới nhưng nhận ngay InputEnded để nhả đạn chiêu X đang gồng!)
+        if kc then
+            VirtualInputManager:SendKeyEvent(false, kc, false, game)
+            task.wait(0.025)
+            if IsCharacterStuckHoldingSkill(tool, keyStr) then
+                VirtualInputManager:SendKeyEvent(true, kc, false, game)
+                task.wait(0.03)
+                if type(onAimStepFn) == "function" then
+                    pcall(onAimStepFn)
+                end
+                VirtualInputManager:SendKeyEvent(false, kc, false, game)
+                task.wait(0.05)
+            end
+        end
+
+        -- Bước 2: Nếu Mobile UI đang treo trạng thái giữ nút Use / Aim-Hold, nhấp nhả thật (Down -> Up) lên nút Use để phát InputEnded(Touch/MouseButton1)
+        if IsCharacterStuckHoldingSkill(tool, keyStr) then
+            local uBtn, sBtn = FindMobileUseButtonForSkill(tool, keyStr)
+            local relBtn = uBtn or sBtn
+            if relBtn then
+                TapGuiObjectSingle(relBtn, 0.04, onAimStepFn, 0.04)
+                task.wait(0.05)
+            end
+        end
+
+        -- Bước 3: Nếu Mobile Tap-to-Aim vẫn giữ chiêu chờ chạm mục tiêu trên màn hình 3D, chạm nhả nhanh tại tâm ngắm trên màn hình (tránh vùng nút HUD góc phải)
+        if IsCharacterStuckHoldingSkill(tool, keyStr) then
+            local cam = Workspace.CurrentCamera
+            if cam and cam.ViewportSize.X > 0 and cam.ViewportSize.Y > 0 then
+                if type(onAimStepFn) == "function" then
+                    pcall(onAimStepFn)
+                end
+                local insetY = GuiService:GetGuiInset().Y
+                local aimScreenX = math.floor(cam.ViewportSize.X * 0.5)
+                local aimScreenY = math.floor(cam.ViewportSize.Y * 0.5 + insetY)
+                pcall(function()
+                    VirtualInputManager:SendMouseMoveEvent(aimScreenX, aimScreenY, game)
+                end)
+                VirtualInputManager:SendMouseButtonEvent(aimScreenX, aimScreenY, 0, true, game, 1)
+                task.wait(0.035)
+                VirtualInputManager:SendMouseButtonEvent(aimScreenX, aimScreenY, 0, false, game, 1)
+                task.wait(0.04)
+            end
+        end
     end
 
     local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onHoldStepFn)
@@ -19885,28 +20008,29 @@ local RunBlackBeltVolcano = (function()
         local enObj0 = ch0 and ch0:FindFirstChild("Energy")
         local enBefore = enObj0 and tonumber(enObj0.Value) or nil
         local dur = math.max(tonumber(holdSec) or 0.12, 0.06)
+        local armMax = math.max(dur + 0.18, 0.30)
+        local kc = KEYCODE_BY_STR[tostring(keyStr or "")]
 
-        -- Nếu mỗi chiêu có nút Use riêng ngay trên dòng chiêu thì bấm thẳng;
-        -- nếu dùng nút Use chung trên Mobile UI LDPlayer thì chọn đúng ô chiêu (Z/X/C) trước rồi mới bấm giữ nút Use
+        -- TUYỆT ĐỐI KHÔNG dùng SafeFireSignal(MouseButton1Down) cho chiêu giữ-nhả (X/Z/C), vì firesignal không tạo InputObject
+        -- trong UserInputService nên UserInputService.InputEnded không bao giờ nổ, làm nhân vật gồng giữ chiêu X mãi không nhả!
         if dedicatedRowUse and useBtn then
-            TapGuiObjectSingle(useBtn, dur, onHoldStepFn)
+            TapGuiObjectSingle(useBtn, dur, onHoldStepFn, armMax)
         else
+            local usedSeparateUseBtn = false
             if slotBtn and slotBtn ~= useBtn then
-                local tappedSlot = TapGuiObjectSingle(slotBtn, 0.05, onHoldStepFn)
+                local tappedSlot = TapGuiObjectSingle(slotBtn, 0.04, onHoldStepFn, 0.04)
                 if not tappedSlot and slotBtn:IsA("GuiButton") then
-                    SafeFireSignal(slotBtn.MouseButton1Down)
-                    SafeFireSignal(slotBtn.MouseButton1Up)
                     SafeFireSignal(slotBtn.Activated)
                     SafeFireSignal(slotBtn.MouseButton1Click)
                 end
-                local waitReveal = tick() + 0.06
+                local waitReveal = tick() + 0.07
                 while tick() < waitReveal do
                     if type(onHoldStepFn) == "function" then
-                        onHoldStepFn()
+                        pcall(onHoldStepFn)
                     end
                     task.wait(0.025)
                 end
-                if DidMobileSkillActivateNow(tool, keyStr, enBefore) then
+                if DidMobileSkillReleaseOrCooldown(tool, keyStr, enBefore) then
                     return true
                 end
                 local refreshedUseBtn = FindMobileUseButtonForSkill(tool, keyStr)
@@ -19915,38 +20039,34 @@ local RunBlackBeltVolcano = (function()
                 end
             end
 
-            local finalTarget = useBtn or slotBtn
-            if not finalTarget then
-                return false
-            end
-            if finalTarget ~= slotBtn or not slotBtn then
-                TapGuiObjectSingle(finalTarget, dur, onHoldStepFn)
-            end
-        end
-
-        -- Dự phòng giữ/nhả MouseButton1Down -> MouseButton1Up qua SafeFireSignal khi Executor chặn SendKeyEvent / SendMouseButtonEvent
-        if not DidMobileSkillActivateNow(tool, keyStr, enBefore) then
-            local sigBtn = (useBtn and useBtn:IsA("GuiButton") and useBtn)
-                or (slotBtn and slotBtn:IsA("GuiButton") and slotBtn)
-                or nil
-            if sigBtn then
-                SafeFireSignal(sigBtn.MouseButton1Down)
-                local holdEnd = tick() + dur
-                while tick() < holdEnd do
-                    if type(onHoldStepFn) == "function" then
-                        onHoldStepFn()
-                    end
-                    task.wait(0.025)
-                end
-                SafeFireSignal(sigBtn.MouseButton1Up)
-                task.wait(0.03)
-                if not DidMobileSkillActivateNow(tool, keyStr, enBefore) then
-                    SafeFireSignal(sigBtn.Activated)
-                    SafeFireSignal(sigBtn.MouseButton1Click)
-                end
+            if useBtn and useBtn ~= slotBtn then
+                usedSeparateUseBtn = true
+                TapGuiObjectSingle(useBtn, dur, onHoldStepFn, armMax)
+            elseif slotBtn and not usedSeparateUseBtn and not DidMobileSkillReleaseOrCooldown(tool, keyStr, enBefore) then
+                TapGuiObjectSingle(slotBtn, dur, onHoldStepFn, armMax)
             end
         end
 
+        -- Chờ Server phản hồi Cooldown / nhả đạn (tối đa 0.20s); nếu phát hiện nhân vật bị kẹt gồng chiêu (Busy == true nhưng chưa Cooldown) thì ép nhả ngay!
+        local verifyEnd = tick() + 0.20
+        local flushedOnce = false
+        while tick() < verifyEnd do
+            if type(onHoldStepFn) == "function" then
+                pcall(onHoldStepFn)
+            end
+            if DidMobileSkillReleaseOrCooldown(tool, keyStr, enBefore) then
+                return true
+            end
+            if not flushedOnce and (verifyEnd - tick()) <= 0.10 and IsCharacterStuckHoldingSkill(tool, keyStr) then
+                flushedOnce = true
+                FlushStuckHeldSkillInput(tool, kc, keyStr, onHoldStepFn)
+            end
+            task.wait(0.025)
+        end
+
+        if IsCharacterStuckHoldingSkill(tool, keyStr) then
+            FlushStuckHeldSkillInput(tool, kc, keyStr, onHoldStepFn)
+        end
         return true
     end
 
@@ -20476,31 +20596,87 @@ local RunBlackBeltVolcano = (function()
                     allowLungeNow = isLunge
                     local lowTool = string.lower(tostring(tool.Name or ""))
                     local isStormZ = (keyCode == Enum.KeyCode.Z) and (lowTool:find("dragonstorm", 1, true) ~= nil or lowTool:find("dragon storm", 1, true) ~= nil)
-                    local holdSec = isStormZ and 0.22 or 0.13
+                    local minHoldSec = isStormZ and 0.20 or 0.09
+                    local maxArmWaitSec = isStormZ and 0.38 or 0.32
 
-                    VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
-                    local holdEnd = tick() + holdSec
-                    while tick() < holdEnd do
-                        if not shouldContinueCasting() then break end
-                        syncAimAndMouseOnce(false)
-                        task.wait(0.025)
+                    -- Giữ phím cho tới khi Server xác nhận vào thế gồng (Busy == true) + 0.045s rồi mới nhả KeyUp,
+                    -- tránh lỗi nhả phím sớm hơn RTT của InvokeServer khiến Blox Fruits vào thế gồng X mà bỏ lỡ sự kiện InputEnded!
+                    local keyPressAt = tick()
+                    local keyArmedAt = nil
+                    local sentKeyDown = VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+                    if sentKeyDown then
+                        pcall(function()
+                            while true do
+                                if not shouldContinueCasting() then break end
+                                syncAimAndMouseOnce(false)
+                                local now = tick()
+                                local elapsed = now - keyPressAt
+                                local chChk = LocalPlayer.Character
+                                local busyNow = chChk and chChk:FindFirstChild("Busy") and chChk.Busy.Value == true
+                                local enNow = readCharEnergy()
+                                local cdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
+                                if busyNow or cdNow or (energyBefore ~= nil and enNow ~= nil and enNow < energyBefore) then
+                                    keyArmedAt = keyArmedAt or now
+                                end
+                                if cdNow then
+                                    break
+                                end
+                                if elapsed >= minHoldSec then
+                                    if keyArmedAt and (now - keyArmedAt) >= 0.045 then
+                                        break
+                                    elseif elapsed >= maxArmWaitSec then
+                                        break
+                                    end
+                                end
+                                task.wait(0.025)
+                            end
+                        end)
+                        pcall(syncAimAndMouseOnce, false)
+                        VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
                     end
-                    VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
-                    task.wait(0.04)
 
+                    -- Chờ phản hồi nhả chiêu (tối đa 0.16s) trước khi quyết định có cần dùng nút Mobile Use hay không;
+                    -- đồng thời nếu phát hiện kẹt gồng chiêu (Busy == true nhưng chưa Cooldown) thì ép nhả đạn ngay!
                     local energyAfter = readCharEnergy()
                     local chNow = LocalPlayer.Character
                     local isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
                     local usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
                     local uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
 
-                    -- Nếu phím ảo không kích hoạt trên Mobile UI LDPlayer, chọn đúng ô chiêu rồi bấm giữ nút Use chuẩn tọa độ GuiInset
-                    if shouldContinueCasting() and not usedEnergy and not isBusy and not uiCdNow then
-                        if TriggerMobileUseSkillButton(tool, keyStr, holdSec, function()
+                    if sentKeyDown then
+                        local settleKeyEnd = tick() + 0.16
+                        local unstickPulsed = false
+                        while tick() < settleKeyEnd do
+                            if isCurrentHoleSealedNow(false) then
+                                break
+                            end
+                            syncAimAndMouseOnce(false)
+                            energyAfter = readCharEnergy()
+                            chNow = LocalPlayer.Character
+                            isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
+                            usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
+                            uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
+
+                            if uiCdNow or (usedEnergy and not isBusy) then
+                                break
+                            end
+                            if not unstickPulsed and isBusy and not uiCdNow and (settleKeyEnd - tick()) <= 0.06 then
+                                unstickPulsed = true
+                                FlushStuckHeldSkillInput(tool, keyCode, keyStr, function()
+                                    syncAimAndMouseOnce(false)
+                                end)
+                            end
+                            task.wait(0.025)
+                        end
+                    end
+
+                    -- Nếu phím ảo không kích hoạt trên Mobile UI LDPlayer (không Busy, không trừ Energy, không Cooldown), bấm giữ-nhả thật qua nút Use
+                    if shouldContinueCasting() and not usedEnergy and not isBusy and not uiCdNow and not isCurrentHoleSealedNow(false) then
+                        if TriggerMobileUseSkillButton(tool, keyStr, minHoldSec, function()
                             syncAimAndMouseOnce(true)
                         end) then
                             syncAimAndMouseOnce(false)
-                            task.wait(0.05)
+                            task.wait(0.04)
                             syncAimAndMouseOnce(false)
                             energyAfter = readCharEnergy()
                             chNow = LocalPlayer.Character
@@ -20508,6 +20684,18 @@ local RunBlackBeltVolcano = (function()
                             usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
                             uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
                         end
+                    end
+
+                    -- Chốt chống kẹt gồng chiêu X trước khi sang giai đoạn theo dõi lỗ tắt
+                    if IsCharacterStuckHoldingSkill(tool, keyStr) and not isCurrentHoleSealedNow(false) then
+                        FlushStuckHeldSkillInput(tool, keyCode, keyStr, function()
+                            syncAimAndMouseOnce(false)
+                        end)
+                        energyAfter = readCharEnergy()
+                        chNow = LocalPlayer.Character
+                        isBusy = chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true
+                        usedEnergy = (energyBefore ~= nil and energyAfter ~= nil and energyAfter < energyBefore)
+                        uiCdNow = IsVolcanoSkillOnUiCooldown(tool, keyStr)
                     end
 
                     if not usedEnergy and not isBusy and not uiCdNow and not isCurrentHoleSealedNow(false) then
@@ -20530,6 +20718,7 @@ local RunBlackBeltVolcano = (function()
                     -- Giữ đủ ~0.92s tại closeAoeCF (~11 studs) để Dragon Talon [C] xoay hết lốc và nổ cú dậm cuối trúng volcanorock trước khi lùi ra
                     local postWindow = isKeyX and postXWait or (isLunge and 0.34 or (isCloseAoe and 0.92 or 0.62))
                     local postEnd = castDoneAt + postWindow
+                    local lastPostUnstickAt = 0
                     while tick() < postEnd do
                         if isCurrentHoleSealedNow(true) then
                             break
@@ -20538,7 +20727,14 @@ local RunBlackBeltVolcano = (function()
                             break
                         end
                         local postElapsed = tick() - castDoneAt
-                        if postElapsed <= 0.14 then
+                        -- Watchdog chống kẹt gồng chiêu trong suốt thời gian chờ đạn bay: nếu sau 0.16s vẫn Busy mà thanh Cooldown chưa chạy -> ép nhả ngay!
+                        if postElapsed >= 0.16 and (tick() - lastPostUnstickAt >= 0.18) and IsCharacterStuckHoldingSkill(tool, keyStr) then
+                            lastPostUnstickAt = tick()
+                            FlushStuckHeldSkillInput(tool, keyCode, keyStr, function()
+                                syncAimAndMouseOnce(false)
+                            end)
+                        end
+                        if postElapsed <= 0.16 then
                             syncAimAndMouseOnce(false)
                         else
                             if not isKeyX and type(hasLiveGolemFn) == "function" and hasLiveGolemFn() == true then
@@ -20551,7 +20747,15 @@ local RunBlackBeltVolcano = (function()
                         task.wait(0.025)
                     end
 
-                    -- Kiểm tra chốt sau khi hết thời gian chờ 1s của chiêu X: nếu lỗ đã vá xong thì khóa ngay để không dùng tiếp chiêu C
+                    -- Đảm bảo nhả hoàn toàn trước khi đổi vũ khí kế tiếp để không hủy đạn chiêu X đang gồng
+                    if IsCharacterStuckHoldingSkill(tool, keyStr) and not isCurrentHoleSealedNow(false) then
+                        FlushStuckHeldSkillInput(tool, keyCode, keyStr, function()
+                            syncAimAndMouseOnce(false)
+                        end)
+                        task.wait(0.12)
+                    end
+
+                    -- Kiểm tra chốt sau khi hết thời gian chờ của chiêu X: nếu lỗ đã vá xong thì khóa ngay để không dùng tiếp chiêu C
                     isCurrentHoleSealedNow(true)
 
                     allowLungeNow = false
@@ -20604,6 +20808,12 @@ local RunBlackBeltVolcano = (function()
                 end
             end)
 
+            -- Đảm bảo không còn phím chiêu nào bị kẹt trạng thái nhấn giữ khi thoát luồng vá lỗ
+            for _, relKc in ipairs({ Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V }) do
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(false, relKc, false, game)
+                end)
+            end
             UnbindVolcanoSkillAim()
             lastVolcanoSkillAt = tick()
             isSwappingBreakerTool = false
@@ -26077,6 +26287,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 end
                                 VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
                             end
+                            if sentV2Key then
+                                task.wait(0.08)
+                            end
                             if (not sentV2Key or not IsDragonstormSkillOnUiCooldown(eqStorm, keyStrV2))
                                 and mob.Parent and mobHum.Health > 0
                                 and type(getgenv().DojoTriggerMobileSkill) == "function"
@@ -26084,7 +26297,15 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 getgenv().DojoTriggerMobileSkill(eqStorm, keyStrV2, holdKeySec, function()
                                     if mobHRP.Parent then
                                         local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
-                                        AimCharacterAndCameraAt(liveAim)
+                                        local rNow = HumanoidRootPart()
+                                        local cam = Workspace.CurrentCamera
+                                        if rNow and (liveAim - rNow.Position).Magnitude >= 0.4 then
+                                            rNow.CFrame = SafeLookCFrame(rNow.Position, liveAim)
+                                            if cam then
+                                                local backDir = (liveAim - rNow.Position).Unit
+                                                cam.CFrame = SafeLookCFrame(rNow.Position - backDir * 8.0 + Vector3.new(0, 2.5, 0), liveAim)
+                                            end
+                                        end
                                         SyncToolMousePos(eqStorm, liveAim)
                                     end
                                 end)
@@ -28856,6 +29077,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     end
                                     VirtualInputManager:SendKeyEvent(false, chosenKey, false, game)
                                 end
+                                if sentHKey then
+                                    task.wait(0.08)
+                                end
                                 if (not sentHKey or not IsDragonstormSkillOnUiCooldown(eqStorm, keyStrH))
                                     and mob.Parent and mobHum.Health > 0
                                     and type(getgenv().DojoTriggerMobileSkill) == "function"
@@ -28863,7 +29087,16 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     getgenv().DojoTriggerMobileSkill(eqStorm, keyStrH, holdKeySec, function()
                                         if mobHRP.Parent then
                                             local liveAim = mobHRP.Position + Vector3.new(0, 1.0, 0)
-                                            AimCharacterAndCameraAt(liveAim)
+                                            local rNow = HumanoidRootPart()
+                                            local cam = Workspace.CurrentCamera
+                                            if rNow and (liveAim - rNow.Position).Magnitude >= 0.4 then
+                                                local lookCF = CFrame.new(rNow.Position, liveAim)
+                                                rNow.CFrame = lookCF
+                                                if cam then
+                                                    local backDir = (liveAim - rNow.Position).Unit
+                                                    cam.CFrame = CFrame.new(rNow.Position - backDir * 8.0 + Vector3.new(0, 2.5, 0), liveAim)
+                                                end
+                                            end
                                             SyncToolMousePos(eqStorm, liveAim)
                                         end
                                     end)
