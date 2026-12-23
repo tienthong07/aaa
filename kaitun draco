@@ -2509,7 +2509,8 @@ do
 
             local function isProtectedGeometry(obj)
                 local curChar = plr.Character
-                return (curChar ~= nil and (obj == curChar or obj:IsDescendantOf(curChar)))
+                return (obj ~= nil and (obj.Name == "DojoWaterWalkPlatform" or obj.Name == "WaterBase-Plane"))
+                    or (curChar ~= nil and (obj == curChar or obj:IsDescendantOf(curChar)))
                     or (charsFolder ~= nil and obj:IsDescendantOf(charsFolder))
                     or (enemiesFolder ~= nil and obj:IsDescendantOf(enemiesFolder))
                     or (npcsFolder ~= nil and obj:IsDescendantOf(npcsFolder))
@@ -2791,31 +2792,7 @@ local function CommF()
     return remotes and remotes:FindFirstChild("CommF_")
 end
 
--- Tự động đổi Bones tại Death King (tự giãn nhịp lên 5s khi Dragon Talon đã >= 500 Mastery để không dội UI)
-task.spawn(function()
-    while true do
-        local delaySec = tonumber(getgenv().TradeBonesDelay) or 0.25
-        local char = LocalPlayer.Character
-        local bp = LocalPlayer:FindFirstChild("Backpack")
-        local talon = (char and (char:FindFirstChild("Dragon Talon") or char:FindFirstChild("DragonTalon")))
-            or (bp and (bp:FindFirstChild("Dragon Talon") or bp:FindFirstChild("DragonTalon")))
-        if talon then
-            local lv = talon:FindFirstChild("Level") or talon:FindFirstChildOfClass("IntValue") or talon:FindFirstChildOfClass("NumberValue")
-            if lv and (tonumber(lv.Value) or 0) >= 500 then
-                delaySec = math.max(delaySec, 5.0)
-            end
-        end
-        task.wait(delaySec)
-        if getgenv().AutoTradeBones and not getgenv().VolcanoExtraHitTarget then
-            local commf = CommF()
-            if commf then
-                pcall(function()
-                    commf:InvokeServer("Bones", "Buy", 1, 1)
-                end)
-            end
-        end
-    end
-end)
+-- AutoTradeBones được khởi chạy bên dưới sau khi khởi tạo hàm đọc Mastery chuẩn (mas)
 
 local module = {}
 local activeMoveTarget = nil
@@ -2835,7 +2812,7 @@ local function K4GetCharacterParts()
     return character, humanoid, root
 end
 
-local K4SetCharacterNoclip
+local K4SetCharacterNoclip, K4RestoreCharacterCollision
 do
     local cachedChar = nil
     local cachedParts = {}
@@ -2863,6 +2840,17 @@ do
             local p = cachedParts[i]
             if p.Parent and p.CanCollide then
                 p.CanCollide = false
+            end
+        end
+    end
+
+    K4RestoreCharacterCollision = function(character)
+        lastApplyAt = 0
+        if not character then return end
+        for _, pName in ipairs({ "HumanoidRootPart", "LowerTorso", "UpperTorso", "Torso", "Head" }) do
+            local part = character:FindFirstChild(pName)
+            if part and part:IsA("BasePart") then
+                part.CanCollide = true
             end
         end
     end
@@ -2913,9 +2901,12 @@ local function K4CancelMoveTween(clearTarget)
     activeMoveEnabled = false
     activeMoveVelocity = Vector3.zero
     activeMoveSmoothedPosition = nil
-    local _, humanoid, root = K4GetCharacterParts()
+    local character, humanoid, root = K4GetCharacterParts()
     if humanoid then
         humanoid.AutoRotate = true
+    end
+    if character and K4RestoreCharacterCollision then
+        K4RestoreCharacterCollision(character)
     end
     if root then
         local velocity = root:FindFirstChild(K4_MOVE_VELOCITY_NAME)
@@ -2934,6 +2925,136 @@ local function K4CancelMoveTween(clearTarget)
         activeMoveTarget = nil
         activeMoveOptions = {}
     end
+end
+
+-- ====== ĐI BỘ TRÊN NƯỚC (WALK ON WATER + CHỐNG CHÌM TRÁI ÁC QUỶ TOÀN BẢN ĐỒ) ======
+getgenv().AutoWalkOnWater = (getgenv().AutoWalkOnWater == nil) and true or getgenv().AutoWalkOnWater
+do
+    local WATER_PAD_NAME = "DojoWaterWalkPlatform"
+    local waterPad = Workspace:FindFirstChild(WATER_PAD_NAME)
+    if not waterPad then
+        waterPad = Instance.new("Part")
+        waterPad.Name = WATER_PAD_NAME
+        waterPad.Size = Vector3.new(42, 3, 42)
+        waterPad.Anchored = true
+        waterPad.CanCollide = true
+        waterPad.CanTouch = false
+        waterPad.CanQuery = false
+        waterPad.CastShadow = false
+        waterPad.Transparency = 1
+        waterPad.Material = Enum.Material.SmoothPlastic
+        waterPad.CFrame = CFrame.new(0, -2.7, 0)
+        waterPad.Parent = Workspace
+    end
+
+    local cachedWaterPlane = nil
+    local lastPlaneCheckAt = 0
+    local copiedCollisionGroup = false
+
+    local function syncGameWaterPlane(enableWalk)
+        local now = os.clock()
+        if (not cachedWaterPlane or not cachedWaterPlane.Parent) and (now - lastPlaneCheckAt >= 1.5) then
+            lastPlaneCheckAt = now
+            copiedCollisionGroup = false
+            local map = Workspace:FindFirstChild("Map")
+            cachedWaterPlane = map and map:FindFirstChild("WaterBase-Plane") or nil
+        end
+        local plane = cachedWaterPlane
+        if plane and plane.Parent then
+            pcall(function()
+                if enableWalk then
+                    if plane.Size.Y < 112 then
+                        plane.Size = Vector3.new(2048, 113, 2048)
+                    end
+                    if not plane.CanCollide then
+                        plane.CanCollide = true
+                    end
+                else
+                    if plane.Size.Y > 85 then
+                        plane.Size = Vector3.new(2048, 80, 2048)
+                    end
+                end
+                if not copiedCollisionGroup and waterPad and waterPad.Parent then
+                    copiedCollisionGroup = true
+                    waterPad.CollisionGroup = plane.CollisionGroup
+                end
+            end)
+            return math.clamp(plane.Position.Y + 56.5, -3.0, 0.5)
+        end
+        return -1.2
+    end
+
+    local function updateWalkOnWaterStep()
+        if getgenv().AutoWalkOnWater == false then
+            syncGameWaterPlane(false)
+            if waterPad and waterPad.Parent and waterPad.CanCollide then
+                waterPad.CanCollide = false
+            end
+            return
+        end
+
+        local character, humanoid, root = K4GetCharacterParts()
+        if not character or not humanoid or not root or humanoid.Health <= 0 then
+            return
+        end
+
+        local pos = root.Position
+        local suppressBoat = (tick() < (tonumber(getgenv().__DojoSuppressWaterPadUntil) or 0))
+        local onBoatOrSubmerged = humanoid.Sit or (humanoid.SeatPart ~= nil) or (pos.Y < -80) or suppressBoat
+        local waterTopY = syncGameWaterPlane(not (pos.Y < -80))
+
+        if not waterPad or not waterPad.Parent then
+            waterPad = Workspace:FindFirstChild(WATER_PAD_NAME)
+            if not waterPad then
+                waterPad = Instance.new("Part")
+                waterPad.Name = WATER_PAD_NAME
+                waterPad.Size = Vector3.new(42, 3, 42)
+                waterPad.Anchored = true
+                waterPad.CanTouch = false
+                waterPad.CanQuery = false
+                waterPad.CastShadow = false
+                waterPad.Transparency = 1
+                waterPad.Material = Enum.Material.SmoothPlastic
+                waterPad.Parent = Workspace
+                copiedCollisionGroup = false
+            end
+        end
+
+        local flyingThroughSurface = activeMoveEnabled and (activeMoveTarget ~= nil and activeMoveTarget.Position.Y < -50)
+        if onBoatOrSubmerged or flyingThroughSurface then
+            if waterPad.CanCollide then
+                waterPad.CanCollide = false
+            end
+            return
+        end
+
+        if not waterPad.CanCollide then
+            waterPad.CanCollide = true
+        end
+        waterPad.CFrame = CFrame.new(pos.X, waterTopY - 1.5, pos.Z)
+
+        -- Khi không bay (hoặc vừa ngắt bay trên biển): giữ nhân vật đứng vững trên mặt nước, chống rơi chìm mất máu Trái Ác Quỷ
+        if not activeMoveEnabled and pos.Y < (waterTopY + 1.0) and pos.Y > -80 then
+            if K4RestoreCharacterCollision then
+                K4RestoreCharacterCollision(character)
+            end
+            local vel = root.AssemblyLinearVelocity
+            root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(vel.Y, 0), vel.Z)
+            root.CFrame = (root.CFrame - pos) + Vector3.new(pos.X, waterTopY + 3.1, pos.Z)
+            pcall(function()
+                if humanoid:GetState() == Enum.HumanoidStateType.Swimming then
+                    humanoid:ChangeState(Enum.HumanoidStateType.Running)
+                end
+            end)
+        end
+    end
+
+    RunService.Heartbeat:Connect(updateWalkOnWaterStep)
+    RunService.Stepped:Connect(function()
+        if getgenv().AutoWalkOnWater ~= false and not activeMoveEnabled then
+            updateWalkOnWaterStep()
+        end
+    end)
 end
 
 RunService.Heartbeat:Connect(function(deltaTime)
@@ -3163,7 +3284,8 @@ local function TweenTo(targetCF, speed, keepHover, stopWhenFn)
     local baseMoveSpeed = math.max(tonumber(getgenv().DojoMoveSpeed) or 315, 1)
     local configuredSpeed = math.max(tonumber(speed) or baseMoveSpeed, baseMoveSpeed)
     local initialDistance = (root.Position - targetCF.Position).Magnitude
-    local timeout = math.max(5, initialDistance / configuredSpeed + 10)
+    local minEffectiveSpeed = math.max(configuredSpeed * 0.35, 75)
+    local deadline = tick() + math.max(18, (initialDistance / minEffectiveSpeed) + 30)
     local moveOptions = {
         Speed = configuredSpeed,
         AllowBoostSpeed = (configuredSpeed > baseMoveSpeed),
@@ -3174,9 +3296,11 @@ local function TweenTo(targetCF, speed, keepHover, stopWhenFn)
         Follow = false
     }
     if not module:topos(targetCF, moveOptions) then return false end
-    local started = tick()
-    local lastProgressAt = started
-    local lastDistance = initialDistance
+    local lastProgressAt = tick()
+    local lastRecoverAt = lastProgressAt
+    local bestDistance = initialDistance
+    local lastSamplePos = root.Position
+    local stallLimit = 22.0
     repeat
         if type(stopWhenFn) == "function" and stopWhenFn() == true then
             root = HumanoidRootPart()
@@ -3194,29 +3318,54 @@ local function TweenTo(targetCF, speed, keepHover, stopWhenFn)
             K4CancelMoveTween()
             return false
         end
-        local distance = (root.Position - targetCF.Position).Magnitude
-        if distance <= 7 then
-            if keepHover == true then
-                K4HoldHoverPosition(targetCF)
-            else
-                K4CancelMoveTween(false)
-                activeMoveTarget = targetCF
+        local now = tick()
+        local pausedByStream = false
+        pcall(function()
+            pausedByStream = (LocalPlayer.GameplayPaused == true)
+        end)
+        if pausedByStream then
+            lastProgressAt = now
+            lastRecoverAt = now
+            deadline = math.max(deadline, now + 25)
+        else
+            local curPos = root.Position
+            local distance = (curPos - targetCF.Position).Magnitude
+            if distance <= 7 then
+                if keepHover == true then
+                    K4HoldHoverPosition(targetCF)
+                else
+                    K4CancelMoveTween(false)
+                    activeMoveTarget = targetCF
+                end
+                return true
             end
-            return true
+            if distance < (bestDistance - 1.5) then
+                bestDistance = distance
+                lastProgressAt = now
+                lastSamplePos = curPos
+                local needed = (distance / minEffectiveSpeed) + 25
+                if deadline < (now + needed) then
+                    deadline = now + needed
+                end
+            elseif not activeMoveEnabled or not root:FindFirstChild(K4_MOVE_VELOCITY_NAME) then
+                module:topos(targetCF, moveOptions)
+                lastRecoverAt = now
+            elseif (now - lastRecoverAt) >= 4.5 then
+                local movedSinceSample = (curPos - lastSamplePos).Magnitude
+                lastSamplePos = curPos
+                lastRecoverAt = now
+                -- Chỉ kích hoạt lại mover khi thực sự đứng khựng tại chỗ (< 12 studs) hoặc bị giật lùi rubberband (> 45 studs), KHÔNG phanh ResetVelocity khi đang bay bình thường
+                if movedSinceSample < 12 or distance > (bestDistance + 45) then
+                    moveOptions.ResetVelocity = (distance > (bestDistance + 45)) or nil
+                    module:topos(targetCF, moveOptions)
+                    moveOptions.ResetVelocity = nil
+                end
+                if (now - lastProgressAt) >= stallLimit then
+                    break
+                end
+            end
         end
-        if distance < lastDistance - 1 then
-            lastDistance = distance
-            lastProgressAt = tick()
-        elseif tick() - lastProgressAt > 3 then
-            moveOptions.ResetVelocity = true
-            module:topos(targetCF, moveOptions)
-            moveOptions.ResetVelocity = nil
-            lastProgressAt = tick()
-            lastDistance = distance
-        elseif not activeMoveEnabled then
-            module:topos(targetCF, moveOptions)
-        end
-    until tick() - started >= timeout
+    until tick() >= deadline
     root = HumanoidRootPart()
     if root and (root.Position - targetCF.Position).Magnitude <= 15 then
         if keepHover == true then
@@ -3567,6 +3716,30 @@ local function mas(tool)
     end
     return 0
 end
+
+-- Tự động đổi Bones tại Death King (chỉ gọi khi ở gần khu vực Haunted Castle và tự giãn nhịp 6s khi Dragon Talon >= 500 Mastery để tránh nghẽn mạng khi bay đường dài)
+task.spawn(function()
+    while true do
+        local delaySec = tonumber(getgenv().TradeBonesDelay) or 0.25
+        local talon = HasDragonTalon()
+        if talon and mas(talon) >= 500 then
+            delaySec = math.max(delaySec, 6.0)
+        end
+        task.wait(delaySec)
+        if getgenv().AutoTradeBones and not getgenv().VolcanoExtraHitTarget then
+            local char = LocalPlayer.Character
+            local r = char and char:FindFirstChild("HumanoidRootPart")
+            if r and (r.Position - farmPosition.Position).Magnitude <= 1600 then
+                local commf = CommF()
+                if commf then
+                    pcall(function()
+                        commf:InvokeServer("Bones", "Buy", 1, 1)
+                    end)
+                end
+            end
+        end
+    end
+end)
 
 getgenv().DojoResetOnNoDamage = (getgenv().DojoResetOnNoDamage == nil) and true or getgenv().DojoResetOnNoDamage
 getgenv().DojoNoDamageResetSec = tonumber(getgenv().DojoNoDamageResetSec) or 4.0
@@ -7130,19 +7303,29 @@ local function GoToDojoTrainer()
         end
     end
 
-    root = HumanoidRootPart()
-    if root then
+    for _ = 1, 3 do
+        root = HumanoidRootPart()
+        local hum = Humanoid()
+        if not root or not hum or hum.Health <= 0 then
+            return false
+        end
         local curDist = (root.Position - DOJO_TRAINER_POS.Position).Magnitude
+        if curDist <= 12 then
+            break
+        end
         if curDist > 90 or root.Position.Y < 1185 then
             local safeY = math.max(1320, root.Position.Y + 90)
-            TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 240)
-            TweenTo(CFrame.new(DOJO_TRAINER_POS.Position.X, safeY, DOJO_TRAINER_POS.Position.Z), 240)
+            TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 240, true)
+            TweenTo(CFrame.new(DOJO_TRAINER_POS.Position.X, safeY, DOJO_TRAINER_POS.Position.Z), 240, true)
         end
+        if TweenTo(DOJO_TRAINER_POS, 220) then
+            break
+        end
+        task.wait(0.25)
     end
-
-    TweenTo(DOJO_TRAINER_POS, 220)
     task.wait(0.8) -- Đợi đảo Hydra & NPC nạp xong để tránh request_failed
-    return true
+    root = HumanoidRootPart()
+    return root ~= nil and (root.Position - DOJO_TRAINER_POS.Position).Magnitude <= 20
 end
 
 local function InvokeDojo(command)
@@ -7289,21 +7472,78 @@ local function IsAtSubmergedIsland()
     return root ~= nil and root.Position.Y < -500
 end
 
+local function SafeFlyTo(targetCF, cruiseY, keepHover, stopWhenFn)
+    local root = HumanoidRootPart()
+    if not root then return false end
+    local safeY = math.max(tonumber(cruiseY) or 350, root.Position.Y, targetCF.Position.Y + 80)
+
+    if (root.Position - targetCF.Position).Magnitude > 120 then
+        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200, true, stopWhenFn)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            if keepHover ~= true then K4CancelMoveTween(false) end
+            return true
+        end
+        root = HumanoidRootPart()
+        if not root then return false end
+        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200, true, stopWhenFn)
+        if type(stopWhenFn) == "function" and stopWhenFn() == true then
+            if keepHover ~= true then K4CancelMoveTween(false) end
+            return true
+        end
+    end
+    return TweenTo(targetCF, 200, keepHover == true, stopWhenFn)
+end
+
+local triedMansionPortalForSubmarine = false
+
 local function EnsureSubmergedIsland()
     if IsAtSubmergedIsland() then return true end
 
-    SetDojoStatus("Đang bay tới Công nhân tàu ngầm...")
+    local root = HumanoidRootPart()
+    local hum = Humanoid()
+    if not root or not hum or hum.Health <= 0 then return false end
+
     local npc = FindSubmarineWorker()
     local targetCF = (npc and npc:FindFirstChild("HumanoidRootPart") and npc.HumanoidRootPart.CFrame * CFrame.new(0, 0, 4))
         or getgenv().SubmarineWorkerPos
 
-    TweenTo(targetCF, 200)
-    task.wait(0.5)
+    if not triedMansionPortalForSubmarine and (root.Position - targetCF.Position).Magnitude > 11000 then
+        local commf = CommF()
+        if commf then
+            local beforePos = root.Position
+            pcall(function()
+                commf:InvokeServer("requestEntrance", CombatState.MansionPortal)
+            end)
+            task.wait(0.55)
+            root = HumanoidRootPart()
+            if not root or (root.Position - beforePos).Magnitude < 500 then
+                triedMansionPortalForSubmarine = true
+            end
+        end
+    end
 
+    SetDojoStatus("Đang bay cao an toàn tới Công nhân tàu ngầm...")
+    SafeFlyTo(targetCF, 350, true, IsAtSubmergedIsland)
+    if IsAtSubmergedIsland() then
+        K4CancelMoveTween()
+        return true
+    end
+
+    root = HumanoidRootPart()
     npc = FindSubmarineWorker()
+    targetCF = (npc and npc:FindFirstChild("HumanoidRootPart") and npc.HumanoidRootPart.CFrame * CFrame.new(0, 0, 3))
+        or getgenv().SubmarineWorkerPos
+
+    -- Chỉ mở hội thoại khi nhân vật đã thực sự tới gần NPC (<= 45 studs); nếu chưa tới nơi thì giữ nguyên bay lơ lửng để nhịp tiếp theo bay nốt
+    if not root or (root.Position - targetCF.Position).Magnitude > 45 then
+        return false
+    end
+
     if npc and npc:FindFirstChild("HumanoidRootPart") then
-        TweenTo(npc.HumanoidRootPart.CFrame * CFrame.new(0, 0, 3), 200)
-        task.wait(0.3)
+        TweenTo(npc.HumanoidRootPart.CFrame * CFrame.new(0, 0, 3), 200, false)
+        task.wait(0.25)
+    else
+        K4CancelMoveTween()
     end
 
     SetDojoStatus("Đang nói chuyện với Công nhân tàu ngầm...")
@@ -7323,6 +7563,11 @@ local function EnsureSubmergedIsland()
             return true
         end
 
+        root = HumanoidRootPart()
+        if not root or (root.Position - targetCF.Position).Magnitude > 55 then
+            return false
+        end
+
         if npc then
             for _, d in ipairs(npc:GetDescendants()) do
                 if d:IsA("ProximityPrompt") and fireproximityprompt then
@@ -7337,7 +7582,7 @@ local function EnsureSubmergedIsland()
         VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
         task.wait(0.25)
         VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        task.wait(0.5)
+        task.wait(0.45)
 
         local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
         local dialogue = main and main:FindFirstChild("Dialogue")
@@ -7358,7 +7603,7 @@ local function EnsureSubmergedIsland()
             end
         end
 
-        local waitEnd = tick() + 3
+        local waitEnd = tick() + 2.2
         repeat
             task.wait(0.2)
             if IsAtSubmergedIsland() then
@@ -7374,26 +7619,6 @@ end
 getgenv().DojoBoatName = "Guardian"
 getgenv().DojoBoatDealerPos = CFrame.new(-16206.564453125, 9.37473201751709, 474.708740234375)
 getgenv().DojoSeaTargetPos = CFrame.new(-35000, 20, 474)
-
-local function SafeFlyTo(targetCF, cruiseY, keepHover, stopWhenFn)
-    local root = HumanoidRootPart()
-    if not root then return false end
-    local safeY = math.max(tonumber(cruiseY) or 350, root.Position.Y, targetCF.Position.Y + 80)
-
-    if (root.Position - targetCF.Position).Magnitude > 120 then
-        TweenTo(CFrame.new(root.Position.X, safeY, root.Position.Z), 200, true, stopWhenFn)
-        if type(stopWhenFn) == "function" and stopWhenFn() == true then
-            if keepHover ~= true then K4CancelMoveTween(false) end
-            return true
-        end
-        TweenTo(CFrame.new(targetCF.Position.X, safeY, targetCF.Position.Z), 200, true, stopWhenFn)
-        if type(stopWhenFn) == "function" and stopWhenFn() == true then
-            if keepHover ~= true then K4CancelMoveTween(false) end
-            return true
-        end
-    end
-    return TweenTo(targetCF, 200, keepHover == true, stopWhenFn)
-end
 
 getgenv().DojoMoveSpeed = tonumber(getgenv().DojoMoveSpeed) or 315
 getgenv().DojoBoatSpeed = tonumber(getgenv().DojoBoatSpeed) or 250
@@ -7887,6 +8112,7 @@ local function TrySitOnBoatSeat(boat, seat, timeoutSec, stopConditionFn)
             end
         end)
 
+        getgenv().__DojoSuppressWaterPadUntil = tick() + 0.6
         EnsureCharacterCanTouch()
         pcall(function()
             seat.CanTouch = true
@@ -7973,6 +8199,7 @@ local function BuyAndSitBoat(stopConditionFn)
         EnsureCharacterCanTouch()
         task.wait(0.35)
 
+        getgenv().__DojoSuppressWaterPadUntil = tick() + 3.5
         local commf = CommF()
         if commf then
             pcall(function() commf:InvokeServer("SetSpawnPoint") end)
@@ -14769,6 +14996,7 @@ local NON_EMBER_CONTAINERS = {
     ["Enemies"] = true,
     ["NPCs"] = true,
     ["Boats"] = true,
+    ["DojoWaterWalkPlatform"] = true,
 }
 local NON_EMBER_SUBFOLDERS = {
     ["Locations"] = true,
@@ -17343,6 +17571,7 @@ local RunBlackBeltVolcano = (function()
         ["NPCs"] = true,
         ["Boats"] = true,
         ["_WorldOrigin"] = true,
+        ["DojoWaterWalkPlatform"] = true,
     }
     local INTERNAL_ISLAND_NODES = {
         ["core"] = true,
@@ -23991,13 +24220,15 @@ Belts = {
         end,
         roam = function()
             if not EnsureSubmergedIsland() then
-                task.wait(1)
+                task.wait(0.4)
                 return
             end
             if typeof(getgenv().DojoWhiteFarmPos) == "CFrame" then
-                TweenTo(getgenv().DojoWhiteFarmPos, 200)
+                TweenTo(getgenv().DojoWhiteFarmPos, 200, true, function()
+                    return GetNearestMob(Belts[1].filter) ~= nil
+                end)
             end
-            task.wait(0.8)
+            task.wait(0.5)
         end,
     },
     {
@@ -30130,25 +30361,53 @@ local function DoDojoTrainer()
                 return
             elseif status == "active" then
                 if belt.name == "White" then
-                    local killCount, targetKills = 0, 30
-                    SetDojoProgress(displayBelt, 0, targetKills)
-                    SetDojoStatus("Đang đánh 30 quái Lv 2725...")
-                    FarmUntil(
-                        belt.filter,
-                        function() return HasDojoItem(belt.itemName) or killCount >= targetKills end,
-                        belt.roam,
-                        function()
-                            killCount = killCount + 1
-                            SetDojoProgress(displayBelt, killCount, targetKills)
-                            SetDojoStatus(string.format("Đã hạ %d/%d quái Lv 2725", killCount, targetKills))
+                    local _, _, initWProg, initWGoal = GetDojoQuestState(belt.key)
+                    local targetKills = (initWGoal and initWGoal > 0 and initWGoal < math.huge) and initWGoal or 30
+                    local killCount = tonumber(initWProg) or 0
+                    while not HasDojoItem(belt.itemName) do
+                        SetDojoProgress(displayBelt, killCount, targetKills)
+                        SetDojoStatus(string.format("Đang đánh quái Lv 2725 (%d/%d)...", killCount, targetKills))
+                        FarmUntil(
+                            belt.filter,
+                            function() return HasDojoItem(belt.itemName) or killCount >= targetKills end,
+                            belt.roam,
+                            function()
+                                killCount = killCount + 1
+                                SetDojoProgress(displayBelt, math.min(killCount, targetKills), targetKills)
+                                SetDojoStatus(string.format("Đã hạ %d/%d quái Lv 2725", killCount, targetKills))
+                            end
+                        )
+                        if HasDojoItem(belt.itemName) then
+                            break
                         end
-                    )
-                    SetDojoProgress(displayBelt, targetKills, targetKills)
-                    SetDojoStatus("Đủ 30 quái -> bay về Dojo nhận Đai Trắng...")
-                    GoToDojoTrainer()
-                    InvokeDojo("ClaimQuest")
-                    task.wait(0.8)
-                    SetDojoStatus("Đã nhận xong " .. displayBelt)
+                        SetDojoProgress(displayBelt, targetKills, targetKills)
+                        SetDojoStatus("Đủ 30 quái -> bay về Dojo nhận Đai Trắng...")
+                        if IsAtSubmergedIsland() then
+                            ResetCharacterAndWait()
+                        end
+                        GoToDojoTrainer()
+                        InvokeDojo("ClaimQuest")
+                        task.wait(0.8)
+                        local _, wAfterReason, wAfterProg, wAfterGoal = GetDojoQuestState(belt.key)
+                        if HasDojoItem(belt.itemName) or wAfterReason == "completed" then
+                            SetDojoStatus("Đã nhận xong " .. displayBelt)
+                            break
+                        elseif wAfterReason == "ready_to_claim" then
+                            InvokeDojo("ClaimQuest")
+                            task.wait(0.8)
+                            if HasDojoItem(belt.itemName) then
+                                SetDojoStatus("Đã nhận xong " .. displayBelt)
+                                break
+                            end
+                        end
+                        if wAfterGoal and wAfterGoal > 0 and wAfterGoal < math.huge then
+                            targetKills = wAfterGoal
+                        end
+                        killCount = tonumber(wAfterProg) or 0
+                        if killCount >= targetKills then
+                            killCount = math.max(targetKills - 2, 0)
+                        end
+                    end
 
                 elseif belt.name == "Yellow" then
                     local sessionSeconds = 600
