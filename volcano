@@ -3,34 +3,46 @@ repeat task.wait() until game:IsLoaded() and game:GetService("Players").LocalPla
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = nil
+pcall(function()
+    VirtualUser = game:GetService("VirtualUser")
+end)
 
 local LocalPlayer = Players.LocalPlayer
 local env = (type(getgenv) == "function" and getgenv()) or _G
 
-if env.AutoVolcanoEvent == nil then
-    env.AutoVolcanoEvent = true
-end
+-- Chống chạy chồng nhiều vòng lặp khi execute lại file
+env._VolcanoSessionId = (env._VolcanoSessionId or 0) + 1
+local CurrentSessionId = env._VolcanoSessionId
+env.AutoVolcanoEvent = true
 
 -- ================= CẤU HÌNH MẶC ĐỊNH =================
 local Config = {
-    PressureThreshold = 75,         -- Ngưỡng chuyển ưu tiên sang vá lỗ (%)
-    SafeDistanceFromRelic = 115,    -- Khoảng cách điểm gom quái tính từ Đầu lâu (studs)
-    AttackHoverHeight = 14,         -- Độ cao đứng đánh phía trên điểm gom quái
-    BringRadius = 280,              -- Bán kính quét quái quanh đảo để gom về 1 chỗ
-    MaxEventRadius = 1500,          -- Khoảng cách tối đa tính là còn trong khu sự kiện
-    TweenSpeed = 300,               -- Tốc độ di chuyển (studs/s)
-    TickRate = 0.15,                -- Chu kỳ vòng lặp chính (giây)
+    PressureThreshold = 75,         -- Ngưỡng chuyển ưu tiên sang phá đá / vá lỗ (%)
+    SafeDistanceFromRelic = 85,     -- Khoảng cách gom quái tính từ Đầu lâu (studs)
+    AttackHoverHeight = 9,          -- Độ cao đứng đánh phía trên mục tiêu
+    BringRadius = 320,              -- Bán kính gom quái về điểm an toàn
+    MaxEventRadius = 1200,          -- Bán kính khu vực sự kiện
+    TweenSpeed = 300,               -- Tốc độ bay (studs/s)
+    TickRate = 0.12,                -- Chu kỳ vòng lặp chính (giây)
+    WeaponType = "Melee",           -- "Melee", "Sword", "Blox Fruit" hoặc "Any"
+    AutoBuso = true,                -- Tự bật Haki vũ trang
+    AutoStartEvent = true,          -- Tự kích hoạt Đầu lâu nếu sự kiện chưa bắt đầu
+    AutoTweenToIsland = true,       -- Tự bay lại gần để load chi tiết đảo khi thấy đảo
+    DebugPrint = true,              -- In trạng thái ra F9 Console mỗi 3 giây
 
-    -- Từ khóa nhận diện Object (chỉnh lại nếu bản cập nhật đổi tên)
-    IslandKeyword = "Prehistoric",
-    RelicKeywords = {"Skull", "Relic", "Fossil"},
-    GolemKeywords = {"Lava Golem", "Golem"},
-    MobKeywords = {"Lava", "Magma", "Volcano", "Dino"},
-    CrackKeywords = {"Crack", "LavaHole", "Vent", "Fissure"},
-    PressureGuiKeywords = {"Pressure", "Volcano"}
+    -- Từ khóa nhận diện
+    IslandKeywords = {"prehistoric"},
+    RelicKeywords = {"relic", "skull", "fossil", "dinoskull", "altar"},
+    GolemKeywords = {"lava golem", "golem"},
+    CrackContainerKeywords = {"volcanorocks", "lavarocks", "cracks", "vents", "eruptions"},
+    CrackKeywords = {"volcanorock", "lavarock", "crack", "lavahole", "vent", "fissure", "eruption"},
+    PressureKeywords = {"pressure", "volcano", "áp suất", "núi lửa"}
 }
 
--- Ghi đè cấu hình nếu người dùng truyền qua getgenv().VolcanoConfig từ file loader
+-- Ghi đè cấu hình từ getgenv().VolcanoConfig (nếu dùng loader)
 if type(env.VolcanoConfig) == "table" then
     for k, v in pairs(env.VolcanoConfig) do
         if Config[k] ~= nil then
@@ -43,12 +55,43 @@ end
 local lockedGolem = nil
 local cachedSafeSpot = nil
 local cachedRelicPart = nil
-local cachedPressureLabel = nil
+local cachedPressureContainer = nil
 local activeTween = nil
+local currentTweenTarget = nil
+local noclipConn = nil
 local lastGuiScan = 0
+local lastCrackScan = 0
+local cachedCracks = {}
+local lastBusoCheck = 0
+local lastAttackTime = 0
+local lastDebugTime = 0
 
--- ================= HÀM HỖ TRỢ =================
+local setHidden = sethiddenproperty or sethiddenprop or set_hidden_property
+
+-- Tìm Remote đánh của Blox Fruits (nếu có)
+local RegisterAttack, RegisterHit = nil, nil
+local function updateCombatRemotes()
+    if RegisterAttack and RegisterHit then return end
+    pcall(function()
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local net = modules and modules:FindFirstChild("Net")
+        if net then
+            RegisterAttack = net:FindFirstChild("RE/RegisterAttack")
+            RegisterHit = net:FindFirstChild("RE/RegisterHit")
+        end
+    end)
+end
+
+-- ================= HÀM HỖ TRỢ CƠ BẢN =================
+local function debugLog(msg)
+    if Config.DebugPrint and (os.clock() - lastDebugTime >= 3) then
+        lastDebugTime = os.clock()
+        print("[VolcanoEvent] " .. msg)
+    end
+end
+
 local function matchesAny(name, keywords)
+    if type(name) ~= "string" then return false end
     local lowerName = string.lower(name)
     for _, kw in ipairs(keywords) do
         if string.find(lowerName, string.lower(kw), 1, true) then
@@ -80,20 +123,74 @@ local function getBasePart(instance)
     if not instance then return nil end
     if instance:IsA("BasePart") then return instance end
     if instance:IsA("Model") then
-        return instance.PrimaryPart or instance:FindFirstChildWhichIsA("BasePart", true)
+        return instance.PrimaryPart
+            or instance:FindFirstChild("HumanoidRootPart")
+            or instance:FindFirstChildWhichIsA("BasePart", true)
     end
     return nil
 end
 
--- Di chuyển mượt bằng Tween
+-- Bật / tắt giữ độ cao (chống rơi) và Noclip khi đang làm sự kiện
+local function setFlightState(enabled)
+    local hrp = getCharacterRoot()
+    if enabled then
+        if hrp and not hrp:FindFirstChild("VolcanoFloatBV") then
+            local bv = Instance.new("BodyVelocity")
+            bv.Name = "VolcanoFloatBV"
+            bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+            bv.Velocity = Vector3.zero
+            bv.Parent = hrp
+        end
+        if not noclipConn then
+            noclipConn = RunService.Stepped:Connect(function()
+                local char = LocalPlayer.Character
+                if not char then return end
+                for _, part in ipairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") and part.CanCollide then
+                        part.CanCollide = false
+                    end
+                end
+            end)
+        end
+    else
+        if noclipConn then
+            noclipConn:Disconnect()
+            noclipConn = nil
+        end
+        if activeTween then
+            activeTween:Cancel()
+            activeTween = nil
+            currentTweenTarget = nil
+        end
+        if hrp then
+            local bv = hrp:FindFirstChild("VolcanoFloatBV")
+            if bv then bv:Destroy() end
+        end
+    end
+end
+
+-- Di chuyển mượt: không hủy Tween liên tục nếu đích đến chưa đổi
 local function moveToCFrame(targetCF)
     local hrp = getCharacterRoot()
     if not hrp then return end
 
     local dist = (hrp.Position - targetCF.Position).Magnitude
-    if dist <= 6 then
+    if dist <= 8 then
+        if activeTween then
+            activeTween:Cancel()
+            activeTween = nil
+            currentTweenTarget = nil
+        end
         hrp.CFrame = targetCF
         hrp.AssemblyLinearVelocity = Vector3.zero
+        return
+    end
+
+    if activeTween
+        and activeTween.PlaybackState == Enum.PlaybackState.Playing
+        and currentTweenTarget
+        and (currentTweenTarget - targetCF.Position).Magnitude <= 5
+    then
         return
     end
 
@@ -101,7 +198,8 @@ local function moveToCFrame(targetCF)
         activeTween:Cancel()
     end
 
-    local duration = dist / Config.TweenSpeed
+    currentTweenTarget = targetCF.Position
+    local duration = math.max(dist / Config.TweenSpeed, 0.05)
     activeTween = TweenService:Create(
         hrp,
         TweenInfo.new(duration, Enum.EasingStyle.Linear),
@@ -110,37 +208,227 @@ local function moveToCFrame(targetCF)
     activeTween:Play()
 end
 
--- Đọc % Volcano Pressure từ Attribute hoặc GUI (có cache tránh giật lag)
+-- ================= VŨ KHÍ & TẤN CÔNG =================
+local function ensureBuso()
+    if not Config.AutoBuso or (os.clock() - lastBusoCheck < 5) then return end
+    lastBusoCheck = os.clock()
+    local char = LocalPlayer.Character
+    if char and not char:FindFirstChild("HasBuso") then
+        pcall(function()
+            ReplicatedStorage.Remotes.CommF_:InvokeServer("Buso")
+        end)
+    end
+end
+
+local function equipBestWeapon()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+
+    local held = char:FindFirstChildOfClass("Tool")
+    if held and (Config.WeaponType == "Any" or held.ToolTip == Config.WeaponType) then
+        return held
+    end
+
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if not backpack then return held end
+
+    local fallback = held
+    for _, item in ipairs(backpack:GetChildren()) do
+        if item:IsA("Tool") then
+            if item.ToolTip == Config.WeaponType then
+                hum:EquipTool(item)
+                return item
+            elseif not fallback and (item.ToolTip == "Melee" or item.ToolTip == "Sword" or item.ToolTip == "Blox Fruit") then
+                fallback = item
+            end
+        end
+    end
+
+    if fallback and fallback.Parent == backpack then
+        hum:EquipTool(fallback)
+    end
+    return char:FindFirstChildOfClass("Tool") or fallback
+end
+
+local function performAttack(primaryPart, nearbyMobs)
+    if os.clock() - lastAttackTime < 0.12 then return end
+    lastAttackTime = os.clock()
+
+    ensureBuso()
+    local tool = equipBestWeapon()
+    updateCombatRemotes()
+
+    -- Cách 1: Gửi hit qua hệ thống Net của Blox Fruits
+    if RegisterAttack and RegisterHit and primaryPart then
+        pcall(function()
+            local hitTargets = {}
+            if nearbyMobs then
+                for _, mob in ipairs(nearbyMobs) do
+                    if isAliveMob(mob) then
+                        local part = mob:FindFirstChild("Head") or mob:FindFirstChild("HumanoidRootPart")
+                        if part and (part.Position - primaryPart.Position).Magnitude <= 55 then
+                            table.insert(hitTargets, {mob, part})
+                        end
+                    end
+                end
+            end
+            RegisterAttack:FireServer(0)
+            RegisterHit:FireServer(primaryPart, hitTargets)
+        end)
+    end
+
+    -- Cách 2: Vung vũ khí vật lý + click chuột (cần thiết để đập đá VolcanoRock)
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+    if VirtualUser then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:Button1Down(Vector2.new(1280, 672))
+        end)
+    end
+end
+
+-- ================= NHẬN DIỆN ĐẢO, ĐẦU LÂU & PRESSURE =================
+local function findIslandAndRelic()
+    local island = nil
+    local locationMarker = nil
+
+    -- 1. Tìm trong Workspace.Map (nơi chứa các đảo sự kiện Blox Fruits)
+    local mapFolder = Workspace:FindFirstChild("Map")
+    if mapFolder then
+        for _, obj in ipairs(mapFolder:GetChildren()) do
+            if matchesAny(obj.Name, Config.IslandKeywords) then
+                island = obj
+                break
+            end
+        end
+    end
+
+    -- 2. Dự phòng tìm ngoài Workspace
+    if not island then
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if obj ~= Workspace.Terrain and matchesAny(obj.Name, Config.IslandKeywords) then
+                island = obj
+                break
+            end
+        end
+    end
+
+    -- 3. Kiểm tra marker trong _WorldOrigin.Locations (hữu ích khi đảo ở xa chưa stream xong)
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
+    if locations then
+        for _, loc in ipairs(locations:GetChildren()) do
+            if matchesAny(loc.Name, Config.IslandKeywords) and loc:IsA("BasePart") then
+                locationMarker = loc
+                break
+            end
+        end
+    end
+
+    if not island then
+        cachedRelicPart = nil
+        return nil, nil, locationMarker
+    end
+
+    if cachedRelicPart and cachedRelicPart.Parent and cachedRelicPart:IsDescendantOf(island) then
+        return island, cachedRelicPart, locationMarker
+    end
+
+    -- Chỉ quét bên trong Model đảo núi lửa, tuyệt đối không quét toàn bộ Workspace
+    for _, desc in ipairs(island:GetDescendants()) do
+        if (desc:IsA("Model") or desc:IsA("BasePart")) and matchesAny(desc.Name, Config.RelicKeywords) then
+            local part = getBasePart(desc)
+            if part then
+                cachedRelicPart = part
+                return island, part, locationMarker
+            end
+        end
+    end
+
+    -- Nếu đảo đã có nhưng chi tiết chưa stream đủ, dùng tâm đảo làm mốc tạm
+    local fallbackPart = getBasePart(island) or locationMarker
+    return island, fallbackPart, locationMarker
+end
+
+local function extractPercentFromContainer(container)
+    if not container or not container.Parent then return nil end
+
+    if container:IsA("TextLabel") then
+        local p = tonumber(string.match(container.Text, "(%d+%.?%d*)%s*%%"))
+        if p then return p end
+    end
+
+    for _, child in ipairs(container:GetDescendants()) do
+        if child:IsA("TextLabel") and child.Visible then
+            local p = tonumber(string.match(child.Text, "(%d+%.?%d*)%s*%%"))
+            if p then return p end
+            local cur, max = string.match(child.Text, "(%d+)%s*/%s*(%d+)")
+            if cur and max and tonumber(max) > 0 then
+                return (tonumber(cur) / tonumber(max)) * 100
+            end
+        end
+    end
+
+    -- Dự phòng đọc từ thanh tiến trình (Progress Bar Scale)
+    for _, child in ipairs(container:GetDescendants()) do
+        if (child:IsA("Frame") or child:IsA("ImageLabel"))
+            and matchesAny(child.Name, {"bar", "fill", "progress", "inner", "meter"})
+            and child.Size.X.Offset == 0
+            and child.Size.X.Scale > 0
+            and child.Size.X.Scale <= 1
+        then
+            return math.floor(child.Size.X.Scale * 100 + 0.5)
+        end
+    end
+
+    return nil
+end
+
 local function getVolcanoPressure(island)
     if island then
         local attr = island:GetAttribute("VolcanoPressure") or island:GetAttribute("Pressure")
-        if type(attr) == "number" then
-            return attr
-        end
-        local numVal = island:FindFirstChild("Pressure", true) or island:FindFirstChild("VolcanoPressure", true)
-        if numVal and numVal:IsA("ValueBase") and type(numVal.Value) == "number" then
-            return numVal.Value
+        if type(attr) == "number" then return attr end
+
+        local valObj = island:FindFirstChild("VolcanoPressure", true) or island:FindFirstChild("Pressure", true)
+        if valObj and valObj:IsA("ValueBase") and type(valObj.Value) == "number" then
+            return valObj.Value
         end
     end
 
-    if cachedPressureLabel and cachedPressureLabel.Parent then
-        local num = tonumber(string.match(cachedPressureLabel.Text, "(%d+)%s*%%"))
-        if num then return num end
+    if cachedPressureContainer and cachedPressureContainer.Parent then
+        local val = extractPercentFromContainer(cachedPressureContainer)
+        if val then return val end
     end
 
-    if os.clock() - lastGuiScan > 2 then
+    if os.clock() - lastGuiScan > 1.5 then
         lastGuiScan = os.clock()
         local pGui = LocalPlayer:FindFirstChild("PlayerGui")
         if pGui then
             for _, desc in ipairs(pGui:GetDescendants()) do
-                if desc:IsA("TextLabel") and desc.Visible then
-                    local txt = desc.Text
-                    if matchesAny(txt, Config.PressureGuiKeywords) or matchesAny(desc.Name, Config.PressureGuiKeywords) then
-                        local num = tonumber(string.match(txt, "(%d+)%s*%%"))
-                        if num then
-                            cachedPressureLabel = desc
-                            return num
-                        end
+                local isMatch = false
+                if matchesAny(desc.Name, Config.PressureKeywords) and not matchesAny(desc.Name, {"relic", "health"}) then
+                    isMatch = true
+                elseif desc:IsA("TextLabel") and desc.Visible
+                    and matchesAny(desc.Text, Config.PressureKeywords)
+                    and not matchesAny(desc.Text, {"relic", "health", "cổ vật", "máu"})
+                then
+                    isMatch = true
+                end
+
+                if isMatch then
+                    -- Kiểm tra chính nó hoặc Frame cha chứa cả tiêu đề lẫn số %
+                    local candidate = desc
+                    if desc.Parent and desc.Parent:IsA("GuiObject") and #desc.Parent:GetChildren() <= 15 then
+                        candidate = desc.Parent
+                    end
+                    local val = extractPercentFromContainer(candidate)
+                    if val then
+                        cachedPressureContainer = candidate
+                        return val
                     end
                 end
             end
@@ -150,78 +438,63 @@ local function getVolcanoPressure(island)
     return 0
 end
 
--- Tìm đảo sự kiện và Đầu lâu (Relic)
-local function findIslandAndRelic()
-    local island = nil
-    for _, obj in ipairs(Workspace:GetChildren()) do
-        if string.find(string.lower(obj.Name), string.lower(Config.IslandKeyword), 1, true) then
-            island = obj
-            break
-        end
-    end
-
-    local searchRoot = island or Workspace
-    if cachedRelicPart and cachedRelicPart.Parent then
-        return island, cachedRelicPart
-    end
-
-    for _, desc in ipairs(searchRoot:GetDescendants()) do
-        if (desc:IsA("Model") or desc:IsA("BasePart")) and matchesAny(desc.Name, Config.RelicKeywords) then
-            local part = getBasePart(desc)
-            if part then
-                cachedRelicPart = part
-                return island, part
-            end
-        end
-    end
-
-    return island, nil
-end
-
--- Tính 1 tọa độ gom quái cố định, cách xa Đầu lâu theo mặt phẳng ngang
-local function getOrLockSafeGatherSpot(relicPart, referencePos)
+-- ================= TÍNH ĐIỂM GOM QUÁI & QUÉT MỤC TIÊU =================
+local function getOrLockSafeGatherSpot(island, relicPart)
     if cachedSafeSpot and cachedRelicPart == relicPart then
         return cachedSafeSpot
     end
 
     local relicPos = relicPart.Position
-    local horizontalDir
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Include
+    rayParams.FilterDescendantsInstances = {island}
 
-    if referencePos then
-        horizontalDir = Vector3.new(referencePos.X - relicPos.X, 0, referencePos.Z - relicPos.Z)
-    else
+    -- Quét 8 hướng quanh Đầu lâu để tìm mặt đất phẳng thật sự trên đảo (tránh vách núi / dung nham)
+    local bestSpot = nil
+    for angleDeg = 0, 315, 45 do
+        local rad = math.rad(angleDeg)
+        local offset = Vector3.new(math.cos(rad), 0, math.sin(rad)) * Config.SafeDistanceFromRelic
+        local testOrigin = relicPos + offset + Vector3.new(0, 55, 0)
+        local hit = Workspace:Raycast(testOrigin, Vector3.new(0, -110, 0), rayParams)
+
+        if hit and math.abs(hit.Position.Y - relicPos.Y) <= 25 then
+            bestSpot = hit.Position + Vector3.new(0, 4, 0)
+            break
+        end
+    end
+
+    if not bestSpot then
         local look = relicPart.CFrame.LookVector
-        horizontalDir = Vector3.new(look.X, 0, look.Z)
+        local flatDir = Vector3.new(look.X, 0, look.Z)
+        if flatDir.Magnitude < 0.05 then flatDir = Vector3.new(0, 0, 1) end
+        bestSpot = relicPos + (flatDir.Unit * Config.SafeDistanceFromRelic) + Vector3.new(0, 4, 0)
     end
 
-    if horizontalDir.Magnitude < 0.05 then
-        horizontalDir = Vector3.new(0, 0, 1)
-    end
-
-    local safePos = relicPos + (horizontalDir.Unit * Config.SafeDistanceFromRelic) + Vector3.new(0, 4, 0)
-    cachedSafeSpot = CFrame.new(safePos)
+    cachedSafeSpot = CFrame.new(bestSpot)
     return cachedSafeSpot
 end
 
--- Quét danh sách Golem và quái thường quanh khu vực sự kiện
 local function scanEventMobs(relicPos)
-    local enemiesFolder = Workspace:FindFirstChild("Enemies") or Workspace
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    if not enemiesFolder then return nil, {} end
+
     local nearestGolem = nil
     local minGolemDist = math.huge
     local regularMobs = {}
 
     for _, mob in ipairs(enemiesFolder:GetChildren()) do
         if isAliveMob(mob) then
-            local mobHRP = mob.HumanoidRootPart
-            local distToRelic = (mobHRP.Position - relicPos).Magnitude
+            local mobPos = mob.HumanoidRootPart.Position
+            local dist = (mobPos - relicPos).Magnitude
 
-            if distToRelic <= Config.MaxEventRadius then
+            if dist <= Config.MaxEventRadius then
                 if matchesAny(mob.Name, Config.GolemKeywords) then
-                    if distToRelic < minGolemDist then
-                        minGolemDist = distToRelic
+                    if dist < minGolemDist then
+                        minGolemDist = dist
                         nearestGolem = mob
                     end
-                elseif matchesAny(mob.Name, Config.MobKeywords) then
+                else
+                    -- Mọi quái khác xuất hiện trên đảo núi lửa đều gom lại để bảo vệ Đầu lâu
                     table.insert(regularMobs, mob)
                 end
             end
@@ -231,35 +504,110 @@ local function scanEventMobs(relicPos)
     return nearestGolem, regularMobs
 end
 
--- Tìm lỗ nứt núi lửa gần nhất cần vá
-local function findNearestCrack(island, originPos)
-    local searchRoot = island or Workspace
-    local nearestCrack = nil
-    local nearestPart = nil
-    local minDist = math.huge
+local function isValidActiveCrack(obj, part, relicPos)
+    if not obj or not part then return false end
+    if matchesAny(obj.Name, Config.RelicKeywords) then return false end
+    if (part.Position - relicPos).Magnitude > Config.MaxEventRadius then return false end
+    if part.Position.Y < relicPos.Y - 120 then return false end
 
-    for _, obj in ipairs(searchRoot:GetDescendants()) do
-        if (obj:IsA("Model") or obj:IsA("BasePart")) and matchesAny(obj.Name, Config.CrackKeywords) then
-            local active = obj:GetAttribute("Active")
-            if active == nil or active == true then
-                local part = getBasePart(obj)
-                if part then
-                    local dist = (part.Position - originPos).Magnitude
-                    if dist <= Config.MaxEventRadius and dist < minDist then
-                        minDist = dist
-                        nearestCrack = obj
-                        nearestPart = part
+    -- Loại bỏ mesh núi lửa khổng lồ nếu trùng tên
+    if part.Size.Magnitude > 90 then return false end
+
+    if obj:GetAttribute("Active") == false or obj:GetAttribute("Broken") == true or obj:GetAttribute("Destroyed") == true then
+        return false
+    end
+    local hpAttr = obj:GetAttribute("Health") or part:GetAttribute("Health")
+    if type(hpAttr) == "number" and hpAttr <= 0 then
+        return false
+    end
+
+    local hum = obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid")
+    if hum then
+        return hum.Health > 0
+    end
+
+    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt and prompt.Enabled then
+        return true
+    end
+
+    -- Kiểm tra tảng đá dung nham đang hiện hữu
+    if part.Transparency < 0.9 then
+        return true
+    end
+    if obj:IsA("Model") then
+        for _, sub in ipairs(obj:GetDescendants()) do
+            if (sub:IsA("BasePart") and sub.Transparency < 0.9)
+                or (sub:IsA("Highlight") and sub.Enabled)
+                or (sub:IsA("ParticleEmitter") and sub.Enabled)
+            then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function findNearestCrack(island, originPos, relicPos)
+    if not island then return nil, nil end
+
+    if os.clock() - lastCrackScan > 0.4 then
+        lastCrackScan = os.clock()
+        cachedCracks = {}
+        local seen = {}
+
+        -- Ưu tiên tìm trong thư mục chứa VolcanoRocks / Cracks nếu có
+        for _, desc in ipairs(island:GetDescendants()) do
+            if (desc:IsA("Folder") or desc:IsA("Model")) and matchesAny(desc.Name, Config.CrackContainerKeywords) then
+                for _, child in ipairs(desc:GetChildren()) do
+                    local part = getBasePart(child)
+                    if part and not seen[child] and isValidActiveCrack(child, part, relicPos) then
+                        seen[child] = true
+                        table.insert(cachedCracks, {obj = child, part = part})
+                    end
+                end
+            end
+        end
+
+        -- Quét bổ sung theo tên từng tảng đá / vết nứt
+        for _, desc in ipairs(island:GetDescendants()) do
+            if not seen[desc] and (desc:IsA("Model") or desc:IsA("BasePart")) and matchesAny(desc.Name, Config.CrackKeywords) then
+                if not (desc.Parent and seen[desc.Parent]) then
+                    local part = getBasePart(desc)
+                    if part and isValidActiveCrack(desc, part, relicPos) then
+                        seen[desc] = true
+                        table.insert(cachedCracks, {obj = desc, part = part})
                     end
                 end
             end
         end
     end
 
-    return nearestCrack, nearestPart
+    local nearestObj, nearestPart = nil, nil
+    local minDist = math.huge
+    for _, entry in ipairs(cachedCracks) do
+        if entry.obj and entry.obj.Parent and entry.part and entry.part.Parent then
+            if isValidActiveCrack(entry.obj, entry.part, relicPos) then
+                local dist = (entry.part.Position - originPos).Magnitude
+                if dist < minDist then
+                    minDist = dist
+                    nearestObj = entry.obj
+                    nearestPart = entry.part
+                end
+            end
+        end
+    end
+
+    return nearestObj, nearestPart, #cachedCracks
 end
 
--- Gom toàn bộ quái về đúng 1 điểm an toàn cách xa Đầu lâu
+-- ================= GOM QUÁI, ĐÁNH QUÁI & PHÁ ĐÁ VÁ LỖ =================
 local function groupMobsToSafeSpot(mobs, extraTarget, safeSpotCF)
+    if setHidden then
+        pcall(setHidden, LocalPlayer, "SimulationRadius", math.huge)
+    end
+
     local function pullMob(mob)
         if not isAliveMob(mob) then return end
         local hrp = mob.HumanoidRootPart
@@ -272,6 +620,9 @@ local function groupMobsToSafeSpot(mobs, extraTarget, safeSpotCF)
             if hum then
                 hum.WalkSpeed = 0
                 hum.JumpPower = 0
+                if hum:FindFirstChild("Animator") then
+                    hum.Animator:Destroy()
+                end
             end
         end
     end
@@ -279,124 +630,189 @@ local function groupMobsToSafeSpot(mobs, extraTarget, safeSpotCF)
     for _, mob in ipairs(mobs) do
         pullMob(mob)
     end
-
     if extraTarget then
         pullMob(extraTarget)
     end
 end
 
--- Hàm tấn công (tích hợp hàm đánh vũ khí / skill của bạn vào đây)
-local function attackTarget(targetMob, safeSpotCF)
+local function attackMobTarget(targetMob, allRegularMobs)
     if not isAliveMob(targetMob) then return end
-    local char = LocalPlayer.Character
-    if not char then return end
+    local hrp = getCharacterRoot()
+    if not hrp then return end
 
-    -- Đứng lơ lửng ngay trên điểm gom an toàn để giữ aggro xa Đầu lâu
-    local attackPosCF = safeSpotCF * CFrame.new(0, Config.AttackHoverHeight, 0)
-    moveToCFrame(attackPosCF)
+    -- Bay ngay phía trên vị trí THỰC TẾ của mục tiêu (nếu kéo được về safeSpot thì tự bay ở safeSpot)
+    local targetPos = targetMob.HumanoidRootPart.Position
+    local hoverPos = targetPos + Vector3.new(0, Config.AttackHoverHeight, 0)
+    local aimCF = CFrame.lookAt(hoverPos, targetPos)
 
-    local tool = char:FindFirstChildOfClass("Tool")
-    if tool then
-        tool:Activate()
+    moveToCFrame(aimCF)
+
+    if (hrp.Position - targetPos).Magnitude <= 35 then
+        local hitList = {targetMob}
+        for _, m in ipairs(allRegularMobs) do
+            table.insert(hitList, m)
+        end
+        performAttack(targetMob.HumanoidRootPart, hitList)
     end
 end
 
--- Hàm vá lỗ nứt núi lửa
 local function patchVolcanoCrack(crackInstance, crackPart)
-    if not crackPart then return end
-    moveToCFrame(crackPart.CFrame * CFrame.new(0, 3, 0))
+    if not crackPart or not crackPart.Parent then return end
+    local hrp = getCharacterRoot()
+    if not hrp then return end
 
-    local prompt = crackInstance:FindFirstChildWhichIsA("ProximityPrompt", true)
-        or crackPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+    -- Đứng sát phía trên nhìn thẳng xuống tảng đá dung nham / lỗ nứt để hitbox M1 đánh trúng
+    local targetPos = crackPart.Position
+    local standPos = targetPos + Vector3.new(0, 4.5, 2)
+    moveToCFrame(CFrame.lookAt(standPos, targetPos))
 
-    if prompt and prompt.Enabled then
-        if type(fireproximityprompt) == "function" then
-            fireproximityprompt(prompt)
-        else
-            prompt:InputHoldBegin()
-            task.wait(prompt.HoldDuration + 0.05)
-            prompt:InputHoldEnd()
+    if (hrp.Position - targetPos).Magnitude <= 18 then
+        local prompt = crackInstance:FindFirstChildWhichIsA("ProximityPrompt", true)
+            or crackPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+
+        if prompt and prompt.Enabled then
+            if type(fireproximityprompt) == "function" then
+                pcall(fireproximityprompt, prompt)
+            else
+                prompt:InputHoldBegin()
+                task.wait(prompt.HoldDuration + 0.05)
+                prompt:InputHoldEnd()
+            end
         end
-    else
-        -- Dự phòng trường hợp lỗ nứt vá bằng đòn đánh thường
-        local char = LocalPlayer.Character
-        local tool = char and char:FindFirstChildOfClass("Tool")
-        if tool then
-            tool:Activate()
+
+        local cd = crackInstance:FindFirstChildWhichIsA("ClickDetector", true)
+            or crackPart:FindFirstChildWhichIsA("ClickDetector", true)
+        if cd and type(fireclickdetector) == "function" then
+            pcall(fireclickdetector, cd)
         end
+
+        -- Tấn công phá vỡ tảng đá núi lửa
+        performAttack(crackPart, nil)
     end
 end
 
 -- ================= VÒNG LẶP STATE MACHINE CHÍNH =================
 task.spawn(function()
-    while env.AutoVolcanoEvent do
+    print("[VolcanoEvent] Đã khởi động script sự kiện Núi lửa (Session #" .. tostring(CurrentSessionId) .. ")")
+
+    while env.AutoVolcanoEvent and env._VolcanoSessionId == CurrentSessionId do
         local ok, err = pcall(function()
             local hrp = getCharacterRoot()
-            if not hrp then return end
-
-            local island, relicPart = findIslandAndRelic()
-            if not relicPart then
-                -- Reset trạng thái khi chưa có sự kiện hoặc sự kiện đã kết thúc
-                lockedGolem = nil
-                cachedSafeSpot = nil
+            if not hrp then
+                setFlightState(false)
                 return
             end
 
+            local island, relicPart, locationMarker = findIslandAndRelic()
+
+            -- Trường hợp chưa có đảo hoặc đảo ở quá xa chưa stream chi tiết vào client
+            if not relicPart then
+                lockedGolem = nil
+                cachedSafeSpot = nil
+
+                if locationMarker and Config.AutoTweenToIsland then
+                    setFlightState(true)
+                    debugLog("Thấy tọa độ Prehistoric Island, đang bay tới để load đảo...")
+                    moveToCFrame(CFrame.new(locationMarker.Position + Vector3.new(0, 80, 0)))
+                else
+                    -- Tắt BodyVelocity để người chơi lái thuyền bình thường khi đi tìm đảo
+                    setFlightState(false)
+                    debugLog("Đang chờ Prehistoric Island xuất hiện trong Workspace.Map...")
+                end
+                return
+            end
+
+            setFlightState(true)
+
             local relicPos = relicPart.Position
+            -- Nếu đứng quá xa đảo vừa xuất hiện, bay lại gần trước
+            if (hrp.Position - relicPos).Magnitude > Config.MaxEventRadius then
+                if Config.AutoTweenToIsland then
+                    debugLog("Đang bay vào khu vực Đầu lâu...")
+                    moveToCFrame(CFrame.new(relicPos + Vector3.new(0, 50, 0)))
+                end
+                return
+            end
+
             local pressure = getVolcanoPressure(island)
             local nearestGolem, regularMobs = scanEventMobs(relicPos)
+            local crackObj, crackPart, crackCount = findNearestCrack(island, hrp.Position, relicPos)
+            local safeSpotCF = getOrLockSafeGatherSpot(island, relicPart)
 
-            -- Khóa 1 tọa độ gom quái cố định dựa trên hướng quái đầu tiên xuất hiện so với Đầu lâu
-            local refMobPos = (nearestGolem and nearestGolem.HumanoidRootPart.Position)
-                or (#regularMobs > 0 and regularMobs[1].HumanoidRootPart.Position)
-                or nil
-            local safeSpotCF = getOrLockSafeGatherSpot(relicPart, refMobPos)
+            -- Tự kích hoạt sự kiện tại Đầu lâu nếu chưa có quái / lỗ nứt và có ProximityPrompt mở
+            if Config.AutoStartEvent and not nearestGolem and #regularMobs == 0 and not crackPart then
+                local startPrompt = (relicPart.Parent and relicPart.Parent:FindFirstChildWhichIsA("ProximityPrompt", true))
+                    or relicPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+                if startPrompt and startPrompt.Enabled then
+                    debugLog("Đang kích hoạt bắt đầu sự kiện tại Đầu lâu...")
+                    moveToCFrame(CFrame.new(relicPos + Vector3.new(0, 4, 0)))
+                    if (hrp.Position - relicPos).Magnitude <= 15 and type(fireproximityprompt) == "function" then
+                        pcall(fireproximityprompt, startPrompt)
+                    end
+                    return
+                end
+            end
 
-            -- Kiểm tra xem Golem đang đánh dở còn sống hay đã chết
+            -- Giải phóng khóa Golem nếu Golem đã chết hẳn hoặc văng khỏi đảo
             if lockedGolem then
-                local outOfRange = isAliveMob(lockedGolem)
-                    and (lockedGolem.HumanoidRootPart.Position - relicPos).Magnitude > Config.MaxEventRadius
-                if not isAliveMob(lockedGolem) or outOfRange then
+                local valid = isAliveMob(lockedGolem)
+                    and (lockedGolem.HumanoidRootPart.Position - relicPos).Magnitude <= Config.MaxEventRadius
+                if not valid then
                     lockedGolem = nil
                 end
             end
 
-            -- BƯỚC 1: Luôn gom quái thường về 1 điểm cách xa Đầu lâu để bảo vệ Relic Health
+            -- BƯỚC 1: Luôn gom toàn bộ quái về 1 điểm cố định cách xa Đầu lâu
             groupMobsToSafeSpot(regularMobs, lockedGolem, safeSpotCF)
 
-            -- BƯỚC 2: Xét ưu tiên hành động theo Volcano Pressure và trạng thái Golem
+            -- BƯỚC 2: Xét ưu tiên theo đúng 3 quy tắc
+            local currentState = "Chờ quái"
+
             if lockedGolem then
-                -- Đang đánh dở Golem: BẤT KỂ pressure đã vượt 75%, vẫn đánh cho chết hẳn
-                attackTarget(lockedGolem, safeSpotCF)
+                -- Đang đánh dở Golem: BẤT KỂ pressure > 75%, đánh chết hẳn Golem mới đi vá lỗ
+                currentState = "Đang dứt điểm Golem đang khóa"
+                attackMobTarget(lockedGolem, regularMobs)
 
             elseif pressure >= Config.PressureThreshold then
-                -- Không vướng Golem đang đánh dở và Pressure từ 75% trở lên -> Đi vá lỗ ngay
-                local crackObj, crackPart = findNearestCrack(island, hrp.Position)
+                -- Không vướng Golem đang đánh dở và Pressure >= 75% -> Ưu tiên đi phá đá / vá lỗ
                 if crackPart then
+                    currentState = "Pressure >= 75% -> Đang đi vá lỗ / phá đá"
                     patchVolcanoCrack(crackObj, crackPart)
                 elseif nearestGolem then
-                    -- Trường hợp hiếm: Pressure cao nhưng chưa tìm thấy lỗ nứt thì dọn quái tại điểm an toàn
-                    attackTarget(nearestGolem, safeSpotCF)
+                    currentState = "Pressure >= 75% (chưa thấy lỗ nứt) -> Dọn Golem"
+                    attackMobTarget(nearestGolem, regularMobs)
+                elseif #regularMobs > 0 then
+                    currentState = "Pressure >= 75% (chưa thấy lỗ nứt) -> Dọn quái gom"
+                    attackMobTarget(regularMobs[1], regularMobs)
                 end
 
             else
-                -- Pressure dưới 75%: Ưu tiên khóa mục tiêu và đánh Golem
+                -- Pressure < 75%: Ưu tiên khóa và đánh Golem
                 if nearestGolem then
                     lockedGolem = nearestGolem
                     groupMobsToSafeSpot(regularMobs, lockedGolem, safeSpotCF)
-                    attackTarget(lockedGolem, safeSpotCF)
+                    currentState = "Pressure < 75% -> Khóa & đánh Golem"
+                    attackMobTarget(lockedGolem, regularMobs)
+                elseif crackPart then
+                    currentState = "Chưa có Golem -> Tranh thủ vá lỗ"
+                    patchVolcanoCrack(crackObj, crackPart)
+                elseif #regularMobs > 0 then
+                    currentState = "Dọn quái thường tại điểm gom an toàn"
+                    attackMobTarget(regularMobs[1], regularMobs)
                 else
-                    -- Chưa có Golem xuất hiện: tranh thủ vá lỗ nếu có, hoặc dọn quái thường ở điểm gom an toàn
-                    local crackObj, crackPart = findNearestCrack(island, hrp.Position)
-                    if crackPart then
-                        patchVolcanoCrack(crackObj, crackPart)
-                    elseif #regularMobs > 0 then
-                        attackTarget(regularMobs[1], safeSpotCF)
-                    else
-                        moveToCFrame(safeSpotCF * CFrame.new(0, Config.AttackHoverHeight, 0))
-                    end
+                    currentState = "Trực chờ tại điểm gom an toàn"
+                    moveToCFrame(safeSpotCF * CFrame.new(0, Config.AttackHoverHeight, 0))
                 end
             end
+
+            debugLog(string.format(
+                "Pressure: %d%% | Golem khóa: %s | Quái thường: %d | Đá/Lỗ: %d | %s",
+                math.floor(pressure),
+                lockedGolem and lockedGolem.Name or "Không",
+                #regularMobs,
+                crackCount or 0,
+                currentState
+            ))
         end)
 
         if not ok then
@@ -405,4 +821,7 @@ task.spawn(function()
 
         task.wait(Config.TickRate)
     end
+
+    setFlightState(false)
+    print("[VolcanoEvent] Đã dừng script (Session #" .. tostring(CurrentSessionId) .. ")")
 end)
