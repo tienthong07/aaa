@@ -20,8 +20,13 @@ env.AutoVolcanoEvent = true
 
 -- ================= CẤU HÌNH MẶC ĐỊNH =================
 local Config = {
-    -- Cấu hình tự mua thuyền & đi Biển 6
+    -- Cấu hình tự mua thuyền & lộ trình Biển 6 theo sơ đồ
     AutoSailSea6 = true,            -- Tự mua thuyền ở Tiki Outpost và lái ra Biển 6
+    Sea6DistanceMeters = 8000,      -- Khoảng cách chạy thẳng từ Tiki ra Biển 6 (8000m)
+    PatrolWidthMeters = 1000,       -- Bề ngang chạy qua lại ở Biển 6 (1000m)
+    PatrolDepthMeters = 350,        -- Khoảng cách giữa 2 cạnh ngang trên/dưới của đường đan chéo (m)
+    StudsPerMeter = 3.57,           -- Tỉ lệ 1m trong Blox Fruits sang studs (~3.57 studs = 1m; đặt = 1 nếu tính theo studs thô)
+
     BoatName = "PirateGrandBrigade",-- Thuyền ưu tiên mua (có danh sách dự phòng bên dưới)
     BoatFallbackList = {
         "PirateGrandBrigade",
@@ -33,9 +38,8 @@ local Config = {
         "Dinghy"
     },
     PreferLuxuryDealer = false,     -- Đặt true nếu muốn mua thuyền Gamepass/Beast Hunter ở Luxury Boat Dealer
-    BoatSpeed = 265,                -- Tốc độ thuyền (studs/s), thường để khoảng 250 - 280 để hạn chế giật lùi
+    BoatSpeed = 265,                -- Tốc độ thuyền (studs/s)
     ReuseBoatMaxDist = 3500,        -- Khoảng cách tối đa tái sử dụng thuyền cũ còn máu
-    Sea6StartX = -41000,            -- Tọa độ X bắt đầu tuần tra vùng Biển 6 (hướng Tây từ Tiki Outpost)
     AutoLeaveFinishedIsland = true, -- Tự rời đảo đã hoàn thành để ra Biển 6 tìm đảo tiếp theo
     CompletedIdleTimeout = 35,      -- Số giây không còn quái/đá/áp suất sau khi đã đánh để tính là xong sự kiện
 
@@ -76,11 +80,14 @@ local lockedGolem = nil
 local cachedSafeSpot = nil
 local cachedRelicPart = nil
 local cachedPressureContainer = nil
+local cachedTikiOrigin = nil
+
 local activeTween = nil
 local currentTweenTarget = nil
 local activeBoatTween = nil
 local activeBoatSeat = nil
 local currentBoatSegmentGoal = nil
+local currentBoatFinalDest = nil
 local noclipConn = nil
 
 local lastGuiScan = 0
@@ -90,6 +97,8 @@ local lastBusoCheck = 0
 local lastAttackTime = 0
 local lastDebugTime = 0
 local lastBuyBoatAttempt = 0
+
+local hasReachedSea6Entry = false
 local currentSea6WaypointIdx = 1
 
 -- Theo dõi đảo đã xong sự kiện để không bị kẹt lại trên đảo cũ
@@ -170,6 +179,7 @@ local function cancelBoatTween()
     end
     activeBoatSeat = nil
     currentBoatSegmentGoal = nil
+    currentBoatFinalDest = nil
 end
 
 -- Bật / tắt giữ độ cao nhân vật (chống rơi) và Noclip
@@ -250,7 +260,7 @@ local function moveToCFrame(targetCF)
     activeTween:Play()
 end
 
--- Rời ghế thuyền sạch sẽ trước khi bay bằng nhân vật
+-- Rời ghế thuyền trước khi bay bằng nhân vật
 local function leaveBoatSeat(hum, hrp)
     cancelBoatTween()
     if hum and hum.Sit then
@@ -263,7 +273,7 @@ local function leaveBoatSeat(hum, hrp)
     end
 end
 
--- ================= HỆ THỐNG MUA THUYỀN & ĐI BIỂN 6 =================
+-- ================= HỆ THỐNG MUA THUYỀN & LÁI THEO SƠ ĐỒ BIỂN 6 =================
 local function isMyBoat(boat)
     if not boat or not boat:IsA("Model") then return false end
 
@@ -316,7 +326,6 @@ local function findMyBoat(referencePos, hum)
     local boatsFolder = Workspace:FindFirstChild("Boats")
     if not boatsFolder then return nil, nil end
 
-    -- Nếu đang ngồi sẵn trên ghế lái của thuyền mình thì giữ nguyên thuyền đó
     if hum and hum.Sit and hum.SeatPart then
         local seatedBoat = hum.SeatPart:FindFirstAncestorOfClass("Model")
         if seatedBoat and seatedBoat.Parent == boatsFolder and isMyBoat(seatedBoat) then
@@ -347,10 +356,13 @@ local function findMyBoat(referencePos, hum)
     return bestBoat, bestSeat
 end
 
--- Tìm NPC Boat Dealer tại Tiki Outpost (quét cả Workspace.NPCs lẫn ReplicatedStorage.NPCs)
+-- Tìm NPC Boat Dealer tại Tiki Outpost và lưu cache mốc Tiki
 local function findTikiBoatDealerPos()
-    local tikiAnchor = Vector3.new(-16500, 9, 450)
+    if cachedTikiOrigin then
+        return cachedTikiOrigin, true
+    end
 
+    local tikiAnchor = Vector3.new(-16500, 9, 450)
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     if locations then
@@ -396,15 +408,18 @@ local function findTikiBoatDealerPos()
     scanNpcFolder(Workspace:FindFirstChild("NPCs"))
     scanNpcFolder(ReplicatedStorage:FindFirstChild("NPCs"))
 
+    local chosen = nil
     if Config.PreferLuxuryDealer then
-        if bestLuxuryPos then return bestLuxuryPos, true end
-        if bestRegularPos then return bestRegularPos, true end
+        chosen = bestLuxuryPos or bestRegularPos
     else
-        if bestRegularPos then return bestRegularPos, true end
-        if bestLuxuryPos then return bestLuxuryPos, true end
+        chosen = bestRegularPos or bestLuxuryPos
     end
 
-    -- Tọa độ bến tàu Tiki Outpost dự phòng để bay tới load NPC vào client
+    if chosen then
+        cachedTikiOrigin = chosen
+        return chosen, true
+    end
+
     return Vector3.new(-16885, 12, 480), false
 end
 
@@ -431,6 +446,8 @@ local function tryBuyBoatFromDealer(hrpPos, hum)
         task.wait(0.2)
         local spawnedBoat = findMyBoat(hrpPos, hum)
         if spawnedBoat then
+            hasReachedSea6Entry = false
+            currentSea6WaypointIdx = 1
             print("[VolcanoEvent] Đã mua thuyền thành công: " .. tostring(bName))
             return true
         end
@@ -439,21 +456,18 @@ local function tryBuyBoatFromDealer(hrpPos, hum)
     return false
 end
 
--- Tắt va chạm thân thuyền để đi xuyên cột bến tàu và đá ngầm (SeaRocks)
 local function disableBoatHullCollision(boat, vehicleSeat)
     for _, part in ipairs(boat:GetDescendants()) do
         if part:IsA("BasePart") then
+            part.CanCollide = false
             if part ~= vehicleSeat then
-                part.CanCollide = false
                 pcall(function() part.CanTouch = false end)
-            else
-                part.CanCollide = false
             end
         end
     end
 end
 
--- Lái thuyền theo từng chặng 600 studs để giữ độ cao mặt nước tự nhiên và tránh giật anti-cheat
+-- Lái thuyền theo từng chặng 600 studs và đổi hướng ngay khi chuyển góc ziczac
 local function driveBoatTowards(vehicleSeat, destinationPos)
     if not vehicleSeat or not vehicleSeat.Parent then return end
 
@@ -471,8 +485,10 @@ local function driveBoatTowards(vehicleSeat, destinationPos)
         return
     end
 
-    -- Nếu chặng Tween ngắn hiện tại vẫn đang chạy đúng hướng thì để thuyền lướt tiếp
-    if activeBoatTween
+    local sameDestination = currentBoatFinalDest and ((currentBoatFinalDest - flatGoal).Magnitude <= 10)
+
+    if sameDestination
+        and activeBoatTween
         and activeBoatTween.PlaybackState == Enum.PlaybackState.Playing
         and activeBoatSeat == vehicleSeat
         and currentBoatSegmentGoal
@@ -491,6 +507,7 @@ local function driveBoatTowards(vehicleSeat, destinationPos)
 
     activeBoatSeat = vehicleSeat
     currentBoatSegmentGoal = stepGoalPos
+    currentBoatFinalDest = flatGoal
     pcall(function() vehicleSeat.Throttle = 1 end)
 
     local duration = math.max(stepDist / Config.BoatSpeed, 0.1)
@@ -503,34 +520,39 @@ local function driveBoatTowards(vehicleSeat, destinationPos)
 end
 
 local function handleAutoSailToSea6(hrp, hum)
+    local tikiPos = findTikiBoatDealerPos()
+    local studsPerM = (Config.StudsPerMeter and Config.StudsPerMeter > 0) and Config.StudsPerMeter or 3.57
     local myBoat, vehicleSeat = findMyBoat(hrp.Position, hum)
 
-    -- 1. Chưa có thuyền (hoặc thuyền đã hỏng / ở quá xa) -> Bay về Tiki Outpost mua thuyền mới
+    -- 1. Chưa có thuyền -> Bay về NPC Boat Dealer ở Tiki Outpost mua thuyền
     if not myBoat or not vehicleSeat then
         cancelBoatTween()
+        hasReachedSea6Entry = false
+        currentSea6WaypointIdx = 1
+
         if hum.Sit then
             leaveBoatSeat(hum, hrp)
         end
         setFlightState(true)
 
-        local dealerPos = findTikiBoatDealerPos()
-        local distToDealer = (hrp.Position - dealerPos).Magnitude
-
-        -- Nếu đang rơi gần mặt nước ngoài biển (dễ mất máu trái ác quỷ), nâng độ cao lên trước khi bay về
+        local distToDealer = (hrp.Position - tikiPos).Magnitude
         if hrp.Position.Y < 12 and distToDealer > 150 then
             hrp.CFrame = CFrame.new(hrp.Position.X, 65, hrp.Position.Z)
         end
 
         if distToDealer > 12 then
-            debugLog(string.format("Chưa có thuyền -> Đang bay tới NPC Boat Dealer tại Tiki Outpost (%dm)...", math.floor(distToDealer)))
-            moveToCFrame(CFrame.new(dealerPos + Vector3.new(0, 3, 0)))
+            debugLog(string.format(
+                "Chưa có thuyền -> Đang bay về Tiki Outpost (%dm)...",
+                math.floor(distToDealer / studsPerM)
+            ))
+            moveToCFrame(CFrame.new(tikiPos + Vector3.new(0, 3, 0)))
         else
             if activeTween then
                 activeTween:Cancel()
                 activeTween = nil
                 currentTweenTarget = nil
             end
-            hrp.CFrame = CFrame.new(dealerPos + Vector3.new(0, 3, 0))
+            hrp.CFrame = CFrame.new(tikiPos + Vector3.new(0, 3, 0))
             hrp.AssemblyLinearVelocity = Vector3.zero
 
             if os.clock() - lastBuyBoatAttempt >= 2.0 then
@@ -542,7 +564,7 @@ local function handleAutoSailToSea6(hrp, hum)
         return
     end
 
-    -- 2. Đã có thuyền nhưng nhân vật chưa ngồi vào ghế lái (VehicleSeat)
+    -- 2. Đã có thuyền nhưng chưa ngồi vào ghế lái
     if not hum.Sit or hum.SeatPart ~= vehicleSeat then
         cancelBoatTween()
         if hum.Sit and hum.SeatPart ~= vehicleSeat then
@@ -552,10 +574,9 @@ local function handleAutoSailToSea6(hrp, hum)
         local distToSeat = (hrp.Position - vehicleSeat.Position).Magnitude
         if distToSeat > 10 then
             setFlightState(true)
-            debugLog(string.format("Đã thấy thuyền (%s) -> Đang bay lại ghế lái (%dm)...", myBoat.Name, math.floor(distToSeat)))
+            debugLog(string.format("Đã thấy thuyền (%s) -> Đang bay lại ghế lái...", myBoat.Name))
             moveToCFrame(vehicleSeat.CFrame * CFrame.new(0, 3, 0))
         else
-            -- Tắt BodyVelocity & Noclip của nhân vật để chạm ghế và không khóa cứng thuyền
             setFlightState(false)
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.CFrame = vehicleSeat.CFrame * CFrame.new(0, 0.5, 0)
@@ -574,46 +595,94 @@ local function handleAutoSailToSea6(hrp, hum)
         return
     end
 
-    -- 3. Đã ngồi trên ghế lái -> Lái thẳng ra Biển 6 và chạy vòng tuần tra cho tới khi đảo xuất hiện
+    -- 3. Đã ngồi ghế lái -> Chạy thẳng 8000m từ Tiki rồi đan chéo 1000m như sơ đồ
     setFlightState(false)
     disableBoatHullCollision(myBoat, vehicleSeat)
 
     local boatPos = vehicleSeat.Position
-    local startX = Config.Sea6StartX
 
-    -- Nếu thuyền vừa rời bến Tiki Outpost, ưu tiên tiến thẳng về hướng Tây (-X) để thoát hẳn cầu cảng
-    if boatPos.X > -17800 then
-        local exitDockPos = Vector3.new(-18000, boatPos.Y, boatPos.Z)
+    -- Thoát thẳng khỏi cầu cảng Tiki Outpost trước
+    if boatPos.X > (tikiPos.X - 900) then
+        hasReachedSea6Entry = false
+        currentSea6WaypointIdx = 1
+        local exitDockPos = Vector3.new(tikiPos.X - 1100, boatPos.Y, boatPos.Z)
         driveBoatTowards(vehicleSeat, exitDockPos)
-        debugLog("Đang điều khiển thuyền rời cầu cảng Tiki Outpost để hướng ra Biển 6...")
+        debugLog("Đang lái thuyền rời cầu cảng Tiki Outpost...")
         return
     end
 
-    local sea6Waypoints = {
-        Vector3.new(startX, boatPos.Y, 800),
-        Vector3.new(startX - 5000, boatPos.Y, 2800),
-        Vector3.new(startX - 5000, boatPos.Y, -1200),
-        Vector3.new(startX, boatPos.Y, -1200)
+    -- Hệ trục nhìn từ Tiki thẳng ra Biển 6:
+    -- Forward: hướng Tây (-X) thẳng ra biển | Right: hướng vuông góc sang phải (-Z)
+    local forwardDir = Vector3.new(-1, 0, 0)
+    local rightDir = Vector3.new(0, 0, -1)
+
+    local targetDistStuds = Config.Sea6DistanceMeters * studsPerM
+    local widthStuds = Config.PatrolWidthMeters * studsPerM
+    local depthStuds = Config.PatrolDepthMeters * studsPerM
+
+    local tikiFlat = Vector3.new(tikiPos.X, boatPos.Y, tikiPos.Z)
+    local baseBL = tikiFlat + (forwardDir * targetDistStuds)
+
+    -- 4 đỉnh đan chéo hình số 8 đúng theo chiều mũi tên trong ảnh:
+    -- (1) Dưới-Trái -> (2) Dưới-Phải (ngang 1000m) -> (3) Trên-Trái (chéo) -> (4) Trên-Phải (ngang 1000m) -> quay chéo về (1)
+    local sea6Pattern = {
+        baseBL,                                              -- 1: Dưới - Trái (điểm 8000m thẳng từ Tiki lên)
+        baseBL + (rightDir * widthStuds),                    -- 2: Dưới - Phải (sang ngang 1000m)
+        baseBL + (forwardDir * depthStuds),                  -- 3: Trên - Trái (đường chéo lên góc trái)
+        baseBL + (forwardDir * depthStuds) + (rightDir * widthStuds) -- 4: Trên - Phải (sang ngang 1000m, rồi chéo về 1)
     }
 
-    if currentSea6WaypointIdx < 1 or currentSea6WaypointIdx > #sea6Waypoints then
+    local currentDistFromTikiStuds = Vector2.new(boatPos.X - tikiPos.X, boatPos.Z - tikiPos.Z).Magnitude
+    local currentDistMeters = math.floor(currentDistFromTikiStuds / studsPerM)
+
+    -- Nếu thuyền mới đi từ trong bờ ra (chưa chạm mốc 8000m), bắt buộc chạy thẳng lên Điểm #1 trước
+    if currentDistFromTikiStuds < (targetDistStuds * 0.88) then
+        hasReachedSea6Entry = false
         currentSea6WaypointIdx = 1
     end
 
-    local targetWP = sea6Waypoints[currentSea6WaypointIdx]
-    local dist2D = Vector2.new(boatPos.X - targetWP.X, boatPos.Z - targetWP.Z).Magnitude
-    if dist2D <= 140 then
-        currentSea6WaypointIdx = (currentSea6WaypointIdx % #sea6Waypoints) + 1
-        targetWP = sea6Waypoints[currentSea6WaypointIdx]
+    if not hasReachedSea6Entry then
+        local entryWP = sea6Pattern[1]
+        local distToEntry2D = Vector2.new(boatPos.X - entryWP.X, boatPos.Z - entryWP.Z).Magnitude
+
+        if distToEntry2D <= 80 then
+            hasReachedSea6Entry = true
+            currentSea6WaypointIdx = 2 -- Vừa chạm mốc 8000m thì kéo ngang 1000m sang phải ngay
+        else
+            driveBoatTowards(vehicleSeat, entryWP)
+            debugLog(string.format(
+                "Đang lái thẳng ra Biển 6: %dm / %dm tính từ Tiki...",
+                currentDistMeters,
+                Config.Sea6DistanceMeters
+            ))
+            return
+        end
+    end
+
+    -- Đã tới mốc 8000m ở Biển 6 -> Chạy lặp quỹ đạo đan chéo 1 -> 2 -> 3 -> 4 -> 1
+    if currentSea6WaypointIdx < 1 or currentSea6WaypointIdx > #sea6Pattern then
+        currentSea6WaypointIdx = 1
+    end
+
+    local targetWP = sea6Pattern[currentSea6WaypointIdx]
+    local distToWP2D = Vector2.new(boatPos.X - targetWP.X, boatPos.Z - targetWP.Z).Magnitude
+    if distToWP2D <= 80 then
+        currentSea6WaypointIdx = (currentSea6WaypointIdx % #sea6Pattern) + 1
+        targetWP = sea6Pattern[currentSea6WaypointIdx]
     end
 
     driveBoatTowards(vehicleSeat, targetWP)
 
-    local zoneStatus = (boatPos.X <= (startX + 3500)) and "Đang tuần tra trong Biển 6" or "Đang tiến ra Biển 6"
+    local legNames = {
+        [1] = "Chéo về Dưới-Trái",
+        [2] = "Ngang sang Dưới-Phải (1000m)",
+        [3] = "Chéo lên Trên-Trái",
+        [4] = "Ngang sang Trên-Phải (1000m)"
+    }
     debugLog(string.format(
-        "%s | Tọa độ X: %d | Điểm tuần tra #%d",
-        zoneStatus,
-        math.floor(boatPos.X),
+        "Biển 6 (Cách Tiki: %dm) | Đang chạy: %s [Đỉnh #%d/4]",
+        currentDistMeters,
+        legNames[currentSea6WaypointIdx] or "",
         currentSea6WaypointIdx
     ))
 end
@@ -1092,7 +1161,7 @@ end
 
 -- ================= VÒNG LẶP STATE MACHINE CHÍNH =================
 task.spawn(function()
-    print("[VolcanoEvent] Đã khởi động Auto Biển 6 + Sự kiện Núi lửa (Session #" .. tostring(CurrentSessionId) .. ")")
+    print("[VolcanoEvent] Đã khởi động Auto Biển 6 (8000m + đan chéo 1000m) + Sự kiện Núi lửa (Session #" .. tostring(CurrentSessionId) .. ")")
 
     while env.AutoVolcanoEvent and env._VolcanoSessionId == CurrentSessionId do
         local ok, err = pcall(function()
@@ -1105,7 +1174,7 @@ task.spawn(function()
 
             local island, relicPart, locationMarker = findIslandAndRelic()
 
-            -- NHÁNH A: CHƯA CÓ PREHISTORIC ISLAND -> TỰ MUA THUYỀN & LÁI RA BIỂN 6
+            -- NHÁNH A: CHƯA CÓ PREHISTORIC ISLAND -> TỰ MUA THUYỀN & LÁI THEO SƠ ĐỒ 8000M + 1000M
             if not relicPart and not locationMarker then
                 lockedGolem = nil
                 cachedSafeSpot = nil
@@ -1130,7 +1199,6 @@ task.spawn(function()
             end
             setFlightState(true)
 
-            -- Trường hợp mới thấy Marker ở xa, bay lại gần để client stream đảo vào Workspace.Map
             if not relicPart and locationMarker then
                 if Config.AutoTweenToIsland then
                     debugLog("Thấy tọa độ Prehistoric Island, đang bay tới để load chi tiết đảo...")
@@ -1148,7 +1216,6 @@ task.spawn(function()
                 return
             end
 
-            -- Khởi tạo bộ đếm trạng thái cho đảo mới
             if trackedIsland ~= island then
                 trackedIsland = island
                 islandEventStarted = false
@@ -1160,7 +1227,6 @@ task.spawn(function()
             local crackObj, crackPart, crackCount = findNearestCrack(island, hrp.Position, relicPos)
             local safeSpotCF = getOrLockSafeGatherSpot(island, relicPart)
 
-            -- Ghi nhận hoạt động sự kiện để biết khi nào sự kiện đã kết thúc
             if nearestGolem or #regularMobs > 0 or crackPart or pressure > 0 then
                 islandEventStarted = true
                 lastIslandActivityTime = os.clock()
@@ -1180,7 +1246,6 @@ task.spawn(function()
                 end
             end
 
-            -- Tự kích hoạt sự kiện tại Đầu lâu nếu chưa bắt đầu
             if Config.AutoStartEvent and not islandEventStarted then
                 local startPrompt = (relicPart.Parent and relicPart.Parent:FindFirstChildWhichIsA("ProximityPrompt", true))
                     or relicPart:FindFirstChildWhichIsA("ProximityPrompt", true)
@@ -1200,7 +1265,6 @@ task.spawn(function()
                 end
             end
 
-            -- Giải phóng khóa Golem nếu Golem đã chết hẳn
             if lockedGolem then
                 local valid = isAliveMob(lockedGolem)
                     and (lockedGolem.HumanoidRootPart.Position - relicPos).Magnitude <= Config.MaxEventRadius
@@ -1216,12 +1280,10 @@ task.spawn(function()
             local currentState = "Chờ đợt quái tiếp theo"
 
             if lockedGolem then
-                -- Đang đánh dở Golem: BẤT KỂ pressure > 75%, đánh chết hẳn Golem rồi mới đi vá lỗ
                 currentState = "Đang dứt điểm Golem đang khóa"
                 attackMobTarget(lockedGolem, regularMobs)
 
             elseif pressure >= Config.PressureThreshold then
-                -- Không vướng Golem đang đánh dở và Pressure >= 75% -> Ưu tiên đi phá đá / vá lỗ
                 if crackPart then
                     currentState = "Pressure >= 75% -> Đang đi vá lỗ / phá đá"
                     patchVolcanoCrack(crackObj, crackPart)
@@ -1234,7 +1296,6 @@ task.spawn(function()
                 end
 
             else
-                -- Pressure < 75%: Ưu tiên khóa và đánh Golem
                 if nearestGolem then
                     lockedGolem = nearestGolem
                     groupMobsToSafeSpot(regularMobs, lockedGolem, safeSpotCF)
