@@ -8167,6 +8167,44 @@ function BoatLearn.Seat(boat)
     return first
 end
 
+-- Model ngoài cùng chứa vật thể này (đi xuyên qua Folder trung gian)
+function BoatLearn.Root(inst)
+    local root, cur = nil, inst.Parent
+    while cur and cur ~= Workspace and cur ~= game do
+        if cur:IsA("Model") then root = cur end
+        cur = cur.Parent
+    end
+    return root
+end
+
+-- Ghi lại mọi thứ xuất hiện trong Workspace từ lúc bấm mua, để nhận ra thuyền dù game đổi chỗ chứa / đổi tên
+function BoatLearn.Watch()
+    if BoatLearn.conn then BoatLearn.conn:Disconnect() end
+    local w = { seats = {}, models = {}, others = {}, reply = "?", moneyBefore = nil }
+    BoatLearn.watch = w
+    BoatLearn.conn = Workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Seat") or d:IsA("VehicleSeat") then
+            if #w.seats < 60 then w.seats[#w.seats + 1] = d end
+        elseif d:IsA("Model") then
+            if #w.models < 200 then w.models[#w.models + 1] = d end
+        elseif d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+            if #w.others < 30 then w.others[#w.others + 1] = d end
+        end
+    end)
+    return w
+end
+
+function BoatLearn.Unwatch()
+    if BoatLearn.conn then BoatLearn.conn:Disconnect() end
+    BoatLearn.conn = nil
+end
+
+function BoatLearn.Money()
+    local data = LocalPlayer:FindFirstChild("Data")
+    local v = data and data:FindFirstChild("Beli")
+    return v and tonumber(v.Value) or nil
+end
+
 -- deep = true: tìm cả ngoài thư mục Boats (phòng khi game dời chỗ chứa thuyền)
 function BoatLearn.List(deep)
     local out, seen = {}, {}
@@ -8183,9 +8221,7 @@ function BoatLearn.List(deep)
     if deep then
         for _, d in ipairs(Workspace:GetDescendants()) do
             if d:IsA("VehicleSeat") then
-                local top = d
-                while top.Parent and top.Parent:IsA("Model") and top.Parent ~= Workspace do top = top.Parent end
-                if top ~= d then add(top) end
+                add(BoatLearn.Root(d))
             end
         end
     end
@@ -8195,15 +8231,24 @@ end
 -- Chọn thuyền vừa mua: ưu tiên đúng tên chủ, rồi tới thuyền mới xuất hiện, cuối cùng là thuyền không rõ chủ nằm sát bến
 function BoatLearn.PickBought(before, dealerPos, elapsed)
     local best, bestSeat, bestScore = nil, nil, -1e9
-    for _, b in ipairs(BoatLearn.List(elapsed >= 1.5)) do
+    local list = BoatLearn.List(elapsed >= 1.5)
+    local fresh = {}
+    for _, d in ipairs(BoatLearn.watch and BoatLearn.watch.seats or {}) do
+        local m = d.Parent and BoatLearn.Root(d)
+        if m and not before[m] then
+            fresh[m] = true
+            if not table.find(list, m) then list[#list + 1] = m end
+        end
+    end
+    for _, b in ipairs(list) do
         local owner = BoatLearn.Owner(b)
         if owner ~= false then
             local seat = BoatLearn.Seat(b)
             local dist = seat and (seat.Position - dealerPos).Magnitude or math.huge
             local isNew = not before[b]
-            local ok = dist <= 650 and (isNew or (owner == true and elapsed >= (BlacklistedBoats[b] and 3.0 or 1.0)) or (elapsed >= 3.5 and dist <= 220))
+            local ok = dist <= (isNew and 1500 or 650) and (isNew or (owner == true and elapsed >= (BlacklistedBoats[b] and 3.0 or 1.0)) or (elapsed >= 3.5 and dist <= 220))
             if ok then
-                local score = (owner == true and 2000 or 0) + (isNew and 4000 or 0) - dist
+                local score = (owner == true and 2000 or 0) + (isNew and 4000 or 0) + (fresh[b] and 500 or 0) + (seat and seat:IsA("VehicleSeat") and 1000 or 0) - dist
                 if score > bestScore then best, bestSeat, bestScore = b, seat, score end
             end
         end
@@ -8211,25 +8256,59 @@ function BoatLearn.PickBought(before, dealerPos, elapsed)
     return best, bestSeat
 end
 
--- Ghi cấu trúc thuyền ra log để sửa tiếp nếu vẫn không nhận ra
+-- In cấu trúc ra console (bấm F9), chép vào clipboard và lưu file log để sửa tiếp nếu vẫn không nhận ra
 function BoatLearn.Dump(dealerPos)
-    if tick() - BoatLearn.lastDumpAt < 60 or not getgenv().KaitunLog then return end
+    if tick() - BoatLearn.lastDumpAt < 60 then return end
     BoatLearn.lastDumpAt = tick()
-    local lines = { "KHÔNG NHẬN RA THUYỀN | có thư mục Boats: " .. tostring(Workspace:FindFirstChild("Boats") ~= nil) }
-    for idx, b in ipairs(BoatLearn.List(true)) do
-        if idx > 6 then break end
+    local w = BoatLearn.watch or { seats = {}, models = {}, others = {}, reply = "?" }
+    local folder = Workspace:FindFirstChild("Boats")
+    local lines = {}
+    local function put(fmt, ...) lines[#lines + 1] = string.format(fmt, ...) end
+    local function distOf(inst)
+        local ok, p = pcall(function()
+            return inst:IsA("Model") and inst:GetPivot().Position or inst.Position
+        end)
+        return ok and p and tostring(math.floor((p - dealerPos).Magnitude)) or "?"
+    end
+    put("=== THUYEN v%s ===", tostring(game.PlaceVersion))
+    put("BuyBoat tra ve: %s | Tien: %s -> %s", tostring(w.reply), tostring(w.moneyBefore), tostring(BoatLearn.Money()))
+    put("Thu muc Boats: %s (%d con) | Moi: %d ghe, %d model, %d nut", tostring(folder ~= nil), folder and #folder:GetChildren() or 0, #w.seats, #w.models, #w.others)
+
+    local shown = 0
+    for _, b in ipairs(BoatLearn.List(true)) do
+        if shown >= 5 then break end
+        shown = shown + 1
         local seat = BoatLearn.Seat(b)
+        put("[%s] ghe=%s cach=%s chu=%s", b:GetFullName(), seat and (seat.ClassName .. ":" .. seat.Name) or "KHONG", distOf(seat or b), tostring(BoatLearn.Owner(b)))
         local kids, attrs = {}, {}
         for _, c in ipairs(b:GetChildren()) do
-            if #kids < 14 then
-                kids[#kids + 1] = c.Name .. ":" .. c.ClassName .. (c:IsA("ValueBase") and c.Name:lower():find("owner", 1, true) and ("=" .. tostring(c.Value)) or "")
-            end
+            if #kids >= 12 then break end
+            local val = c:IsA("ValueBase") and ("=" .. tostring(c.Value)) or ""
+            kids[#kids + 1] = c.Name .. ":" .. c.ClassName .. val
         end
         for k, v in pairs(b:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
-        lines[#lines + 1] = string.format("  [%s] ghế=%s cách bến=%s chủ=%s | %s | attr: %s", b:GetFullName(), seat and seat.ClassName or "KHÔNG",
-            seat and math.floor((seat.Position - dealerPos).Magnitude) or "?", tostring(BoatLearn.Owner(b)), table.concat(kids, ", "), table.concat(attrs, ", "))
+        put("   con: %s", table.concat(kids, ", "))
+        if #attrs > 0 then put("   attr: %s", table.concat(attrs, ", ")) end
     end
-    getgenv().KaitunLog(table.concat(lines, "\n"))
+    for n = 1, math.min(#w.seats, 4) do
+        put("Ghe moi: %s:%s cach=%s", w.seats[n]:GetFullName(), w.seats[n].ClassName, distOf(w.seats[n]))
+    end
+    local m = 0
+    for _, mdl in ipairs(w.models) do
+        if m >= 8 then break end
+        if mdl.Parent and not mdl:FindFirstChildOfClass("Humanoid") and (mdl.Parent == Workspace or mdl.Parent.Parent == Workspace) then
+            m = m + 1
+            put("Model moi: %s cach=%s", mdl:GetFullName(), distOf(mdl))
+        end
+    end
+    for n = 1, math.min(#w.others, 3) do
+        put("Nut moi: %s:%s", w.others[n]:GetFullName(), w.others[n].ClassName)
+    end
+
+    local text = table.concat(lines, "\n")
+    for _, line in ipairs(lines) do print("[THUYEN]", line) end
+    if getgenv().KaitunLog then getgenv().KaitunLog(text) end
+    if type(setclipboard) == "function" then pcall(setclipboard, text) end
 end
 
 local function HasMyBrokenBoatInWorkspace()
@@ -8464,13 +8543,16 @@ local function BuyAndSitBoat(stopConditionFn)
         local buyAt = tick()
         if commf then
             pcall(function() commf:InvokeServer("SetSpawnPoint") end)
+            local w = BoatLearn.Watch()
+            w.moneyBefore = BoatLearn.Money()
             buyAt = tick()
-            pcall(function()
-                commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
+            local okBuy, reply = pcall(function()
+                return commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
             end)
+            w.reply = okBuy and (tostring(reply) .. " (" .. typeof(reply) .. ")") or ("LOI: " .. tostring(reply))
         end
 
-        local deadline = tick() + 6
+        local deadline = tick() + 9
         repeat
             task.wait(0.25)
             local b, s = BoatLearn.PickBought(before, dealerCF.Position, tick() - buyAt)
@@ -8483,6 +8565,7 @@ local function BuyAndSitBoat(stopConditionFn)
                 boat, seat = b, s
             end
         until (boat and seat) or tick() >= deadline
+        BoatLearn.Unwatch()
     end
 
     if not boat or not seat then
