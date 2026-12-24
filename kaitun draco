@@ -2998,6 +2998,13 @@ do
             return
         end
 
+        if humanoid.SeatPart ~= nil then
+            if waterPad and waterPad.Parent and waterPad.CanCollide then
+                waterPad.CanCollide = false
+            end
+            return
+        end
+
         local pos = root.Position
         local suppressBoat = (tick() < (tonumber(getgenv().__DojoSuppressWaterPadUntil) or 0))
         local onBoatOrSubmerged = humanoid.Sit or (humanoid.SeatPart ~= nil) or (pos.Y < -80) or suppressBoat
@@ -7774,6 +7781,9 @@ local function ReadGameCompassMeter(currentStudsFromTiki)
         end
     end
 
+    if bestMeters == nil then
+        LastCompassScanAt = tick() + 6 -- la bàn không hiện số mét: đừng quét lại cả giao diện 4 lần/giây
+    end
     CachedCompassMeters, CachedCompass9999Plus, CachedCompassRaw = bestMeters, bestPlus, bestRaw
     return bestMeters, bestPlus, bestRaw
 end
@@ -8045,7 +8055,7 @@ do
     SetBoatNoclip = function(boat)
         local now = os.clock()
         if boat and boat.Parent then
-            if boat ~= cachedBoat or (now - lastBoatScanAt >= 1.5) then
+            if boat ~= cachedBoat or (now - lastBoatScanAt >= 5.0) then
                 cachedBoat = boat
                 lastBoatScanAt = now
                 table.clear(cachedBoatParts)
@@ -8055,7 +8065,7 @@ do
                     end
                 end
             end
-            if now - lastBoatApplyAt >= 0.03 then
+            if now ~= lastBoatApplyAt then
                 lastBoatApplyAt = now
                 for i = 1, #cachedBoatParts do
                     local p = cachedBoatParts[i]
@@ -8270,8 +8280,8 @@ local function BuyAndSitBoat(stopConditionFn)
             return nil, nil
         end
         pcall(function()
-            seat.Throttle = 1
-            seat.ThrottleFloat = 1
+            seat.Throttle = 0 -- bộ lái tự điều khiển, không để máy thuyền gốc đẩy vào tường
+            seat.ThrottleFloat = 0
         end)
         task.wait(0.2)
     end
@@ -8321,7 +8331,45 @@ function BoatFly.Height()
 end
 
 -- Bộ lái chạy riêng theo từng khung hình: thuyền vẫn đi tiếp khi luồng chính đang chờ Server trả lời
-local BoatDrive = { boat = nil, seat = nil, hum = nil, conn = nil, aliveAt = 0, noclipAt = 0 }
+-- Vị trí lái (pos) là tọa độ tuyệt đối do script tự giữ, nên tường / vật lý / máy thuyền gốc không ghì thuyền lại được
+local BoatDrive = { boat = nil, seat = nil, hum = nil, conn = nil, clipConn = nil, aliveAt = 0, pos = nil, ang = 0, driftAt = nil, saved = {} }
+
+-- Tắt lực đẩy gốc của thuyền + tắt va chạm / cảm biến chạm của thân thuyền (Rời ghế lái sẽ trả lại như cũ)
+function BoatDrive.TakeOver(boat, seat)
+    BoatDrive.GiveBack()
+    local function save(obj, prop, value)
+        pcall(function()
+            local old = obj[prop]
+            if old == value then return end
+            obj[prop] = value
+            BoatDrive.saved[#BoatDrive.saved + 1] = { obj, prop, old }
+        end)
+    end
+    for _, d in ipairs(boat:GetDescendants()) do
+        if d.Name ~= "DojoBoatFlyHold" then
+            if d:IsA("BodyVelocity") or d:IsA("BodyPosition") then
+                save(d, "MaxForce", Vector3.zero)
+            elseif d:IsA("BodyGyro") or d:IsA("BodyAngularVelocity") then
+                save(d, "MaxTorque", Vector3.zero)
+            elseif d:IsA("AlignPosition") or d:IsA("AlignOrientation") or d:IsA("LinearVelocity")
+                or d:IsA("AngularVelocity") or d:IsA("VectorForce")
+            then
+                save(d, "Enabled", false)
+            elseif d:IsA("BasePart") and d ~= seat then
+                save(d, "CanTouch", false)
+            end
+        end
+    end
+end
+
+function BoatDrive.GiveBack()
+    for _, e in ipairs(BoatDrive.saved) do
+        if e[1] and e[1].Parent then
+            pcall(function() e[1][e[2]] = e[3] end)
+        end
+    end
+    table.clear(BoatDrive.saved)
+end
 
 function SailPath.Point(leg)
     local o = getgenv().DojoBoatDealerPos.Position
@@ -8338,10 +8386,13 @@ end
 
 function BoatDrive.Stop()
     if BoatDrive.conn then BoatDrive.conn:Disconnect() end
+    if BoatDrive.clipConn then BoatDrive.clipConn:Disconnect() end
+    BoatDrive.GiveBack()
     if BoatDrive.hum then
         pcall(function() BoatDrive.hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end)
     end
-    BoatDrive.conn, BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = nil, nil, nil, nil
+    BoatDrive.conn, BoatDrive.clipConn, BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = nil, nil, nil, nil, nil
+    BoatDrive.pos, BoatDrive.driftAt = nil, nil
 end
 
 function BoatDrive.Step(dt)
@@ -8352,15 +8403,28 @@ function BoatDrive.Step(dt)
     end
     BoatFly.Keep(seat)
     local hum = Humanoid()
-    if not hum or hum.Health <= 0 or hum.SeatPart ~= seat then return end -- văng ghế: thuyền đứng yên chờ ngồi lại
+    if not hum or hum.Health <= 0 or hum.SeatPart ~= seat then
+        BoatDrive.pos = nil -- văng ghế: thuyền đứng yên chờ ngồi lại
+        return
+    end
     dt = math.min(dt, 0.25)
 
-    if tick() - BoatDrive.noclipAt >= 0.15 then
-        BoatDrive.noclipAt = tick()
-        SetBoatNoclip(boat)
+    local real = seat.Position
+    if not BoatDrive.pos then
+        local look = seat.CFrame.LookVector
+        BoatDrive.pos, BoatDrive.ang = real, math.atan2(look.Z, look.X)
+    end
+    -- Chỉ nhận lại tọa độ thật khi Server kéo thuyền lệch xa liên tục > 1 giây
+    if Vector3.new(real.X - BoatDrive.pos.X, 0, real.Z - BoatDrive.pos.Z).Magnitude > 200 then
+        BoatDrive.driftAt = BoatDrive.driftAt or tick()
+        if tick() - BoatDrive.driftAt > 1 then
+            BoatDrive.pos, BoatDrive.driftAt = real, nil
+        end
+    else
+        BoatDrive.driftAt = nil
     end
 
-    local pos = seat.Position
+    local pos = BoatDrive.pos
     local flyY = BoatFly.Height()
     local dy = flyY - pos.Y
     local maxDy = math.clamp(tonumber(getgenv().DojoBoatClimbSpeed) or 120, 30, 250) * dt
@@ -8382,10 +8446,10 @@ function BoatDrive.Step(dt)
     local newPos = Vector3.new(pos.X + dir.X * move, newY, pos.Z + dir.Z * move)
 
     -- Xoay mũi thuyền dần dần, vừa xoay vừa chạy nên không phải dừng ở góc rẽ
-    local look = seat.CFrame.LookVector
-    local cur = math.atan2(look.Z, look.X)
+    local cur = BoatDrive.ang
     local diff = (math.atan2(dir.Z, dir.X) - cur + math.pi) % (math.pi * 2) - math.pi
     local ang = cur + math.clamp(diff, -2.2 * dt, 2.2 * dt)
+    BoatDrive.pos, BoatDrive.ang = newPos, ang
     seat.CFrame = CFrame.new(newPos, newPos + Vector3.new(math.cos(ang), 0, math.sin(ang)))
     seat.AssemblyLinearVelocity = Vector3.zero
     seat.AssemblyAngularVelocity = Vector3.zero
@@ -8397,6 +8461,13 @@ function BoatDrive.Start(boat, seat)
     BoatDrive.Stop()
     if activeMoveEnabled then K4CancelMoveTween() end
     BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = boat, seat, Humanoid()
+    BoatDrive.pos, BoatDrive.driftAt = nil, nil
+    pcall(BoatDrive.TakeOver, boat, seat)
+    pcall(function() seat.Throttle, seat.ThrottleFloat = 0, 0 end)
+    -- Tắt va chạm ngay trước mỗi bước vật lý để đi xuyên nhà cửa / đá / cầu cảng
+    BoatDrive.clipConn = RunService.Stepped:Connect(function()
+        if BoatDrive.boat == boat then SetBoatNoclip(boat) end
+    end)
     -- Chặn trạng thái nhảy để không tự bật khỏi ghế lái
     pcall(function() BoatDrive.hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false) end)
     BoatDrive.conn = RunService.Heartbeat:Connect(function(dt)
@@ -8548,6 +8619,9 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
 
         if tick() - stallAt >= 3 then
             local moved = (seat.Position - stallPos).Magnitude
+            pcall(function()
+                if seat.ThrottleFloat ~= 0 then seat.Throttle, seat.ThrottleFloat = 0, 0 end
+            end)
             stallAt, stallPos = tick(), seat.Position
             if moved >= 12 then
                 BoatStallStrikes = 0
@@ -8562,7 +8636,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
                 task.wait(0.15)
             end
         end
-        task.wait(0.15)
+        task.wait(0.3)
     end
     return "ok"
 end
@@ -15270,6 +15344,7 @@ do
     RunService.Heartbeat:Connect(function()
         if getgenv().AutoMagnetBlazeEmber == false then return end
         local now = os.clock()
+        if activeSailBoat ~= nil then return end -- đang lái thuyền thì không có Ember để hút
         if now - lastMagnetTickAt < 0.04 then return end
         lastMagnetTickAt = now
 
@@ -17678,7 +17753,11 @@ local RunBlackBeltVolcano = (function()
             end
             CachedIslandLookup.model = nil
         end
+        if not forceDeep and CachedIslandLookup.missAt and (now - CachedIslandLookup.missAt < 1.0) then
+            return nil
+        end
         CachedIslandLookup.at = now
+        CachedIslandLookup.missAt = now -- xóa ở dưới nếu tìm thấy
 
         local found = nil
         local map = Workspace:FindFirstChild("Map")
@@ -17782,6 +17861,7 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
+        if found then CachedIslandLookup.missAt = nil end
         CachedIslandLookup.model = found
         return found
     end
@@ -23046,6 +23126,7 @@ local RunBlackBeltVolcano = (function()
         end
         local lastQuestPoll = 0
 
+        local magnetOkUntil = 0
         while not IsGoalReached(false) do
             getgenv().VolcanoExtraHitTarget = nil
             RestoreCameraNormal()
@@ -23082,14 +23163,17 @@ local RunBlackBeltVolcano = (function()
 
             if not islandReady then
                 SetVolcanoLavaProtection(nil, false)
-                local magnetNow = GetMaterialCount("Volcanic Magnet", true)
+                -- Đã xác nhận có Magnet trên chuyến này thì không quét kho liên tục (quét kho gây khựng hình)
+                local magnetNow = (activeSailBoat ~= nil and tick() < magnetOkUntil) and 1 or GetMaterialCount("Volcanic Magnet", true)
                 -- Đang chạy ngoài biển: kho đồ có thể đọc hụt, kiểm tra lại trước khi bỏ thuyền
                 for _ = 1, 3 do
                     if magnetNow >= 1 or not activeSailBoat then break end
                     task.wait(0.7)
                     magnetNow = GetMaterialCount("Volcanic Magnet", true)
                 end
+                if magnetNow >= 1 and tick() >= magnetOkUntil then magnetOkUntil = tick() + 600 end
                 if magnetNow < 1 then
+                    magnetOkUntil = 0
                     BoatDrive.Stop()
                     activeSailBoat = nil
                     if not EnsureVolcanicMagnet() then
@@ -23131,6 +23215,7 @@ local RunBlackBeltVolcano = (function()
                 end
 
                 CraftedMagnetSessionFlag = false
+                magnetOkUntil = 0
                 activeSailBoat = nil
                 local hum = Humanoid()
                 if hum and hum.SeatPart then
