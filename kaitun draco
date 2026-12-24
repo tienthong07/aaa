@@ -7627,41 +7627,34 @@ getgenv().DojoRedBoatSpeed = tonumber(getgenv().DojoRedBoatSpeed) or 250
 getgenv().DojoBlackBoatSpeed = tonumber(getgenv().DojoBlackBoatSpeed) or 250
 if getgenv().DojoSailConfigVer ~= 3 then
     getgenv().DojoSailConfigVer = 3
-    getgenv().DojoSailMaxDist = 58000
     getgenv().DojoRedMaxDist = 58000
-    getgenv().DojoSailOrbitSteps = 72
-    getgenv().DojoSailOrbitDirection = -1
     getgenv().DojoSailSafeCapDist = nil
     getgenv().DojoSailArcMaxAngle = nil
 end
-getgenv().DojoSailMaxDist = tonumber(getgenv().DojoSailMaxDist) or 58000       -- Bán kính dự phòng >= 10000m tính từ Tiki khi UI la bàn ẩn
 getgenv().DojoRedMaxDist = tonumber(getgenv().DojoRedMaxDist) or 58000
-getgenv().DojoSailOrbitSteps = tonumber(getgenv().DojoSailOrbitSteps) or 72        -- 72 cung (5 độ/nhịp) tạo vòng tròn mượt quanh Tiki
-getgenv().DojoSailOrbitDirection = tonumber(getgenv().DojoSailOrbitDirection) or -1 -- -1: rẽ trái ngược chiều kim đồng hồ như hình vẽ | 1: rẽ phải
 
 if getgenv().DojoBoatFly == nil then getgenv().DojoBoatFly = true end          -- true: lái thuyền bay trên không | false: chạy sát mặt nước như cũ
 getgenv().DojoBoatFlyHeight = tonumber(getgenv().DojoBoatFlyHeight) or 120       -- Độ cao thuyền bay (40..350)
 getgenv().DojoBoatClimbSpeed = tonumber(getgenv().DojoBoatClimbSpeed) or 120     -- Tốc độ cất cánh / đổi độ cao
+
+-- Đường lái: Tiki -> thẳng ra 8000m (A) -> chéo ra góc xa phải (B) -> ngang về góc xa trái (C) -> chéo về góc gần phải (D) -> ngang về A -> lặp
+getgenv().DojoSailStartMeters = tonumber(getgenv().DojoSailStartMeters) or 8000  -- Khoảng cách Tiki -> điểm bắt đầu
+getgenv().DojoSailWidthMeters = tonumber(getgenv().DojoSailWidthMeters) or 5000  -- Bề ngang đường chạy
+getgenv().DojoSailDepthMeters = tonumber(getgenv().DojoSailDepthMeters) or 2500  -- Bề sâu giữa 2 cạnh ngang
+getgenv().DojoSailSide = tonumber(getgenv().DojoSailSide) or 1                    -- 1: chạy sang phải (như hình) | -1: sang trái
 
 local activeSailBoat = nil
 local BlacklistedBoats = setmetatable({}, { __mode = "k" })
 local NeedForceBuyNewBoat = false
 local LastKnownMyBoat = nil
 local Reached10000mOrbit = false
-local BaseOrbitRadius10000m = nil
-local OrbitSectorRadii = {}
-local FirstReached9999PlusDist = nil
-local FirstHit9999Dist = nil
-local SharedOrbitWpIndex = 1
+local SailPath = { leg = 1, studsPerMeter = 5.8 }
 local BoatStallStrikes = 0
 
 local function ResetSailOrbitState()
     Reached10000mOrbit = false
-    BaseOrbitRadius10000m = nil
-    table.clear(OrbitSectorRadii)
-    FirstReached9999PlusDist = nil
-    FirstHit9999Dist = nil
-    SharedOrbitWpIndex = 1
+    SailPath.leg = 1
+    SailPath.studsPerMeter = 5.8
     BoatStallStrikes = 0
 end
 
@@ -8310,6 +8303,7 @@ end
 
 function BoatFly.Keep(seat)
     BoatFly.lastAt = tick()
+    if getgenv().DojoBoatFly == false then return end
     if BoatFly.seat == seat and BoatFly.hold and BoatFly.hold.Parent == seat then return end
     BoatFly.Release(false)
     local bv = Instance.new("BodyVelocity")
@@ -8326,71 +8320,167 @@ function BoatFly.Height()
     return math.clamp(tonumber(getgenv().DojoBoatFlyHeight) or 120, 40, 350)
 end
 
--- Cất cánh thẳng đứng tới độ cao bay; trả về false nếu bị ngắt giữa chừng
-function BoatFly.Climb(boat, seat, targetY, stopConditionFn)
-    local dy = targetY - seat.Position.Y
-    if math.abs(dy) <= 8 then return true end
-    local dur = math.max(math.abs(dy) / math.clamp(tonumber(getgenv().DojoBoatClimbSpeed) or 120, 30, 250), 0.25)
-    local tw = TweenService:Create(seat, TweenInfo.new(dur, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
-        CFrame = seat.CFrame + Vector3.new(0, dy, 0),
-    })
-    tw:Play()
-    while tw.PlaybackState == Enum.PlaybackState.Playing do
-        local hum = Humanoid()
-        if (type(stopConditionFn) == "function" and stopConditionFn() == true)
-            or not hum or hum.Health <= 0 or hum.SeatPart ~= seat
-            or IsBoatBroken(boat, seat)
-        then
-            tw:Cancel()
-            return false
-        end
+-- Bộ lái chạy riêng theo từng khung hình: thuyền vẫn đi tiếp khi luồng chính đang chờ Server trả lời
+local BoatDrive = { boat = nil, seat = nil, hum = nil, conn = nil, aliveAt = 0, noclipAt = 0 }
+
+function SailPath.Point(leg)
+    local o = getgenv().DojoBoatDealerPos.Position
+    local k = SailPath.studsPerMeter
+    local near = math.clamp(tonumber(getgenv().DojoSailStartMeters) or 8000, 1000, 12000) * k
+    local far = near + math.clamp(tonumber(getgenv().DojoSailDepthMeters) or 2500, 300, 6000) * k
+    local wide = math.clamp(tonumber(getgenv().DojoSailWidthMeters) or 5000, 500, 9000) * k
+    if tonumber(getgenv().DojoSailSide) == -1 then wide = -wide end
+    -- Hướng ra khơi là -X, bên phải của mũi thuyền là -Z
+    local out = (leg == 2 or leg == 3) and far or near
+    local side = (leg == 2 or leg == 4) and wide or 0
+    return Vector3.new(o.X - out, 0, o.Z - side)
+end
+
+function BoatDrive.Stop()
+    if BoatDrive.conn then BoatDrive.conn:Disconnect() end
+    if BoatDrive.hum then
+        pcall(function() BoatDrive.hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end)
+    end
+    BoatDrive.conn, BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = nil, nil, nil, nil
+end
+
+function BoatDrive.Step(dt)
+    local boat, seat = BoatDrive.boat, BoatDrive.seat
+    if not seat or not seat.Parent or activeSailBoat ~= boat or tick() - BoatDrive.aliveAt > 30 then
+        BoatDrive.Stop()
+        return
+    end
+    BoatFly.Keep(seat)
+    local hum = Humanoid()
+    if not hum or hum.Health <= 0 or hum.SeatPart ~= seat then return end -- văng ghế: thuyền đứng yên chờ ngồi lại
+    dt = math.min(dt, 0.25)
+
+    if tick() - BoatDrive.noclipAt >= 0.15 then
+        BoatDrive.noclipAt = tick()
         SetBoatNoclip(boat)
-        BoatFly.Keep(seat)
-        seat.AssemblyLinearVelocity = Vector3.zero
-        seat.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    local pos = seat.Position
+    local flyY = BoatFly.Height()
+    local dy = flyY - pos.Y
+    local maxDy = math.clamp(tonumber(getgenv().DojoBoatClimbSpeed) or 120, 30, 250) * dt
+    local newY = pos.Y + math.clamp(dy, -maxDy, maxDy)
+
+    local target = SailPath.Point(SailPath.leg)
+    local flat = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+    if flat.Magnitude < 60 then
+        SailPath.leg = (SailPath.leg % 4) + 1
+        Reached10000mOrbit = true
+        target = SailPath.Point(SailPath.leg)
+        flat = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+    end
+    local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(-1, 0, 0)
+
+    -- Cất cánh gần đủ độ cao rồi mới lướt đi
+    local speed = math.abs(dy) > 25 and 0 or (tonumber(getgenv().DojoBoatSpeed) or 250)
+    local move = math.min(speed * dt, flat.Magnitude)
+    local newPos = Vector3.new(pos.X + dir.X * move, newY, pos.Z + dir.Z * move)
+
+    -- Xoay mũi thuyền dần dần, vừa xoay vừa chạy nên không phải dừng ở góc rẽ
+    local look = seat.CFrame.LookVector
+    local cur = math.atan2(look.Z, look.X)
+    local diff = (math.atan2(dir.Z, dir.X) - cur + math.pi) % (math.pi * 2) - math.pi
+    local ang = cur + math.clamp(diff, -2.2 * dt, 2.2 * dt)
+    seat.CFrame = CFrame.new(newPos, newPos + Vector3.new(math.cos(ang), 0, math.sin(ang)))
+    seat.AssemblyLinearVelocity = Vector3.zero
+    seat.AssemblyAngularVelocity = Vector3.zero
+end
+
+function BoatDrive.Start(boat, seat)
+    BoatDrive.aliveAt = tick()
+    if BoatDrive.conn and BoatDrive.seat == seat then return end
+    BoatDrive.Stop()
+    if activeMoveEnabled then K4CancelMoveTween() end
+    BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = boat, seat, Humanoid()
+    -- Chặn trạng thái nhảy để không tự bật khỏi ghế lái
+    pcall(function() BoatDrive.hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false) end)
+    BoatDrive.conn = RunService.Heartbeat:Connect(function(dt)
+        local ok, err = pcall(BoatDrive.Step, dt)
+        if not ok and tick() - (BoatDrive.warnAt or 0) > 5 then
+            BoatDrive.warnAt = tick()
+            warn("[BoatDrive] " .. tostring(err))
+        end
+    end)
+end
+
+-- Ngồi lại ghế ngay tại chỗ khi bị quái biển đánh văng (thuyền vẫn đang lơ lửng)
+function BoatDrive.Reseat(boat, seat, stopConditionFn)
+    if activeMoveEnabled then K4CancelMoveTween() end
+    EnsureCharacterCanTouch()
+    local deadline = tick() + 4.5
+    while tick() < deadline do
+        local hum, root = Humanoid(), HumanoidRootPart()
+        if not hum or not root or hum.Health <= 0 or IsBoatBroken(boat, seat) then return false end
+        if type(stopConditionFn) == "function" and stopConditionFn() == true then return false end
+        if hum.SeatPart == seat then return true end
+        if (root.Position - seat.Position).Magnitude > 600 then return false end
+        BoatDrive.aliveAt = tick()
+        getgenv().__DojoSuppressWaterPadUntil = tick() + 0.6
+        if hum.PlatformStand then hum.PlatformStand = false end
+        pcall(function() seat.CanTouch = true end)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = seat.CFrame * CFrame.new(0, 0.6, 0)
+        if type(firetouchinterest) == "function" then
+            pcall(function()
+                firetouchinterest(root, seat, 0)
+                firetouchinterest(root, seat, 1)
+            end)
+        end
+        pcall(function() seat:Sit(hum) end)
         task.wait(0.1)
     end
-    return true
+    return false
 end
 
 task.spawn(function()
-    while task.wait(0.3) do
-        if BoatFly.hold and tick() - BoatFly.lastAt > 1.5 then
-            BoatFly.Release(true)
+    while task.wait(0.5) do
+        if BoatFly.hold then
+            local hum = Humanoid()
+            -- Còn ngồi trên ghế thì giữ nguyên độ cao; chỉ hạ thuyền khi đã rời hẳn
+            if hum and hum.Health > 0 and hum.SeatPart == BoatFly.seat then
+                BoatFly.lastAt = tick()
+            elseif tick() - BoatFly.lastAt > 4 then
+                BoatFly.Release(true)
+            end
         end
     end
 end)
 
--- Lái thuyền tốc độ 250 thẳng từ Tiki ra mốc 10000m (9999+m), sau đó rẽ trái chạy thành vòng tròn 360 độ quanh tâm Tiki
+-- Giám sát chuyến đi. Trả về "ok" mỗi ~45 giây để luồng gọi kiểm tra nhiệm vụ, trong lúc đó thuyền vẫn chạy.
 local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
-    if type(stopConditionFn) == "function" and stopConditionFn() == true then
-        activeSailBoat = nil
-        return "stopped"
+    local function isStopped()
+        return type(stopConditionFn) == "function" and stopConditionFn() == true
     end
+    local function finish(result)
+        BoatDrive.Stop()
+        activeSailBoat = nil
+        return result
+    end
+    if isStopped() then return finish("stopped") end
 
     local boat, seat = BuyAndSitBoat(stopConditionFn)
     if not boat or not seat then
-        activeSailBoat = nil
-        if type(stopConditionFn) == "function" and stopConditionFn() == true then
-            return "stopped"
-        end
+        if isStopped() then return finish("stopped") end
+        finish("no_boat")
         task.wait(0.4)
         return "no_boat"
     end
 
-    local function HandleBrokenBoatWhileTargetNotSpawned(reasonMsg)
-        activeSailBoat = nil
+    local function handleBroken(reasonMsg)
+        finish("boat_broken")
         BlacklistedBoats[boat] = true
         NeedForceBuyNewBoat = true
         ResetSailOrbitState()
-        if type(stopConditionFn) == "function" and stopConditionFn() == true then
-            return "stopped"
-        end
-        local rNow = HumanoidRootPart()
-        local hNow = Humanoid()
+        if isStopped() then return "stopped" end
+        local rNow, hNow = HumanoidRootPart(), Humanoid()
         local dealerPos = getgenv().DojoBoatDealerPos.Position
         if hNow and hNow.Health > 0 and (not rNow or (rNow.Position - dealerPos).Magnitude > 350) then
-            SetDojoStatus(reasonMsg or "⚠️ Thuyền bị hỏng khi chưa ra Đảo Núi Lửa -> Reset về Tiki mua thuyền mới...")
+            SetDojoStatus(reasonMsg)
             ActiveSeaSailSession = false
             ResetCharacterAndWait()
         end
@@ -8399,163 +8489,19 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
 
     activeSailBoat = boat
     ActiveSeaSailSession = true
-    SetBoatNoclip(boat)
+    BoatDrive.Start(boat, seat)
 
-    local speed = tonumber(getgenv().DojoBoatSpeed) or 250
-    local originPos = getgenv().DojoBoatDealerPos.Position
-    local fallbackDist = tonumber(getgenv().DojoSailMaxDist) or 58000
-    local maxHardCapDist = 95000
-    local orbitSteps = math.clamp(math.floor(tonumber(getgenv().DojoSailOrbitSteps) or 72), 16, 180)
-    local stepAngle = (math.pi * 2) / orbitSteps
-    local orbitDir = (tonumber(getgenv().DojoSailOrbitDirection) == 1) and 1 or -1
-    local sailY = BoatFly.Height()
-    if getgenv().DojoBoatFly ~= false then
-        BoatFly.Keep(seat)
-        if math.abs(seat.Position.Y - sailY) > 8 then
-            SetDojoStatus(string.format("🛫 Thuyền đang cất cánh lên độ cao %d...", sailY))
-        end
-        if not BoatFly.Climb(boat, seat, sailY, stopConditionFn) then
-            if type(stopConditionFn) == "function" and stopConditionFn() == true then
-                return "stopped"
-            end
-            return "ok" -- nhịp sau BuyAndSitBoat tự xử lý mất ghế / thuyền hỏng / chết
-        end
-    end
+    local origin = getgenv().DojoBoatDealerPos.Position
+    local endAt = tick() + 45
+    local stallAt, stallPos = tick(), seat.Position
 
-    local flatOrigin = Vector3.new(originPos.X, sailY, originPos.Z)
-    local flatSeat = Vector3.new(seat.Position.X, sailY, seat.Position.Z)
-    local relVec = flatSeat - flatOrigin
-    local currentDist = relVec.Magnitude
+    while tick() < endAt do
+        BoatDrive.Start(boat, seat)
+        if isStopped() then return finish("stopped") end
 
-    local refOrbitR = BaseOrbitRadius10000m or fallbackDist
-    if Reached10000mOrbit and currentDist < math.max(refOrbitR - 10000, 25000) then
-        ResetSailOrbitState()
-    end
-
-    local function LockCircularOrbitAtRadius(lockedR)
-        local r = math.clamp(tonumber(lockedR) or fallbackDist, 35000, maxHardCapDist)
-        BaseOrbitRadius10000m = r
-        for i = 1, orbitSteps do
-            if (OrbitSectorRadii[i] or 0) < r then
-                OrbitSectorRadii[i] = r
-            end
-        end
-        Reached10000mOrbit = true
-    end
-
-    local compassM, is9999Plus, compassRaw = ReadGameCompassMeter(currentDist)
-
-    if not Reached10000mOrbit then
-        if compassM ~= nil then
-            if is9999Plus then
-                FirstReached9999PlusDist = FirstReached9999PlusDist or currentDist
-                if currentDist >= (FirstReached9999PlusDist + 600) then
-                    LockCircularOrbitAtRadius(currentDist)
-                end
-            elseif compassM >= 9999 then
-                FirstHit9999Dist = FirstHit9999Dist or currentDist
-                if currentDist >= (FirstHit9999Dist + 1200) then
-                    LockCircularOrbitAtRadius(currentDist)
-                end
-            end
-        elseif currentDist >= fallbackDist then
-            LockCircularOrbitAtRadius(currentDist)
-        end
-
-        if not Reached10000mOrbit and currentDist >= maxHardCapDist then
-            LockCircularOrbitAtRadius(currentDist)
-        end
-    end
-
-    local flatTarget
-    if not Reached10000mOrbit then
-        -- Tiến thẳng từ Tiki ra mốc 9999+m (10000m) trước khi bắt đầu ôm vòng tròn quanh Tiki
-        local outUnit = ((seat.Position.X <= originPos.X - 1500 or currentDist >= 26000) and currentDist > 25)
-            and relVec.Unit
-            or Vector3.new(-1, 0, 0)
-        local aimDist = (compassM ~= nil) and maxHardCapDist or (fallbackDist + 600)
-        flatTarget = flatOrigin + outUnit * aimDist
-        if type(onTickStatusFn) ~= "function" then
-            local label = compassRaw and ("La bàn: " .. compassRaw) or string.format("~%dm", math.floor(currentDist / 5.6))
-            SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m (%s)...", label))
-        end
-    else
-        local curTheta = (currentDist > 10) and math.atan2(relVec.Z, relVec.X) or math.pi
-        local progressRad = (orbitDir == -1)
-            and ((math.pi - curTheta) % (math.pi * 2))
-            or ((curTheta - math.pi) % (math.pi * 2))
-        local curStepFloat = progressRad / stepAngle
-        local wpIdx = (math.floor(curStepFloat + 0.35) % orbitSteps) + 1
-        SharedOrbitWpIndex = wpIdx
-
-        local baseR = BaseOrbitRadius10000m or fallbackDist
-        local targetRadius = math.clamp(OrbitSectorRadii[wpIdx] or baseR, baseR, maxHardCapDist)
-        local targetProgRad = wpIdx * stepAngle
-        local targetTheta = (orbitDir == -1) and (math.pi - targetProgRad) or (math.pi + targetProgRad)
-
-        flatTarget = Vector3.new(
-            originPos.X + targetRadius * math.cos(targetTheta),
-            sailY,
-            originPos.Z + targetRadius * math.sin(targetTheta)
-        )
-        if type(onTickStatusFn) ~= "function" then
-            local deg = math.floor((wpIdx / orbitSteps) * 360 + 0.5)
-            SetDojoStatus(string.format("Đã đạt %s -> Lái vòng tròn quanh Tiki (%d° | %d/%d)...",
-                compassRaw or "9999+m", deg, wpIdx, orbitSteps))
-        end
-    end
-
-    local diff = flatTarget - flatSeat
-    local stepDist = diff.Magnitude
-    if stepDist < 25 then
-        return "ok"
-    end
-    local dirUnit = diff.Unit
-
-    -- Xoay mũi thuyền mượt vào tiếp tuyến vòng tròn trước khi lướt (đặc biệt ở nhịp rẽ trái đầu tiên tại mốc 9999+m)
-    local curLook = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
-    if Reached10000mOrbit and curLook.Magnitude > 0.1 and curLook.Unit:Dot(dirUnit) < 0.85 then
-        local turnTween = TweenService:Create(
-            seat,
-            TweenInfo.new(0.22, Enum.EasingStyle.Sine, Enum.EasingDirection.Out),
-            { CFrame = CFrame.new(flatSeat, flatSeat + dirUnit) }
-        )
-        turnTween:Play()
-        task.wait(0.22)
-        if type(stopConditionFn) == "function" and stopConditionFn() == true then
-            return "stopped"
-        end
-        if not seat.Parent or IsBoatBroken(boat, seat) then
-            return HandleBrokenBoatWhileTargetNotSpawned("⚠️ Thuyền bị hỏng khi chưa ra Đảo Núi Lửa -> Reset về Tiki mua thuyền mới...")
-        end
-        flatSeat = Vector3.new(seat.Position.X, sailY, seat.Position.Z)
-        diff = flatTarget - flatSeat
-        stepDist = diff.Magnitude
-        if stepDist < 25 then
-            return "ok"
-        end
-        dirUnit = diff.Unit
-    end
-
-    local targetCF = CFrame.new(flatTarget, flatTarget + dirUnit)
-    local duration = math.max(stepDist / speed, 0.2)
-
-    local tween = TweenService:Create(seat, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = targetCF })
-    tween:Play()
-
-    local stallCheckAt = tick()
-    local stallCheckPos = Vector3.new(seat.Position.X, 0, seat.Position.Z)
-
-    while tween.PlaybackState == Enum.PlaybackState.Playing do
-        if type(stopConditionFn) == "function" and stopConditionFn() == true then
-            tween:Cancel()
-            return "stopped"
-        end
-
-        local curHum = Humanoid()
-        if not curHum or curHum.Health <= 0 then
-            tween:Cancel()
-            activeSailBoat = nil
+        local hum = Humanoid()
+        if not hum or hum.Health <= 0 then
+            finish("died")
             ActiveSeaSailSession = false
             BlacklistedBoats[boat] = true
             NeedForceBuyNewBoat = true
@@ -8564,113 +8510,60 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
             WaitCharacterReady(15)
             return "died"
         end
-
         if IsBoatBroken(boat, seat) then
-            tween:Cancel()
-            return HandleBrokenBoatWhileTargetNotSpawned("⚠️ Thuyền bị hỏng khi chưa ra Đảo Núi Lửa -> Reset về Tiki mua thuyền mới...")
+            return handleBroken("⚠️ Thuyền bị phá hỏng -> Reset về Tiki mua thuyền mới...")
         end
 
-        if curHum.SeatPart ~= seat then
-            tween:Cancel()
-            if type(stopConditionFn) == "function" and stopConditionFn() == true then
-                return "stopped"
+        if hum.SeatPart ~= seat then
+            SetDojoStatus("⚠️ Bị đánh văng khỏi ghế lái -> Ngồi lại ngay...")
+            local seated = BoatDrive.Reseat(boat, seat, stopConditionFn)
+            if isStopped() then return finish("stopped") end
+            if not seated and not IsBoatBroken(boat, seat) then
+                seated = TrySitOnBoatSeat(boat, seat, 4.0, stopConditionFn)
+                if isStopped() then return finish("stopped") end
             end
-            if IsBoatBroken(boat, seat) or not TrySitOnBoatSeat(boat, seat, 4.0, stopConditionFn) then
-                return HandleBrokenBoatWhileTargetNotSpawned("⚠️ Thuyền bị hỏng / mất ghế lái khi chưa ra đảo -> Reset về Tiki mua thuyền mới...")
+            local hNow = Humanoid()
+            if not hNow or hNow.Health <= 0 then continue end
+            if not seated then
+                return handleBroken("⚠️ Không ngồi lại được ghế lái -> Reset về Tiki mua thuyền mới...")
             end
             activeSailBoat = boat
-            SetBoatNoclip(boat)
-            break
+            stallAt, stallPos = tick(), seat.Position
+            continue
         end
 
-        SetBoatNoclip(boat)
-        if getgenv().DojoBoatFly ~= false then BoatFly.Keep(seat) end
-        seat.AssemblyLinearVelocity = Vector3.zero
-        seat.AssemblyAngularVelocity = Vector3.zero
-
-        local liveDist = (Vector3.new(seat.Position.X, sailY, seat.Position.Z) - flatOrigin).Magnitude
-        local liveM, livePlus, liveRaw = ReadGameCompassMeter(liveDist)
-
-        if not Reached10000mOrbit then
-            if liveM ~= nil then
-                if livePlus then
-                    FirstReached9999PlusDist = FirstReached9999PlusDist or liveDist
-                    if liveDist >= (FirstReached9999PlusDist + 600) then
-                        LockCircularOrbitAtRadius(liveDist)
-                        tween:Cancel()
-                        break
-                    end
-                elseif liveM >= 9999 then
-                    FirstHit9999Dist = FirstHit9999Dist or liveDist
-                    if liveDist >= (FirstHit9999Dist + 1200) then
-                        LockCircularOrbitAtRadius(liveDist)
-                        tween:Cancel()
-                        break
-                    end
-                else
-                    FirstReached9999PlusDist = nil
-                    FirstHit9999Dist = nil
-                end
-            elseif liveDist >= fallbackDist then
-                LockCircularOrbitAtRadius(liveDist)
-                tween:Cancel()
-                break
-            end
-
-            if not Reached10000mOrbit and liveDist >= maxHardCapDist then
-                LockCircularOrbitAtRadius(liveDist)
-                tween:Cancel()
-                break
-            end
-        else
-            -- Nếu ở góc nào quanh Tiki (VD phía sau đảo Hydra) làm la bàn tụt dưới 9999+m -> tự nới bán kính cung đó ra xa hơn
-            if liveM ~= nil and not livePlus and liveM < 9999 then
-                local baseR = BaseOrbitRadius10000m or fallbackDist
-                local curTargetR = OrbitSectorRadii[SharedOrbitWpIndex] or baseR
-                if curTargetR < (liveDist + 1200) and curTargetR < (maxHardCapDist - 100) then
-                    local needExtra = math.clamp((10000 - liveM) * 5.8 + 1200, 1500, 26000)
-                    local newR = math.min(math.max(liveDist + needExtra, baseR + 1500), maxHardCapDist)
-                    for off = -2, 10 do
-                        local idx = ((SharedOrbitWpIndex - 1 + off) % orbitSteps) + 1
-                        local w = (off <= 3) and 1.0 or math.max(0, 1.0 - (off - 3) / 7.0)
-                        local candR = baseR + (newR - baseR) * w
-                        if candR > (OrbitSectorRadii[idx] or baseR) then
-                            OrbitSectorRadii[idx] = candR
-                        end
-                    end
-                    tween:Cancel()
-                    break
-                end
-            end
+        local dist = Vector2.new(seat.Position.X - origin.X, seat.Position.Z - origin.Z).Magnitude
+        local liveM, livePlus, liveRaw = ReadGameCompassMeter(dist)
+        -- Tự chỉnh tỉ lệ studs/mét theo la bàn (nếu đọc được số) trên đoạn chạy thẳng ra
+        if not Reached10000mOrbit and liveM and not livePlus and liveM >= 2000 and liveM < 9000 then
+            local k = dist / liveM
+            if k >= 5.0 and k <= 6.6 then SailPath.studsPerMeter = k end
         end
 
         if type(onTickStatusFn) == "function" then
-            local displayDist = (liveM ~= nil) and (liveM * 4.0) or (liveDist * (4.0 / 5.8))
-            local quadrantIdx = math.clamp(math.floor(((SharedOrbitWpIndex - 1) / orbitSteps) * 4) + 1, 1, 4)
-            onTickStatusFn(seat, Reached10000mOrbit, displayDist, quadrantIdx, liveRaw)
+            onTickStatusFn(seat, Reached10000mOrbit, (dist / SailPath.studsPerMeter) * 4.0, SailPath.leg, liveRaw)
+        else
+            SetDojoStatus(string.format("Đang lái thuyền bay: chặng %d/4 (cách Tiki ~%dm)", SailPath.leg, math.floor(dist / SailPath.studsPerMeter)))
         end
 
-        if tick() - stallCheckAt >= 5.0 then
-            local nowFlat = Vector3.new(seat.Position.X, 0, seat.Position.Z)
-            local moved = (nowFlat - stallCheckPos).Magnitude
-            stallCheckPos = nowFlat
-            stallCheckAt = tick()
-            if stepDist > 120 and moved < 12 then
-                BoatStallStrikes = BoatStallStrikes + 1
-                tween:Cancel()
-                if BoatStallStrikes >= 3 then
-                    BoatStallStrikes = 0
-                    return HandleBrokenBoatWhileTargetNotSpawned("⚠️ Thuyền bị kẹt cứng 15s khi chưa ra đảo -> Reset về Tiki mua thuyền mới...")
-                end
-                break
-            else
+        if tick() - stallAt >= 3 then
+            local moved = (seat.Position - stallPos).Magnitude
+            stallAt, stallPos = tick(), seat.Position
+            if moved >= 12 then
                 BoatStallStrikes = 0
+            else
+                BoatStallStrikes = BoatStallStrikes + 1
+                if BoatStallStrikes >= 5 then
+                    BoatStallStrikes = 0
+                    return handleBroken("⚠️ Thuyền bị kẹt cứng 15s -> Reset về Tiki mua thuyền mới...")
+                end
+                -- Đứng dậy ngồi lại để lấy lại quyền điều khiển thuyền
+                hum.Sit = false
+                task.wait(0.15)
             end
         end
-
         task.wait(0.15)
     end
-
     return "ok"
 end
 
@@ -8684,9 +8577,9 @@ local function SailForSeaEvents()
             function(_, inOrbit, displayDist, wpIdx, liveRaw)
                 local mStr = liveRaw or (tostring(math.floor(displayDist / 4.0)) .. "m")
                 if inOrbit then
-                    SetDojoStatus(string.format("La bàn %s -> Chạy vòng tròn quanh Tiki tìm sự kiện biển (cung %d/4)...", mStr, wpIdx))
+                    SetDojoStatus(string.format("La bàn %s -> Chạy đường chéo tìm sự kiện biển (chặng %d/4)...", mStr, wpIdx))
                 else
-                    SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m (La bàn: %s)...", mStr))
+                    SetDojoStatus(string.format("Đang lái thuyền bay ra mốc 8000m (La bàn: %s)...", mStr))
                 end
             end
         )
@@ -8752,7 +8645,7 @@ local function RunGreenBeltSea6(belt, displayBelt)
         local readyToClaim = false
 
         SetDojoProgress(displayBelt, 0, targetSeconds)
-        SetDojoStatus("Chuẩn bị mua thuyền tiến ra mốc 9999+m (Biển 6)...")
+        SetDojoStatus("Chuẩn bị mua thuyền tiến ra mốc 8000m (Biển 6)...")
 
         while elapsedInSea6 < targetSeconds and not HasDojoItem(belt.itemName) and not readyToClaim do
             lastTick = tick()
@@ -8773,9 +8666,9 @@ local function RunGreenBeltSea6(belt, displayBelt)
                         local secs = remain % 60
                         SetDojoProgress(displayBelt, math.floor(elapsedInSea6), targetSeconds)
                         SetDojoStatus(string.format("%s (%s) | Biển 6 còn %02d:%02d",
-                            inOrbit and "Chạy vòng 9999+m" or "Tiến thẳng ra 9999+m", mStr, mins, secs))
+                            inOrbit and "Chạy đường chéo ngoài 8000m" or "Tiến thẳng ra mốc 8000m", mStr, mins, secs))
                     else
-                        SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m (La bàn: %s)...", mStr))
+                        SetDojoStatus(string.format("Đang lái thuyền bay ra mốc 8000m (La bàn: %s)...", mStr))
                     end
 
                     if now - lastQuestPoll >= 15 then
@@ -14195,9 +14088,9 @@ do
                     function(_, inOrbit, displayDist, wpIdx, liveRaw)
                         local mStr = liveRaw or (tostring(math.floor(displayDist / 4.0)) .. "m")
                         if inOrbit then
-                            SetDojoStatus(string.format("🦈 [Đai Đỏ] La bàn %s -> Chạy vòng tìm Terrorshark (góc %d/4)...", mStr, wpIdx))
+                            SetDojoStatus(string.format("🦈 [Đai Đỏ] La bàn %s -> Chạy đường chéo tìm Terrorshark (chặng %d/4)...", mStr, wpIdx))
                         else
-                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền bay ra 9999+m tìm Terrorshark (%s)...", mStr))
+                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền bay ra mốc 8000m tìm Terrorshark (%s)...", mStr))
                         end
                     end
                 )
@@ -23189,7 +23082,16 @@ local RunBlackBeltVolcano = (function()
 
             if not islandReady then
                 SetVolcanoLavaProtection(nil, false)
-                if GetMaterialCount("Volcanic Magnet", true) < 1 then
+                local magnetNow = GetMaterialCount("Volcanic Magnet", true)
+                -- Đang chạy ngoài biển: kho đồ có thể đọc hụt, kiểm tra lại trước khi bỏ thuyền
+                for _ = 1, 3 do
+                    if magnetNow >= 1 or not activeSailBoat then break end
+                    task.wait(0.7)
+                    magnetNow = GetMaterialCount("Volcanic Magnet", true)
+                end
+                if magnetNow < 1 then
+                    BoatDrive.Stop()
+                    activeSailBoat = nil
                     if not EnsureVolcanicMagnet() then
                         task.wait(1)
                         continue
@@ -23214,9 +23116,9 @@ local RunBlackBeltVolcano = (function()
                                 GetMaterialCount("Dragon Egg", false), targetEggs)
                             or "tìm Đảo Núi Lửa"
                         if inOrbit then
-                            SetDojoStatus(string.format("La bàn %s -> Chạy vòng %s (góc %d/4)...", mStr, note, wpIdx))
+                            SetDojoStatus(string.format("La bàn %s -> Chạy đường chéo %s (chặng %d/4)...", mStr, note, wpIdx))
                         else
-                            SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m %s (%s)...", note, mStr))
+                            SetDojoStatus(string.format("Đang lái thuyền bay ra mốc 8000m %s (%s)...", note, mStr))
                         end
                     end
                 )
@@ -29228,9 +29130,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         function(_, inOrbit, displayDist, wpIdx, liveRaw)
                             local mStr = liveRaw or (tostring(math.floor(displayDist / 4.0)) .. "m")
                             if inOrbit then
-                                SetDojoStatus(string.format("🐉 [Draco V3] La bàn %s -> Chạy vòng tìm Terrorshark (góc %d/4)...", mStr, wpIdx))
+                                SetDojoStatus(string.format("🐉 [Draco V3] La bàn %s -> Chạy đường chéo tìm Terrorshark (chặng %d/4)...", mStr, wpIdx))
                             else
-                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền bay ra 9999+m tìm Terrorshark (%s)...", mStr))
+                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền bay ra mốc 8000m tìm Terrorshark (%s)...", mStr))
                             end
                         end
                     )
