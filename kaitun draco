@@ -8000,6 +8000,7 @@ local BoatLearn = {
     boughtAt = setmetatable({}, { __mode = "k" }),
     failBuys = 0,
     lastDumpAt = -999,
+    seatOf = setmetatable({}, { __mode = "k" }),       -- ghế lái tìm được sau khi tới bánh lái
 }
 
 function BoatLearn.Reason(boat, seat)
@@ -8152,6 +8153,8 @@ do
 end
 
 function BoatLearn.Seat(boat)
+    local known = BoatLearn.seatOf[boat]
+    if known and known.Parent then return known end
     local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
     if seat then return seat end
     local first = nil
@@ -8165,6 +8168,39 @@ function BoatLearn.Seat(boat)
         end
     end
     return first
+end
+
+-- Bánh lái (Update 31 thay ghế lái bằng SteeringWheelRig)
+function BoatLearn.Helm(boat)
+    local rig = boat:FindFirstChild("SteeringWheelRig", true)
+    if not rig then
+        for _, d in ipairs(boat:GetDescendants()) do
+            local low = string.lower(d.Name)
+            if (d:IsA("Model") or d:IsA("BasePart")) and (low:find("steer", 1, true) or low:find("helm", 1, true)) then
+                rig = d
+                break
+            end
+        end
+    end
+    if not rig then return nil, nil end
+    local ok, cf = pcall(function() return rig:IsA("Model") and rig:GetPivot() or rig.CFrame end)
+    return rig, ok and cf or nil
+end
+
+function BoatLearn.Alive(boat)
+    local hp = boat:FindFirstChild("Humanoid")
+    return not (hp and hp:IsA("ValueBase") and tonumber(hp.Value) and tonumber(hp.Value) <= 0)
+end
+
+-- Thuyền của mình, còn máu, nhưng chưa thấy ghế lái
+function BoatLearn.Seatless(nearPos)
+    for _, b in ipairs(BoatLearn.List(false)) do
+        if not BlacklistedBoats[b] and BoatLearn.Owner(b) == true and BoatLearn.Alive(b) and not BoatLearn.Seat(b) then
+            local ok, p = pcall(function() return b:GetPivot().Position end)
+            if ok and (p - nearPos).Magnitude <= 1000 then return b end
+        end
+    end
+    return nil
 end
 
 -- Model ngoài cùng chứa vật thể này (đi xuyên qua Folder trung gian)
@@ -8315,7 +8351,7 @@ local function HasMyBrokenBoatInWorkspace()
     for _, boat in ipairs(BoatLearn.List(false)) do
         if BoatLearn.Owner(boat) == true then
             local seat = BoatLearn.Seat(boat)
-            if BlacklistedBoats[boat] or not seat or IsBoatBroken(boat, seat) then
+            if BlacklistedBoats[boat] or not BoatLearn.Alive(boat) or (seat and IsBoatBroken(boat, seat)) then
                 return true
             end
         end
@@ -8462,6 +8498,165 @@ local function TrySitOnBoatSeat(boat, seat, timeoutSec, stopConditionFn)
     return (hum ~= nil and hum.SeatPart == seat and not IsBoatBroken(boat, seat))
 end
 
+-- Thuyền Update 31 không có ghế trong model: tới tận bánh lái, bấm nút lái, chờ ghế xuất hiện.
+-- Không được thì in cấu trúc bánh lái và chờ người chơi tự lên lái để học cách game cho lái. KHÔNG mua thêm thuyền.
+function BoatLearn.FindSeat(boat, stopFn)
+    local function stopped() return type(stopFn) == "function" and stopFn() == true end
+    local function seated()
+        local hum = Humanoid()
+        local part = hum and hum.SeatPart
+        if part then
+            BoatLearn.seatOf[boat] = part
+            return part
+        end
+        return BoatLearn.Seat(boat)
+    end
+    local function say(lines)
+        for _, line in ipairs(lines) do print("[THUYEN]", line) end
+        BoatLearn.report = (BoatLearn.report and BoatLearn.report .. "\n" or "") .. table.concat(lines, "\n")
+        if #BoatLearn.report > 12000 then BoatLearn.report = BoatLearn.report:sub(-12000) end
+        if getgenv().KaitunLog then getgenv().KaitunLog(table.concat(lines, "\n")) end
+        if type(setclipboard) == "function" then pcall(setclipboard, BoatLearn.report) end
+    end
+    local found = seated()
+    if found then return found end
+
+    local rig, helmCF = BoatLearn.Helm(boat)
+    if not helmCF then
+        local ok, cf = pcall(function() return boat:GetPivot() end)
+        if not ok then return nil end
+        helmCF = cf
+    end
+    SetDojoStatus("Đã nhận ra thuyền " .. boat.Name .. " -> đang tới bánh lái...")
+    getgenv().__DojoSuppressWaterPadUntil = tick() + 12
+    TweenTo(helmCF * CFrame.new(0, 5, 0), 250, false, stopped)
+    K4CancelMoveTween()
+    EnsureCharacterCanTouch()
+
+    -- 1) Đứng cạnh bánh lái, bấm mọi nút lái có trên thuyền, chờ ghế xuất hiện
+    local endAt, pressAt = tick() + 8, 0
+    while tick() < endAt do
+        if stopped() or not boat.Parent then return nil end
+        found = seated()
+        if found then
+            say({ "Da thay ghe lai: " .. found:GetFullName() .. ":" .. found.ClassName })
+            return found
+        end
+        local root = HumanoidRootPart()
+        if not root then return nil end
+        rig, helmCF = BoatLearn.Helm(boat)
+        if helmCF and (root.Position - helmCF.Position).Magnitude > 12 then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = helmCF * CFrame.new(0, 4, 0)
+        end
+        if tick() - pressAt > 1.5 then
+            pressAt = tick()
+            for _, d in ipairs(boat:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and type(fireproximityprompt) == "function" then
+                    pcall(fireproximityprompt, d)
+                elseif d:IsA("ClickDetector") and rig and d:IsDescendantOf(rig) and type(fireclickdetector) == "function" then
+                    pcall(fireclickdetector, d)
+                end
+            end
+        end
+        task.wait(0.2)
+    end
+
+    -- 2) In cấu trúc bánh lái
+    local lines = { "=== BANH LAI " .. boat.Name .. " ===" }
+    local function names(title, list, cap)
+        local seen, out = {}, {}
+        for _, d in ipairs(list) do
+            local key = d.Name .. ":" .. d.ClassName
+            if not seen[key] then
+                seen[key] = true
+                if #out < cap then out[#out + 1] = key end
+            end
+        end
+        lines[#lines + 1] = title .. (#out > 0 and table.concat(out, ", ") or "(khong co)")
+    end
+    names("Trong banh lai: ", rig and rig:GetDescendants() or {}, 25)
+    if rig then
+        local attrs = {}
+        for k, v in pairs(rig:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+        if #attrs > 0 then lines[#lines + 1] = "attr banh lai: " .. table.concat(attrs, ", ") end
+    end
+    local direct, special = {}, {}
+    for _, d in ipairs(boat:GetChildren()) do direct[#direct + 1] = d end
+    for _, d in ipairs(boat:GetDescendants()) do
+        if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+            or d:IsA("Constraint") or d:IsA("BodyMover") or d:IsA("BillboardGui") then
+            special[#special + 1] = d
+        end
+    end
+    names("Con cua thuyen: ", direct, 30)
+    names("Nut/luc: ", special, 20)
+    local body = boat.PrimaryPart or boat:FindFirstChildWhichIsA("BasePart", true)
+    if body then
+        lines[#lines + 1] = "Than: " .. body.Name .. " Anchored=" .. tostring(body.Anchored) .. " goc=" .. tostring(body.AssemblyRootPart)
+    end
+    local remotes = {}
+    pcall(function()
+        for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("ModuleScript") or d:IsA("UnreliableRemoteEvent") then
+                local low = string.lower(d.Name)
+                if low:find("boat", 1, true) or low:find("helm", 1, true) or low:find("steer", 1, true) or low:find("sail", 1, true) then
+                    remotes[#remotes + 1] = d
+                end
+            end
+        end
+    end)
+    names("Remote/Module: ", remotes, 30)
+    say(lines)
+
+    -- 3) Chờ người chơi tự bấm lái, ghi lại những gì thay đổi
+    local function snap()
+        local t = {}
+        local hum, root, char = Humanoid(), HumanoidRootPart(), LocalPlayer.Character
+        if hum then
+            t["hum.Sit"] = tostring(hum.Sit)
+            t["hum.State"] = tostring(hum:GetState())
+            t["hum.PlatformStand"] = tostring(hum.PlatformStand)
+        end
+        if root then t["root.Anchored"] = tostring(root.Anchored) end
+        for label, inst in pairs({ char = char, boat = boat, plr = LocalPlayer }) do
+            for k, v in pairs(inst:GetAttributes()) do t[label .. "@" .. k] = tostring(v) end
+        end
+        return t
+    end
+    local base, changes, order = snap(), {}, {}
+    local function note(text)
+        if not changes[text] and #order < 40 then
+            changes[text] = true
+            order[#order + 1] = text
+        end
+    end
+    local conns = {}
+    for label, inst in pairs({ char = LocalPlayer.Character, boat = boat }) do
+        conns[#conns + 1] = inst.DescendantAdded:Connect(function(d)
+            if d:IsA("JointInstance") or d:IsA("Constraint") or d:IsA("WeldConstraint") or d:IsA("Seat") or d:IsA("VehicleSeat")
+                or d:IsA("BodyMover") or d:IsA("ValueBase") or d:IsA("ProximityPrompt") then
+                note("them " .. label .. ": " .. d.Name .. ":" .. d.ClassName)
+            end
+        end)
+    end
+    endAt = tick() + 60
+    while tick() < endAt and boat.Parent and not stopped() do
+        SetDojoStatus(string.format("👉 Bạn hãy TỰ BẤM LÁI thuyền và chạy vài giây (còn %ds) để script học", math.ceil(endAt - tick())))
+        getgenv().__DojoSuppressWaterPadUntil = tick() + 2
+        found = seated()
+        if found then break end
+        for k, v in pairs(snap()) do
+            if base[k] ~= v then note(k .. ": " .. tostring(base[k]) .. " -> " .. v) end
+        end
+        task.wait(0.5)
+    end
+    for _, c in ipairs(conns) do c:Disconnect() end
+    table.insert(order, 1, "=== KHI TU LAI === ghe=" .. (found and (found:GetFullName() .. ":" .. found.ClassName) or "KHONG CO"))
+    say(order)
+    return found
+end
+
 local MANSION_PORTAL_FOR_TIKI = Vector3.new(-12471.169921875, 374.94024658203125, -7551.677734375)
 
 local function BuyAndSitBoat(stopConditionFn)
@@ -8484,7 +8679,10 @@ local function BuyAndSitBoat(stopConditionFn)
         ResetSailOrbitState()
     end
 
-    if not boat or not seat then
+    -- Đã có thuyền nhưng chưa thấy ghế: dùng lại chiếc đó, không mua thêm
+    local seatless = not boat and BoatLearn.Seatless(root.Position) or nil
+
+    if not seatless and (not boat or not seat) then
         activeSailBoat = nil
         ResetSailOrbitState()
 
@@ -8563,9 +8761,26 @@ local function BuyAndSitBoat(stopConditionFn)
                 BoatLearn.boughtAt[b] = tick()
                 BoatLearn.failBuys = 0
                 boat, seat = b, s
+            elseif tick() - buyAt >= 2 then
+                seatless = BoatLearn.Seatless(dealerCF.Position)
             end
-        until (boat and seat) or tick() >= deadline
+        until (boat and seat) or seatless or tick() >= deadline
         BoatLearn.Unwatch()
+    end
+
+    if seatless then
+        BoatLearn.failBuys = 0
+        BoatLearn.mine[seatless] = true
+        NeedForceBuyNewBoat = false
+        local okSeat, s = pcall(BoatLearn.FindSeat, seatless, stopConditionFn)
+        if not okSeat then warn("[THUYEN] loi: " .. tostring(s)) end
+        if not okSeat or not s then
+            SetDojoStatus("Đã có thuyền nhưng chưa biết cách lái -> giữ thuyền, không mua thêm")
+            task.wait(3)
+            return nil, nil
+        end
+        BoatLearn.boughtAt[seatless] = tick()
+        boat, seat = seatless, s
     end
 
     if not boat or not seat then
