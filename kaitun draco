@@ -18687,7 +18687,6 @@ local RunBlackBeltVolcano = (function()
 
     local lavaEscapeUntil = 0
     local lavaEscapeTargetPos = nil
-    local climbingOverPeakUntil = 0
     local ActiveLavaFlightFloorY = 0
     local ActiveLavaFlightFloorUntil = 0
     local ActiveLavaOutwardPush = 0
@@ -18969,7 +18968,7 @@ local RunBlackBeltVolcano = (function()
                 outUnit = fv.Unit
             end
         end
-        local safeR = math.max(curR + 18, 62)
+        local safeR = math.max(curR + 18, 96)
         local baseCenter = volcanoCenter or root.Position
         local safeY = math.max(root.Position.Y + 26, (peakY or (baseCenter.Y + 160)) + 26)
         local escapePos = Vector3.new(
@@ -19395,6 +19394,46 @@ local RunBlackBeltVolcano = (function()
         return standCF, outDir, rockAimPos, closeAoeCF, cooldownCF
     end
 
+    -- Tìm đường quanh núi lửa: KHÔNG bao giờ bay xuyên lòng núi hay băng ngang miệng hố dung nham.
+    -- Trả về nil nếu bay thẳng được, hoặc điểm trung gian nằm trên vành an toàn ngoài sườn núi.
+    local function PlanVolcanoDetour(from, to, center, peakY)
+        local baseY = center.Y
+        local topY = math.max(peakY or (baseY + 165), baseY + 80)
+        local function coneR(y)
+            return 116.0 - math.clamp((y - baseY) / (topY - baseY), 0, 1) * 56.0
+        end
+        local ax, az = from.X - center.X, from.Z - center.Z
+        local bx, bz = to.X - center.X, to.Z - center.Z
+        local curR, tgtR = math.sqrt(ax * ax + az * az), math.sqrt(bx * bx + bz * bz)
+
+        local blocked = false
+        for i = 1, 11 do
+            local t = i / 12
+            local x, z, y = ax + (bx - ax) * t, az + (bz - az) * t, from.Y + (to.Y - from.Y) * t
+            if math.sqrt(x * x + z * z) < math.min(coneR(y) + 8.0, curR + (tgtR - curR) * t - 6.0) then
+                blocked = true
+                break
+            end
+        end
+        if not blocked then return nil end
+
+        local curAng, tgtAng = math.atan2(az, ax), math.atan2(bz, bx)
+        if curR < 1 then curAng = tgtAng end
+        local dAng = (tgtAng - curAng + math.pi) % (math.pi * 2) - math.pi
+        local cruiseY = math.clamp(math.max(from.Y, baseY + 52), baseY + 52, math.max(topY - 8, baseY + 60))
+        local ringR = math.max(coneR(math.min(cruiseY, to.Y)) + 26.0, 96.0)
+
+        local ang, y
+        if math.abs(dAng) <= 0.30 then
+            ang, y = tgtAng, math.max(to.Y, baseY + 20)
+        elseif curR < ringR - 10.0 then
+            ang, y = curAng, cruiseY -- lùi thẳng ra ngoài trước khi vòng
+        else
+            ang, y = curAng + math.clamp(dAng, -0.45, 0.45), cruiseY
+        end
+        return Vector3.new(center.X + math.cos(ang) * ringR, y, center.Z + math.sin(ang) * ringR)
+    end
+
     local function MoveVolcanoSafe(targetCF, volcanoCenter, peakY, speed, extraOpts)
         local root = HumanoidRootPart()
         if not root or typeof(targetCF) ~= "CFrame" then return end
@@ -19484,6 +19523,9 @@ local RunBlackBeltVolcano = (function()
             if lavaBoostActive then
                 minCruiseY = math.max(minCruiseY or -1e9, ActiveLavaFlightFloorY)
             end
+            if minCruiseY and volcanoCenter and PlanVolcanoDetour(root.Position, targetCF.Position, volcanoCenter, peakY) then
+                minCruiseY = nil
+            end
             if minCruiseY then
                 minCruiseY = math.min(minCruiseY, math.max(root.Position.Y, targetCF.Position.Y) + 20.0)
                 if root.Position.Y < (minCruiseY - 1.5) then
@@ -19512,91 +19554,18 @@ local RunBlackBeltVolcano = (function()
         end
 
         local distToTarget = (root.Position - targetCF.Position).Magnitude
-        local safeOverPeakY = (peakY or 190) + 38
-
-        if volcanoCenter and distToTarget > 20 and not (type(extraOpts) == "table" and extraOpts.Follow == true) then
-            local curFlat = Vector2.new(root.Position.X - volcanoCenter.X, root.Position.Z - volcanoCenter.Z)
-            local tgtFlat = Vector2.new(targetCF.Position.X - volcanoCenter.X, targetCF.Position.Z - volcanoCenter.Z)
-            local curR, tgtR = curFlat.Magnitude, tgtFlat.Magnitude
-            local cosAng = (curR > 8 and tgtR > 8) and math.clamp(curFlat.Unit:Dot(tgtFlat.Unit), -1, 1) or 1
-
-            -- Nếu đã ở cao hơn đỉnh núi lửa: bay ngang trên không tới thẳng hướng mục tiêu rồi mới hạ độ cao
-            if root.Position.Y >= (safeOverPeakY - 6) then
-                climbingOverPeakUntil = 0
-                if cosAng < 0.55 and Vector2.new(root.Position.X - targetCF.Position.X, root.Position.Z - targetCF.Position.Z).Magnitude > 28 then
-                    local highAlignPos = Vector3.new(targetCF.Position.X, safeOverPeakY + 4, targetCF.Position.Z)
-                    module:topos(SafeLookCFrame(highAlignPos, targetCF.Position), {
-                        Speed = moveSpd,
-                        AllowBoostSpeed = allowBoost,
-                        ArrivalDistance = 8,
-                        TargetResponsiveness = 46,
-                        Acceleration = 2600,
-                        Deceleration = 2800,
-                    })
-                    return
-                end
-            else
-                local seg = tgtFlat - curFlat
-                local segLenSq = seg.X * seg.X + seg.Y * seg.Y
-                local tProj = (segLenSq > 25) and math.clamp(-(curFlat.X * seg.X + curFlat.Y * seg.Y) / segLenSq, 0, 1) or 0
-                local closestPt = curFlat + seg * tProj
-
-                -- Tính bán kính nón núi lửa động theo độ cao (đỉnh hẹp ~46 studs, chân rộng ~116 studs) để không kẹt quỹ đạo khi tiếp cận lỗ ở sườn cao
-                local baseY = volcanoCenter.Y
-                local topY = math.max(peakY or (baseY + 165), baseY + 80)
-                local avgY = (root.Position.Y + targetCF.Position.Y) * 0.5
-                local hAlpha = math.clamp((avgY - baseY) / (topY - baseY), 0, 1)
-                local estConeRadiusAtY = 116.0 - (hAlpha * 68.0)
-                local coneBlockRadius = math.min(estConeRadiusAtY, math.min(curR, tgtR) - 4.0)
-
-                -- Chỉ vòng qua sườn/đỉnh núi khi góc lệch quanh tâm núi > ~52 độ (cosAng < 0.62); nếu đã ở cùng sườn núi thì bay thẳng vào điểm ném chiêu
-                local crossesCone = (cosAng < 0.62) and (
-                    (tProj > 0.08 and tProj < 0.92 and closestPt.Magnitude < math.max(coneBlockRadius, 44.0))
-                    or (cosAng < 0.30 and math.min(curR, tgtR) < (estConeRadiusAtY + 22.0))
-                )
-
-                if crossesCone then
-                    if tick() < climbingOverPeakUntil or (curR < 88 and cosAng < 0.25) or avgY >= (topY - 48) then
-                        climbingOverPeakUntil = tick() + 0.75
-                        local outVec = (curR > 1) and Vector3.new(curFlat.X / curR, 0, curFlat.Y / curR) or Vector3.new(0, 0, 1)
-                        local skyR = math.max(curR + 16, estConeRadiusAtY + 18, 76)
-                        local skyPos = Vector3.new(
-                            volcanoCenter.X + outVec.X * skyR,
-                            safeOverPeakY + 6,
-                            volcanoCenter.Z + outVec.Z * skyR
-                        )
-                        module:topos(SafeLookCFrame(skyPos, targetCF.Position), {
-                            Speed = moveSpd,
-                            AllowBoostSpeed = allowBoost,
-                            ArrivalDistance = 8,
-                            TargetResponsiveness = 50,
-                            Acceleration = 2800,
-                            Deceleration = 3000,
-                        })
-                        return
-                    end
-
-                    local curAng = math.atan2(curFlat.Y, curFlat.X)
-                    local tgtAng = math.atan2(tgtFlat.Y, tgtFlat.X)
-                    local dAng = (tgtAng - curAng + math.pi) % (math.pi * 2) - math.pi
-                    local stepAng = curAng + math.clamp(dAng, -0.62, 0.62)
-                    local orbitR = math.max(curR + 12.0, tgtR + 12.0, estConeRadiusAtY + 26.0)
-                    local wpY = math.max(root.Position.Y, targetCF.Position.Y, volcanoCenter.Y + 52)
-                    local arcPos = Vector3.new(
-                        volcanoCenter.X + math.cos(stepAng) * orbitR,
-                        wpY,
-                        volcanoCenter.Z + math.sin(stepAng) * orbitR
-                    )
-                    module:topos(SafeLookCFrame(arcPos, targetCF.Position), {
-                        Speed = moveSpd,
-                        AllowBoostSpeed = allowBoost,
-                        ArrivalDistance = 7,
-                        TargetResponsiveness = 50,
-                        Acceleration = 2800,
-                        Deceleration = 3000,
-                    })
-                    return
-                end
+        if volcanoCenter and distToTarget > 20 and not isFollowMove then
+            local via = PlanVolcanoDetour(root.Position, targetCF.Position, volcanoCenter, peakY)
+            if via then
+                module:topos(SafeLookCFrame(via, targetCF.Position), {
+                    Speed = moveSpd,
+                    AllowBoostSpeed = allowBoost,
+                    ArrivalDistance = 5,
+                    TargetResponsiveness = 58,
+                    Acceleration = 3200,
+                    Deceleration = 3400,
+                })
+                return
             end
         end
 
@@ -21853,9 +21822,21 @@ local RunBlackBeltVolcano = (function()
     local GolemPin = {
         placed = setmetatable({}, { __mode = "k" }),
         slip = setmetatable({}, { __mode = "k" }),
+        nearFail = setmetatable({}, { __mode = "k" }),
+        freeUntil = setmetatable({}, { __mode = "k" }),
+        skipUntil = setmetatable({}, { __mode = "k" }), -- Golem ảo / đánh không mất máu: tạm bỏ hẳn để đi vá lỗ
     }
 
+    function GolemPin.IsSkipped(mob)
+        local t = GolemPin.skipUntil[mob]
+        return t ~= nil and tick() < t
+    end
+
     function GolemPin.Hold(mob, hum, hrp, holdPos, dRoot)
+        if GolemPin.freeUntil[mob] and tick() < GolemPin.freeUntil[mob] then
+            GolemPin.placed[mob] = nil
+            return
+        end
         if GolemStopCFramePin[mob] or not holdPos then
             CombatState.PrepareBroughtMob(mob, hum, hrp)
             return
@@ -21873,6 +21854,15 @@ local RunBlackBeltVolcano = (function()
                 return
             end
             slip = 2
+            -- Đứng sát mà Server vẫn giật lại nhiều lần: thả ra 6 giây để đánh đúng vị trí thật
+            GolemPin.nearFail[mob] = (GolemPin.nearFail[mob] or 0) + 1
+            if GolemPin.nearFail[mob] >= 3 then
+                GolemPin.nearFail[mob] = 0
+                GolemPin.freeUntil[mob] = tick() + 6
+                GolemPin.placed[mob] = nil
+                GolemPin.slip[mob] = 0
+                return
+            end
         end
         GolemPin.slip[mob] = slip
         CombatState.PrepareBroughtMob(mob, hum, hrp)
@@ -22331,7 +22321,7 @@ local RunBlackBeltVolcano = (function()
         if enemies then
             for _, mob in ipairs(enemies:GetChildren()) do
                 local okMob, _, hrp, estPos = IsVolcanoMobStreamAware(mob, relicPos)
-                if okMob then
+                if okMob and not GolemPin.IsSkipped(mob) then
                     local gPos = (hrp and hrp.Position) or GolemTrueSpawnPos[mob] or estPos or relicPos
                     if gPos and (not relicPos or (gPos - relicPos).Magnitude <= 1500) then
                         GolemFirstSeenAt[mob] = GolemFirstSeenAt[mob] or now
@@ -22370,7 +22360,7 @@ local RunBlackBeltVolcano = (function()
                 LastRsGolemScanAt = now
                 CachedRsGolem = nil
                 for _, mob in ipairs(ReplicatedStorage:GetChildren()) do
-                    if mob:IsA("Model") then
+                    if mob:IsA("Model") and not GolemPin.IsSkipped(mob) then
                         local okRs, _, hrpRs, estPosRs = IsVolcanoMobStreamAware(mob, relicPos)
                         local gPosRs = (hrpRs and hrpRs.Position) or estPosRs or relicPos
                         if okRs and gPosRs and (not relicPos or (gPosRs - relicPos).Magnitude <= 1500) then
@@ -22380,7 +22370,7 @@ local RunBlackBeltVolcano = (function()
                     end
                 end
             end
-            if CachedRsGolem and CachedRsGolem.Parent == ReplicatedStorage then
+            if CachedRsGolem and CachedRsGolem.Parent == ReplicatedStorage and not GolemPin.IsSkipped(CachedRsGolem) then
                 local okRs, _, hrpRs, estPosRs = IsVolcanoMobStreamAware(CachedRsGolem, relicPos)
                 local gPosRs = (hrpRs and hrpRs.Position) or estPosRs or relicPos
                 if okRs and gPosRs then
@@ -23324,7 +23314,6 @@ local RunBlackBeltVolcano = (function()
                 GolemStopCFramePin = setmetatable({}, { __mode = "k" })
                 lavaEscapeUntil = 0
                 lavaEscapeTargetPos = nil
-                climbingOverPeakUntil = 0
                 ActiveLavaFlightFloorY = 0
                 ActiveLavaFlightFloorUntil = 0
                 ActiveLavaOutwardPush = 0
@@ -23452,11 +23441,12 @@ local RunBlackBeltVolcano = (function()
                 local trackedGolemSecondFixed = false
                 local trackedGolemUnclustered = false
                 local trackedGolemUnpinned = false
+                local ghostGolemSec = 0
                 local golemHoverY = 12.5
                 local lastCombatTick = tick()
 
                 local function IsMidwayGolemAlive(mob, refRelicPos, checkTick)
-                    if not mob or not mob.Parent then return false, nil, nil, false end
+                    if not mob or not mob.Parent or GolemPin.IsSkipped(mob) then return false, nil, nil, false end
                     local enemiesF = Workspace:FindFirstChild("Enemies")
                     local inEnemies = (enemiesF ~= nil and mob.Parent == enemiesF)
                     local inRS = (mob.Parent == ReplicatedStorage)
@@ -23954,8 +23944,11 @@ local RunBlackBeltVolcano = (function()
                                 CombatState.CurrentMob = nil
                                 getgenv().VolcanoExtraHitTarget = nil
                                 SafeEquipVolcanoGolemWeapon()
-                                local watchPos = Vector3.new(volcanoCenter.X, peakY + 20, volcanoCenter.Z)
-                                module:topos(CFrame.new(watchPos), {
+                                -- Chờ ở ngoài sườn núi phía Đầu Lâu, không treo trên miệng hố dung nham
+                                local wf = relicPos and Vector3.new(relicPos.X - volcanoCenter.X, 0, relicPos.Z - volcanoCenter.Z) or Vector3.zero
+                                local wu = (wf.Magnitude > 1) and wf.Unit or Vector3.new(0, 0, 1)
+                                local watchPos = Vector3.new(volcanoCenter.X + wu.X * 125, volcanoCenter.Y + 80, volcanoCenter.Z + wu.Z * 125)
+                                MoveVolcanoSafe(CFrame.new(watchPos), volcanoCenter, peakY, volcanoRockSpeed, {
                                     Speed = volcanoRockSpeed,
                                     AllowBoostSpeed = true,
                                     TargetResponsiveness = 45,
@@ -24004,6 +23997,18 @@ local RunBlackBeltVolcano = (function()
 
                                 local gHRP = golem:FindFirstChild("HumanoidRootPart") or golem.PrimaryPart
                                 local gHum = golem:FindFirstChildOfClass("Humanoid")
+
+                                -- Đã tới nơi mà Golem không hiện ra (chỉ là bản lưu / chưa nạp): bỏ qua, đi vá lỗ
+                                local ghostPos = (not gHRP and (golemEstPos or relicPos)) or (golemUnstreamed and gHRP and gHRP.Position) or nil
+                                if ghostPos and (root.Position - ghostPos).Magnitude <= 45 then
+                                    ghostGolemSec = ghostGolemSec + dtLoop
+                                    if ghostGolemSec >= 1.5 then
+                                        ghostGolemSec = 0
+                                        GolemPin.skipUntil[golem] = nowTick + 10
+                                    end
+                                elseif not ghostPos then
+                                    ghostGolemSec = 0
+                                end
                                 if (not gHRP) and gHum and gHum.Health > 0 then
                                     local streamDest = golemEstPos or relicPos
                                     if streamDest then
@@ -24144,11 +24149,14 @@ local RunBlackBeltVolcano = (function()
                                                 trackedGolemUnclustered = true
                                                 CombatState.NoBring[golem] = true
                                                 PulseVolcanoGolemKillAura(relicPos)
-                                            elseif trackedGolemNoDmgSec >= 3.60 and not trackedGolemUnpinned then
+                                            elseif trackedGolemNoDmgSec >= 3.20 and not trackedGolemUnpinned then
+                                                -- Thả hẳn để thấy vị trí thật trên Server
                                                 trackedGolemUnpinned = true
-                                                GolemStopCFramePin[golem] = true
-                                            elseif trackedGolemNoDmgSec >= 9.0 then
-                                                CombatState.IgnoreUntil[golem] = nowTick + 3.5
+                                                GolemPin.freeUntil[golem] = nowTick + 6
+                                                GolemPin.placed[golem] = nil
+                                            elseif trackedGolemNoDmgSec >= 5.5 then
+                                                -- Đánh mãi không mất máu: bỏ hẳn 8 giây để đi vá lỗ, không đứng chờ
+                                                GolemPin.skipUntil[golem] = nowTick + 8
                                                 if engagedGolemMob == golem then
                                                     engagedGolemMob = nil
                                                     activelyFightingGolem = false
