@@ -1,10 +1,10 @@
 repeat task.wait(0.2) until game:IsLoaded() and game:GetService("Players").LocalPlayer
 
 -- ============================================================================
--- STANDALONE VOLCANO ISLAND SCRIPT + COMPACT STATUS/TOGGLE UI (v8)
--- Tích hợp: Gom & ghim toàn bộ Lava Golem về 1 chỗ cách xa Đầu lâu cổ vật,
--- sửa đòn đánh M1 v30.1.9, chống kẹt thanh UI Cooldown [X], giữ chuẩn chu trình
--- bắn [X] -> Đợi 1.0s -> Đã vá xong bỏ qua [C], chưa vá xong mới áp sát nổ [C].
+-- STANDALONE VOLCANO ISLAND SCRIPT + COMPACT STATUS/TOGGLE UI (v9)
+-- Vá lỗi: Raycast từ bầu trời (Y=480) & ngoài biển (320m) chống chui vào lõi
+-- dung nham núi lửa, hội tụ tia ngắm Mouse.Hit cho chiêu [X] không dời chuột,
+-- lưu chuẩn Ancient Relic, gom Golem xa Đầu lâu & chu trình [X] -> 1s -> [C].
 -- ============================================================================
 
 local Env = (type(getgenv) == "function" and getgenv()) or _G
@@ -40,7 +40,7 @@ local DefaultConfig = {
     FastResetWhenStranded = true,       -- Tự về nhanh Tiki khi vỡ thuyền ngoài khơi xa và hết InCombat
     AutoReloadOnTeleport = true,        -- Tự xếp hàng chạy lại script nếu bị reconnect / đổi server
     BringGolemsAway = true,             -- Gom & ghim toàn bộ Lava Golem về 1 điểm cố định cách xa Đầu lâu
-    GolemGatherDist = 92,               -- Khoảng cách ngang (studs) từ Đầu lâu tới điểm gom Golem an toàn
+    GolemGatherDist = 90,               -- Khoảng cách ngang (studs) từ Ancient Relic tới điểm gom Golem
     PrioritizeRelicDefense = true,      -- Ưu tiên đón kéo Golem mới spawn & dọn cụm Golem khi Áp suất thấp
     RelicDangerRadius = 135,            -- Bán kính quanh Đầu lâu cần lướt tới kéo ngay nếu Golem chưa bị hút
     SafePressureForGolem = 58,          -- Mức Volcano Pressure (%) tối đa để đứng dọn sạch cụm Golem trước
@@ -48,13 +48,13 @@ local DefaultConfig = {
     WeaponName = "Dragon Talon",        -- Vũ khí ưu tiên (lùi về Melee đang có nếu chưa trang bị)
     WalkOnWater = true,                 -- Đi bộ trên mặt nước (hoạt động độc lập cả khi tắt Auto)
     TweenSpeed = 300,                   -- Tốc độ bay của nhân vật
-    SafeLavaHeight = 26,                -- Khoảng cách an toàn tối thiểu phía trên bề mặt dung nham
-    RockStandDist = 18.5,               -- Cự ly đứng ngoài sườn núi khi bắn chiêu tầm xa [X]
-    RockCloseCDist = 8.2,               -- Cự ly áp sát 3D khi bồi nổ AOE chiêu [C] (rồi lùi ra ngay)
+    SafeLavaHeight = 26,                -- Khoảng cách thẳng đứng tối thiểu phía trên bề mặt dung nham
+    RockStandDist = 20.5,               -- Cự ly đứng ngoài không trung sườn núi khi bắn chiêu tầm xa [X]
+    RockCloseCDist = 13.5,              -- Cự ly áp sát ngoài sườn núi khi nổ AOE chiêu [C] (chỉ vào khi sạch lava)
     PostXWait = 1.0,                    -- Thời gian đợi sau khi bắn [X] (1.0s) để kiểm tra đã vá thành công chưa
     RockHoverOffset = 5,                -- Độ nâng nhẹ so với tâm đá khi ngắm bắn [X]
     MobHoverOffset = 10.5,              -- Độ cao đứng ngay trên cụm Golem đã gom để M1 chém trúng toàn bộ
-    CruiseHeight = 118,                 -- Độ cao hành trình vọt qua đỉnh núi lửa khi đổi góc
+    CruiseHeight = 255,                 -- Trần bay hành trình tối thiểu vượt hẳn lên trên miệng núi lửa
     TapDuration = 0.03,                 -- Nhấn-thả chiêu tức thì (0.03s), tránh kẹt phím gồng
     SeaTarget = Vector3.new(-45000, 24, 500), -- Tâm vùng biển cấp 6 để tạo vòng tuần tra
     Skills = {
@@ -94,6 +94,8 @@ local LocalPlayer = Players.LocalPlayer
 local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes", 30)
 local CommF = RemotesFolder and RemotesFolder:WaitForChild("CommF_", 30)
 
+local AIM_BIND_NAME = "VolcanoCameraAimAssist_v9"
+
 -- Biến trạng thái vòng đời & kết nối
 local ScriptAlive = true
 local ActiveTween = nil
@@ -106,6 +108,10 @@ local TeleportConn = nil
 local TeleportQueued = false
 local StabilizerActive = false
 local IsCastingMutex = false
+
+-- Biến hội tụ tia ngắm Camera -> Mouse.Hit cho đạn [X]/[Z]
+local CameraAimTarget = nil
+local CameraAimUntil = 0
 
 -- Biến điều khiển thuyền bay, tuần tra & vật lý thuyền
 local BoatDriveActive = false
@@ -141,15 +147,18 @@ local LastBurnSampleTick = 0
 local LavaEscapeUntil = 0
 local LavaEscapePos = nil
 
--- Biến hình học đảo, Điểm Gom Golem Xa Cổ Vật, HUD & máy trạng thái vá đá [X -> đợi 1s -> xét C]
+-- Biến hình học núi lửa thật, Ancient Relic, Điểm Gom Golem & máy trạng thái vá đá
 local CachedIslandInstance = nil
 local CachedRelicPos = nil
 local ActiveConeCenter = nil
-local ActiveConePeakY = 95
+local ActiveConePeakY = 250
+local LastConeScanTick = 0
+local ConeGeometryReady = false
 local ActiveOnIsland = false
 
 local GolemGatherPos = nil
 local GolemGatherCF = nil
+local GolemGatherConfirmed = false
 local LastGolemCacheTick = 0
 local CachedStreamedGolems = {}
 local GolemSyncTrack = setmetatable({}, { __mode = "k" })
@@ -222,6 +231,14 @@ local function ResetRockPatchState()
     RockPatchState.AngleShiftIndex = 1
 end
 
+local function GetSafeSkyCeiling(extraY)
+    return math.max(
+        ActiveConePeakY + (extraY or 35),
+        (Env.VolcanoConfig and Env.VolcanoConfig.CruiseHeight) or 255,
+        245
+    )
+end
+
 local function GetPatrolWaypoints()
     local base = (Env.VolcanoConfig and Env.VolcanoConfig.SeaTarget) or Vector3.new(-45000, 24, 500)
     local bx = math.min(base.X, -43500)
@@ -235,7 +252,7 @@ local function GetPatrolWaypoints()
 end
 
 -- ============================================================================
--- 0. CHỐNG AFK, TỰ CHỌN PHE, SIMULATION RADIUS & TỰ NẠP LẠI KHI RECONNECT
+-- 0. CHỐNG AFK, TỰ CHỌN PHE, SIMULATION RADIUS & HỘI TỤ TIA NGẮM CAMERA
 -- ============================================================================
 
 IdledConn = LocalPlayer.Idled:Connect(function()
@@ -258,6 +275,91 @@ local function ExpandSimulationRadius()
         LocalPlayer.SimulationRadius = math.huge
     end)
 end
+
+local function UpdateRayFilter()
+    local exclude = {}
+    if LocalPlayer.Character then
+        table.insert(exclude, LocalPlayer.Character)
+    end
+    for _, folderName in ipairs({"Characters", "Enemies", "Boats"}) do
+        local f = Workspace:FindFirstChild(folderName)
+        if f then table.insert(exclude, f) end
+    end
+    local map = Workspace:FindFirstChild("Map")
+    local wp = map and map:FindFirstChild("WaterBase-Plane")
+    if wp then table.insert(exclude, wp) end
+    RayParams.FilterDescendantsInstances = exclude
+end
+
+-- Xoay bù góc Camera trong 0.65s lúc bắn [X]/[Z] để tia Mouse.Hit đi qua con trỏ chuột hiện tại vẫn trúng ngay tâm đá
+pcall(function()
+    RunService:UnbindFromRenderStep(AIM_BIND_NAME)
+end)
+
+pcall(function()
+    RunService:BindToRenderStep(AIM_BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function()
+        if not ScriptAlive or not CameraAimTarget or os.clock() >= CameraAimUntil then
+            return
+        end
+        if not Env.VolcanoConfig or not Env.VolcanoConfig.Enabled then
+            CameraAimTarget = nil
+            return
+        end
+
+        local cam = Workspace.CurrentCamera
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not cam or not hrp then return end
+
+        local aimTarget = CameraAimTarget
+        local toTarget = aimTarget - hrp.Position
+        if toTarget.Magnitude < 1 then return end
+        local aimDir = toTarget.Unit
+
+        -- Giữ nhân vật và MousePos của vũ khí luôn khóa thẳng vào tâm mục tiêu trong suốt nhịp gồng phóng đạn
+        local bodyCF = CFrame.lookAt(hrp.Position, aimTarget)
+        hrp.CFrame = bodyCF
+        local bg = hrp:FindFirstChild("VolcanoBG")
+        if bg then bg.CFrame = bodyCF end
+
+        local tool = char:FindFirstChildOfClass("Tool")
+        local mouseVal = tool and tool:FindFirstChild("MousePos")
+        if mouseVal and mouseVal:IsA("Vector3Value") then
+            mouseVal.Value = aimTarget
+        end
+
+        -- Đặt vị trí Camera thoáng không bị vách đá che giữa Camera và mục tiêu
+        local curCamDist = math.clamp((cam.CFrame.Position - hrp.Position).Magnitude, 10, 26)
+        local candidateCamPos = hrp.Position - aimDir * (curCamDist * 0.7) + Vector3.new(0, curCamDist * 0.32, 0)
+        UpdateRayFilter()
+        local camBlock = Workspace:Raycast(
+            aimTarget,
+            (candidateCamPos - aimTarget),
+            RayParams
+        )
+        if camBlock then
+            candidateCamPos = hrp.Position + Vector3.new(0, 2.6, 0)
+        end
+
+        if (aimTarget - candidateCamPos).Magnitude < 1 then return end
+        local baseLook = CFrame.lookAt(candidateCamPos, aimTarget)
+
+        local okMouse, mouse = pcall(function() return LocalPlayer:GetMouse() end)
+        if okMouse and mouse then
+            local okRay, unitRay = pcall(function() return mouse.UnitRay end)
+            if okRay and unitRay then
+                local localDir = cam.CFrame:VectorToObjectSpace(unitRay.Direction)
+                if localDir.Magnitude > 0.001 and localDir.Z < -0.05 then
+                    local rotOffset = CFrame.lookAt(Vector3.zero, localDir.Unit)
+                    cam.CFrame = baseLook * rotOffset:Inverse()
+                    return
+                end
+            end
+        end
+
+        cam.CFrame = baseLook
+    end)
+end)
 
 local function SetupAutoReloadOnTeleport()
     local qot = (type(queue_on_teleport) == "function" and queue_on_teleport)
@@ -592,6 +694,8 @@ local function PauseExecutionState()
     StabilizerActive = false
     ActiveOnIsland = false
     DefendingRelicActive = false
+    CameraAimTarget = nil
+    CameraAimUntil = 0
     CachedStreamedGolems = {}
     LavaEscapeUntil = 0
     LavaEscapePos = nil
@@ -602,7 +706,6 @@ local function PauseExecutionState()
     ReleaseAllKeys()
 end
 
--- Làm mới danh sách Lava Golem đang stream trong Workspace.Enemies mỗi 0.2s để gom mượt không tụt FPS
 local function RefreshStreamedGolemCache()
     local now = os.clock()
     if (now - LastGolemCacheTick) < 0.2 then
@@ -753,7 +856,7 @@ SteppedConn = RunService.Stepped:Connect(function()
     local now = os.clock()
 
     if hum and hum.Health > 0 then
-        if (now - LastBurnSampleTick) > 0.65 then
+        if (now - LastBurnSampleTick) > 0.7 then
             RecentBurnAccumulator = 0
             LastBurnSampleTick = now
         end
@@ -763,20 +866,28 @@ SteppedConn = RunService.Stepped:Connect(function()
                 LastDamageTakenTick = now
                 RecentBurnAccumulator = RecentBurnAccumulator + lost
 
+                -- Thoát bỏng dung nham khẩn cấp: Nhấc thẳng lên trên miệng núi lửa (>= 255 studs) & đổi góc tiếp cận
                 if Env.VolcanoConfig.Enabled
-                    and ActiveConeCenter
+                    and ActiveOnIsland
                     and hrp
                     and not IsSittingInBoat()
-                    and GetHorizontalDist(hrp.Position, ActiveConeCenter) <= 550
-                    and RecentBurnAccumulator >= 420
+                    and RecentBurnAccumulator >= 340
                 then
                     RecentBurnAccumulator = 0
                     CancelActiveTween()
-                    local awayVec = Vector3.new(hrp.Position.X - ActiveConeCenter.X, 0, hrp.Position.Z - ActiveConeCenter.Z)
+                    CameraAimTarget = nil
+                    CameraAimUntil = 0
+
+                    local refCenter = ActiveConeCenter or hrp.Position
+                    local awayVec = Vector3.new(hrp.Position.X - refCenter.X, 0, hrp.Position.Z - refCenter.Z)
                     local outUnit = (awayVec.Magnitude > 1) and awayVec.Unit or Vector3.new(0, 0, 1)
-                    local safeLiftY = math.max(hrp.Position.Y + 30, ActiveConePeakY + 22)
-                    LavaEscapePos = Vector3.new(hrp.Position.X + outUnit.X * 16, safeLiftY, hrp.Position.Z + outUnit.Z * 16)
-                    LavaEscapeUntil = now + 0.55
+                    local escapeY = math.max(GetSafeSkyCeiling(40), hrp.Position.Y + 60)
+
+                    LavaEscapePos = Vector3.new(hrp.Position.X + outUnit.X * 26, escapeY, hrp.Position.Z + outUnit.Z * 26)
+                    LavaEscapeUntil = now + 0.7
+                    RockPatchState.AllowC = false
+                    RockPatchState.AngleShiftIndex = (RockPatchState.AngleShiftIndex % 5) + 1
+                    hrp.AssemblyLinearVelocity = Vector3.zero
                     hrp.CFrame = CFrame.new(LavaEscapePos)
                 end
             end
@@ -791,7 +902,7 @@ SteppedConn = RunService.Stepped:Connect(function()
         return
     end
 
-    -- Kiểm tra đồng bộ vị trí thực từ server của từng Lava Golem trước khi Heartbeat ghim CFrame
+    -- Kiểm tra đồng bộ vị trí thật từ server của từng Lava Golem tại điểm gom
     if ActiveOnIsland and Env.VolcanoConfig.BringGolemsAway and GolemGatherPos then
         ExpandSimulationRadius()
         RefreshStreamedGolemCache()
@@ -804,11 +915,9 @@ SteppedConn = RunService.Stepped:Connect(function()
                 if track.WasPulled then
                     local drift = (gHrp.Position - GolemGatherPos).Magnitude
                     if drift <= 18 then
-                        -- Server đã nhận Network Ownership: Golem thực sự bị khóa cứng ở điểm gom xa Đầu lâu
                         track.IsPinned = true
                         track.TrueServerPos = GolemGatherPos
                     else
-                        -- Server kéo ngược về vị trí gốc (chưa lọt vào tầm Network Ownership của nhân vật)
                         track.IsPinned = false
                         track.TrueServerPos = gHrp.Position
                     end
@@ -848,7 +957,7 @@ HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
         return
     end
 
-    -- LUỒNG 1: Gom & ghim cứng toàn bộ Lava Golem chồng khít tại 1 điểm GolemGatherPos cách xa Đầu lâu
+    -- LUỒNG 1: Ghim cứng toàn bộ Lava Golem chồng khít tại 1 điểm GolemGatherPos cách xa Đầu lâu
     if ActiveOnIsland and Env.VolcanoConfig.BringGolemsAway and GolemGatherCF and not IsSittingInBoat() then
         for _, entry in ipairs(CachedStreamedGolems) do
             local gHrp = entry.Hrp
@@ -966,6 +1075,10 @@ Env.VolcanoCleanup = function()
     PauseExecutionState()
     SetWaterWalk(false)
 
+    pcall(function()
+        RunService:UnbindFromRenderStep(AIM_BIND_NAME)
+    end)
+
     if SteppedConn then SteppedConn:Disconnect(); SteppedConn = nil end
     if HeartbeatConn then HeartbeatConn:Disconnect(); HeartbeatConn = nil end
     if DragInputConn then DragInputConn:Disconnect(); DragInputConn = nil end
@@ -1076,7 +1189,7 @@ local function CreateCompactUI()
     titleLabel.Size = UDim2.new(1, -80, 1, 0)
     titleLabel.Position = UDim2.new(0, 24, 0, 0)
     titleLabel.BackgroundTransparency = 1
-    titleLabel.Text = "ĐẢO NÚI LỬA (v8)"
+    titleLabel.Text = "ĐẢO NÚI LỬA (v9)"
     titleLabel.TextColor3 = Color3.fromRGB(240, 242, 248)
     titleLabel.Font = Enum.Font.GothamBold
     titleLabel.TextSize = 12
@@ -1321,7 +1434,7 @@ end
 pcall(CreateCompactUI)
 
 -- ============================================================================
--- 3. HÌNH HỌC SƯỜN NÚI LỬA, ĐIỂM GOM GOLEM XA ĐẦU LÂU & BAY VÒNG 2 CHẶNG
+-- 3. HÌNH HỌC NÚI LỬA THẬT, RAYCAST TỪ BẦU TRỜI (Y=480) & BAY VÒNG 3 CHẶNG
 -- ============================================================================
 
 local function IsLavaPart(part)
@@ -1337,160 +1450,120 @@ local function IsLavaPart(part)
     end
     if part.Material == Enum.Material.Neon then
         local c = part.Color
-        if c.R > 0.58 and c.G < 0.45 and c.B < 0.22 then
+        if c.R > 0.58 and c.G < 0.48 and c.B < 0.24 then
             return true
         end
     end
     return false
 end
 
-local function UpdateRayFilter()
-    local exclude = {}
-    if LocalPlayer.Character then
-        table.insert(exclude, LocalPlayer.Character)
-    end
-    for _, folderName in ipairs({"Characters", "Enemies", "Boats"}) do
-        local f = Workspace:FindFirstChild(folderName)
-        if f then table.insert(exclude, f) end
-    end
-    local map = Workspace:FindFirstChild("Map")
-    local wp = map and map:FindFirstChild("WaterBase-Plane")
-    if wp then table.insert(exclude, wp) end
-    RayParams.FilterDescendantsInstances = exclude
+local function IsBoneColoredPart(part)
+    local c = part.Color
+    return (c.R > 0.72 and c.G > 0.70 and c.B > 0.62)
 end
 
+-- Quét cấu trúc núi lửa & lõi magma ở tầng cao để tìm đúng tâm núi lửa & đỉnh cao nhất ngay từ giây đầu
 local function UpdateVolcanoConeGeometry(island, fallbackPos)
     if not island then return end
-    local sumX, sumY, sumZ = 0, 0, 0
-    local count = 0
-    local maxRockY = 65
+    local now = os.clock()
+    if ConeGeometryReady and (now - LastConeScanTick) < 1.5 then
+        return
+    end
+    LastConeScanTick = now
+
+    local highLavaMinX, highLavaMaxX = math.huge, -math.huge
+    local highLavaMinZ, highLavaMaxZ = math.huge, -math.huge
+    local highLavaCount = 0
+
+    local coneMinX, coneMaxX = math.huge, -math.huge
+    local coneMinZ, coneMaxZ = math.huge, -math.huge
+    local coneCount = 0
+
+    local rockMinX, rockMaxX = math.huge, -math.huge
+    local rockMinZ, rockMaxZ = math.huge, -math.huge
+    local rockCount = 0
+
+    local maxIslandTopY = 180
 
     for _, desc in ipairs(island:GetDescendants()) do
-        if desc:IsA("BasePart") and string.lower(desc.Name) == "volcanorock" then
-            local p = desc.Position
-            sumX = sumX + p.X
-            sumY = sumY + p.Y
-            sumZ = sumZ + p.Z
-            count = count + 1
-            if p.Y > maxRockY then
-                maxRockY = p.Y
+        if desc:IsA("BasePart") and desc.Transparency < 0.9 and desc.Size.Y < 900 and desc.Size.X < 1500 then
+            local pos = desc.Position
+            local topY = pos.Y + desc.Size.Y * 0.5
+            if topY > maxIslandTopY and topY < 600 then
+                maxIslandTopY = topY
+            end
+
+            local lower = string.lower(desc.Name)
+            if lower == "volcanorock" then
+                rockCount = rockCount + 1
+                if pos.X < rockMinX then rockMinX = pos.X end
+                if pos.X > rockMaxX then rockMaxX = pos.X end
+                if pos.Z < rockMinZ then rockMinZ = pos.Z end
+                if pos.Z > rockMaxZ then rockMaxZ = pos.Z end
+            end
+
+            if IsLavaPart(desc) and topY > 62 then
+                highLavaCount = highLavaCount + 1
+                if pos.X < highLavaMinX then highLavaMinX = pos.X end
+                if pos.X > highLavaMaxX then highLavaMaxX = pos.X end
+                if pos.Z < highLavaMinZ then highLavaMinZ = pos.Z end
+                if pos.Z > highLavaMaxZ then highLavaMaxZ = pos.Z end
+            elseif topY > 82 and not IsBoneColoredPart(desc) then
+                coneCount = coneCount + 1
+                if pos.X < coneMinX then coneMinX = pos.X end
+                if pos.X > coneMaxX then coneMaxX = pos.X end
+                if pos.Z < coneMinZ then coneMinZ = pos.Z end
+                if pos.Z > coneMaxZ then coneMaxZ = pos.Z end
             end
         end
     end
 
-    if count > 0 then
-        ActiveConeCenter = Vector3.new(sumX / count, sumY / count, sumZ / count)
-        ActiveConePeakY = maxRockY + 28
-    elseif fallbackPos then
-        ActiveConeCenter = fallbackPos
-        ActiveConePeakY = math.max(fallbackPos.Y + 55, 95)
+    ActiveConePeakY = math.max(maxIslandTopY, 215)
+
+    -- Ưu tiên 1: Hộp bao quanh miệng núi lửa & sườn núi cao (không bao giờ sai khi chỉ có 0 hoặc 1 volcanorock)
+    if rockCount >= 6 and (rockMaxX - rockMinX) > 65 and (rockMaxZ - rockMinZ) > 65 then
+        ActiveConeCenter = Vector3.new((rockMinX + rockMaxX) * 0.5, 65, (rockMinZ + rockMaxZ) * 0.5)
+        ConeGeometryReady = true
+    elseif highLavaCount > 0 and coneCount > 0 then
+        local lx = (highLavaMinX + highLavaMaxX) * 0.5
+        local lz = (highLavaMinZ + highLavaMaxZ) * 0.5
+        local cx = (coneMinX + coneMaxX) * 0.5
+        local cz = (coneMinZ + coneMaxZ) * 0.5
+        ActiveConeCenter = Vector3.new((lx + cx) * 0.5, 65, (lz + cz) * 0.5)
+        ConeGeometryReady = true
+    elseif highLavaCount > 0 then
+        ActiveConeCenter = Vector3.new((highLavaMinX + highLavaMaxX) * 0.5, 65, (highLavaMinZ + highLavaMaxZ) * 0.5)
+        ConeGeometryReady = true
+    elseif coneCount > 0 then
+        ActiveConeCenter = Vector3.new((coneMinX + coneMaxX) * 0.5, 65, (coneMinZ + coneMaxZ) * 0.5)
+        ConeGeometryReady = true
+    else
+        local coreObj = island:FindFirstChild("Core", true)
+        if coreObj and coreObj:IsA("PVInstance") then
+            local ok, cf = pcall(function() return coreObj:GetPivot() end)
+            if ok and cf then
+                ActiveConeCenter = cf.Position
+            end
+        elseif not ActiveConeCenter and fallbackPos then
+            ActiveConeCenter = fallbackPos
+        end
     end
 end
 
--- Tính 1 điểm gom Golem cố định cách xa Đầu lâu (~92 studs), xa lõi núi lửa và hoàn toàn sạch dung nham
-local function EnsureGolemGatherSpot(relicPos, coneCenter)
-    if GolemGatherPos and relicPos and GetHorizontalDist(GolemGatherPos, relicPos) >= 65 then
-        return GolemGatherPos
-    end
-    if not relicPos then return nil end
-
-    UpdateRayFilter()
-    local gatherDist = math.clamp(Env.VolcanoConfig.GolemGatherDist or 92, 70, 145)
-
-    local awayFromCone = Vector3.new(1, 0, 0)
-    local baseConeDist = 140
-    if coneCenter then
-        local v = Vector3.new(relicPos.X - coneCenter.X, 0, relicPos.Z - coneCenter.Z)
-        if v.Magnitude > 5 then
-            awayFromCone = v.Unit
-            baseConeDist = v.Magnitude
-        end
-    end
-
-    local bestSpot = nil
-    local bestScore = math.huge
-
-    -- Ưu tiên các góc vành đai bãi biển/đất trống chếch ra ngoài để xa cả Đầu lâu lẫn dung nham núi lửa
-    for _, deg in ipairs({ 65, -65, 85, -85, 45, -45, 105, -105, 0 }) do
-        local dir = RotateHorizontal(awayFromCone, deg)
-        local cx = relicPos.X + dir.X * gatherDist
-        local cz = relicPos.Z + dir.Z * gatherDist
-        local score = math.abs(math.abs(deg) - 65) * 0.2
-
-        if coneCenter then
-            local dCone = GetHorizontalDist(Vector3.new(cx, 0, cz), coneCenter)
-            if dCone < baseConeDist then
-                score = score + (baseConeDist - dCone) * 3
-            end
-        end
-
-        local hasLavaNearby = false
-        local groundY = relicPos.Y
-        local hitSolidGround = false
-
-        for _, offset in ipairs({
-            Vector3.zero,
-            Vector3.new(9, 0, 0),
-            Vector3.new(-9, 0, 0),
-            Vector3.new(0, 0, 9),
-            Vector3.new(0, 0, -9),
-        }) do
-            local hit = Workspace:Raycast(
-                Vector3.new(cx + offset.X, relicPos.Y + 65, cz + offset.Z),
-                Vector3.new(0, -120, 0),
-                RayParams
-            )
-            if hit then
-                if IsLavaPart(hit.Instance) then
-                    hasLavaNearby = true
-                    break
-                elseif offset == Vector3.zero and hit.Instance.CanCollide then
-                    groundY = hit.Position.Y
-                    hitSolidGround = true
-                end
-            end
-        end
-
-        if hasLavaNearby then
-            score = score + 2000
-        elseif not hitSolidGround then
-            score = score + 12 -- Vẫn dùng tốt ở sát bờ biển nhờ khóa CFrame trên không + WaterWalk
-        end
-
-        -- Treo cụm Golem lơ lửng cao hơn mặt đất ~7.5 studs để quái không bám mặt sàn chạy đi
-        local cy = hitSolidGround and math.max(groundY + 7.5, 18) or math.max(relicPos.Y + 8, 22)
-        if score < bestScore then
-            bestScore = score
-            bestSpot = Vector3.new(cx, cy, cz)
-        end
-    end
-
-    GolemGatherPos = bestSpot or Vector3.new(
-        relicPos.X + awayFromCone.X * gatherDist,
-        math.max(relicPos.Y + 10, 24),
-        relicPos.Z + awayFromCone.Z * gatherDist
-    )
-    GolemGatherCF = CFrame.new(GolemGatherPos)
-    return GolemGatherPos
+-- Bắn tia từ bầu trời cao (Y = 480) thẳng xuống để không bao giờ bị mù tia bên trong khối dung nham
+local function SkyRaycastDown(x, z)
+    local skyY = math.max(ActiveConePeakY + 180, 480)
+    return Workspace:Raycast(Vector3.new(x, skyY, z), Vector3.new(0, -(skyY + 25), 0), RayParams)
 end
 
 local function GetSafePosition(targetPos, hoverOffset)
     local offset = hoverOffset or 16
     UpdateRayFilter()
 
-    local origin1 = Vector3.new(targetPos.X, targetPos.Y + 55, targetPos.Z)
-    local hit = Workspace:Raycast(origin1, Vector3.new(0, -110, 0), RayParams)
-
-    if hit and not IsLavaPart(hit.Instance) and hit.Position.Y > (targetPos.Y + 20) then
-        local origin2 = Vector3.new(targetPos.X, targetPos.Y + 18, targetPos.Z)
-        local hit2 = Workspace:Raycast(origin2, Vector3.new(0, -55, 0), RayParams)
-        if hit2 then
-            hit = hit2
-        end
-    end
-
+    local hit = SkyRaycastDown(targetPos.X, targetPos.Z)
     local safeY = targetPos.Y + offset
     local lavaFloor = Env.VolcanoConfig.SafeLavaHeight or 26
+
     if hit then
         if IsLavaPart(hit.Instance) then
             safeY = math.max(safeY, hit.Position.Y + lavaFloor)
@@ -1499,106 +1572,239 @@ local function GetSafePosition(targetPos, hoverOffset)
         end
     end
 
-    safeY = math.max(safeY, 12)
-    return Vector3.new(targetPos.X, safeY, targetPos.Z)
+    return Vector3.new(targetPos.X, math.max(safeY, 14), targetPos.Z)
 end
 
--- Điểm đứng tầm xa (~18.5 studs) ngoài sườn núi để ngắm bắn đạn [X]
-local function GetRockOutwardPosition(rockPart, standDist, extraHeight, angleShiftDeg)
+-- Đặt điểm gom Golem (~90 studs từ Ancient Relic) về phía bãi đất/bờ biển ngược hướng núi lửa & sạch dung nham
+local function EnsureGolemGatherSpot(relicPos, coneCenter)
+    if GolemGatherConfirmed and GolemGatherPos and relicPos and GetHorizontalDist(GolemGatherPos, relicPos) >= 65 then
+        return GolemGatherPos
+    end
+    if not relicPos then return nil end
+
+    UpdateRayFilter()
+    local gatherDist = math.clamp(Env.VolcanoConfig.GolemGatherDist or 90, 72, 135)
+
+    local awayFromCone = Vector3.new(1, 0, 0)
+    local relicToConeDist = 0
+    local hasRealSeparation = false
+
+    if coneCenter then
+        local v = Vector3.new(relicPos.X - coneCenter.X, 0, relicPos.Z - coneCenter.Z)
+        if v.Magnitude > 25 then
+            awayFromCone = v.Unit
+            relicToConeDist = v.Magnitude
+            hasRealSeparation = true
+        end
+    end
+
+    local bestSpot = nil
+    local bestScore = math.huge
+
+    local searchAngles = hasRealSeparation
+        and { 35, -35, 58, -58, 0, 80, -80, 105, -105 }
+        or { 0, 45, -45, 90, -90, 135, -135, 180 }
+
+    for _, deg in ipairs(searchAngles) do
+        local dir = RotateHorizontal(awayFromCone, deg)
+        local cx = relicPos.X + dir.X * gatherDist
+        local cz = relicPos.Z + dir.Z * gatherDist
+        local score = math.abs(math.abs(deg) - 35) * 0.15
+
+        if hasRealSeparation and coneCenter then
+            local candConeDist = GetHorizontalDist(Vector3.new(cx, 0, cz), coneCenter)
+            -- Phạt nặng mọi điểm tiến lại gần núi lửa hơn Đầu lâu để Golem không bao giờ gom cạnh sườn dung nham
+            if candConeDist < (relicToConeDist + 10) then
+                score = score + (relicToConeDist + 10 - candConeDist) * 8 + 400
+            end
+        end
+
+        local hasLava = false
+        local tooSteepMountain = false
+        local centerGroundY = relicPos.Y
+        local hitSolidGround = false
+
+        for idx, offset in ipairs({
+            Vector3.zero,
+            Vector3.new(13, 0, 0),
+            Vector3.new(-13, 0, 0),
+            Vector3.new(0, 0, 13),
+            Vector3.new(0, 0, -13),
+        }) do
+            local hit = SkyRaycastDown(cx + offset.X, cz + offset.Z)
+            if hit then
+                if IsLavaPart(hit.Instance) then
+                    hasLava = true
+                    break
+                end
+                if hit.Position.Y > (relicPos.Y + 26) then
+                    tooSteepMountain = true
+                end
+                if idx == 1 and hit.Instance.CanCollide then
+                    centerGroundY = hit.Position.Y
+                    hitSolidGround = true
+                end
+            end
+        end
+
+        if hasLava then
+            score = score + 5000
+        elseif tooSteepMountain then
+            score = score + 1500
+        elseif not hitSolidGround then
+            score = score + 15
+        end
+
+        local cy = hitSolidGround and math.max(centerGroundY + 7.5, 18) or math.max(relicPos.Y + 8, 22)
+        if score < bestScore then
+            bestScore = score
+            bestSpot = Vector3.new(cx, cy, cz)
+        end
+    end
+
+    GolemGatherPos = bestSpot or Vector3.new(
+        relicPos.X + awayFromCone.X * gatherDist,
+        math.max(relicPos.Y + 9, 24),
+        relicPos.Z + awayFromCone.Z * gatherDist
+    )
+    GolemGatherCF = CFrame.new(GolemGatherPos)
+    if hasRealSeparation and bestScore < 400 then
+        GolemGatherConfirmed = true
+    end
+    return GolemGatherPos
+end
+
+-- Giải tọa độ đứng NGOÀI SƯỜN NÚI LỬA bằng tia chiếu từ ngoài biển (320m) + 5 tia chiếu từ bầu trời (Y=480)
+local ExteriorSearchAngles = { 0, 20, -20, 40, -40, 62, -62, 85, -85, 112, -112, 142, -142, 180 }
+
+local function FindVerifiedExteriorRockSpot(rockPart, desiredHorizDist, yLift, minLavaClearance, maxAllowed3DDist, angleShiftDeg)
     local rockPos = rockPart.Position
-    local dist = standDist or 18.5
-    local yLift = extraHeight or (Env.VolcanoConfig.RockHoverOffset or 5)
-    local safeLavaH = Env.VolcanoConfig.SafeLavaHeight or 26
-    local baseShift = angleShiftDeg or 0
+    local dist = desiredHorizDist or 20.5
+    local lift = yLift or 5
+    local reqLavaClear = minLavaClearance or (Env.VolcanoConfig.SafeLavaHeight or 26)
+    local max3D = maxAllowed3DDist or 30
+    local shift = angleShiftDeg or 0
 
     UpdateRayFilter()
 
     local baseDir = Vector3.new(0, 0, 1)
     if ActiveConeCenter then
         local radial = Vector3.new(rockPos.X - ActiveConeCenter.X, 0, rockPos.Z - ActiveConeCenter.Z)
-        if radial.Magnitude > 1.5 then
+        if radial.Magnitude > 2 then
             baseDir = radial.Unit
-        end
-    else
-        local lv = rockPart.CFrame.LookVector
-        local flatLv = Vector3.new(lv.X, 0, lv.Z)
-        if flatLv.Magnitude > 0.2 then
-            baseDir = flatLv.Unit
+        elseif CachedRelicPos then
+            local toRelic = Vector3.new(CachedRelicPos.X - rockPos.X, 0, CachedRelicPos.Z - rockPos.Z)
+            if toRelic.Magnitude > 2 then
+                baseDir = toRelic.Unit
+            end
         end
     end
-    if baseShift ~= 0 then
-        baseDir = RotateHorizontal(baseDir, baseShift)
+    if shift ~= 0 then
+        baseDir = RotateHorizontal(baseDir, shift)
     end
 
-    local bestCandidate = nil
+    local bestPos = nil
     local bestPenalty = math.huge
+    local bestVerifiedSafe = false
 
-    for _, angleDeg in ipairs({ 0, 22, -22, 42, -42, 62, -62 }) do
-        local dir = RotateHorizontal(baseDir, angleDeg)
+    for _, deg in ipairs(ExteriorSearchAngles) do
+        local dir = RotateHorizontal(baseDir, deg)
         local candX = rockPos.X + dir.X * dist
         local candZ = rockPos.Z + dir.Z * dist
-        local candY = math.max(rockPos.Y + yLift, 16)
-        local penalty = math.abs(angleDeg) * 0.25
+        local candY = math.max(rockPos.Y + lift, 18)
+        local penalty = math.abs(deg) * 0.18
+        local disqualified = false
 
-        local outVec = Vector3.new(candX, candY, candZ) - rockPos
-        local wallCheck = Workspace:Raycast(rockPos + dir * 2.5, outVec, RayParams)
-        if wallCheck and wallCheck.Instance ~= rockPart then
-            if IsLavaPart(wallCheck.Instance) then
-                penalty = penalty + 500
-            elseif wallCheck.Instance.CanCollide then
-                penalty = penalty + 220
-            end
-        end
+        -- KIỂM TRA 1: 5 tia từ bầu trời Y=480 thẳng xuống quanh thân nhân vật
+        for _, m in ipairs({
+            Vector3.zero,
+            Vector3.new(5.5, 0, 0),
+            Vector3.new(-5.5, 0, 0),
+            Vector3.new(0, 0, 5.5),
+            Vector3.new(0, 0, -5.5),
+        }) do
+            local skyHit = SkyRaycastDown(candX + m.X, candZ + m.Z)
+            if skyHit then
+                -- Nếu bề mặt cao nhất từ bầu trời xuống nằm CAO HƠN candY -> Điểm này nằm BÊN TRONG lòng núi lửa hoặc dưới vách đá!
+                if skyHit.Position.Y > (candY + 2) then
+                    penalty = penalty + 5000
+                    disqualified = true
+                    break
+                end
 
-        local downHit = Workspace:Raycast(Vector3.new(candX, candY + 22, candZ), Vector3.new(0, -50, 0), RayParams)
-        if downHit then
-            if IsLavaPart(downHit.Instance) then
-                local neededY = downHit.Position.Y + safeLavaH
-                if neededY > candY then
-                    penalty = penalty + (neededY - candY) * 6 + 60
-                    candY = neededY
-                else
+                if IsLavaPart(skyHit.Instance) then
+                    local neededY = skyHit.Position.Y + reqLavaClear
+                    if neededY > candY then
+                        penalty = penalty + (neededY - candY) * 4 + 35
+                        candY = neededY
+                    else
+                        penalty = penalty + 15
+                    end
+                elseif skyHit.Position.Y > (candY - 7) then
+                    candY = skyHit.Position.Y + 7.5
                     penalty = penalty + 25
                 end
-            elseif downHit.Instance.CanCollide and downHit.Position.Y > (candY - 5) then
-                candY = downHit.Position.Y + 7
-                penalty = penalty + 35
             end
         end
 
-        local candidate = Vector3.new(candX, candY, candZ)
+        -- KIỂM TRA 2: Tia từ ngoài biển khơi (320m) bắn ngược vào qua điểm đứng tới tâm volcanorock
+        if not disqualified then
+            local oceanDist = 320
+            local oceanOrigin = Vector3.new(rockPos.X + dir.X * oceanDist, candY, rockPos.Z + dir.Z * oceanDist)
+            local aimPoint = Vector3.new(rockPos.X, rockPos.Y, rockPos.Z)
+            local rayVec = aimPoint - oceanOrigin
+            local candDistFromOcean = (Vector3.new(candX, candY, candZ) - oceanOrigin).Magnitude
+
+            local inwardHit = Workspace:Raycast(oceanOrigin, rayVec, RayParams)
+            if inwardHit then
+                local hitDistFromOcean = (inwardHit.Position - oceanOrigin).Magnitude
+                if hitDistFromOcean < (candDistFromOcean + 3.5) then
+                    -- Bị vách núi ngoài hoặc vỏ dung nham chặn trước khi tới cand -> cand nằm trong lòng núi!
+                    penalty = penalty + 4500
+                    disqualified = true
+                else
+                    local clearanceBehindCand = hitDistFromOcean - candDistFromOcean
+                    if IsLavaPart(inwardHit.Instance) and clearanceBehindCand < 11.5 then
+                        -- Đứng quá sát thác dung nham chảy dọc trên vách núi
+                        penalty = penalty + (12 - clearanceBehindCand) * 90 + 450
+                        if clearanceBehindCand < 7.5 then
+                            disqualified = true
+                        end
+                    end
+                    -- Thưởng ưu tiên nếu từ điểm đứng nhìn thấy trực tiếp khối volcanorock không bị che khuất
+                    if inwardHit.Instance == rockPart or (inwardHit.Position - rockPos).Magnitude <= 8.5 then
+                        penalty = penalty - 10
+                    else
+                        penalty = penalty + 90
+                    end
+                end
+            end
+        end
+
+        local candPos = Vector3.new(candX, candY, candZ)
+        local dist3D = (candPos - rockPos).Magnitude
+        if dist3D > max3D then
+            penalty = penalty + (dist3D - max3D) * 45 + 350
+            disqualified = true
+        end
+
         if penalty < bestPenalty then
             bestPenalty = penalty
-            bestCandidate = candidate
-            if penalty <= 1 then
-                break
-            end
+            bestPos = candPos
+            bestVerifiedSafe = (not disqualified) and (penalty < 350)
         end
     end
 
-    return bestCandidate or Vector3.new(rockPos.X + baseDir.X * dist, math.max(rockPos.Y + yLift + 8, 24), rockPos.Z + baseDir.Z * dist)
-end
-
--- Điểm áp sát chớp nhoáng (~8.2 studs 3D) dành riêng cho vụ nổ AOE quanh người của chiêu [C]
--- (Chỉ quét dung nham cục bộ 12 studs quanh thân để không bị dòng nham thạch dưới chân núi đẩy lùi ra ngoài tầm nổ)
-local function GetRockCloseBlastPosition(rockPart, standPos)
-    local rockPos = rockPart.Position
-    local closeDist = math.clamp(Env.VolcanoConfig.RockCloseCDist or 8.2, 6.5, 11.5)
-    UpdateRayFilter()
-
-    local flatOut = Vector3.new(standPos.X - rockPos.X, 0, standPos.Z - rockPos.Z)
-    local baseDir = (flatOut.Magnitude > 0.5) and flatOut.Unit or Vector3.new(0, 0, 1)
-
-    for _, deg in ipairs({ 0, 28, -28, 52, -52 }) do
-        local dir = RotateHorizontal(baseDir, deg)
-        local cand = Vector3.new(rockPos.X + dir.X * closeDist, math.max(rockPos.Y + 2.5, 14), rockPos.Z + dir.Z * closeDist)
-        local localHit = Workspace:Raycast(cand + Vector3.new(0, 7, 0), Vector3.new(0, -14, 0), RayParams)
-        if not (localHit and IsLavaPart(localHit.Instance)) then
-            return cand
-        end
+    if not bestPos then
+        bestPos = Vector3.new(
+            rockPos.X + baseDir.X * (dist + 6),
+            math.max(rockPos.Y + reqLavaClear, 36),
+            rockPos.Z + baseDir.Z * (dist + 6)
+        )
+        bestVerifiedSafe = false
     end
 
-    return Vector3.new(rockPos.X + baseDir.X * 6.5, math.max(rockPos.Y + 7.5, 18), rockPos.Z + baseDir.Z * 6.5)
+    return bestPos, bestVerifiedSafe
 end
 
 local function GetPromptApproachPosition(promptPos, closeOffset)
@@ -1613,6 +1819,7 @@ local function GetPromptApproachPosition(promptPos, closeOffset)
     return Vector3.new(promptPos.X, math.max(safeY, 8), promptPos.Z)
 end
 
+-- Bay 3 chặng an toàn: Tách ra ngoài sườn núi & nhấc thẳng lên trần bầu trời (>= 250m) -> Bay ngang tới đúng trục mục tiêu -> Hạ thẳng xuống
 local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -1629,37 +1836,46 @@ local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
     local horizDist = GetHorizontalDist(goalPos, hrp.Position)
     local effectivePos = goalPos
 
-    if useIslandCruise and horizDist > 26 then
-        UpdateRayFilter()
-        local directVec = goalPos - hrp.Position
-        local pathBlocked = false
-        if directVec.Magnitude > 6 then
-            local pathHit = Workspace:Raycast(hrp.Position, directVec * 0.92, RayParams)
-            if pathHit and (IsLavaPart(pathHit.Instance) or pathHit.Instance.CanCollide) then
-                pathBlocked = true
+    if useIslandCruise and horizDist > 13 then
+        local needHighSkyTransit = (horizDist > 30)
+
+        -- Với bước dịch ngắn <= 30m (như từ điểm bắn [X] 20.5m nhích vào 13.5m nổ [C]), bắn tia kiểm tra 2 chiều chống cull mặt lưng
+        if not needHighSkyTransit then
+            UpdateRayFilter()
+            local delta = goalPos - hrp.Position
+            if delta.Magnitude > 2 then
+                local fwdHit = Workspace:Raycast(hrp.Position, delta, RayParams)
+                local revHit = Workspace:Raycast(goalPos, -delta, RayParams)
+                if (fwdHit and (IsLavaPart(fwdHit.Instance) or fwdHit.Instance.CanCollide))
+                    or (revHit and (IsLavaPart(revHit.Instance) or revHit.Instance.CanCollide))
+                then
+                    needHighSkyTransit = true
+                else
+                    local mid = (hrp.Position + goalPos) * 0.5
+                    local midSky = SkyRaycastDown(mid.X, mid.Z)
+                    if midSky and (midSky.Position.Y > (mid.Y + 2) or (IsLavaPart(midSky.Instance) and (mid.Y - midSky.Position.Y) < 18)) then
+                        needHighSkyTransit = true
+                    end
+                end
             end
         end
 
-        if horizDist > 42 or pathBlocked then
-            local ceilingY = math.max(
-                ActiveConePeakY + 22,
-                goalPos.Y + 28,
-                hrp.Position.Y,
-                Env.VolcanoConfig.CruiseHeight or 118
-            )
-
+        if needHighSkyTransit then
+            local ceilingY = math.max(GetSafeSkyCeiling(35), goalPos.Y + 45)
             if hrp.Position.Y < (ceilingY - 14) then
-                local stepOutX, stepOutZ = 0, 0
+                -- Chặng 1: Tách ngang ra ngoài sườn núi + leo thẳng lên bầu trời trên miệng núi lửa
+                local outX, outZ = 0, 0
                 if ActiveConeCenter then
                     local away = Vector3.new(hrp.Position.X - ActiveConeCenter.X, 0, hrp.Position.Z - ActiveConeCenter.Z)
                     if away.Magnitude > 1 then
                         local u = away.Unit
-                        stepOutX = u.X * 10
-                        stepOutZ = u.Z * 10
+                        outX = u.X * 16
+                        outZ = u.Z * 16
                     end
                 end
-                effectivePos = Vector3.new(hrp.Position.X + stepOutX, ceilingY, hrp.Position.Z + stepOutZ)
+                effectivePos = Vector3.new(hrp.Position.X + outX, ceilingY, hrp.Position.Z + outZ)
             else
+                -- Chặng 2: Bay ngang trên bầu trời cho tới khi nằm ngay trên trục thẳng đứng của mục tiêu (horizDist <= 13) rồi mới hạ xuống
                 effectivePos = Vector3.new(goalPos.X, ceilingY, goalPos.Z)
             end
         end
@@ -1703,7 +1919,7 @@ local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
 end
 
 -- ============================================================================
--- 4. VŨ KHÍ, CHỐNG KẸT THANH UI COOLDOWN & ĐÁNH THƯỜNG ĐA MỤC TIÊU (v30.1.9)
+-- 4. VŨ KHÍ, CHỐNG KẸT THANH COOLDOWN & PHÓNG CHIÊU HỘI TỤ TIA NGẮM MOUSE.HIT
 -- ============================================================================
 
 local function EnsureBuso()
@@ -1753,7 +1969,6 @@ local function EquipCombatTool()
     return currentTool
 end
 
--- Đọc thanh Cooldown kèm bộ phát hiện UI bị kẹt đóng băng (vá lỗi thanh xanh [X] kẹt ở ~10% trong video)
 local function IsSkillReady(toolName, keyName)
     local cfg = Env.VolcanoConfig.Skills[keyName]
     if not cfg or not cfg.Enabled then
@@ -1791,12 +2006,10 @@ local function IsSkillReady(toolName, keyName)
             return true
         end
 
-        -- Nếu thanh UI của Blox Fruits bị lỗi đóng băng không giảm trong >= 0.85s và đã đủ thời gian hồi chiêu thực
         if track and (now - track.LastChangeTick) >= 0.85 and elapsed >= cfg.Cooldown then
             return true
         end
 
-        -- Ngưỡng trần bảo hiểm thời gian thực phòng trường hợp UI lag
         if elapsed >= (cfg.Cooldown + 1.6) then
             return true
         end
@@ -1816,6 +2029,7 @@ local function TapSkillAt(keyName, aimPos)
     CancelActiveTween()
 
     local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
 
     if hrp and aimPos and (aimPos - hrp.Position).Magnitude > 0.5 then
@@ -1826,12 +2040,25 @@ local function TapSkillAt(keyName, aimPos)
         if bg then bg.CFrame = aimCF end
     end
 
+    if hum and aimPos then
+        pcall(function()
+            hum.TargetPoint = aimPos
+        end)
+    end
+
     if char and aimPos then
         local tool = char:FindFirstChildOfClass("Tool")
         local mouseVal = tool and tool:FindFirstChild("MousePos")
         if mouseVal and mouseVal:IsA("Vector3Value") then
             mouseVal.Value = aimPos
         end
+    end
+
+    -- Với chiêu bắn đạn định hướng [X] và [Z], bật khóa hội tụ tia Mouse.Hit qua Camera trong 0.65s lúc gồng phóng đạn
+    if aimPos and (keyName == "X" or keyName == "Z") then
+        CameraAimTarget = aimPos
+        CameraAimUntil = os.clock() + 0.65
+        task.wait(0.03) -- Chờ 1 nhịp RenderStep cập nhật Mouse.Hit vào tâm đá trước khi nhấn phím
     end
 
     local tapDur = math.clamp(Env.VolcanoConfig.TapDuration or 0.03, 0.02, 0.08)
@@ -1854,12 +2081,10 @@ local function TapSkillAt(keyName, aimPos)
     return true
 end
 
--- Đánh thường tốc độ cao kích hoạt cả CombatController thực (VirtualUser) lẫn Net Remote đa mục tiêu
 local function MeleeHitEnemy(tool, enemyModel)
     if IsCastingMutex or (os.clock() - LastAttackTick) < 0.14 then return end
     LastAttackTick = os.clock()
 
-    -- Kích hoạt chuỗi đòn tay thật của Dragon Talon trên bản v30.1.9-Sea3 mà không gây nháy nút UI cảm ứng
     pcall(function()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton1(Vector2.zero)
@@ -2215,7 +2440,7 @@ local function RunBoatNavigationStep(overrideSeaPos, statusNote)
 end
 
 -- ============================================================================
--- 6. ĐỌC HUD, GOM & DIỆT GOLEM XA ĐẦU LÂU, CHU TRÌNH VÁ ĐÁ [X -> 1s -> XÉT C]
+-- 6. NHẬN DIỆN ANCIENT RELIC, GOM GOLEM XA ĐẦU LÂU & CHU TRÌNH [X -> 1s -> C]
 -- ============================================================================
 
 local function ReadVolcanoEventHud()
@@ -2311,84 +2536,17 @@ local function GetIslandLocationPart()
     return nil
 end
 
-local function GetRelicWorldPosition(island)
-    if island ~= CachedIslandInstance then
-        CachedIslandInstance = island
-        CachedRelicPos = nil
-        ActiveConeCenter = nil
-        GolemGatherPos = nil
-        GolemGatherCF = nil
-        CachedStreamedGolems = {}
-        DefendingRelicActive = false
-        ResetRockPatchState()
+local function IsCollectibleHierarchy(inst)
+    local cur = inst
+    for _ = 1, 4 do
+        if not cur or cur == Workspace then break end
+        local lower = string.lower(cur.Name)
+        if string.find(lower, "dragonegg") or string.find(lower, "dinobone") then
+            return true, string.find(lower, "dragonegg") and "Trứng Rồng" or "Xương Khủng Long"
+        end
+        cur = cur.Parent
     end
-    if not island then return nil end
-
-    for _, keyName in ipairs({ "PrehistoricRelic", "Skull", "Relic" }) do
-        local obj = island:FindFirstChild(keyName, true)
-        local pos = GetModelPosition(obj)
-        if pos and (math.abs(pos.X) > 100 or math.abs(pos.Z) > 100) then
-            CachedRelicPos = pos
-            return pos
-        end
-    end
-
-    if not CachedRelicPos then
-        for _, desc in ipairs(island:GetDescendants()) do
-            if desc:IsA("Model") or desc:IsA("BasePart") then
-                local lower = string.lower(desc.Name)
-                if (string.find(lower, "relic") or string.find(lower, "skull"))
-                    and not string.find(lower, "volcanorock")
-                    and not string.find(lower, "dragonegg")
-                    and not string.find(lower, "dinobone")
-                then
-                    local pos = GetModelPosition(desc)
-                    if pos and (math.abs(pos.X) > 100 or math.abs(pos.Z) > 100) then
-                        CachedRelicPos = pos
-                        return pos
-                    end
-                end
-            end
-        end
-    end
-
-    return CachedRelicPos
-end
-
-local function GetIslandSurfaceCenter(island, locMarker)
-    if island then
-        local relicPos = GetRelicWorldPosition(island)
-        if relicPos then
-            return relicPos
-        end
-
-        local core = island:FindFirstChild("Core", true)
-        local corePos = GetModelPosition(core)
-        if corePos and (math.abs(corePos.X) > 100 or math.abs(corePos.Z) > 100) then
-            return corePos
-        end
-
-        local anyPart = island:FindFirstChildWhichIsA("BasePart", true)
-        if anyPart and (math.abs(anyPart.Position.X) > 100 or math.abs(anyPart.Position.Z) > 100) then
-            return anyPart.Position
-        end
-
-        if island:IsA("PVInstance") then
-            local ok, cf = pcall(function() return island:GetPivot() end)
-            if ok and cf and (math.abs(cf.Position.X) > 100 or math.abs(cf.Position.Z) > 100) then
-                return cf.Position
-            end
-        end
-    end
-
-    if locMarker then
-        local markerPos = GetModelPosition(locMarker)
-        if markerPos then
-            return markerPos
-        end
-    end
-
-    return nil
+    return false, nil
 end
 
 local function GetPromptWorldPosition(prompt)
@@ -2415,6 +2573,127 @@ local function GetPromptWorldPosition(prompt)
     end
 
     return nil, nil
+end
+
+-- Nhận diện chính xác vị trí Đầu lâu Ancient Relic (từ ProximityPrompt.ObjectText, tên Model/Part hoặc hộp sọ trắng dưới đất)
+local function GetRelicWorldPosition(island)
+    if island ~= CachedIslandInstance then
+        CachedIslandInstance = island
+        CachedRelicPos = nil
+        ActiveConeCenter = nil
+        ActiveConePeakY = 250
+        ConeGeometryReady = false
+        GolemGatherPos = nil
+        GolemGatherCF = nil
+        GolemGatherConfirmed = false
+        CachedStreamedGolems = {}
+        DefendingRelicActive = false
+        ResetRockPatchState()
+    end
+    if not island then return nil end
+    if CachedRelicPos then return CachedRelicPos end
+
+    -- 1. Bắt từ ProximityPrompt ("Ancient Relic" trong ObjectText, kể cả khi Enabled = false sau khi chạm)
+    for _, desc in ipairs(island:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") and not IsCollectibleHierarchy(desc) then
+            local objText = string.lower(tostring(desc.ObjectText or ""))
+            if string.find(objText, "relic") or string.find(objText, "ancient") or string.find(objText, "cổ vật") or objText == "" then
+                local pPos = GetPromptWorldPosition(desc)
+                if pPos and (math.abs(pPos.X) > 100 or math.abs(pPos.Z) > 100) then
+                    CachedRelicPos = pPos
+                    return pPos
+                end
+            end
+        end
+    end
+
+    -- 2. Tìm theo tên đối tượng biến thể ("Ancient Relic", "AncientRelic", "PrehistoricRelic", "Skull", "Relic")
+    for _, keyName in ipairs({ "Ancient Relic", "AncientRelic", "PrehistoricRelic", "Skull", "Relic" }) do
+        local obj = island:FindFirstChild(keyName, true)
+        local pos = GetModelPosition(obj)
+        if pos and (math.abs(pos.X) > 100 or math.abs(pos.Z) > 100) then
+            CachedRelicPos = pos
+            return pos
+        end
+    end
+
+    for _, desc in ipairs(island:GetDescendants()) do
+        if desc:IsA("Model") or desc:IsA("BasePart") then
+            local lower = string.lower(desc.Name)
+            if (string.find(lower, "relic") or string.find(lower, "skull"))
+                and not string.find(lower, "volcanorock")
+                and not string.find(lower, "dragonegg")
+                and not string.find(lower, "dinobone")
+            then
+                local pos = GetModelPosition(desc)
+                if pos and (math.abs(pos.X) > 100 or math.abs(pos.Z) > 100) then
+                    CachedRelicPos = pos
+                    return pos
+                end
+            end
+        end
+    end
+
+    -- 3. Dự phòng nếu người chơi vào đảo khi Prompt đã bị xóa: Tìm khối hộp sọ màu trắng lớn nằm sát mặt đất xa tâm núi lửa
+    if ActiveConeCenter then
+        local bestSkullPos = nil
+        local bestDist = 45
+        for _, desc in ipairs(island:GetDescendants()) do
+            if desc:IsA("BasePart")
+                and desc.Transparency < 0.2
+                and IsBoneColoredPart(desc)
+                and desc.Position.Y < 48
+                and desc.Size.X >= 10
+                and desc.Size.Z >= 10
+                and desc.Size.Y < 45
+            then
+                local d = GetHorizontalDist(desc.Position, ActiveConeCenter)
+                if d > bestDist and d < 320 then
+                    bestDist = d
+                    bestSkullPos = desc.Position
+                end
+            end
+        end
+        if bestSkullPos then
+            CachedRelicPos = bestSkullPos
+            return bestSkullPos
+        end
+    end
+
+    return CachedRelicPos
+end
+
+local function GetIslandSurfaceCenter(island, locMarker)
+    if island then
+        UpdateVolcanoConeGeometry(island, nil)
+        local relicPos = GetRelicWorldPosition(island)
+        if relicPos then
+            return relicPos
+        end
+        if ActiveConeCenter then
+            return ActiveConeCenter
+        end
+
+        local core = island:FindFirstChild("Core", true)
+        local corePos = GetModelPosition(core)
+        if corePos and (math.abs(corePos.X) > 100 or math.abs(corePos.Z) > 100) then
+            return corePos
+        end
+
+        local anyPart = island:FindFirstChildWhichIsA("BasePart", true)
+        if anyPart and (math.abs(anyPart.Position.X) > 100 or math.abs(anyPart.Position.Z) > 100) then
+            return anyPart.Position
+        end
+    end
+
+    if locMarker then
+        local markerPos = GetModelPosition(locMarker)
+        if markerPos then
+            return markerPos
+        end
+    end
+
+    return nil
 end
 
 local function TriggerPrompt(prompt)
@@ -2535,8 +2814,9 @@ local function GetActiveVolcanoRock(island, refPos)
     return bestRock, activeCount
 end
 
--- Chu trình vá vết nứt chuẩn: Bắn [X] -> Đợi 1.0s -> Đã vá xong thì KHÔNG dùng [C], chưa vá xong mới áp sát nổ [C] rồi lùi ngay
-local AngleShiftCycle = { 0, 38, -38, 65, -65 }
+-- Chu trình vá vết nứt chuẩn: Bắn [X] ngoài sườn núi -> Đợi 1.0s -> Đã vá xong bỏ qua [C],
+-- chưa vá xong và vùng gần (13.5m) sạch dung nham mới vào nổ [C], nếu chìm trong lava thì giữ cự ly an toàn bắn [X] tiếp
+local AngleShiftCycle = { 0, 28, -28, 52, -52 }
 
 local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hudStats)
     local now = os.clock()
@@ -2554,23 +2834,28 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
     local toolName = tool and tool.Name
     local rockCenter = activeRock.Position
     local angleShift = AngleShiftCycle[RockPatchState.AngleShiftIndex] or 0
-    local standPos = GetRockOutwardPosition(
+
+    local standPos = FindVerifiedExteriorRockSpot(
         activeRock,
-        Env.VolcanoConfig.RockStandDist or 18.5,
+        Env.VolcanoConfig.RockStandDist or 20.5,
         Env.VolcanoConfig.RockHoverOffset or 5,
+        Env.VolcanoConfig.SafeLavaHeight or 26,
+        36,
         angleShift
     )
     local postXWait = math.clamp(Env.VolcanoConfig.PostXWait or 1.0, 0.5, 2.5)
 
-    -- 1. Sau khi bồi [C], đứng lùi ở 18.5m chờ 0.85s cập nhật đá; nếu vẫn chưa tắt thì tự xoay góc tiếp cận mới
+    -- 1. Vừa dùng [C] xong -> Chờ hoạt ảnh nổ 1.3s kết thúc và rút ra điểm ngắm ngoài sườn núi
     if RockPatchState.CCastTick > 0 then
-        if (now - RockPatchState.CCastTick) < 0.85 then
+        if (now - RockPatchState.CCastTick) < 1.35 then
             UpdateStatus(
-                "Đã bồi [C] -> Lùi an toàn chờ cập nhật (Còn " .. tostring(rockCount) .. ")",
+                "Đã nổ [C] -> Chờ cập nhật đá (Còn " .. tostring(rockCount) .. ")",
                 Color3.fromRGB(245, 115, 55),
                 islandInfo
             )
-            MoveCharacterTo(standPos, rockCenter, true)
+            if (now - RockPatchState.CCastTick) > 0.45 then
+                MoveCharacterTo(standPos, rockCenter, true)
+            end
             return
         else
             RockPatchState.CCastTick = 0
@@ -2583,7 +2868,7 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
         end
     end
 
-    -- 2. Khoảng ĐỢI 1.0 GIÂY sau khi bắn [X]: nếu đá đã tắt thì hủy ngay và KHÔNG dùng [C]
+    -- 2. Đang ĐỢI 1.0 GIÂY sau khi bắn [X]: nếu đá đã tắt thì hủy ngay, KHÔNG dùng chiêu [C]
     if RockPatchState.WaitingCheck then
         local elapsed = now - RockPatchState.XCastTick
 
@@ -2595,7 +2880,7 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
         if elapsed < postXWait then
             local remain = math.max(0, postXWait - elapsed)
             UpdateStatus(
-                string.format("Đã dùng [X] -> Đợi %.1fs kiểm tra vá...", remain),
+                string.format("Đã bắn [X] -> Đợi %.1fs kiểm tra vá...", remain),
                 Color3.fromRGB(250, 185, 60),
                 islandInfo
             )
@@ -2612,54 +2897,66 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
         RockPatchState.AllowC = true
     end
 
-    -- 3. Nhánh CHƯA VÁ THÀNH CÔNG sau 1.0s đợi [X] -> Lao vào cự ly nổ AOE (~8.2m 3D), nhấn [C] rồi giật lùi ngay ra standPos
+    -- 3. Hết 1.0s mà vết nứt CHƯA VÁ THÀNH CÔNG -> Kiểm tra vùng áp sát 13.5m có sạch dung nham để nổ [C] không
     if RockPatchState.AllowC then
         local cEnabled = Env.VolcanoConfig.Skills.C and Env.VolcanoConfig.Skills.C.Enabled
         if not cEnabled then
             RockPatchState.AllowC = false
-        elseif IsSkillReady(toolName, "C") then
-            local closePos = GetRockCloseBlastPosition(activeRock, standPos)
-            UpdateStatus(
-                "[X] chưa vá xong -> Áp sát nổ [C] (Còn " .. tostring(rockCount) .. ")",
-                Color3.fromRGB(245, 70, 65),
-                islandInfo
-            )
-            local arrivedClose = MoveCharacterTo(closePos, rockCenter, true)
-            if (arrivedClose or (hrp.Position - closePos).Magnitude <= 5.5) and (hrp.Position - rockCenter).Magnitude <= 14.5 then
-                if IsVolcanoRockErupting(activeRock) then
-                    if TapSkillAt("C", rockCenter) then
-                        RockPatchState.CCastTick = os.clock()
-                        RockPatchState.AllowC = false
-                        -- Rút ngay nhân vật ra vị trí an toàn sau khi xả [C]
-                        hrp.AssemblyLinearVelocity = Vector3.zero
-                        hrp.CFrame = CFrame.lookAt(standPos, rockCenter)
-                    end
-                else
-                    ResetRockPatchState()
-                end
-            end
-            return
-        elseif IsSkillReady(toolName, "X") then
-            RockPatchState.AllowC = false
         else
-            UpdateStatus(
-                "Chờ [C] hồi để vá bù vết nứt (Còn " .. tostring(rockCount) .. ")",
-                Color3.fromRGB(245, 110, 65),
-                islandInfo
+            local closeDist = math.clamp(Env.VolcanoConfig.RockCloseCDist or 13.5, 11, 16)
+            local closePos, isSafeForCloseC = FindVerifiedExteriorRockSpot(
+                activeRock,
+                closeDist,
+                3.5,
+                20,
+                18.5,
+                angleShift
             )
-            MoveCharacterTo(standPos, rockCenter, true)
-            return
+
+            -- Nếu vết nứt nằm chìm giữa thác dung nham không có khe đứng gần an toàn -> Không lao vào chịu khóa hoạt ảnh [C], lùi bắn [X] tiếp
+            if not isSafeForCloseC then
+                RockPatchState.AllowC = false
+                RockPatchState.AngleShiftIndex = (RockPatchState.AngleShiftIndex % #AngleShiftCycle) + 1
+            elseif IsSkillReady(toolName, "C") then
+                UpdateStatus(
+                    "[X] chưa vá xong -> Áp sát an toàn nổ [C] (Còn " .. tostring(rockCount) .. ")",
+                    Color3.fromRGB(245, 70, 65),
+                    islandInfo
+                )
+                local arrivedClose = MoveCharacterTo(closePos, rockCenter, true)
+                if (arrivedClose or (hrp.Position - closePos).Magnitude <= 5.5) and (hrp.Position - rockCenter).Magnitude <= 19 then
+                    if IsVolcanoRockErupting(activeRock) then
+                        if TapSkillAt("C", rockCenter) then
+                            RockPatchState.CCastTick = os.clock()
+                            RockPatchState.AllowC = false
+                        end
+                    else
+                        ResetRockPatchState()
+                    end
+                end
+                return
+            elseif IsSkillReady(toolName, "X") then
+                RockPatchState.AllowC = false
+            else
+                UpdateStatus(
+                    "Chờ [C] hồi để vá bù vết nứt (Còn " .. tostring(rockCount) .. ")",
+                    Color3.fromRGB(245, 110, 65),
+                    islandInfo
+                )
+                MoveCharacterTo(standPos, rockCenter, true)
+                return
+            end
         end
     end
 
-    -- 4. Mặc định: Đứng ở 18.5m ngoài sườn núi & ưu tiên bắn [X] trước
+    -- 4. Mặc định: Đứng ở 20.5m ngoài không trung sườn núi & ưu tiên bắn [X] trước
     local xEnabled = Env.VolcanoConfig.Skills.X and Env.VolcanoConfig.Skills.X.Enabled
     if not xEnabled then
         RockPatchState.AllowC = true
         return
     end
 
-    if hudStats and hudStats.Pressure and hudStats.Pressure >= 78 and (not IsSkillReady(toolName, "X")) and IsSkillReady(toolName, "C") then
+    if hudStats and hudStats.Pressure and hudStats.Pressure >= 80 and (not IsSkillReady(toolName, "X")) and IsSkillReady(toolName, "C") then
         RockPatchState.AllowC = true
         return
     end
@@ -2671,7 +2968,7 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
     )
 
     local arrivedStand = MoveCharacterTo(standPos, rockCenter, true)
-    if (arrivedStand or ((hrp.Position - standPos).Magnitude <= 7.5 and (hrp.Position - rockCenter).Magnitude <= 28))
+    if (arrivedStand or ((hrp.Position - standPos).Magnitude <= 7.0 and (hrp.Position - rockCenter).Magnitude <= 34))
         and IsSkillReady(toolName, "X")
     then
         if TapSkillAt("X", rockCenter) then
@@ -2682,7 +2979,6 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
     end
 end
 
--- Tổng hợp trạng thái toàn bộ Golem (đếm tổng, số con đã bị ghim xa Đầu lâu & con Golem tự do nào đang ở gần Đầu lâu)
 local function AnalyzeIslandGolems(islandPos, relicPos)
     RefreshStreamedGolemCache()
 
@@ -2720,7 +3016,6 @@ local function AnalyzeIslandGolems(islandPos, relicPos)
         end
     end
 
-    -- Kiểm tra thêm Golem chưa stream nằm trong ReplicatedStorage
     for _, container in ipairs({ ReplicatedStorage:FindFirstChild("Enemies"), ReplicatedStorage }) do
         if container then
             for _, mob in ipairs(container:GetChildren()) do
@@ -2758,7 +3053,6 @@ local function AnalyzeIslandGolems(islandPos, relicPos)
     }
 end
 
--- Bộ phân xử thông minh: Đón kéo Golem tự do ra điểm gom xa Đầu lâu & quyết định dọn cụm Golem hay vá đá trước
 local function ShouldPrioritizeGolemCluster(activeRock, rockCount, golemState, hudStats)
     if golemState.TotalCount == 0 then
         DefendingRelicActive = false
@@ -2774,8 +3068,6 @@ local function ShouldPrioritizeGolemCluster(activeRock, rockCount, golemState, h
     local dangerRadius = Env.VolcanoConfig.RelicDangerRadius or 135
     local relicRecentlyHit = (os.clock() - LastRelicDamageTick) < 4.0
 
-    -- 1. ƯU TIÊN SỐ 1: Nếu có Golem mới sinh gần Đầu lâu CHƯA bị hút ra điểm gom (LooseMob) và Áp suất < 85%,
-    -- phải lướt ngay tới chiếm Network Ownership kéo tuột nó ra GolemGatherPos để Đầu lâu không mất máu!
     if Env.VolcanoConfig.BringGolemsAway and golemState.LooseMob and golemState.LooseRelicDist then
         local interceptRadius = relicRecentlyHit and math.max(dangerRadius, 220) or dangerRadius
         if golemState.LooseRelicDist <= interceptRadius and ((not pressure) or pressure < 85) then
@@ -2792,7 +3084,6 @@ local function ShouldPrioritizeGolemCluster(activeRock, rockCount, golemState, h
     local safeMaxP = Env.VolcanoConfig.SafePressureForGolem or 58
     local emergencyP = math.max(Env.VolcanoConfig.EmergencyPressureResumeRock or 70, safeMaxP + 6)
 
-    -- 2. Khi Golem ĐÃ bị gom khóa ở xa Đầu lâu, nếu Áp suất >= 70% thì yên tâm bay đi vá đá hạ áp suất (Golem vẫn bị khóa đứng im ở điểm gom)
     if (pressure ~= nil and pressure >= emergencyP) or (pressure == nil and rockCount >= 6) then
         DefendingRelicActive = false
         return false
@@ -2811,12 +3102,10 @@ local function ShouldPrioritizeGolemCluster(activeRock, rockCount, golemState, h
     return false
 end
 
--- Điều khiển đón kéo Golem tự do về điểm gom & xả đòn tay M1 tốc độ cao tiêu diệt cả cụm Golem tại GolemGatherPos
 local function HandleGatheredGolemCombat(golemState, hasActiveRock, hrp, islandInfo, hudStats)
     local tool = EquipCombatTool()
     local toolName = tool and tool.Name
 
-    -- Nếu có con Golem mới spawn ở gần Đầu lâu chưa lọt vào Network Ownership để hút về điểm gom -> Lướt qua đón kéo ngay
     if Env.VolcanoConfig.BringGolemsAway
         and GolemGatherPos
         and golemState.LooseMob
@@ -2828,7 +3117,7 @@ local function HandleGatheredGolemCombat(golemState, hasActiveRock, hrp, islandI
             Color3.fromRGB(255, 200, 45),
             islandInfo
         )
-        local pickupHover = Vector3.new(golemState.LoosePos.X, math.max(golemState.LoosePos.Y + 14, 24), golemState.LoosePos.Z)
+        local pickupHover = GetSafePosition(golemState.LoosePos, 15)
         MoveCharacterTo(pickupHover, golemState.LoosePos, true)
         if (hrp.Position - golemState.LoosePos).Magnitude <= 28 then
             MeleeHitEnemy(tool, golemState.LooseMob)
@@ -2836,7 +3125,6 @@ local function HandleGatheredGolemCombat(golemState, hasActiveRock, hrp, islandI
         return
     end
 
-    -- Toàn bộ Golem đã gom chồng khít tại GolemGatherPos (cách Đầu lâu ~92 studs) -> Bay ngay trên cụm 10.5 studs và chém cả chùm
     local fightAnchor = (Env.VolcanoConfig.BringGolemsAway and GolemGatherPos)
         or golemState.LoosePos
         or GetModelPosition(golemState.PrimaryMob)
@@ -2874,19 +3162,6 @@ local function HandleGatheredGolemCombat(golemState, hasActiveRock, hrp, islandI
     end
 end
 
-local function IsCollectibleHierarchy(inst)
-    local cur = inst
-    for _ = 1, 4 do
-        if not cur or cur == Workspace then break end
-        local lower = string.lower(cur.Name)
-        if string.find(lower, "dragonegg") or string.find(lower, "dinobone") then
-            return true, string.find(lower, "dragonegg") and "Trứng Rồng" or "Xương Khủng Long"
-        end
-        cur = cur.Parent
-    end
-    return false, nil
-end
-
 local function GetCollectibleTarget(island)
     for _, desc in ipairs(island:GetDescendants()) do
         local nameLower = string.lower(desc.Name)
@@ -2922,11 +3197,13 @@ local function GetStartRelicTarget(island, islandCenter, hrpPos, isEventHudActiv
         if desc:IsA("ProximityPrompt") then
             local isCollectible = IsCollectibleHierarchy(desc)
             if not isCollectible then
-                if desc.Enabled then
-                    local pos = GetPromptWorldPosition(desc)
-                    if pos then
-                        return pos, desc
-                    end
+                local pos = GetPromptWorldPosition(desc)
+                if pos and (math.abs(pos.X) > 100 or math.abs(pos.Z) > 100) then
+                    -- Lưu cứng tọa độ thực của Ancient Relic ngay khi phát hiện Prompt
+                    CachedRelicPos = pos
+                end
+                if desc.Enabled and pos then
+                    return pos, desc
                 else
                     hasDisabledRelicPrompt = true
                 end
@@ -2942,6 +3219,7 @@ local function GetStartRelicTarget(island, islandCenter, hrpPos, isEventHudActiv
                 local prompt = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
                 if prompt and prompt.Enabled then
                     local pPos = GetPromptWorldPosition(prompt) or pos
+                    CachedRelicPos = pPos
                     return pPos, prompt
                 end
             end
@@ -2985,6 +3263,8 @@ task.spawn(function()
             if not char or not hum or not hrp or hum.Health <= 0 then
                 ActiveOnIsland = false
                 DefendingRelicActive = false
+                CameraAimTarget = nil
+                CameraAimUntil = 0
                 ResetRockPatchState()
                 StopBoatDrive()
                 CancelActiveTween()
@@ -3054,18 +3334,20 @@ task.spawn(function()
                     Color3.fromRGB(240, 150, 55),
                     "Đảo: Cách ngang " .. tostring(horizDist) .. "m"
                 )
-                MoveCharacterTo(Vector3.new(refIslandPos.X, math.max(refIslandPos.Y + 60, 110), refIslandPos.Z), nil, false)
+                MoveCharacterTo(Vector3.new(refIslandPos.X, GetSafeSkyCeiling(20), refIslandPos.Z), nil, false)
                 return
             end
 
             if not island then return end
 
-            -- 2. Đã ở trên khu vực PrehistoricIsland -> Kích hoạt luồng Gom Golem Xa Đầu Lâu
+            -- 2. Đã ở trên khu vực PrehistoricIsland -> Quét núi lửa trước, sau đó định vị Ancient Relic & điểm gom Golem
             EnsureBuso()
+            UpdateVolcanoConeGeometry(island, refIslandPos)
             local relicPos = GetRelicWorldPosition(island)
-            local islandCenter = relicPos or refIslandPos or hrp.Position
-            UpdateVolcanoConeGeometry(island, islandCenter)
-            EnsureGolemGatherSpot(relicPos or islandCenter, ActiveConeCenter)
+            local islandCenter = relicPos or ActiveConeCenter or refIslandPos or hrp.Position
+            if relicPos then
+                EnsureGolemGatherSpot(relicPos, ActiveConeCenter)
+            end
             ActiveOnIsland = true
 
             local hudStats = ReadVolcanoEventHud()
@@ -3097,7 +3379,7 @@ task.spawn(function()
                 return
             end
 
-            -- ƯU TIÊN 1B: Vá vết nứt núi lửa (Bắn [X] -> Đợi 1.0s -> Chưa vá xong mới áp sát nổ [C])
+            -- ƯU TIÊN 1B: Vá vết nứt núi lửa (Bắn [X] ngoài sườn núi -> Đợi 1.0s -> Chưa tắt & sạch lava mới nổ [C])
             if activeRock then
                 HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hudStats)
                 return
@@ -3132,9 +3414,12 @@ task.spawn(function()
                 return
             end
 
-            -- ƯU TIÊN 4: Kích hoạt Đầu lâu Cổ vật (chỉ chạy khi sự kiện chưa kích hoạt)
+            -- ƯU TIÊN 4: Kích hoạt Đầu lâu Ancient Relic (chỉ chạy khi sự kiện chưa bắt đầu)
             local startRelicPos, relicPrompt = GetStartRelicTarget(island, islandCenter, hrp.Position, hudStats.Active)
             if startRelicPos then
+                if CachedRelicPos then
+                    EnsureGolemGatherSpot(CachedRelicPos, ActiveConeCenter)
+                end
                 if relicPrompt then
                     UpdateStatus("Đang kích hoạt Cổ vật núi lửa...", Color3.fromRGB(95, 200, 255), islandInfo)
                     local approachPos = GetPromptApproachPosition(startRelicPos, 4.2)
@@ -3150,10 +3435,10 @@ task.spawn(function()
                 return
             end
 
-            -- ƯU TIÊN 5: Trực chiến ngay phía trên Điểm Gom Golem để hút tức thì mọi Golem vừa xuất hiện
+            -- ƯU TIÊN 5: Trực chiến ngay phía trên Điểm Gom Golem (xa núi lửa, gần bên phía Ancient Relic)
             UpdateStatus("Đang trực chiến tại điểm gom Golem...", Color3.fromRGB(72, 205, 118), islandInfo)
             local standbyBase = GolemGatherPos or relicPos or islandCenter
-            local safeStandby = Vector3.new(standbyBase.X, standbyBase.Y + 26, standbyBase.Z)
+            local safeStandby = GetSafePosition(standbyBase, 26)
             MoveCharacterTo(safeStandby, ActiveConeCenter, true)
         end)
 
