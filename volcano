@@ -1,10 +1,10 @@
 repeat task.wait(0.2) until game:IsLoaded() and game:GetService("Players").LocalPlayer
 
 -- ============================================================================
--- STANDALONE VOLCANO ISLAND SCRIPT + COMPACT STATUS/TOGGLE UI (v9)
--- Vá lỗi: Raycast từ bầu trời (Y=480) & ngoài biển (320m) chống chui vào lõi
--- dung nham núi lửa, hội tụ tia ngắm Mouse.Hit cho chiêu [X] không dời chuột,
--- lưu chuẩn Ancient Relic, gom Golem xa Đầu lâu & chu trình [X] -> 1s -> [C].
+-- STANDALONE VOLCANO ISLAND SCRIPT + COMPACT STATUS/TOGGLE UI (v10)
+-- Vá lỗi thuyền bay không đi xuyên được đá biển: Ép Noclip cả Nhân vật + Thuyền
+-- trong Stepped trước bước vật lý, tắt va chạm cột đá chắn trước mũi thuyền,
+-- chặn mất máu vỏ thuyền, bù lệch tâm ghế lái & giữ nguyên logic đảo v9.
 -- ============================================================================
 
 local Env = (type(getgenv) == "function" and getgenv()) or _G
@@ -32,7 +32,7 @@ local DefaultConfig = {
     Enabled = true,                     -- Bật/Tắt tổng Auto Đảo Núi Lửa
     Team = "Pirates",                   -- Tự chọn phe ("Pirates" hoặc "Marines") khi vào lại server
     AutoFindIsland = true,              -- Tự mua thuyền ở Tiki Outpost & chạy tuần tra tìm đảo
-    FlyBoat = true,                     -- Cho thuyền bay trên không khi đi tìm đảo
+    FlyBoat = true,                     -- Cho thuyền bay xuyên mọi cột đá & quái biển khi tìm đảo
     BoatFlyHeight = 185,                -- Độ cao thuyền bay (né vòi nước SeaBeast & vẫn tính Biển Cấp 6)
     BoatName = "Guardian",              -- Thuyền ưu tiên (tự lùi về Guardian nếu thiếu Gamepass Luxury)
     BoatSpeed = 285,                    -- Tốc độ thuyền bay tuần tra Biển Cấp 6
@@ -94,7 +94,7 @@ local LocalPlayer = Players.LocalPlayer
 local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes", 30)
 local CommF = RemotesFolder and RemotesFolder:WaitForChild("CommF_", 30)
 
-local AIM_BIND_NAME = "VolcanoCameraAimAssist_v9"
+local AIM_BIND_NAME = "VolcanoCameraAimAssist_v10"
 
 -- Biến trạng thái vòng đời & kết nối
 local ScriptAlive = true
@@ -113,18 +113,28 @@ local IsCastingMutex = false
 local CameraAimTarget = nil
 local CameraAimUntil = 0
 
--- Biến điều khiển thuyền bay, tuần tra & vật lý thuyền
+-- Biến điều khiển thuyền bay, Noclip xuyên đá & vật lý thuyền
 local BoatDriveActive = false
 local ActiveDriveBoat = nil
 local ActiveDriveSeat = nil
 local BoatTargetOverride = nil
+local BoatVirtualPos = nil
 local PatrolIndex = 1
 local LastThreatScanTick = 0
 local ThreatEvadeUntil = 0
 local ActiveSeaThreatName = nil
-local LastBoatPhysicsScanTick = 0
+local LastBoatMoverScanTick = 0
+local LastWorldBoxScanTick = 0
 local SuppressedBoatMovers = {}
-local NoclippedBoatParts = {}
+local OriginalBoatPartProps = setmetatable({}, { __mode = "k" })
+local PassThroughWorldParts = setmetatable({}, { __mode = "k" })
+
+local CachedCharModel = nil
+local CachedCharParts = {}
+local LastCharCacheTick = 0
+local CachedBoatModel = nil
+local CachedBoatParts = {}
+local LastBoatCacheTick = 0
 
 local LastBoatBuyTick = 0
 local LastSetSpawnTick = 0
@@ -209,6 +219,9 @@ local BoatRayParams = RaycastParams.new()
 BoatRayParams.FilterType = Enum.RaycastFilterType.Exclude
 BoatRayParams.IgnoreWater = true
 
+local BoatOverlapParams = OverlapParams.new()
+BoatOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+
 local function GetHorizontalDist(a, b)
     local dx = a.X - b.X
     local dz = a.Z - b.Z
@@ -291,7 +304,6 @@ local function UpdateRayFilter()
     RayParams.FilterDescendantsInstances = exclude
 end
 
--- Xoay bù góc Camera trong 0.65s lúc bắn [X]/[Z] để tia Mouse.Hit đi qua con trỏ chuột hiện tại vẫn trúng ngay tâm đá
 pcall(function()
     RunService:UnbindFromRenderStep(AIM_BIND_NAME)
 end)
@@ -316,7 +328,6 @@ pcall(function()
         if toTarget.Magnitude < 1 then return end
         local aimDir = toTarget.Unit
 
-        -- Giữ nhân vật và MousePos của vũ khí luôn khóa thẳng vào tâm mục tiêu trong suốt nhịp gồng phóng đạn
         local bodyCF = CFrame.lookAt(hrp.Position, aimTarget)
         hrp.CFrame = bodyCF
         local bg = hrp:FindFirstChild("VolcanoBG")
@@ -328,7 +339,6 @@ pcall(function()
             mouseVal.Value = aimTarget
         end
 
-        -- Đặt vị trí Camera thoáng không bị vách đá che giữa Camera và mục tiêu
         local curCamDist = math.clamp((cam.CFrame.Position - hrp.Position).Magnitude, 10, 26)
         local candidateCamPos = hrp.Position - aimDir * (curCamDist * 0.7) + Vector3.new(0, curCamDist * 0.32, 0)
         UpdateRayFilter()
@@ -411,7 +421,7 @@ local function EnsureTeamSelected()
 end
 
 -- ============================================================================
--- 1. VẬT LÝ THUYỀN BAY, GOM KHÓA GOLEM XA ĐẦU LÂU, ĐI BỘ TRÊN NƯỚC & STABILIZER
+-- 1. HỆ THỐNG NOCLIP THUYỀN BAY XUYÊN ĐÁ, GOM GOLEM XA ĐẦU LÂU & STABILIZER
 -- ============================================================================
 
 local function UpdateStatus(actionText, dotColor, islandText)
@@ -449,6 +459,40 @@ local function IsSittingInBoat()
         return true
     end
     return hum.Sit == true and hum.SeatPart ~= nil
+end
+
+local function GetCachedCharacterParts(char)
+    if not char then return {} end
+    local now = os.clock()
+    if char ~= CachedCharModel or (now - LastCharCacheTick) >= 0.45 then
+        CachedCharModel = char
+        LastCharCacheTick = now
+        local list = {}
+        for _, desc in ipairs(char:GetDescendants()) do
+            if desc:IsA("BasePart") then
+                table.insert(list, desc)
+            end
+        end
+        CachedCharParts = list
+    end
+    return CachedCharParts
+end
+
+local function GetCachedBoatParts(boat)
+    if not boat then return {} end
+    local now = os.clock()
+    if boat ~= CachedBoatModel or (now - LastBoatCacheTick) >= 0.45 then
+        CachedBoatModel = boat
+        LastBoatCacheTick = now
+        local list = {}
+        for _, desc in ipairs(boat:GetDescendants()) do
+            if desc:IsA("BasePart") then
+                table.insert(list, desc)
+            end
+        end
+        CachedBoatParts = list
+    end
+    return CachedBoatParts
 end
 
 local function SetWaterWalk(enableWalk)
@@ -535,19 +579,110 @@ local function ReleaseAllKeys()
     end
 end
 
-local function RestoreBoatCollisions()
-    for part, _ in pairs(NoclippedBoatParts) do
+-- Khôi phục va chạm cho các cột đá biển / công trình đã tạm mở luồng xuyên qua
+local function RestoreWorldPassThroughParts()
+    for part, origCollide in pairs(PassThroughWorldParts) do
+        if part and part.Parent then
+            pcall(function()
+                part.CanCollide = origCollide
+            end)
+        end
+    end
+    PassThroughWorldParts = setmetatable({}, { __mode = "k" })
+end
+
+-- Khôi phục thuộc tính CanCollide & CanTouch gốc của thuyền khi ngừng bay
+local function RestoreBoatPartProps()
+    for part, props in pairs(OriginalBoatPartProps) do
         if part and part.Parent then
             pcall(function()
                 if (part:IsA("VehicleSeat") or part:IsA("Seat")) and part.Disabled then
                     part.CanCollide = false
                 else
-                    part.CanCollide = true
+                    part.CanCollide = props.CanCollide
                 end
+                part.CanTouch = props.CanTouch
             end)
         end
     end
-    NoclippedBoatParts = {}
+    OriginalBoatPartProps = setmetatable({}, { __mode = "k" })
+end
+
+-- Áp dụng Noclip tức thì cho cả Nhân vật + Thuyền (gọi trong Stepped TRƯỚC bước giải va chạm vật lý)
+local function ApplyBoatAssemblyNoclipInStepped(boat, char)
+    if char then
+        for _, part in ipairs(GetCachedCharacterParts(char)) do
+            if part.Parent and part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end
+
+    if boat then
+        for _, part in ipairs(GetCachedBoatParts(boat)) do
+            if part.Parent then
+                local isSeat = part:IsA("VehicleSeat") or part:IsA("Seat")
+                if OriginalBoatPartProps[part] == nil then
+                    OriginalBoatPartProps[part] = {
+                        CanCollide = part.CanCollide,
+                        CanTouch = part.CanTouch,
+                    }
+                end
+                if part.CanCollide then
+                    part.CanCollide = false
+                end
+                -- Tắt CanTouch trên vỏ thuyền (giữ nguyên trên ghế ngồi) để thuyền xuyên đá không mất máu
+                if (not isSeat) and part.CanTouch then
+                    part.CanTouch = false
+                end
+            end
+        end
+    end
+end
+
+-- Quét hộp không gian phía trước và xung quanh thuyền bay để tắt cục bộ CanCollide trên cột đá biển chắn đường
+local function ClearObstaclesAroundFlyingBoat(boat, seat, char)
+    local now = os.clock()
+    if (now - LastWorldBoxScanTick) < 0.12 then
+        return
+    end
+    LastWorldBoxScanTick = now
+
+    local exclude = {}
+    if boat then table.insert(exclude, boat) end
+    if char then table.insert(exclude, char) end
+    local charsFolder = Workspace:FindFirstChild("Characters")
+    if charsFolder then table.insert(exclude, charsFolder) end
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    if enemiesFolder then table.insert(exclude, enemiesFolder) end
+
+    local map = Workspace:FindFirstChild("Map")
+    if map then
+        for _, child in ipairs(map:GetChildren()) do
+            if child.Name == "WaterBase-Plane" or string.find(string.lower(child.Name), "prehistoric") then
+                table.insert(exclude, child)
+            end
+        end
+    end
+    BoatOverlapParams.FilterDescendantsInstances = exclude
+
+    local boxCF = seat.CFrame * CFrame.new(0, 6, -32)
+    local okBox, parts = pcall(function()
+        return Workspace:GetPartBoundsInBox(boxCF, Vector3.new(80, 80, 150), BoatOverlapParams)
+    end)
+
+    if okBox and parts then
+        for _, part in ipairs(parts) do
+            if part and part:IsA("BasePart") and part.CanCollide then
+                if PassThroughWorldParts[part] == nil then
+                    PassThroughWorldParts[part] = true
+                end
+                pcall(function()
+                    part.CanCollide = false
+                end)
+            end
+        end
+    end
 end
 
 local function CleanupBoatFlightPhysics(seatOverride)
@@ -573,10 +708,11 @@ local function CleanupBoatFlightPhysics(seatOverride)
         end
     end
     SuppressedBoatMovers = {}
-    RestoreBoatCollisions()
+    RestoreBoatPartProps()
+    RestoreWorldPassThroughParts()
 end
 
-local function MaintainBoatFlightPhysics(boat, seat, targetCF, enableNoclip)
+local function MaintainBoatFlightPhysics(boat, seat, targetCF)
     if not boat or not seat then return end
 
     local bv = seat:FindFirstChild("VolcanoBoatBV")
@@ -604,8 +740,8 @@ local function MaintainBoatFlightPhysics(boat, seat, targetCF, enableNoclip)
     end
 
     local now = os.clock()
-    if (now - LastBoatPhysicsScanTick) >= 0.35 then
-        LastBoatPhysicsScanTick = now
+    if (now - LastBoatMoverScanTick) >= 0.3 then
+        LastBoatMoverScanTick = now
         for _, desc in ipairs(boat:GetDescendants()) do
             if (desc:IsA("BodyPosition") or desc:IsA("BodyVelocity")) and desc.Name ~= "VolcanoBoatBV" then
                 if SuppressedBoatMovers[desc] == nil then
@@ -622,14 +758,7 @@ local function MaintainBoatFlightPhysics(boat, seat, targetCF, enableNoclip)
                     SuppressedBoatMovers[desc] = desc.Enabled
                 end
                 desc.Enabled = false
-            elseif enableNoclip and desc:IsA("BasePart") and desc.CanCollide then
-                NoclippedBoatParts[desc] = true
-                desc.CanCollide = false
             end
-        end
-
-        if not enableNoclip and next(NoclippedBoatParts) ~= nil then
-            RestoreBoatCollisions()
         end
     end
 end
@@ -640,6 +769,7 @@ local function StopBoatDrive()
     ActiveDriveBoat = nil
     ActiveDriveSeat = nil
     BoatTargetOverride = nil
+    BoatVirtualPos = nil
     CleanupBoatFlightPhysics(prevSeat)
 end
 
@@ -843,6 +973,7 @@ local function ScanNearbySeaThreats(refPos)
     return now < ThreatEvadeUntil
 end
 
+-- RunService.Stepped chạy TRƯỚC bước giải va chạm vật lý của Roblox
 SteppedConn = RunService.Stepped:Connect(function()
     if not ScriptAlive or not Env.VolcanoConfig then
         return
@@ -866,7 +997,6 @@ SteppedConn = RunService.Stepped:Connect(function()
                 LastDamageTakenTick = now
                 RecentBurnAccumulator = RecentBurnAccumulator + lost
 
-                -- Thoát bỏng dung nham khẩn cấp: Nhấc thẳng lên trên miệng núi lửa (>= 255 studs) & đổi góc tiếp cận
                 if Env.VolcanoConfig.Enabled
                     and ActiveOnIsland
                     and hrp
@@ -902,7 +1032,6 @@ SteppedConn = RunService.Stepped:Connect(function()
         return
     end
 
-    -- Kiểm tra đồng bộ vị trí thật từ server của từng Lava Golem tại điểm gom
     if ActiveOnIsland and Env.VolcanoConfig.BringGolemsAway and GolemGatherPos then
         ExpandSimulationRadius()
         RefreshStreamedGolemCache()
@@ -934,15 +1063,27 @@ SteppedConn = RunService.Stepped:Connect(function()
         return
     end
 
+    -- Khi đang lái thuyền: Mở SimulationRadius & ép Noclip cho CẢ Nhân vật lẫn Thuyền trước bước vật lý!
     if IsSittingInBoat() then
         RemoveStabilizer(hrp)
+        if BoatDriveActive and ActiveDriveBoat and ActiveDriveSeat then
+            ExpandSimulationRadius()
+            local needBoatNoclip = (Env.VolcanoConfig.FlyBoat == true) or (ActiveDriveSeat.Position.Y > 30)
+            if needBoatNoclip then
+                ApplyBoatAssemblyNoclipInStepped(ActiveDriveBoat, char)
+                pcall(function()
+                    ActiveDriveSeat.AssemblyLinearVelocity = Vector3.zero
+                    ActiveDriveSeat.AssemblyAngularVelocity = Vector3.zero
+                end)
+            end
+        end
         return
     end
 
     if StabilizerActive then
         EnsureStabilizer(hrp)
-        for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and part.CanCollide then
+        for _, part in ipairs(GetCachedCharacterParts(char)) do
+            if part.Parent and part.CanCollide then
                 part.CanCollide = false
             end
         end
@@ -977,7 +1118,7 @@ HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
         end
     end
 
-    -- LUỒNG 2: Điều khiển thuyền bay tuần tra Biển Cấp 6
+    -- LUỒNG 2: Điều khiển thuyền bay xuyên đá tuần tra Biển Cấp 6
     if not BoatDriveActive then return end
 
     local boat = ActiveDriveBoat
@@ -990,30 +1131,33 @@ HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
         return
     end
 
-    local currentPos = seat.Position
-    local targetGoal = BoatTargetOverride
+    local actualSeatPos = seat.Position
+    if not BoatVirtualPos or (BoatVirtualPos - actualSeatPos).Magnitude > 95 then
+        BoatVirtualPos = actualSeatPos
+    end
 
+    local targetGoal = BoatTargetOverride
     if not targetGoal then
         local waypoints = GetPatrolWaypoints()
         if PatrolIndex < 1 or PatrolIndex > #waypoints then
             PatrolIndex = 1
         end
         targetGoal = waypoints[PatrolIndex]
-        local checkVec = Vector3.new(targetGoal.X - currentPos.X, 0, targetGoal.Z - currentPos.Z)
+        local checkVec = Vector3.new(targetGoal.X - actualSeatPos.X, 0, targetGoal.Z - actualSeatPos.Z)
         if checkVec.Magnitude <= 140 then
             PatrolIndex = (PatrolIndex % #waypoints) + 1
             targetGoal = waypoints[PatrolIndex]
         end
     end
 
-    local flatVec = Vector3.new(targetGoal.X - currentPos.X, 0, targetGoal.Z - currentPos.Z)
-    if flatVec.Magnitude <= 60 then
+    local flatVec = Vector3.new(targetGoal.X - BoatVirtualPos.X, 0, targetGoal.Z - BoatVirtualPos.Z)
+    if flatVec.Magnitude <= 55 then
         return
     end
 
     local dtClamped = math.min(dt, 0.1)
     local flyEnabled = (Env.VolcanoConfig.FlyBoat == true)
-    local isEvading = (not flyEnabled) and ScanNearbySeaThreats(currentPos)
+    local isEvading = (not flyEnabled) and ScanNearbySeaThreats(actualSeatPos)
 
     local flatDir = flatVec.Unit
     local baseSpeed = math.clamp(Env.VolcanoConfig.BoatSpeed or 285, 80, 450)
@@ -1023,13 +1167,13 @@ HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
     local desiredY = 24
     if flyEnabled then
         desiredY = math.clamp(Env.VolcanoConfig.BoatFlyHeight or 185, 60, 240)
-        if currentPos.X > -17050 and currentPos.Y < (desiredY - 35) then
+        if actualSeatPos.X > -17050 and actualSeatPos.Y < (desiredY - 35) then
             stepDist = stepDist * 0.25
         end
     else
-        if currentPos.X > -16850 then
+        if actualSeatPos.X > -16850 then
             desiredY = 145
-        elseif currentPos.X > -17150 and currentPos.Y > 45 then
+        elseif actualSeatPos.X > -17150 and actualSeatPos.Y > 45 then
             desiredY = 145
         elseif isEvading then
             desiredY = 115
@@ -1041,7 +1185,7 @@ HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
             if wp then table.insert(exclude, wp) end
             BoatRayParams.FilterDescendantsInstances = exclude
 
-            local rayOrigin = Vector3.new(currentPos.X, 28, currentPos.Z)
+            local rayOrigin = Vector3.new(actualSeatPos.X, 28, actualSeatPos.Z)
             local rockHit = Workspace:Raycast(rayOrigin, flatDir * 95, BoatRayParams)
             if rockHit and rockHit.Instance and rockHit.Instance.CanCollide then
                 desiredY = 98
@@ -1050,19 +1194,34 @@ HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
     end
 
     local maxVertStep = 260 * dtClamped
-    local smoothY = currentPos.Y + math.clamp(desiredY - currentPos.Y, -maxVertStep, maxVertStep)
+    local smoothY = BoatVirtualPos.Y + math.clamp(desiredY - BoatVirtualPos.Y, -maxVertStep, maxVertStep)
+    local nextXZ = BoatVirtualPos + flatDir * stepDist
+    local candidateVirtual = Vector3.new(nextXZ.X, smoothY, nextXZ.Z)
 
-    local nextXZ = currentPos + flatDir * stepDist
-    local nextPos = Vector3.new(nextXZ.X, smoothY, nextXZ.Z)
-    local nextCF = CFrame.lookAt(nextPos, nextPos + flatDir)
+    -- Kẹp quỹ đạo ảo không vượt quá 32 studs so với vị trí thực của ghế để kéo xuyên vật cản mượt mà không rubber-band
+    local driftFromActual = candidateVirtual - actualSeatPos
+    if driftFromActual.Magnitude > 32 then
+        candidateVirtual = actualSeatPos + driftFromActual.Unit * 32
+    end
+    BoatVirtualPos = candidateVirtual
 
-    local needAirNoclip = flyEnabled or (desiredY > 32) or (currentPos.Y > 32)
-    MaintainBoatFlightPhysics(boat, seat, nextCF, needAirNoclip)
+    local needAirNoclip = flyEnabled or (desiredY > 30) or (actualSeatPos.Y > 30)
+    if needAirNoclip then
+        ClearObstaclesAroundFlyingBoat(boat, seat, char)
+    elseif next(PassThroughWorldParts) ~= nil then
+        RestoreWorldPassThroughParts()
+    end
 
+    local desiredSeatCF = CFrame.lookAt(BoatVirtualPos, BoatVirtualPos + flatDir)
+    MaintainBoatFlightPhysics(boat, seat, desiredSeatCF)
+
+    -- Bù chính xác độ lệch giữa VehicleSeat và tâm Pivot của thuyền (hỗ trợ cả Brigade / Grand Brigade / Guardian)
     pcall(function()
+        local seatToPivot = seat.CFrame:ToObjectSpace(boat:GetPivot())
+        local desiredBoatPivotCF = desiredSeatCF * seatToPivot
         seat.AssemblyLinearVelocity = Vector3.zero
         seat.AssemblyAngularVelocity = Vector3.zero
-        boat:PivotTo(nextCF)
+        boat:PivotTo(desiredBoatPivotCF)
     end)
 end)
 
@@ -1189,7 +1348,7 @@ local function CreateCompactUI()
     titleLabel.Size = UDim2.new(1, -80, 1, 0)
     titleLabel.Position = UDim2.new(0, 24, 0, 0)
     titleLabel.BackgroundTransparency = 1
-    titleLabel.Text = "ĐẢO NÚI LỬA (v9)"
+    titleLabel.Text = "ĐẢO NÚI LỬA (v10)"
     titleLabel.TextColor3 = Color3.fromRGB(240, 242, 248)
     titleLabel.Font = Enum.Font.GothamBold
     titleLabel.TextSize = 12
@@ -1356,9 +1515,10 @@ local function CreateCompactUI()
         end
     end)
 
-    CreateToggleRow(110, "Thuyền Bay (Né Đá/Quái)", "FlyBoat", function(state)
+    CreateToggleRow(110, "Thuyền Bay (Xuyên Đá/Quái)", "FlyBoat", function(state)
         if not state then
-            RestoreBoatCollisions()
+            RestoreBoatPartProps()
+            RestoreWorldPassThroughParts()
         end
     end)
 
@@ -1462,7 +1622,6 @@ local function IsBoneColoredPart(part)
     return (c.R > 0.72 and c.G > 0.70 and c.B > 0.62)
 end
 
--- Quét cấu trúc núi lửa & lõi magma ở tầng cao để tìm đúng tâm núi lửa & đỉnh cao nhất ngay từ giây đầu
 local function UpdateVolcanoConeGeometry(island, fallbackPos)
     if not island then return end
     local now = os.clock()
@@ -1520,7 +1679,6 @@ local function UpdateVolcanoConeGeometry(island, fallbackPos)
 
     ActiveConePeakY = math.max(maxIslandTopY, 215)
 
-    -- Ưu tiên 1: Hộp bao quanh miệng núi lửa & sườn núi cao (không bao giờ sai khi chỉ có 0 hoặc 1 volcanorock)
     if rockCount >= 6 and (rockMaxX - rockMinX) > 65 and (rockMaxZ - rockMinZ) > 65 then
         ActiveConeCenter = Vector3.new((rockMinX + rockMaxX) * 0.5, 65, (rockMinZ + rockMaxZ) * 0.5)
         ConeGeometryReady = true
@@ -1550,7 +1708,6 @@ local function UpdateVolcanoConeGeometry(island, fallbackPos)
     end
 end
 
--- Bắn tia từ bầu trời cao (Y = 480) thẳng xuống để không bao giờ bị mù tia bên trong khối dung nham
 local function SkyRaycastDown(x, z)
     local skyY = math.max(ActiveConePeakY + 180, 480)
     return Workspace:Raycast(Vector3.new(x, skyY, z), Vector3.new(0, -(skyY + 25), 0), RayParams)
@@ -1575,7 +1732,6 @@ local function GetSafePosition(targetPos, hoverOffset)
     return Vector3.new(targetPos.X, math.max(safeY, 14), targetPos.Z)
 end
 
--- Đặt điểm gom Golem (~90 studs từ Ancient Relic) về phía bãi đất/bờ biển ngược hướng núi lửa & sạch dung nham
 local function EnsureGolemGatherSpot(relicPos, coneCenter)
     if GolemGatherConfirmed and GolemGatherPos and relicPos and GetHorizontalDist(GolemGatherPos, relicPos) >= 65 then
         return GolemGatherPos
@@ -1613,7 +1769,6 @@ local function EnsureGolemGatherSpot(relicPos, coneCenter)
 
         if hasRealSeparation and coneCenter then
             local candConeDist = GetHorizontalDist(Vector3.new(cx, 0, cz), coneCenter)
-            -- Phạt nặng mọi điểm tiến lại gần núi lửa hơn Đầu lâu để Golem không bao giờ gom cạnh sườn dung nham
             if candConeDist < (relicToConeDist + 10) then
                 score = score + (relicToConeDist + 10 - candConeDist) * 8 + 400
             end
@@ -1674,7 +1829,6 @@ local function EnsureGolemGatherSpot(relicPos, coneCenter)
     return GolemGatherPos
 end
 
--- Giải tọa độ đứng NGOÀI SƯỜN NÚI LỬA bằng tia chiếu từ ngoài biển (320m) + 5 tia chiếu từ bầu trời (Y=480)
 local ExteriorSearchAngles = { 0, 20, -20, 40, -40, 62, -62, 85, -85, 112, -112, 142, -142, 180 }
 
 local function FindVerifiedExteriorRockSpot(rockPart, desiredHorizDist, yLift, minLavaClearance, maxAllowed3DDist, angleShiftDeg)
@@ -1715,7 +1869,6 @@ local function FindVerifiedExteriorRockSpot(rockPart, desiredHorizDist, yLift, m
         local penalty = math.abs(deg) * 0.18
         local disqualified = false
 
-        -- KIỂM TRA 1: 5 tia từ bầu trời Y=480 thẳng xuống quanh thân nhân vật
         for _, m in ipairs({
             Vector3.zero,
             Vector3.new(5.5, 0, 0),
@@ -1725,7 +1878,6 @@ local function FindVerifiedExteriorRockSpot(rockPart, desiredHorizDist, yLift, m
         }) do
             local skyHit = SkyRaycastDown(candX + m.X, candZ + m.Z)
             if skyHit then
-                -- Nếu bề mặt cao nhất từ bầu trời xuống nằm CAO HƠN candY -> Điểm này nằm BÊN TRONG lòng núi lửa hoặc dưới vách đá!
                 if skyHit.Position.Y > (candY + 2) then
                     penalty = penalty + 5000
                     disqualified = true
@@ -1747,7 +1899,6 @@ local function FindVerifiedExteriorRockSpot(rockPart, desiredHorizDist, yLift, m
             end
         end
 
-        -- KIỂM TRA 2: Tia từ ngoài biển khơi (320m) bắn ngược vào qua điểm đứng tới tâm volcanorock
         if not disqualified then
             local oceanDist = 320
             local oceanOrigin = Vector3.new(rockPos.X + dir.X * oceanDist, candY, rockPos.Z + dir.Z * oceanDist)
@@ -1759,19 +1910,16 @@ local function FindVerifiedExteriorRockSpot(rockPart, desiredHorizDist, yLift, m
             if inwardHit then
                 local hitDistFromOcean = (inwardHit.Position - oceanOrigin).Magnitude
                 if hitDistFromOcean < (candDistFromOcean + 3.5) then
-                    -- Bị vách núi ngoài hoặc vỏ dung nham chặn trước khi tới cand -> cand nằm trong lòng núi!
                     penalty = penalty + 4500
                     disqualified = true
                 else
                     local clearanceBehindCand = hitDistFromOcean - candDistFromOcean
                     if IsLavaPart(inwardHit.Instance) and clearanceBehindCand < 11.5 then
-                        -- Đứng quá sát thác dung nham chảy dọc trên vách núi
                         penalty = penalty + (12 - clearanceBehindCand) * 90 + 450
                         if clearanceBehindCand < 7.5 then
                             disqualified = true
                         end
                     end
-                    -- Thưởng ưu tiên nếu từ điểm đứng nhìn thấy trực tiếp khối volcanorock không bị che khuất
                     if inwardHit.Instance == rockPart or (inwardHit.Position - rockPos).Magnitude <= 8.5 then
                         penalty = penalty - 10
                     else
@@ -1819,7 +1967,6 @@ local function GetPromptApproachPosition(promptPos, closeOffset)
     return Vector3.new(promptPos.X, math.max(safeY, 8), promptPos.Z)
 end
 
--- Bay 3 chặng an toàn: Tách ra ngoài sườn núi & nhấc thẳng lên trần bầu trời (>= 250m) -> Bay ngang tới đúng trục mục tiêu -> Hạ thẳng xuống
 local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -1839,7 +1986,6 @@ local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
     if useIslandCruise and horizDist > 13 then
         local needHighSkyTransit = (horizDist > 30)
 
-        -- Với bước dịch ngắn <= 30m (như từ điểm bắn [X] 20.5m nhích vào 13.5m nổ [C]), bắn tia kiểm tra 2 chiều chống cull mặt lưng
         if not needHighSkyTransit then
             UpdateRayFilter()
             local delta = goalPos - hrp.Position
@@ -1863,7 +2009,6 @@ local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
         if needHighSkyTransit then
             local ceilingY = math.max(GetSafeSkyCeiling(35), goalPos.Y + 45)
             if hrp.Position.Y < (ceilingY - 14) then
-                -- Chặng 1: Tách ngang ra ngoài sườn núi + leo thẳng lên bầu trời trên miệng núi lửa
                 local outX, outZ = 0, 0
                 if ActiveConeCenter then
                     local away = Vector3.new(hrp.Position.X - ActiveConeCenter.X, 0, hrp.Position.Z - ActiveConeCenter.Z)
@@ -1875,7 +2020,6 @@ local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
                 end
                 effectivePos = Vector3.new(hrp.Position.X + outX, ceilingY, hrp.Position.Z + outZ)
             else
-                -- Chặng 2: Bay ngang trên bầu trời cho tới khi nằm ngay trên trục thẳng đứng của mục tiêu (horizDist <= 13) rồi mới hạ xuống
                 effectivePos = Vector3.new(goalPos.X, ceilingY, goalPos.Z)
             end
         end
@@ -2054,11 +2198,10 @@ local function TapSkillAt(keyName, aimPos)
         end
     end
 
-    -- Với chiêu bắn đạn định hướng [X] và [Z], bật khóa hội tụ tia Mouse.Hit qua Camera trong 0.65s lúc gồng phóng đạn
     if aimPos and (keyName == "X" or keyName == "Z") then
         CameraAimTarget = aimPos
         CameraAimUntil = os.clock() + 0.65
-        task.wait(0.03) -- Chờ 1 nhịp RenderStep cập nhật Mouse.Hit vào tâm đá trước khi nhấn phím
+        task.wait(0.03)
     end
 
     local tapDur = math.clamp(Env.VolcanoConfig.TapDuration or 0.03, 0.02, 0.08)
@@ -2409,6 +2552,9 @@ local function RunBoatNavigationStep(overrideSeaPos, statusNote)
     StabilizerActive = false
     RemoveStabilizer(hrp)
 
+    if ActiveDriveBoat ~= boat or not BoatDriveActive then
+        BoatVirtualPos = seat.Position
+    end
     ActiveDriveBoat = boat
     ActiveDriveSeat = seat
     BoatTargetOverride = overrideSeaPos
@@ -2575,7 +2721,6 @@ local function GetPromptWorldPosition(prompt)
     return nil, nil
 end
 
--- Nhận diện chính xác vị trí Đầu lâu Ancient Relic (từ ProximityPrompt.ObjectText, tên Model/Part hoặc hộp sọ trắng dưới đất)
 local function GetRelicWorldPosition(island)
     if island ~= CachedIslandInstance then
         CachedIslandInstance = island
@@ -2593,7 +2738,6 @@ local function GetRelicWorldPosition(island)
     if not island then return nil end
     if CachedRelicPos then return CachedRelicPos end
 
-    -- 1. Bắt từ ProximityPrompt ("Ancient Relic" trong ObjectText, kể cả khi Enabled = false sau khi chạm)
     for _, desc in ipairs(island:GetDescendants()) do
         if desc:IsA("ProximityPrompt") and not IsCollectibleHierarchy(desc) then
             local objText = string.lower(tostring(desc.ObjectText or ""))
@@ -2607,7 +2751,6 @@ local function GetRelicWorldPosition(island)
         end
     end
 
-    -- 2. Tìm theo tên đối tượng biến thể ("Ancient Relic", "AncientRelic", "PrehistoricRelic", "Skull", "Relic")
     for _, keyName in ipairs({ "Ancient Relic", "AncientRelic", "PrehistoricRelic", "Skull", "Relic" }) do
         local obj = island:FindFirstChild(keyName, true)
         local pos = GetModelPosition(obj)
@@ -2634,7 +2777,6 @@ local function GetRelicWorldPosition(island)
         end
     end
 
-    -- 3. Dự phòng nếu người chơi vào đảo khi Prompt đã bị xóa: Tìm khối hộp sọ màu trắng lớn nằm sát mặt đất xa tâm núi lửa
     if ActiveConeCenter then
         local bestSkullPos = nil
         local bestDist = 45
@@ -2814,8 +2956,6 @@ local function GetActiveVolcanoRock(island, refPos)
     return bestRock, activeCount
 end
 
--- Chu trình vá vết nứt chuẩn: Bắn [X] ngoài sườn núi -> Đợi 1.0s -> Đã vá xong bỏ qua [C],
--- chưa vá xong và vùng gần (13.5m) sạch dung nham mới vào nổ [C], nếu chìm trong lava thì giữ cự ly an toàn bắn [X] tiếp
 local AngleShiftCycle = { 0, 28, -28, 52, -52 }
 
 local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hudStats)
@@ -2845,7 +2985,6 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
     )
     local postXWait = math.clamp(Env.VolcanoConfig.PostXWait or 1.0, 0.5, 2.5)
 
-    -- 1. Vừa dùng [C] xong -> Chờ hoạt ảnh nổ 1.3s kết thúc và rút ra điểm ngắm ngoài sườn núi
     if RockPatchState.CCastTick > 0 then
         if (now - RockPatchState.CCastTick) < 1.35 then
             UpdateStatus(
@@ -2868,7 +3007,6 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
         end
     end
 
-    -- 2. Đang ĐỢI 1.0 GIÂY sau khi bắn [X]: nếu đá đã tắt thì hủy ngay, KHÔNG dùng chiêu [C]
     if RockPatchState.WaitingCheck then
         local elapsed = now - RockPatchState.XCastTick
 
@@ -2897,7 +3035,6 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
         RockPatchState.AllowC = true
     end
 
-    -- 3. Hết 1.0s mà vết nứt CHƯA VÁ THÀNH CÔNG -> Kiểm tra vùng áp sát 13.5m có sạch dung nham để nổ [C] không
     if RockPatchState.AllowC then
         local cEnabled = Env.VolcanoConfig.Skills.C and Env.VolcanoConfig.Skills.C.Enabled
         if not cEnabled then
@@ -2913,7 +3050,6 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
                 angleShift
             )
 
-            -- Nếu vết nứt nằm chìm giữa thác dung nham không có khe đứng gần an toàn -> Không lao vào chịu khóa hoạt ảnh [C], lùi bắn [X] tiếp
             if not isSafeForCloseC then
                 RockPatchState.AllowC = false
                 RockPatchState.AngleShiftIndex = (RockPatchState.AngleShiftIndex % #AngleShiftCycle) + 1
@@ -2949,7 +3085,6 @@ local function HandleVolcanoRockPatch(activeRock, rockCount, hrp, islandInfo, hu
         end
     end
 
-    -- 4. Mặc định: Đứng ở 20.5m ngoài không trung sườn núi & ưu tiên bắn [X] trước
     local xEnabled = Env.VolcanoConfig.Skills.X and Env.VolcanoConfig.Skills.X.Enabled
     if not xEnabled then
         RockPatchState.AllowC = true
@@ -3199,7 +3334,6 @@ local function GetStartRelicTarget(island, islandCenter, hrpPos, isEventHudActiv
             if not isCollectible then
                 local pos = GetPromptWorldPosition(desc)
                 if pos and (math.abs(pos.X) > 100 or math.abs(pos.Z) > 100) then
-                    -- Lưu cứng tọa độ thực của Ancient Relic ngay khi phát hiện Prompt
                     CachedRelicPos = pos
                 end
                 if desc.Enabled and pos then
@@ -3276,7 +3410,7 @@ task.spawn(function()
             local island = GetPrehistoricIsland()
             local locMarker = GetIslandLocationPart()
 
-            -- 1. Đảo chưa xuất hiện -> Dùng thuyền bay tuần tra Biển Cấp 6
+            -- 1. Đảo chưa xuất hiện -> Dùng thuyền bay xuyên đá tuần tra Biển Cấp 6
             if not island and not locMarker then
                 ActiveOnIsland = false
                 DefendingRelicActive = false
@@ -3340,7 +3474,7 @@ task.spawn(function()
 
             if not island then return end
 
-            -- 2. Đã ở trên khu vực PrehistoricIsland -> Quét núi lửa trước, sau đó định vị Ancient Relic & điểm gom Golem
+            -- 2. Đã ở trên khu vực PrehistoricIsland
             EnsureBuso()
             UpdateVolcanoConeGeometry(island, refIslandPos)
             local relicPos = GetRelicWorldPosition(island)
@@ -3435,7 +3569,7 @@ task.spawn(function()
                 return
             end
 
-            -- ƯU TIÊN 5: Trực chiến ngay phía trên Điểm Gom Golem (xa núi lửa, gần bên phía Ancient Relic)
+            -- ƯU TIÊN 5: Trực chiến ngay phía trên Điểm Gom Golem
             UpdateStatus("Đang trực chiến tại điểm gom Golem...", Color3.fromRGB(72, 205, 118), islandInfo)
             local standbyBase = GolemGatherPos or relicPos or islandCenter
             local safeStandby = GetSafePosition(standbyBase, 26)
