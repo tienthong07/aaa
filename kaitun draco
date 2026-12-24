@@ -1,3 +1,4 @@
+getgenv().__KaitunRunning = true -- báo cho bản xếp hàng sau teleport biết script đã chạy
 repeat task.wait()
 until game:IsLoaded()
 
@@ -293,6 +294,76 @@ end
 local TeamPlayer = Players.LocalPlayer
 local LocalPlayer = TeamPlayer
 local plr = TeamPlayer
+
+-- ====== TỰ CHẠY LẠI SAU KHI ĐỔI SERVER + GHI LÝ DO BỊ REJOIN / DISCONNECT ======
+-- Lưu file này vào thư mục "workspace" của executor (giữ tên bên dưới), hoặc điền KaitunLoader = 'loadstring(...)()' trước script.
+do
+    local LOG_FILE = "kaitun_log_" .. tostring(plr.Name) .. ".txt"
+    local SELF_FILES = { tostring(getgenv().KaitunFileName or "kaitun_draco_v2.txt"), "kaitun_draco_v2.txt", "kaitun_draco_v2.lua" }
+
+    local function writeLog(line)
+        if type(writefile) ~= "function" then return end
+        pcall(function()
+            local old = ""
+            if type(isfile) == "function" and type(readfile) == "function" and isfile(LOG_FILE) then
+                old = readfile(LOG_FILE)
+                if #old > 12000 then old = string.sub(old, -8000) end
+            end
+            writefile(LOG_FILE, old .. os.date("%d/%m %H:%M:%S ") .. line .. "\n")
+        end)
+    end
+
+    getgenv().KaitunLog = writeLog
+    writeLog(string.format("CHẠY script | Place %s | Server %s", tostring(game.PlaceId), tostring(game.JobId)))
+
+    plr.OnTeleport:Connect(function(state)
+        if state == Enum.TeleportState.Started then
+            writeLog("ĐỔI SERVER | Đang làm: " .. tostring(getgenv().__KaitunLastStatus or "?"))
+        end
+    end)
+
+    -- Bảng "Disconnected" của Roblox: ghi đúng nội dung lỗi
+    pcall(function()
+        local lastMsg = nil
+        game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg)
+            msg = tostring(msg or "")
+            if msg == "" or msg == lastMsg then return end
+            lastMsg = msg
+            writeLog("LỖI ROBLOX: " .. msg:gsub("%s+", " ") .. " | Đang làm: " .. tostring(getgenv().__KaitunLastStatus or "?"))
+        end)
+    end)
+
+    -- Xếp hàng chạy lại sau teleport. Nếu executor đã tự chạy (autoexec) thì bản xếp hàng tự bỏ qua.
+    local queueFn = (type(queue_on_teleport) == "function" and queue_on_teleport)
+        or (type(queueonteleport) == "function" and queueonteleport)
+        or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+        or nil
+    local runCode = nil
+    if type(getgenv().KaitunLoader) == "string" and getgenv().KaitunLoader ~= "" then
+        runCode = getgenv().KaitunLoader
+    elseif type(isfile) == "function" then
+        for _, name in ipairs(SELF_FILES) do
+            local ok, exists = pcall(isfile, name)
+            if ok and exists then
+                runCode = string.format("loadstring(readfile(%q))()", name)
+                break
+            end
+        end
+    end
+
+    if queueFn and runCode then
+        local head = string.format("getgenv().Config = getgenv().Config or { TEAM = %q, JOB_ID = \"\" }\n",
+            tostring(TeamConfig and TeamConfig.TEAM or "Marines"))
+        if type(getgenv().KaitunLoader) == "string" then
+            head = head .. string.format("getgenv().KaitunLoader = %q\n", getgenv().KaitunLoader)
+        end
+        local okQ = pcall(queueFn, "repeat task.wait() until game:IsLoaded()\ntask.wait(8)\nif not getgenv().__KaitunRunning then\n"
+            .. head .. runCode .. "\nend")
+        writeLog(okQ and "Đã bật tự chạy lại sau đổi server" or "Executor từ chối queue_on_teleport")
+    else
+        writeLog("CHƯA bật tự chạy lại: " .. (queueFn and "không thấy file kaitun_draco_v2.txt trong thư mục workspace của executor" or "executor không hỗ trợ queue_on_teleport"))
+    end
+end
 getgenv().AutoFastMode = (getgenv().AutoFastMode == nil) and true or getgenv().AutoFastMode
 getgenv().AutoMuteAudio = (getgenv().AutoMuteAudio == nil) and true or getgenv().AutoMuteAudio
 getgenv().AutoLowGraphics = (getgenv().AutoLowGraphics == nil) and true or getgenv().AutoLowGraphics
@@ -2595,8 +2666,8 @@ do
                     while boat.Parent and boat.Parent ~= boatsFolder do
                         boat = boat.Parent
                     end
-                    local owner = boat and boat:FindFirstChild("Owner")
-                    if owner and tostring(owner.Value) ~= "" and tostring(owner.Value) ~= tostring(plr.Name) then
+                    local ownerFn = getgenv().__KaitunBoatOwner
+                    if boat and ownerFn and ownerFn(boat) == false then
                         if obj:IsA("BasePart") and not obj:IsA("VehicleSeat") and not obj:IsA("Seat") then
                             obj.Transparency = 1
                             obj.CastShadow = false
@@ -5581,6 +5652,7 @@ do
         local text = tostring(msg or "")
         if text == lastStatusText then return end
         lastStatusText = text
+        getgenv().__KaitunLastStatus = text
         StatusLabel.Text = text
         local now = os.clock()
         local prefix = string.sub(text, 1, 18)
@@ -7921,39 +7993,48 @@ local function ReadShipGuiIsZeroHp(seat)
     return false
 end
 
-local function IsBoatBroken(boat, seat)
+-- Nhận diện thuyền của mình (bền với các bản cập nhật game đổi tên / đổi cách ghi chủ thuyền)
+local BoatLearn = {
+    off = {},                                          -- dấu hiệu "hỏng" bị báo sai trên thuyền vừa mua -> bỏ, không dùng nữa
+    mine = setmetatable({}, { __mode = "k" }),         -- thuyền xác nhận là của mình
+    boughtAt = setmetatable({}, { __mode = "k" }),
+    failBuys = 0,
+    lastDumpAt = -999,
+}
+
+function BoatLearn.Reason(boat, seat)
     if not boat or not boat.Parent or not seat or not seat.Parent then
-        return true
+        return "gone"
     end
     if BlacklistedBoats[boat] then
-        return true
+        return "blacklist"
     end
     if seat:IsA("VehicleSeat") and seat.Disabled then
-        return true
+        if not BoatLearn.off["disabled"] then return "disabled" end
     end
     if boat:GetAttribute("Broken") == true or boat:GetAttribute("Destroyed") == true or seat:GetAttribute("Broken") == true then
-        return true
+        if not BoatLearn.off["attr_broken"] then return "attr_broken" end
     end
 
     -- Blox Fruits lưu máu thuyền trong ValueBase tên "Humanoid" (VD: Ship 2597/2715 -> 0/2715)
     local directHum = boat:FindFirstChild("Humanoid")
     if directHum then
         if (directHum:IsA("NumberValue") or directHum:IsA("IntValue")) and directHum.Value <= 0 then
-            return true
+            if not BoatLearn.off["value_hp"] then return "value_hp" end
         elseif directHum:IsA("Humanoid") and directHum.Health <= 0 then
-            return true
+            if not BoatLearn.off["value_humanoid"] then return "value_humanoid" end
         end
     end
 
     local boatHum = boat:FindFirstChildOfClass("Humanoid") or boat:FindFirstChildWhichIsA("Humanoid", true)
     if boatHum and boatHum.Health <= 0 then
-        return true
+        if not BoatLearn.off["humanoid_hp"] then return "humanoid_hp" end
     end
 
     local cachedHpVal = BoatHpValueCache[boat]
     if cachedHpVal and cachedHpVal.Parent then
         if cachedHpVal.Value <= 0 then
-            return true
+            if not BoatLearn.off["cached_hp"] then return "cached_hp" end
         end
     else
         BoatHpValueCache[boat] = nil
@@ -7963,7 +8044,7 @@ local function IsBoatBroken(boat, seat)
                 if nm == "humanoid" or nm == "health" or nm == "hp" or nm == "shiphealth" or nm == "boathealth" or nm == "durability" then
                     BoatHpValueCache[boat] = d
                     if d.Value <= 0 then
-                        return true
+                        if not BoatLearn.off["scan_hp"] then return "scan_hp" end
                     end
                     break
                 end
@@ -7973,13 +8054,13 @@ local function IsBoatBroken(boat, seat)
 
     for _, attrName in ipairs({ "Health", "HP", "ShipHealth" }) do
         local aBoat = boat:GetAttribute(attrName)
-        if type(aBoat) == "number" and aBoat <= 0 then return true end
+        if type(aBoat) == "number" and aBoat <= 0 then if not BoatLearn.off["attr_hp_boat"] then return "attr_hp_boat" end end
         local aSeat = seat:GetAttribute(attrName)
-        if type(aSeat) == "number" and aSeat <= 0 then return true end
+        if type(aSeat) == "number" and aSeat <= 0 then if not BoatLearn.off["attr_hp_seat"] then return "attr_hp_seat" end end
     end
 
     if seat.Position.Y < -15 then
-        return true
+        if not BoatLearn.off["sunk"] then return "sunk" end
     end
 
     local okConn, connParts = pcall(function()
@@ -7989,24 +8070,172 @@ local function IsBoatBroken(boat, seat)
         if #connParts > 1 then
             HealthyBoatWelds[boat] = true
         elseif HealthyBoatWelds[boat] and #connParts <= 1 then
-            return true
+            if not BoatLearn.off["welds"] then return "welds" end
         end
     end
 
     if ReadShipGuiIsZeroHp(seat) then
-        return true
+        if not BoatLearn.off["gui_hp"] then return "gui_hp" end
     end
 
-    return false
+    return nil
+end
+
+local function IsBoatBroken(boat, seat)
+    local why = BoatLearn.Reason(boat, seat)
+    if not why then return false end
+    if why ~= "gone" and why ~= "blacklist" then
+        local t = BoatLearn.boughtAt[boat]
+        if t and tick() - t < 8 then
+            -- Thuyền mới mua vài giây mà đã "hỏng" nghĩa là dấu hiệu này không còn đúng ở bản game hiện tại
+            BoatLearn.off[why] = true
+            if getgenv().KaitunLog then getgenv().KaitunLog("Bỏ dấu hiệu hỏng thuyền báo sai: " .. why) end
+            local again = BoatLearn.Reason(boat, seat)
+            while again and again ~= "gone" and again ~= "blacklist" do
+                BoatLearn.off[again] = true
+                again = BoatLearn.Reason(boat, seat)
+            end
+            return again ~= nil
+        end
+    end
+    return true
+end
+
+-- true: của mình | false: chắc chắn của người chơi khác | nil: không rõ
+function BoatLearn.Owner(boat)
+    if not boat then return nil end
+    if BoatLearn.mine[boat] then return true end
+    local function judge(v)
+        if v == nil then return nil end
+        if typeof(v) == "Instance" then
+            if v == LocalPlayer or v == LocalPlayer.Character then return true end
+            if v:IsA("Player") or Players:GetPlayerFromCharacter(v) then return false end
+            return nil
+        end
+        local str = tostring(v)
+        if str == "" then return nil end
+        if str == LocalPlayer.Name or str == tostring(LocalPlayer.UserId) then return true end
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and (str == p.Name or str == tostring(p.UserId)) then return false end
+        end
+        if str == LocalPlayer.DisplayName then return true end
+        return nil
+    end
+    local verdict = nil
+    for _, d in ipairs(boat:GetChildren()) do
+        if d:IsA("ValueBase") and string.lower(d.Name):find("owner", 1, true) then
+            local r = judge(d.Value)
+            if r == true then return true end
+            if r == false then verdict = false end
+        end
+    end
+    for name, v in pairs(boat:GetAttributes()) do
+        local low = string.lower(name)
+        if low:find("owner", 1, true) or low:find("player", 1, true) or low:find("userid", 1, true) then
+            local r = judge(v)
+            if r == true then return true end
+            if r == false then verdict = false end
+        end
+    end
+    local r = judge(boat.Name)
+    if r ~= nil then return r end
+    return verdict
+end
+do
+    local others = setmetatable({}, { __mode = "k" })
+    getgenv().__KaitunBoatOwner = function(boat)
+        if others[boat] then return false end
+        local r = BoatLearn.Owner(boat)
+        if r == false then others[boat] = true end
+        return r
+    end
+end
+
+function BoatLearn.Seat(boat)
+    local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
+    if seat then return seat end
+    local first = nil
+    for _, d in ipairs(boat:GetDescendants()) do
+        if d:IsA("Seat") then
+            local low = string.lower(d.Name)
+            if low:find("vehicle", 1, true) or low:find("driv", 1, true) or low:find("captain", 1, true) or low:find("steer", 1, true) then
+                return d
+            end
+            first = first or d
+        end
+    end
+    return first
+end
+
+-- deep = true: tìm cả ngoài thư mục Boats (phòng khi game dời chỗ chứa thuyền)
+function BoatLearn.List(deep)
+    local out, seen = {}, {}
+    local function add(m)
+        if m and not seen[m] then
+            seen[m] = true
+            out[#out + 1] = m
+        end
+    end
+    local boats = Workspace:FindFirstChild("Boats")
+    if boats then
+        for _, b in ipairs(boats:GetChildren()) do add(b) end
+    end
+    if deep then
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("VehicleSeat") then
+                local top = d
+                while top.Parent and top.Parent:IsA("Model") and top.Parent ~= Workspace do top = top.Parent end
+                if top ~= d then add(top) end
+            end
+        end
+    end
+    return out
+end
+
+-- Chọn thuyền vừa mua: ưu tiên đúng tên chủ, rồi tới thuyền mới xuất hiện, cuối cùng là thuyền không rõ chủ nằm sát bến
+function BoatLearn.PickBought(before, dealerPos, elapsed)
+    local best, bestSeat, bestScore = nil, nil, -1e9
+    for _, b in ipairs(BoatLearn.List(elapsed >= 1.5)) do
+        local owner = BoatLearn.Owner(b)
+        if owner ~= false then
+            local seat = BoatLearn.Seat(b)
+            local dist = seat and (seat.Position - dealerPos).Magnitude or math.huge
+            local isNew = not before[b]
+            local ok = dist <= 650 and (isNew or (owner == true and elapsed >= (BlacklistedBoats[b] and 3.0 or 1.0)) or (elapsed >= 3.5 and dist <= 220))
+            if ok then
+                local score = (owner == true and 2000 or 0) + (isNew and 4000 or 0) - dist
+                if score > bestScore then best, bestSeat, bestScore = b, seat, score end
+            end
+        end
+    end
+    return best, bestSeat
+end
+
+-- Ghi cấu trúc thuyền ra log để sửa tiếp nếu vẫn không nhận ra
+function BoatLearn.Dump(dealerPos)
+    if tick() - BoatLearn.lastDumpAt < 60 or not getgenv().KaitunLog then return end
+    BoatLearn.lastDumpAt = tick()
+    local lines = { "KHÔNG NHẬN RA THUYỀN | có thư mục Boats: " .. tostring(Workspace:FindFirstChild("Boats") ~= nil) }
+    for idx, b in ipairs(BoatLearn.List(true)) do
+        if idx > 6 then break end
+        local seat = BoatLearn.Seat(b)
+        local kids, attrs = {}, {}
+        for _, c in ipairs(b:GetChildren()) do
+            if #kids < 14 then
+                kids[#kids + 1] = c.Name .. ":" .. c.ClassName .. (c:IsA("ValueBase") and c.Name:lower():find("owner", 1, true) and ("=" .. tostring(c.Value)) or "")
+            end
+        end
+        for k, v in pairs(b:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+        lines[#lines + 1] = string.format("  [%s] ghế=%s cách bến=%s chủ=%s | %s | attr: %s", b:GetFullName(), seat and seat.ClassName or "KHÔNG",
+            seat and math.floor((seat.Position - dealerPos).Magnitude) or "?", tostring(BoatLearn.Owner(b)), table.concat(kids, ", "), table.concat(attrs, ", "))
+    end
+    getgenv().KaitunLog(table.concat(lines, "\n"))
 end
 
 local function HasMyBrokenBoatInWorkspace()
-    local boats = Workspace:FindFirstChild("Boats")
-    if not boats then return false end
-    for _, boat in ipairs(boats:GetChildren()) do
-        local owner = boat:FindFirstChild("Owner")
-        if owner and tostring(owner.Value) == LocalPlayer.Name then
-            local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
+    for _, boat in ipairs(BoatLearn.List(false)) do
+        if BoatLearn.Owner(boat) == true then
+            local seat = BoatLearn.Seat(boat)
             if BlacklistedBoats[boat] or not seat or IsBoatBroken(boat, seat) then
                 return true
             end
@@ -8016,29 +8245,26 @@ local function HasMyBrokenBoatInWorkspace()
 end
 
 local function BlacklistAllMyCurrentBoats()
-    local boats = Workspace:FindFirstChild("Boats")
-    if not boats then return end
-    for _, boat in ipairs(boats:GetChildren()) do
-        local owner = boat:FindFirstChild("Owner")
-        if owner and tostring(owner.Value) == LocalPlayer.Name then
+    for _, boat in ipairs(BoatLearn.List(false)) do
+        if BoatLearn.Owner(boat) == true then
             BlacklistedBoats[boat] = true
         end
     end
 end
 
 local function FindMyBoat()
-    local boats = Workspace:FindFirstChild("Boats")
-    if not boats then return nil, nil end
-    for _, boat in ipairs(boats:GetChildren()) do
-        if not BlacklistedBoats[boat] then
-            local owner = boat:FindFirstChild("Owner")
-            local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
-            if seat and owner and tostring(owner.Value) == LocalPlayer.Name then
+    local list = BoatLearn.List(false)
+    for boat in pairs(BoatLearn.mine) do
+        if not table.find(list, boat) then list[#list + 1] = boat end
+    end
+    for _, boat in ipairs(list) do
+        if boat.Parent and not BlacklistedBoats[boat] and BoatLearn.Owner(boat) == true then
+            local seat = BoatLearn.Seat(boat)
+            if seat then
                 if not IsBoatBroken(boat, seat) then
                     return boat, seat
-                else
-                    BlacklistedBoats[boat] = true
                 end
+                BlacklistedBoats[boat] = true
             end
         end
     end
@@ -8223,9 +8449,22 @@ local function BuyAndSitBoat(stopConditionFn)
         task.wait(0.35)
 
         getgenv().__DojoSuppressWaterPadUntil = tick() + 3.5
+        -- Mua hụt nhận diện nhiều lần: giãn ra để không đốt tiền liên tục
+        if BoatLearn.failBuys >= 3 then
+            SetDojoStatus(string.format("Mua thuyền %d lần chưa nhận ra -> chờ 20 giây rồi thử lại...", BoatLearn.failBuys))
+            local restEnd = tick() + 20
+            while tick() < restEnd do
+                if type(stopConditionFn) == "function" and stopConditionFn() == true then return nil, nil end
+                task.wait(0.5)
+            end
+        end
+        local before = {}
+        for _, b in ipairs(BoatLearn.List(true)) do before[b] = true end
         local commf = CommF()
+        local buyAt = tick()
         if commf then
             pcall(function() commf:InvokeServer("SetSpawnPoint") end)
+            buyAt = tick()
             pcall(function()
                 commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
             end)
@@ -8234,15 +8473,22 @@ local function BuyAndSitBoat(stopConditionFn)
         local deadline = tick() + 6
         repeat
             task.wait(0.25)
-            local b, s = FindMyBoat()
-            if b and s and (s.Position - dealerCF.Position).Magnitude <= 650 then
+            local b, s = BoatLearn.PickBought(before, dealerCF.Position, tick() - buyAt)
+            if b and s then
+                -- Game có thể tái dùng chiếc cũ vừa bị đánh dấu bỏ
+                BlacklistedBoats[b] = nil
+                BoatLearn.mine[b] = true
+                BoatLearn.boughtAt[b] = tick()
+                BoatLearn.failBuys = 0
                 boat, seat = b, s
             end
         until (boat and seat) or tick() >= deadline
     end
 
     if not boat or not seat then
-        SetDojoStatus("Chưa mua được thuyền tại Tiki, đang thử lại...")
+        BoatLearn.failBuys = BoatLearn.failBuys + 1
+        pcall(BoatLearn.Dump, dealerCF.Position)
+        SetDojoStatus("Chưa nhận ra thuyền vừa mua tại Tiki, đang thử lại...")
         NeedForceBuyNewBoat = false
         return nil, nil
     end
