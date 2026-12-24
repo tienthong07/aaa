@@ -18,10 +18,17 @@ local DefaultSettings = {
     ["Katakuri Progress"] = 70,
     ["Blacklist"] = {""},
     ["Distance Check Any Player"] = 1,
+    ["Auto Hop Near Player"] = true,
+    ["Near Player Distance"] = 150,
+    ["Near Check Interval"] = 1,
+    ["Auto Hop Cooldown"] = 10,
+    ["Hop Max Players"] = 5,
+    ["Hop Only Near Farm Zone"] = true,
+    ["Hop Near Player On Chest Farm"] = false,
     ["StopWhenReady"] = true,
     ["Sanguine Beli Cost"] = 5000000,
     ["Sanguine Fragment Cost"] = 5000,
-    ["Raid Fruit Max Value"] = 1000000,
+    ["Raid Fruit Max Value"] = 2000000,
     ["Roll Fruit For Raid"] = true,
     ["Allow Beli Raid Chip"] = false,
     ["Raid Timeout"] = 900,
@@ -43,6 +50,10 @@ for k, v in pairs(DefaultSettings) do
             end
         end
     end
+end
+
+if tonumber(getgenv().Settings["Raid Fruit Max Value"]) == nil or tonumber(getgenv().Settings["Raid Fruit Max Value"]) == 1000000 then
+    getgenv().Settings["Raid Fruit Max Value"] = 2000000
 end
 
 if getgenv().AutoTradeBones == nil then getgenv().AutoTradeBones = true end
@@ -1342,12 +1353,27 @@ local function IfTableHaveIndex(j)
 end
 
 local LastServersDataPulled, CachedServers
-local function GetServers()
-    if LastServersDataPulled and os.time() - LastServersDataPulled < 60 then
+local function GetServers(forcePage)
+    local cacheDuration = tonumber(getgenv().CacheSeconds) or 60
+    if not forcePage and LastServersDataPulled and CachedServers and os.time() - LastServersDataPulled < cacheDuration then
         return CachedServers
     end
     local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
     if not browser then return nil end
+
+    if type(forcePage) == "number" then
+        local ok, data = pcall(function()
+            return browser:InvokeServer(forcePage)
+        end)
+        if ok and IfTableHaveIndex(data) then
+            CachedServers = type(CachedServers) == "table" and CachedServers or {}
+            for k, v in pairs(data) do
+                CachedServers[k] = v
+            end
+            LastServersDataPulled = os.time()
+        end
+        return CachedServers
+    end
 
     for i = 1, 100 do
         local ok, data = pcall(function()
@@ -1363,37 +1389,66 @@ local function GetServers()
     return nil
 end
 
-local function HopServer(MaxPlayers, ForcedRegion)
-    MaxPlayers = tonumber(MaxPlayers) or 5
-    SetText("Fetching Server...")
+local function HopServer(MaxPlayers, ForcedRegion, Reason)
+    MaxPlayers = tonumber(MaxPlayers) or tonumber(getgenv().HopMaxPlayers) or tonumber(getgenv().Settings["Hop Max Players"]) or 5
+    local dontHopSame = getgenv().DontHopSameServer ~= false
+    getgenv().__SanguineVisitedJobs = getgenv().__SanguineVisitedJobs or {}
+    local visited = getgenv().__SanguineVisitedJobs
+    visited[tostring(game.JobId)] = true
 
-    local servers = GetServers()
-    local candidates = {}
+    SetText("Fetching Server" .. (Reason and (" (" .. tostring(Reason) .. ")") or "") .. "...")
 
-    if type(servers) == "table" then
-        for jobId, info in pairs(servers) do
-            if type(info) == "table" then
-                local count = tonumber(info.Count)
-                local region = info.Region
-                if jobId ~= game.JobId
-                    and count
-                    and count <= MaxPlayers
-                    and (not ForcedRegion or region == ForcedRegion) then
-                    table.insert(candidates, {
-                        JobId = jobId,
-                        Players = count,
-                        Region = region
-                    })
+    local function BuildCandidates(servers)
+        local list, fallback = {}, {}
+        if type(servers) == "table" then
+            for jobId, info in pairs(servers) do
+                if type(info) == "table" then
+                    local jid = tostring(jobId)
+                    local count = tonumber(info.Count)
+                    local region = info.Region
+                    local validJob = (not dontHopSame or jid ~= tostring(game.JobId)) and not visited[jid]
+                    if validJob and count and (not ForcedRegion or region == ForcedRegion) then
+                        local entry = {
+                            JobId = jid,
+                            Players = count,
+                            Region = region
+                        }
+                        if count <= MaxPlayers then
+                            table.insert(list, entry)
+                        elseif count < 11 then
+                            table.insert(fallback, entry)
+                        end
+                    end
                 end
             end
         end
+        return list, fallback
+    end
+
+    local servers = GetServers(false)
+    local candidates, fallback = BuildCandidates(servers)
+
+    if #candidates == 0 then
+        for _, extraPage in ipairs({2, 4, 7}) do
+            servers = GetServers(extraPage)
+            candidates, fallback = BuildCandidates(servers)
+            if #candidates > 0 then
+                break
+            end
+            task.wait(0.1)
+        end
+    end
+
+    if #candidates == 0 and #fallback > 0 then
+        candidates = fallback
     end
 
     if #candidates == 0 then
-        SetText("Không tìm thấy server phù hợp, đang thử lại...")
-        task.wait(3)
+        SetText("Không tìm thấy server phù hợp, đang làm mới danh sách...")
         LastServersDataPulled = nil
         CachedServers = nil
+        getgenv().__SanguineVisitedJobs = { [tostring(game.JobId)] = true }
+        task.wait(2)
         return false
     end
 
@@ -1404,8 +1459,9 @@ local function HopServer(MaxPlayers, ForcedRegion)
     local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
     if not browser then return false end
 
-    local selected = candidates[math.random(1, math.min(#candidates, 10))]
-    SetText("Teleport server | Players: " .. tostring(selected.Players))
+    local selected = candidates[math.random(1, math.min(#candidates, 8))]
+    visited[selected.JobId] = true
+    SetText(string.format("Teleport server (%s) | Players: %s", tostring(Reason or "Hop"), tostring(selected.Players)))
 
     local ok, result = pcall(function()
         return browser:InvokeServer("teleport", selected.JobId)
@@ -2281,7 +2337,7 @@ end
 
 local SANGUINE_BELI_COST = tonumber(getgenv().Settings["Sanguine Beli Cost"]) or 5000000
 local SANGUINE_FRAGMENT_COST = tonumber(getgenv().Settings["Sanguine Fragment Cost"]) or 5000
-local RAID_FRUIT_MAX_VALUE = tonumber(getgenv().Settings["Raid Fruit Max Value"]) or 1000000
+local RAID_FRUIT_MAX_VALUE = tonumber(getgenv().Settings["Raid Fruit Max Value"]) or 2000000
 local HAUNTED_CASTLE_FALLBACK = CFrame.new(-9513, 142, 5828)
 local HAUNTED_QUEST_FALLBACK = CFrame.new(-9516.9931640625, 172.01699829101562, 6078.46484375)
 local HAUNTED_BONE_NAMES = {"Demonic Soul", "Posessed Mummy", "Living Zombie", "Reborn Skeleton"}
@@ -2465,12 +2521,59 @@ local RaidState = {
     Timeout = tonumber(getgenv().Settings["Raid Timeout"]) or 900,
     Grace = 20,
     FruitPrices = nil,
+    FruitCanonical = nil,
     FruitPricesAt = 0,
+    RemoteInvCache = nil,
+    RemoteInvAt = 0,
+    FailedFruits = {},
     RaidType = nil,
     ScientistRoot = nil,
     Detector = nil,
-    DetectorPart = nil
+    DetectorPart = nil,
+    FallbackPrices = {
+        ["rocket"] = 5000, ["spin"] = 7500, ["blade"] = 30000, ["chop"] = 30000,
+        ["spring"] = 60000, ["bomb"] = 80000, ["smoke"] = 100000, ["spike"] = 180000,
+        ["flame"] = 250000, ["falcon"] = 300000, ["eagle"] = 300000, ["ice"] = 350000,
+        ["sand"] = 420000, ["dark"] = 500000, ["diamond"] = 600000, ["light"] = 650000,
+        ["rubber"] = 750000, ["barrier"] = 800000, ["creation"] = 800000, ["ghost"] = 850000,
+        ["revive"] = 850000, ["magma"] = 960000, ["quake"] = 1000000, ["buddha"] = 1200000,
+        ["love"] = 1300000, ["spider"] = 1500000, ["string"] = 1500000, ["sound"] = 1700000,
+        ["phoenix"] = 1800000, ["portal"] = 1900000, ["door"] = 1900000,
+        ["rumble"] = 2100000, ["lightning"] = 2100000, ["pain"] = 2300000, ["paw"] = 2300000,
+        ["blizzard"] = 2400000, ["gravity"] = 2500000, ["mammoth"] = 2700000, ["t-rex"] = 2700000,
+        ["trex"] = 2700000, ["dough"] = 2800000, ["shadow"] = 2900000, ["venom"] = 3000000,
+        ["control"] = 3200000, ["gas"] = 3200000, ["spirit"] = 3400000, ["soul"] = 3400000,
+        ["leopard"] = 5000000, ["yeti"] = 5000000, ["kitsune"] = 8000000, ["dragon"] = 15000000,
+    }
 }
+
+function RaidState.GetMaxValue()
+    local val = tonumber(getgenv().Settings["Raid Fruit Max Value"]) or 2000000
+    RAID_FRUIT_MAX_VALUE = val
+    return val
+end
+
+function RaidState.ExtractBaseName(raw)
+    local s = NormalizeItemName(raw)
+    if s == "" then return "" end
+    s = s:gsub("%s+fruit$", "")
+    local afterColon = s:match(":%s*(.+)$")
+    if afterColon and afterColon ~= "" then
+        s = afterColon
+    end
+    if #s % 2 == 1 and #s >= 3 then
+        local half = (#s - 1) / 2
+        if s:sub(half + 1, half + 1) == "-" and s:sub(1, half) == s:sub(half + 2) then
+            s = s:sub(1, half)
+        end
+    end
+    return s
+end
+
+function RaidState.IsBloxFruitCategory(cat)
+    local c = NormalizeItemName(cat)
+    return c == "blox fruit" or c == "blox fruits" or c == "fruit" or c == "devil fruit"
+end
 
 local function IsRaidTimerVisible()
     local playerGui = LocalPlayer:FindFirstChildWhichIsA("PlayerGui")
@@ -2496,37 +2599,59 @@ local function GetFruitPrices(force)
         return RaidState.FruitPrices
     end
 
+    local prices = {}
+    local canonical = type(RaidState.FruitCanonical) == "table" and RaidState.FruitCanonical or {}
+    for baseKey, fallbackPrice in pairs(RaidState.FallbackPrices) do
+        prices[baseKey] = fallbackPrice
+        prices[baseKey .. " fruit"] = fallbackPrice
+        prices[baseKey .. "-" .. baseKey] = fallbackPrice
+    end
+
     local ok, fruits = pcall(function()
         return COMMF_:InvokeServer("GetFruits")
     end)
-    if not ok or type(fruits) ~= "table" then
-        return RaidState.FruitPrices or {}
-    end
 
-    local prices = {}
-    for _, info in pairs(fruits) do
-        if type(info) == "table" and type(info.Name) == "string" and tonumber(info.Price) then
-            local name = tostring(info.Name)
-            local price = tonumber(info.Price)
-            prices[name] = price
-            prices[NormalizeItemName(name)] = price
+    if ok and type(fruits) == "table" then
+        for _, info in pairs(fruits) do
+            if type(info) == "table" and type(info.Name) == "string" and tonumber(info.Price) then
+                local rawName = tostring(info.Name)
+                local normName = NormalizeItemName(rawName)
+                local baseName = RaidState.ExtractBaseName(rawName)
+                local price = tonumber(info.Price)
+
+                prices[rawName] = price
+                prices[normName] = price
+                canonical[rawName] = rawName
+                canonical[normName] = rawName
+
+                if baseName ~= "" then
+                    prices[baseName] = price
+                    prices[baseName .. " fruit"] = price
+                    prices[baseName .. "-" .. baseName] = price
+                    canonical[baseName] = rawName
+                    canonical[baseName .. " fruit"] = rawName
+                    canonical[baseName .. "-" .. baseName] = rawName
+                end
+            end
         end
-    end
-
-    if next(prices) then
-        RaidState.FruitPrices = prices
         RaidState.FruitPricesAt = os.clock()
     end
 
-    return RaidState.FruitPrices or {}
+    RaidState.FruitPrices = prices
+    RaidState.FruitCanonical = canonical
+    return prices
 end
 
 local function ResolveFruitPrice(prices, ...)
     for i = 1, select("#", ...) do
         local name = select(i, ...)
         if type(name) == "string" and name ~= "" then
-            local price = tonumber(prices[name]) or tonumber(prices[NormalizeItemName(name)])
-            if price then
+            local norm = NormalizeItemName(name)
+            local base = RaidState.ExtractBaseName(name)
+            local price = tonumber(prices[name])
+                or tonumber(prices[norm])
+                or (base ~= "" and tonumber(prices[base]))
+            if price and price > 0 then
                 return price
             end
         end
@@ -2534,38 +2659,128 @@ local function ResolveFruitPrice(prices, ...)
     return nil
 end
 
-local function GetStoredRaidFruit()
-    local prices = GetFruitPrices(false)
-    local selected = nil
-    local selectedPrice = math.huge
-
-    local ok, items = pcall(function()
-        return ItemService:GetItems(KEYS.QUANTITY) or {}
-    end)
-    if not ok or type(items) ~= "table" then
-        return nil
+function RaidState.ResolveCanonicalKey(...)
+    GetFruitPrices(false)
+    local canonical = RaidState.FruitCanonical or {}
+    for i = 1, select("#", ...) do
+        local name = select(i, ...)
+        if type(name) == "string" and name ~= "" then
+            local norm = NormalizeItemName(name)
+            local base = RaidState.ExtractBaseName(name)
+            local found = canonical[name] or canonical[norm] or (base ~= "" and canonical[base])
+            if type(found) == "string" and found ~= "" then
+                return found
+            end
+        end
     end
+    return nil
+end
 
-    for _, item in pairs(items) do
-        if item and item.ItemId ~= nil and (tonumber(item.Value) or 0) > 0 then
-            local meta = GetItemMeta(item.ItemId)
-            if meta and meta.Category == "Blox Fruit" then
-                local price = ResolveFruitPrice(prices, meta.StorageKey, meta.DisplayName, unpack(meta.Names or {}))
-                    or (tonumber(meta.Value) and tonumber(meta.Value) > 0 and tonumber(meta.Value) or nil)
-                if price and price < RAID_FRUIT_MAX_VALUE and price < selectedPrice then
-                    selected = {
-                        ItemId = item.ItemId,
-                        StorageKey = meta.StorageKey or meta.DisplayName,
-                        DisplayName = meta.DisplayName or meta.StorageKey,
-                        Price = price
-                    }
-                    selectedPrice = price
-                end
+function RaidState.GetStoredRaidFruits()
+    local prices = GetFruitPrices(false)
+    local maxVal = RaidState.GetMaxValue()
+    local byBase = {}
+
+    local function RegisterCandidate(storageKey, displayName, rawPrice, extraNames)
+        local base = RaidState.ExtractBaseName(storageKey or displayName)
+        if base == "" then return end
+        local canonical = RaidState.ResolveCanonicalKey(storageKey, displayName, base)
+        local price = ResolveFruitPrice(prices, canonical, storageKey, displayName, base, unpack(extraNames or {}))
+            or (tonumber(rawPrice) and tonumber(rawPrice) > 0 and tonumber(rawPrice) or nil)
+
+        if price and price > 0 and price < maxVal then
+            if not byBase[base] or price < byBase[base].Price then
+                byBase[base] = {
+                    BaseName = base,
+                    CanonicalKey = canonical,
+                    StorageKey = storageKey or canonical or displayName,
+                    DisplayName = displayName or storageKey or canonical or base,
+                    Price = price
+                }
             end
         end
     end
 
-    return selected
+    local itemIds = {}
+    local amounts = {}
+
+    pcall(function()
+        for _, item in pairs(ItemService:GetItems(KEYS.QUANTITY) or {}) do
+            if item and item.ItemId ~= nil then
+                local qty = tonumber(item.Value) or 0
+                if qty > 0 then
+                    amounts[item.ItemId] = (amounts[item.ItemId] or 0) + qty
+                    itemIds[item.ItemId] = true
+                end
+            end
+        end
+    end)
+
+    pcall(function()
+        for _, tile in pairs(Inventory:GetTiles() or {}) do
+            if tile and tile.ItemId ~= nil then
+                itemIds[tile.ItemId] = true
+                if amounts[tile.ItemId] == nil then
+                    amounts[tile.ItemId] = 1
+                end
+            end
+        end
+    end)
+
+    for id in pairs(itemIds) do
+        if (amounts[id] or 0) > 0 then
+            local meta = GetItemMeta(id)
+            if meta and RaidState.IsBloxFruitCategory(meta.Category) then
+                RegisterCandidate(meta.StorageKey, meta.DisplayName, meta.Value, meta.Names)
+            end
+        end
+    end
+
+    if os.clock() - RaidState.RemoteInvAt >= 8 then
+        RaidState.RemoteInvAt = os.clock()
+        local okInv, invData = pcall(function()
+            return COMMF_:InvokeServer("getInventory")
+        end)
+        if okInv and type(invData) == "table" then
+            RaidState.RemoteInvCache = invData
+        end
+    end
+
+    if type(RaidState.RemoteInvCache) == "table" then
+        for _, entry in pairs(RaidState.RemoteInvCache) do
+            if type(entry) == "table"
+                and RaidState.IsBloxFruitCategory(entry.Type or entry.Category)
+                and (tonumber(entry.Count) or 1) > 0
+                and type(entry.Name) == "string" then
+                RegisterCandidate(entry.Name, entry.DisplayName or entry.Name, entry.Value)
+            end
+        end
+    end
+
+    local allValid, activeValid = {}, {}
+    local now = os.clock()
+    for base, fruit in pairs(byBase) do
+        table.insert(allValid, fruit)
+        local failUntil = RaidState.FailedFruits[base]
+        if not failUntil or now >= failUntil then
+            table.insert(activeValid, fruit)
+        end
+    end
+
+    if #activeValid == 0 and #allValid > 0 then
+        RaidState.FailedFruits = {}
+        activeValid = allValid
+    end
+
+    table.sort(activeValid, function(a, b)
+        return a.Price < b.Price
+    end)
+
+    return activeValid
+end
+
+local function GetStoredRaidFruit()
+    return RaidState.GetStoredRaidFruits()[1]
 end
 
 local function GetPhysicalFruitCandidates()
@@ -2575,12 +2790,22 @@ local function GetPhysicalFruitCandidates()
     for _, container in ipairs({LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack")}) do
         if container then
             for _, tool in ipairs(container:GetChildren()) do
-                if tool:IsA("Tool") then
-                    local storageKey = tool:GetAttribute("OriginalName")
-                    if type(storageKey) == "string" and storageKey ~= "" then
-                        local price = ResolveFruitPrice(prices, storageKey, tool.Name)
+                if tool:IsA("Tool") and tool.ToolTip ~= "Blox Fruit" and tool.Name ~= "Special Microchip" then
+                    local orig = tool:GetAttribute("OriginalName")
+                    local hasOrig = type(orig) == "string" and orig ~= ""
+                    local isFruitTool = hasOrig
+                        or (tool:FindFirstChild("EatRemote") ~= nil)
+                        or ((tool.ToolTip == nil or tool.ToolTip == "") and tool.Name:lower():sub(-6) == " fruit")
+
+                    if isFruitTool then
+                        local base = RaidState.ExtractBaseName(hasOrig and orig or tool.Name)
+                        local canonical = RaidState.ResolveCanonicalKey(orig, tool.Name, base)
+                        local storageKey = (hasOrig and orig) or canonical or tool.Name
+                        local price = ResolveFruitPrice(prices, orig, canonical, tool.Name, base)
                         table.insert(result, {
                             Tool = tool,
+                            BaseName = base,
+                            CanonicalKey = canonical,
                             StorageKey = storageKey,
                             DisplayName = tool.Name,
                             Price = price
@@ -2595,12 +2820,18 @@ local function GetPhysicalFruitCandidates()
 end
 
 local function GetPhysicalRaidFruit(storageKey)
+    local maxVal = RaidState.GetMaxValue()
+    local targetBase = type(storageKey) == "string" and storageKey ~= "" and RaidState.ExtractBaseName(storageKey) or nil
     local selected = nil
     local selectedPrice = math.huge
 
     for _, fruit in ipairs(GetPhysicalFruitCandidates()) do
-        local matchesKey = storageKey == nil or fruit.StorageKey == storageKey
-        if matchesKey and fruit.Price and fruit.Price < RAID_FRUIT_MAX_VALUE and fruit.Price < selectedPrice then
+        local matchesKey = targetBase == nil
+            or fruit.StorageKey == storageKey
+            or fruit.CanonicalKey == storageKey
+            or (targetBase ~= "" and fruit.BaseName == targetBase)
+
+        if matchesKey and fruit.Price and fruit.Price < maxVal and fruit.Price < selectedPrice then
             selected = fruit
             selectedPrice = fruit.Price
         end
@@ -2610,25 +2841,29 @@ local function GetPhysicalRaidFruit(storageKey)
 end
 
 local function StoreNonRaidPhysicalFruits()
+    local maxVal = RaidState.GetMaxValue()
     local blocked = false
 
     for _, fruit in ipairs(GetPhysicalFruitCandidates()) do
-        if not fruit.Price or fruit.Price >= RAID_FRUIT_MAX_VALUE then
+        if not fruit.Price or fruit.Price >= maxVal then
+            local storeKey = fruit.CanonicalKey or fruit.StorageKey
             pcall(function()
-                COMMF_:InvokeServer("StoreFruit", fruit.StorageKey, fruit.Tool)
+                COMMF_:InvokeServer("StoreFruit", storeKey, fruit.Tool)
             end)
             task.wait(0.15)
+            if fruit.Tool and fruit.Tool.Parent and fruit.StorageKey ~= storeKey then
+                pcall(function()
+                    COMMF_:InvokeServer("StoreFruit", fruit.StorageKey, fruit.Tool)
+                end)
+                task.wait(0.15)
+            end
             if fruit.Tool and fruit.Tool.Parent then
                 blocked = true
             end
         end
     end
 
-    if blocked then
-        return false
-    end
-
-    return true
+    return not blocked
 end
 
 local function GetRandomFruitBox()
@@ -2675,7 +2910,7 @@ local function TryRollRaidFruit(mats)
         return nil, "ROLL_COOLDOWN"
     end
 
-    SetText("THIẾU FRAGMENT - FRUIT RAID\nKhông có fruit rẻ, đang random fruit\n" .. FormatStatus(mats))
+    SetText("THIẾU FRAGMENT - FRUIT RAID\nKhông có fruit dưới $" .. tostring(RaidState.GetMaxValue()) .. ", đang random fruit\n" .. FormatStatus(mats))
     local okRoll, result, detail = pcall(function()
         return COMMF_:InvokeServer("Cousin", boxName)
     end)
@@ -2692,6 +2927,7 @@ local function TryRollRaidFruit(mats)
     end
 
     StoreNonRaidPhysicalFruits()
+    RaidState.RemoteInvAt = 0
     ScanInventory(true)
     return GetStoredRaidFruit(), "ROLLED_NO_CHEAP_FRUIT"
 end
@@ -2766,23 +3002,49 @@ local function GetRaidType()
 end
 
 local function LoadStoredRaidFruit(fruit)
-    if type(fruit) ~= "table" or type(fruit.StorageKey) ~= "string" or fruit.StorageKey == "" then
+    if type(fruit) ~= "table" then
         return nil
     end
 
-    pcall(function()
-        COMMF_:InvokeServer("LoadFruit", fruit.StorageKey)
-    end)
-
-    local deadline = os.clock() + 6
-    repeat
-        task.wait(0.15)
-        local physical = GetPhysicalRaidFruit(fruit.StorageKey)
-        if physical then
-            return physical
+    local keysToTry, seen = {}, {}
+    local function AddKey(k)
+        if type(k) == "string" and k ~= "" and not seen[k] then
+            seen[k] = true
+            table.insert(keysToTry, k)
         end
-    until os.clock() >= deadline
+    end
 
+    AddKey(fruit.CanonicalKey)
+    AddKey(fruit.StorageKey)
+    if type(fruit.DisplayName) == "string" and not fruit.DisplayName:find("-", 1, true) then
+        local clean = fruit.DisplayName:gsub("%s+[Ff]ruit$", "")
+        AddKey(clean .. "-" .. clean)
+    end
+    AddKey(fruit.DisplayName)
+    if type(fruit.BaseName) == "string" and fruit.BaseName ~= "" then
+        local titled = fruit.BaseName:sub(1, 1):upper() .. fruit.BaseName:sub(2)
+        AddKey(titled .. "-" .. titled)
+    end
+
+    for _, key in ipairs(keysToTry) do
+        pcall(function()
+            COMMF_:InvokeServer("LoadFruit", key)
+        end)
+
+        local deadline = os.clock() + 2.2
+        repeat
+            task.wait(0.15)
+            local physical = GetPhysicalRaidFruit(key) or GetPhysicalRaidFruit(fruit.BaseName) or GetPhysicalRaidFruit()
+            if physical then
+                return physical
+            end
+        until os.clock() >= deadline
+    end
+
+    if fruit.BaseName and fruit.BaseName ~= "" then
+        RaidState.FailedFruits[fruit.BaseName] = os.clock() + 45
+        RaidState.RemoteInvAt = 0
+    end
     return nil
 end
 
@@ -2790,9 +3052,15 @@ local function RestorePhysicalFruit(fruit)
     if type(fruit) ~= "table" or not fruit.Tool or not fruit.Tool.Parent then
         return
     end
+    local storeKey = fruit.CanonicalKey or fruit.StorageKey
     pcall(function()
-        COMMF_:InvokeServer("StoreFruit", fruit.StorageKey, fruit.Tool)
+        COMMF_:InvokeServer("StoreFruit", storeKey, fruit.Tool)
     end)
+    if fruit.Tool and fruit.Tool.Parent and fruit.StorageKey ~= storeKey then
+        pcall(function()
+            COMMF_:InvokeServer("StoreFruit", fruit.StorageKey, fruit.Tool)
+        end)
+    end
 end
 
 local function BuyRaidChipWithBeli()
@@ -2829,6 +3097,8 @@ local function PrepareRaidChip(mats)
         return true
     end
 
+    local maxFruitValue = RaidState.GetMaxValue()
+
     if os.clock() < RaidState.FruitRetry then
         SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang chờ thử lại chip\n" .. FormatStatus(mats))
         return false, "FRUIT_RETRY"
@@ -2836,42 +3106,39 @@ local function PrepareRaidChip(mats)
 
     if not StoreNonRaidPhysicalFruits() then
         RaidState.FruitRetry = os.clock() + 3
-        SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang cất fruit không dùng cho raid\n" .. FormatStatus(mats))
+        SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang cất fruit >= $" .. tostring(maxFruitValue) .. " không dùng cho raid\n" .. FormatStatus(mats))
         return false, "PHYSICAL_FRUIT_BLOCKED"
     end
 
     local physical = GetPhysicalRaidFruit()
-    local stored = nil
-    if not physical then
-        stored = GetStoredRaidFruit()
-    end
+    local storedList = not physical and RaidState.GetStoredRaidFruits() or {}
 
     local rollReason = nil
     local rollTargetBeli = nil
-    if not physical and not stored then
+    if not physical and #storedList == 0 then
         local rolled
         rolled, rollReason, rollTargetBeli = TryRollRaidFruit(mats)
         if rolled and rolled.Tool then
             physical = rolled
         elseif rolled then
-            stored = rolled
+            storedList = {rolled}
         end
     end
 
     local useBeliFallback = not physical
-        and not stored
+        and #storedList == 0
         and getgenv().Settings["Allow Beli Raid Chip"] == true
         and ReadDataNumber("Beli") >= SANGUINE_BELI_COST + 100000
 
-    if not physical and not stored and not useBeliFallback then
+    if not physical and #storedList == 0 and not useBeliFallback then
         if rollReason == "ROLL_NEED_BELI" then
             FarmBoneForBeli(mats, rollTargetBeli)
         elseif rollReason == "ROLL_COOLDOWN" then
-            SetText("THIẾU FRAGMENT - FRUIT RAID\nKhông có fruit dưới $" .. tostring(RAID_FRUIT_MAX_VALUE) .. " và random đang cooldown\n" .. FormatStatus(mats))
+            SetText("THIẾU FRAGMENT - FRUIT RAID\nKhông có fruit dưới $" .. tostring(maxFruitValue) .. " và random đang cooldown\n" .. FormatStatus(mats))
         elseif rollReason == "ROLL_DISABLED" then
-            SetText("THIẾU FRAGMENT - FRUIT RAID\nKhông tìm thấy fruit phù hợp trong kho\n" .. FormatStatus(mats))
+            SetText("THIẾU FRAGMENT - FRUIT RAID\nKhông tìm thấy fruit dưới $" .. tostring(maxFruitValue) .. " trong kho\n" .. FormatStatus(mats))
         elseif rollReason ~= "ROLL_WAIT" then
-            SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang tìm fruit dưới $" .. tostring(RAID_FRUIT_MAX_VALUE) .. "\n" .. FormatStatus(mats))
+            SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang tìm fruit dưới $" .. tostring(maxFruitValue) .. "\n" .. FormatStatus(mats))
         end
         return false, rollReason or "NO_FRUIT"
     end
@@ -2893,24 +3160,64 @@ local function PrepareRaidChip(mats)
         return false, "BELI_CHIP_FAILED"
     end
 
-    if not physical and stored then
-        SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang lấy " .. tostring(stored.DisplayName or stored.StorageKey) .. " khỏi kho\n" .. FormatStatus(mats))
-        physical = LoadStoredRaidFruit(stored)
+    if not physical and #storedList > 0 then
+        for idx = 1, math.min(#storedList, 5) do
+            local candidate = storedList[idx]
+            SetText(string.format(
+                "THIẾU FRAGMENT - FRUIT RAID\nĐang lấy %s ($%s) khỏi kho [%d/%d]\n%s",
+                tostring(candidate.DisplayName or candidate.StorageKey),
+                tostring(candidate.Price),
+                idx,
+                #storedList,
+                FormatStatus(mats)
+            ))
+            physical = LoadStoredRaidFruit(candidate)
+            if physical then
+                break
+            end
+        end
         if not physical then
-            RaidState.FruitRetry = os.clock() + 3
+            RaidState.FruitRetry = os.clock() + 2
             return false, "LOAD_FRUIT_FAILED"
         end
     end
 
-    RaidState.FruitRetry = os.clock() + 12
+    RaidState.FruitRetry = os.clock() + 8
     SetText("THIẾU FRAGMENT - FRUIT RAID\nĐổi " .. tostring(physical.DisplayName or physical.StorageKey) .. " lấy Special Microchip\n" .. FormatStatus(mats))
 
+    local raidType = GetRaidType()
     local ok, result = pcall(function()
-        return COMMF_:InvokeServer("RaidsNpc", "Select", GetRaidType())
+        return COMMF_:InvokeServer("RaidsNpc", "Select", raidType)
     end)
+
+    if (not ok or result ~= 1) and raidType ~= "Flame" then
+        ok, result = pcall(function()
+            return COMMF_:InvokeServer("RaidsNpc", "Select", "Flame")
+        end)
+        if ok and result == 1 then
+            RaidState.RaidType = "Flame"
+        end
+    end
+
+    if (not ok or result ~= 1) and physical.Tool and physical.Tool.Parent and Humanoid then
+        pcall(function()
+            Humanoid:EquipTool(physical.Tool)
+        end)
+        task.wait(0.25)
+        ok, result = pcall(function()
+            return COMMF_:InvokeServer("RaidsNpc", "Select", RaidState.RaidType or "Flame")
+        end)
+    end
+
     if not ok or result ~= 1 then
+        if Humanoid then
+            pcall(function() Humanoid:UnequipTools() end)
+        end
         RestorePhysicalFruit(physical)
-        RaidState.FruitRetry = os.clock() + (typeof(result) == "string" and 30 or 5)
+        if physical.BaseName and physical.BaseName ~= "" then
+            RaidState.FailedFruits[physical.BaseName] = os.clock() + 45
+        end
+        RaidState.FruitRetry = os.clock() + (typeof(result) == "string" and 15 or 4)
         SetText("THIẾU FRAGMENT - FRUIT RAID\nĐổi fruit thất bại: " .. tostring(result) .. "\n" .. FormatStatus(mats))
         return false, result
     end
@@ -3325,336 +3632,518 @@ end
 end)
 -- ===== END TOGGLE =====
 
-spawn(function()
-    while task.wait(0.2) do
-        xpcall(function()
-            if getgenv().SanguineEnabled == false then return end
-            local mats = GetMaterialStatus()
-            local readyToBuy = UpdateSanguineReadyLock(mats)
+do
+    local MaterialFarmState = {
+        Active = false,
+        TaskName = "",
+        ZonePos = nil,
+        ZoneRadius = 1500,
+        Hopping = false,
+        LastHopAt = 0,
+    }
 
-            if HasSanguineArt() then
-                Tween(false)
-                SetText("ĐÃ SỞ HỮU SANGUINE ART\nCalling Local Change ID...")
-                if TriggerLocalChangeAfterOwned() then
-                    pcall(function()
-                        StarterGui:SetCore("SendNotification", {
-                            Title = "Sanguine Art Completed",
-                            Text = "Đã xác nhận Sanguine Art. Đang local change ID",
-                            Duration = 8
-                        })
-                    end)
-                end
-            elseif readyToBuy then
-                if not DoneNotificationShown then
-                    DoneNotificationShown = true
-                    pcall(function()
-                        StarterGui:SetCore("SendNotification", {
-                            Title = "Done Materials",
-                            Text = "Đã đủ bốn nguyên liệu, đang hoàn tất Beli và Fragment",
-                            Duration = 8
-                        })
-                    end)
-                end
+    local function HasProtectedItemBeforeHop()
+        if CheckMonster("Darkbeard") or HasRaidChip() then
+            return true
+        end
+        for _, itemName in ipairs(KaitunBypassBlockedItems) do
+            if KaitunBypassHasItem(itemName) or CheckTool(itemName) then
+                return true
+            end
+        end
+        return false
+    end
 
-                if IsRaidTimerVisible() or RaidState.Starting or RaidState.Active then
-                    RunFruitRaid(mats)
-                elseif (tonumber(mats.fragments) or 0) < SANGUINE_FRAGMENT_COST then
-                    RunFruitRaid(mats)
-                elseif (tonumber(mats.beli) or 0) < SANGUINE_BELI_COST then
-                    FarmBoneForBeli(mats, SANGUINE_BELI_COST)
+    local function FindNearbyPlayer(maxDist)
+        local myChar = LocalPlayer.Character
+        local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        if not myHrp or IsDied(myChar) then
+            return nil, nil
+        end
+
+        local charsFolder = workspace:FindFirstChild("Characters")
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                local pChar = p.Character or (charsFolder and charsFolder:FindFirstChild(p.Name))
+                local pHrp = pChar and pChar:FindFirstChild("HumanoidRootPart")
+                local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
+                if pHrp and (not pHum or pHum.Health > 0) then
+                    local dist = (pHrp.Position - myHrp.Position).Magnitude
+                    if dist <= maxDist then
+                        return p, dist
+                    end
+                end
+            end
+        end
+        return nil, nil
+    end
+
+    task.spawn(function()
+        while true do
+            local checkEvery = tonumber(getgenv().NearCheckEvery)
+                or tonumber(getgenv().Settings["Near Check Interval"])
+                or 1
+            task.wait(math.max(checkEvery, 0.25))
+
+            xpcall(function()
+                if getgenv().SanguineEnabled == false then return end
+
+                local autoHopEnabled
+                if getgenv().AutoHopNearPlayers ~= nil then
+                    autoHopEnabled = getgenv().AutoHopNearPlayers == true
                 else
+                    autoHopEnabled = getgenv().Settings["Auto Hop Near Player"] ~= false
+                end
+                if not autoHopEnabled then return end
+
+                if not MaterialFarmState.Active or MaterialFarmState.Hopping then return end
+                if KaitunBypassState.Busy or ReadyForSanguineLocked then return end
+                if IsRaidTimerVisible() or RaidState.Starting or RaidState.Active then return end
+
+                local cooldown = tonumber(getgenv().AutoHopCooldown)
+                    or tonumber(getgenv().Settings["Auto Hop Cooldown"])
+                    or 10
+                if os.clock() - MaterialFarmState.LastHopAt < cooldown then return end
+
+                local myChar = LocalPlayer.Character
+                local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+                if not myHrp or IsDied(myChar) then return end
+
+                if getgenv().Settings["Hop Only Near Farm Zone"] ~= false and MaterialFarmState.ZonePos then
+                    local distToZone = (myHrp.Position - MaterialFarmState.ZonePos).Magnitude
+                    if distToZone > (MaterialFarmState.ZoneRadius or 1500) then
+                        return
+                    end
+                end
+
+                if HasProtectedItemBeforeHop() then return end
+
+                local nearDist = tonumber(getgenv().NearDistance)
+                    or tonumber(getgenv().Settings["Near Player Distance"])
+                    or 150
+                local nearPlayer, dist = FindNearbyPlayer(nearDist)
+                if not nearPlayer then return end
+
+                if not StoreNonRaidPhysicalFruits() then
+                    return
+                end
+
+                MaterialFarmState.Hopping = true
+                MaterialFarmState.LastHopAt = os.clock()
+                pcall(function() Tween(false) end)
+                pcall(CancelChestTween)
+
+                local msg = string.format(
+                    "CÓ NGƯỜI Ở GẦN (%s - %dm)\nĐang Farm %s -> Tự động Hop Server...",
+                    tostring(nearPlayer.Name),
+                    math.floor(dist),
+                    tostring(MaterialFarmState.TaskName)
+                )
+                SetText(msg)
+                pcall(function()
+                    StarterGui:SetCore("SendNotification", {
+                        Title = "Auto Hop Near Player",
+                        Text = nearPlayer.Name .. " ở cách " .. tostring(math.floor(dist)) .. "m -> Đang đổi server",
+                        Duration = 4
+                    })
+                end)
+
+                local maxPlayers = tonumber(getgenv().HopMaxPlayers)
+                    or tonumber(getgenv().Settings["Hop Max Players"])
+                    or 5
+                HopServer(maxPlayers, nil, "NearPlayer")
+                task.wait(4)
+                MaterialFarmState.Hopping = false
+            end, function(err)
+                MaterialFarmState.Hopping = false
+                warn("[AutoHopNearPlayer] " .. tostring(err))
+            end)
+        end
+    end)
+
+    spawn(function()
+        while task.wait(0.2) do
+            xpcall(function()
+                if getgenv().SanguineEnabled == false then
+                    MaterialFarmState.Active = false
+                    return
+                end
+                if MaterialFarmState.Hopping then
                     Tween(false)
-                    ResourceMoveTarget = nil
-                    if not CheckSea(3) then
-                        SetText("ĐỦ NGUYÊN LIỆU\nĐang chuyển sang Sea 3 để mua Sanguine Art\n" .. FormatStatus(mats))
-                        TeleportSea(3, "Travel to Sea 3 to buy Sanguine Art")
+                    CancelChestTween()
+                    return
+                end
+
+                local mats = GetMaterialStatus()
+                local readyToBuy = UpdateSanguineReadyLock(mats)
+
+                if HasSanguineArt() then
+                    MaterialFarmState.Active = false
+                    MaterialFarmState.ZonePos = nil
+                    Tween(false)
+                    SetText("ĐÃ SỞ HỮU SANGUINE ART\nCalling Local Change ID...")
+                    if TriggerLocalChangeAfterOwned() then
+                        pcall(function()
+                            StarterGui:SetCore("SendNotification", {
+                                Title = "Sanguine Art Completed",
+                                Text = "Đã xác nhận Sanguine Art. Đang local change ID",
+                                Duration = 8
+                            })
+                        end)
+                    end
+                elseif readyToBuy then
+                    MaterialFarmState.Active = false
+                    MaterialFarmState.ZonePos = nil
+
+                    if not DoneNotificationShown then
+                        DoneNotificationShown = true
+                        pcall(function()
+                            StarterGui:SetCore("SendNotification", {
+                                Title = "Done Materials",
+                                Text = "Đã đủ bốn nguyên liệu, đang hoàn tất Beli và Fragment",
+                                Duration = 8
+                            })
+                        end)
+                    end
+
+                    if IsRaidTimerVisible() or RaidState.Starting or RaidState.Active then
+                        RunFruitRaid(mats)
+                    elseif (tonumber(mats.fragments) or 0) < SANGUINE_FRAGMENT_COST then
+                        RunFruitRaid(mats)
+                    elseif (tonumber(mats.beli) or 0) < SANGUINE_BELI_COST then
+                        FarmBoneForBeli(mats, SANGUINE_BELI_COST)
+                    else
+                        Tween(false)
+                        ResourceMoveTarget = nil
+                        if not CheckSea(3) then
+                            SetText("ĐỦ NGUYÊN LIỆU\nĐang chuyển sang Sea 3 để mua Sanguine Art\n" .. FormatStatus(mats))
+                            TeleportSea(3, "Travel to Sea 3 to buy Sanguine Art")
+                            task.wait(5)
+                        else
+                            SetText("ĐỦ NGUYÊN LIỆU\nĐang mua và kiểm tra Sanguine Art\n" .. FormatStatus(mats))
+
+                            local owned, buyResult = TryBuySanguineArt()
+                            if owned then
+                                SetText("ĐÃ SỞ HỮU SANGUINE ART\nCalling Local Change ID...\n" .. FormatStatus(mats))
+                                if TriggerLocalChangeAfterOwned() then
+                                    pcall(function()
+                                        StarterGui:SetCore("SendNotification", {
+                                            Title = "Sanguine Art Completed",
+                                            Text = "Đã mua và xác nhận Sanguine Art. Đang local change ID",
+                                            Duration = 8
+                                        })
+                                    end)
+                                end
+                            elseif buyResult ~= "WAITING" then
+                                local resultText = tostring(buyResult)
+                                if buyResult == 0 then
+                                    resultText = "Thiếu Beli hoặc Fragment"
+                                elseif buyResult == 3 then
+                                    resultText = "Chưa đủ điều kiện sức mạnh theo server"
+                                elseif buyResult == "SHAFI_TWEEN_TIMEOUT" then
+                                    resultText = "Không thể đến NPC Shafi: tween timeout"
+                                elseif buyResult == "SHAFI_DISTANCE_INVALID" then
+                                    resultText = "Đã đến khu vực nhưng chưa đủ gần NPC Shafi"
+                                elseif buyResult == "CHARACTER_DIED" or buyResult == "CHARACTER_NOT_READY" then
+                                    resultText = "Nhân vật chưa sẵn sàng, đang thử lại"
+                                elseif buyResult == "LEFT_SEA_3" or buyResult == "NOT_SEA_3" then
+                                    resultText = "Chưa ở Sea 3"
+                                elseif typeof(buyResult) == "string" and buyResult ~= "" then
+                                    resultText = buyResult
+                                end
+
+                                SetText("CHƯA MUA ĐƯỢC SANGUINE ART\n" .. resultText .. "\n" .. FormatStatus(mats))
+                            end
+                        end
+                    end
+                elseif mats.darkFragment < 2 then
+                    if CheckSea(2) then
+                        Tween(false)
+                        if CheckMonster("Darkbeard") then
+                            MaterialFarmState.Active = false
+                            MaterialFarmState.ZonePos = nil
+                            for _, v2 in next, {workspace.Enemies, ReplicatedStorage} do
+                                for _, v in next, v2:GetChildren() do
+                                    if v.Name == "Darkbeard" then
+                                        repeat
+                                            task.wait()
+                                            SetText("Farm Dark Fragment\nKilling Darkbeard\nHealth: " .. math.floor(v.Humanoid.Health / v.Humanoid.MaxHealth * 100) .. "%\n" .. FormatStatus(mats))
+                                            KillMonster(v.Name)
+                                        until not v or IsDied(v) or getgenv().SanguineEnabled == false
+                                        Tween(false)
+                                    end
+                                end
+                            end
+                        elseif CheckTool("Fist of Darkness") then
+                            MaterialFarmState.Active = false
+                            MaterialFarmState.ZonePos = nil
+                            local map = workspace:FindFirstChild("Map")
+                            local arena = map and map:FindFirstChild("DarkbeardArena")
+                            local summoner = arena and arena:FindFirstChild("Summoner")
+                            local detection = summoner and summoner:FindFirstChild("Detection")
+
+                            Tween(false)
+                            SetText("Farm Dark Fragment\nSpawn Darkbeard\n" .. FormatStatus(mats))
+                            if detection and detection:IsA("BasePart") then
+                                Tween(detection.CFrame)
+                                if HumanoidRootPart and (HumanoidRootPart.Position - detection.Position).Magnitude <= 200 then
+                                    pcall(function()
+                                        firetouchinterest(HumanoidRootPart, detection, 0)
+                                        task.wait(0.2)
+                                        firetouchinterest(HumanoidRootPart, detection, 1)
+                                    end)
+                                end
+                            else
+                                SetText("Không tìm thấy Darkbeard Summoner\n" .. FormatStatus(mats))
+                            end
+                        else
+                            local URL = getgenv().Settings.URL_API
+                            if not URL or URL == "" then
+                                MaterialFarmState.Active = getgenv().Settings["Hop Near Player On Chest Farm"] == true
+                                MaterialFarmState.TaskName = "Dark Fragment (Chest)"
+                                MaterialFarmState.ZonePos = nil
+                                FarmBeli()
+                            else
+                                MaterialFarmState.Active = true
+                                MaterialFarmState.TaskName = "Dark Fragment"
+                                MaterialFarmState.ZonePos = nil
+                                if table.find({"Snowy", "IceCastle"}, LocalPlayer.Data.LastSpawnPoint.Value) then
+                                    SetText("Farm Dark Fragment\nWaiting Fist / Darkbeard\n" .. FormatStatus(mats))
+                                    if LocalPlayer.Data.LastSpawnPoint.Value ~= LocalPlayer.Data.SpawnPoint.Value then
+                                        COMMF_:InvokeServer("SetSpawnPoint")
+                                    else
+                                        if not CheckTool("Fist of Darkness") and not CheckMonster("Darkbeard") then
+                                            APIorHOP("Darkbeard", "BREAK")
+                                        end
+                                    end
+                                else
+                                    Tween(false)
+                                    local spawns = {}
+                                    local worldOrigin = workspace:FindFirstChild("_WorldOrigin")
+                                    local playerSpawns = worldOrigin and worldOrigin:FindFirstChild("PlayerSpawns")
+                                    local teamFolder = playerSpawns and LocalPlayer.Team and playerSpawns:FindFirstChild(LocalPlayer.Team.Name)
+                                    teamFolder = teamFolder or (playerSpawns and (playerSpawns:FindFirstChild("Marines") or playerSpawns:FindFirstChild("Pirates")))
+
+                                    for _, spawnName in ipairs({"Snowy", "IceCastle"}) do
+                                        local island = teamFolder and teamFolder:FindFirstChild(spawnName)
+                                        local part = island and island:FindFirstChild("Part")
+                                        if part and part:IsA("BasePart") then
+                                            table.insert(spawns, part.CFrame)
+                                        end
+                                    end
+
+                                    if #spawns == 0 then
+                                        table.insert(spawns, CFrame.new(5400, 28, -6230))
+                                    end
+
+                                    table.sort(spawns, function(a, b)
+                                        return (a.Position - HumanoidRootPart.Position).Magnitude < (b.Position - HumanoidRootPart.Position).Magnitude
+                                    end)
+                                    SetText("Farm Dark Fragment\nTween To Snowy/IceCastle\n" .. FormatStatus(mats))
+                                    Tween(spawns[1])
+                                end
+                            end
+                        end
+                    else
+                        MaterialFarmState.Active = false
+                        MaterialFarmState.ZonePos = nil
+                        TeleportSea(2, "Travel to Sea 2 for Dark Fragment")
+                    end
+                elseif getgenv().Settings.Farm["Vampire Fang"] and mats.vampireFang < 20 then
+                    SetText("Farm Vampire Fang\n" .. FormatStatus(mats))
+                    if not CheckSea(2) then
+                        MaterialFarmState.Active = false
+                        MaterialFarmState.ZonePos = nil
+                        COMMF_:InvokeServer("TravelDressrosa")
                         task.wait(5)
                     else
-                        SetText("ĐỦ NGUYÊN LIỆU\nĐang mua và kiểm tra Sanguine Art\n" .. FormatStatus(mats))
+                        local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
+                        local vampireSpawn = spawnFolder and spawnFolder:FindFirstChild("Vampire")
+                        local questInfo = HumanoidRootPart and TableQuests["ZombieQuest"] or nil
 
-                        local owned, buyResult = TryBuySanguineArt()
-                        if owned then
-                            SetText("ĐÃ SỞ HỮU SANGUINE ART\nCalling Local Change ID...\n" .. FormatStatus(mats))
-                            if TriggerLocalChangeAfterOwned() then
-                                pcall(function()
-                                    StarterGui:SetCore("SendNotification", {
-                                        Title = "Sanguine Art Completed",
-                                        Text = "Đã mua và xác nhận Sanguine Art. Đang local change ID",
-                                        Duration = 8
-                                    })
-                                end)
-                            end
-                        elseif buyResult ~= "WAITING" then
-                            local resultText = tostring(buyResult)
-                            if buyResult == 0 then
-                                resultText = "Thiếu Beli hoặc Fragment"
-                            elseif buyResult == 3 then
-                                resultText = "Chưa đủ điều kiện sức mạnh theo server"
-                            elseif buyResult == "SHAFI_TWEEN_TIMEOUT" then
-                                resultText = "Không thể đến NPC Shafi: tween timeout"
-                            elseif buyResult == "SHAFI_DISTANCE_INVALID" then
-                                resultText = "Đã đến khu vực nhưng chưa đủ gần NPC Shafi"
-                            elseif buyResult == "CHARACTER_DIED" or buyResult == "CHARACTER_NOT_READY" then
-                                resultText = "Nhân vật chưa sẵn sàng, đang thử lại"
-                            elseif buyResult == "LEFT_SEA_3" or buyResult == "NOT_SEA_3" then
-                                resultText = "Chưa ở Sea 3"
-                            elseif typeof(buyResult) == "string" and buyResult ~= "" then
-                                resultText = buyResult
-                            end
+                        MaterialFarmState.Active = true
+                        MaterialFarmState.TaskName = "Vampire Fang"
+                        MaterialFarmState.ZonePos = (vampireSpawn and vampireSpawn:IsA("BasePart") and vampireSpawn.Position)
+                            or (questInfo and questInfo.Position)
+                            or Vector3.new(-5494, 48, -794)
+                        MaterialFarmState.ZoneRadius = 1500
 
-                            SetText("CHƯA MUA ĐƯỢC SANGUINE ART\n" .. resultText .. "\n" .. FormatStatus(mats))
-                        end
-                    end
-                end
-            elseif mats.darkFragment < 2 then
-                if CheckSea(2) then
-                    Tween(false)
-                    if CheckMonster("Darkbeard") then
-                        for _, v2 in next, {workspace.Enemies, ReplicatedStorage} do
-                            for _, v in next, v2:GetChildren() do
-                                if v.Name == "Darkbeard" then
-                                    repeat
-                                        task.wait()
-                                        SetText("Farm Dark Fragment\nKilling Darkbeard\nHealth: " .. math.floor(v.Humanoid.Health / v.Humanoid.MaxHealth * 100) .. "%\n" .. FormatStatus(mats))
-                                        KillMonster(v.Name)
-                                    until not v or IsDied(v)
-                                    Tween(false)
-                                end
-                            end
-                        end
-                    elseif CheckTool("Fist of Darkness") then
-                        local map = workspace:FindFirstChild("Map")
-                        local arena = map and map:FindFirstChild("DarkbeardArena")
-                        local summoner = arena and arena:FindFirstChild("Summoner")
-                        local detection = summoner and summoner:FindFirstChild("Detection")
+                        local level = LocalPlayer.Data.Level.Value
+                        local isVampireQuest = IsVampireQuestActive()
 
-                        Tween(false)
-                        SetText("Farm Dark Fragment\nSpawn Darkbeard\n" .. FormatStatus(mats))
-                        if detection and detection:IsA("BasePart") then
-                            Tween(detection.CFrame)
-                            if HumanoidRootPart and (HumanoidRootPart.Position - detection.Position).Magnitude <= 200 then
-                                pcall(function()
-                                    firetouchinterest(HumanoidRootPart, detection, 0)
-                                    task.wait(0.2)
-                                    firetouchinterest(HumanoidRootPart, detection, 1)
-                                end)
-                            end
-                        else
-                            SetText("Không tìm thấy Darkbeard Summoner\n" .. FormatStatus(mats))
-                        end
-                    else
-                        local URL = getgenv().Settings.URL_API
-                        if not URL or URL == "" then
-                            FarmBeli()
-                        else
-                            if table.find({"Snowy", "IceCastle"}, LocalPlayer.Data.LastSpawnPoint.Value) then
-                                SetText("Farm Dark Fragment\nWaiting Fist / Darkbeard\n" .. FormatStatus(mats))
-                                if LocalPlayer.Data.LastSpawnPoint.Value ~= LocalPlayer.Data.SpawnPoint.Value then
-                                    COMMF_:InvokeServer("SetSpawnPoint")
-                                else
-                                    if not CheckTool("Fist of Darkness") and not CheckMonster("Darkbeard") then
-                                        APIorHOP("Darkbeard", "BREAK")
-                                    end
-                                end
-                            else
-                                Tween(false)
-                                local spawns = {}
-                                local worldOrigin = workspace:FindFirstChild("_WorldOrigin")
-                                local playerSpawns = worldOrigin and worldOrigin:FindFirstChild("PlayerSpawns")
-                                local teamFolder = playerSpawns and LocalPlayer.Team and playerSpawns:FindFirstChild(LocalPlayer.Team.Name)
-                                teamFolder = teamFolder or (playerSpawns and (playerSpawns:FindFirstChild("Marines") or playerSpawns:FindFirstChild("Pirates")))
-
-                                for _, spawnName in ipairs({"Snowy", "IceCastle"}) do
-                                    local island = teamFolder and teamFolder:FindFirstChild(spawnName)
-                                    local part = island and island:FindFirstChild("Part")
-                                    if part and part:IsA("BasePart") then
-                                        table.insert(spawns, part.CFrame)
-                                    end
-                                end
-
-                                if #spawns == 0 then
-                                    table.insert(spawns, CFrame.new(5400, 28, -6230))
-                                end
-
-                                table.sort(spawns, function(a, b)
-                                    return (a.Position - HumanoidRootPart.Position).Magnitude < (b.Position - HumanoidRootPart.Position).Magnitude
-                                end)
-                                SetText("Farm Dark Fragment\nTween To Snowy/IceCastle\n" .. FormatStatus(mats))
-                                Tween(spawns[1])
-                            end
-                        end
-                    end
-                else
-                    TeleportSea(2, "Travel to Sea 2 for Dark Fragment")
-                end
-            elseif getgenv().Settings.Farm["Vampire Fang"] and mats.vampireFang < 20 then
-                SetText("Farm Vampire Fang\n" .. FormatStatus(mats))
-                if not CheckSea(2) then
-                    COMMF_:InvokeServer("TravelDressrosa")
-                    task.wait(5)
-                end
-
-                local level = LocalPlayer.Data.Level.Value
-                local isVampireQuest = IsVampireQuestActive()
-
-                if isVampireQuest or level < 2200 then
-                    local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
-                    local vampireSpawn = spawnFolder and spawnFolder:FindFirstChild("Vampire")
-                    if vampireSpawn and vampireSpawn:IsA("BasePart") then
-                        Tween(vampireSpawn.CFrame)
-                    else
-                        SetText("Không tìm thấy vị trí spawn Vampire\n" .. FormatStatus(mats))
-                    end
-
-                    for _, v in next, workspace.Enemies:GetChildren() do
-                        if table.find({"Vampire", "Zombie"}, v.Name) then
-                            if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then
-                                Tween(false)
-                                repeat
-                                    task.wait()
-                                    KillMonster(v.Name)
-                                until IsDied(v) or (level >= 2200 and not IsVampireQuestActive())
-                            end
-                        end
-                    end
-                else
-                    local questText = GetQuestTitleText()
-                    local hasQuest = IsQuestVisible()
-
-                    if hasQuest and questText ~= "" then
-                        Tween(false)
-                        SetText("Đang bỏ quest không đúng để nhận Vampire Quest\n" .. FormatStatus(mats))
-                        pcall(function()
-                            COMMF_:InvokeServer("AbandonQuest")
-                        end)
-                        task.wait(0.6)
-                    elseif hasQuest then
-                        SetText("Đang đồng bộ Vampire Quest\n" .. FormatStatus(mats))
-                        task.wait(0.4)
-                    else
-                        local questData = TableQuests["ZombieQuest"]
-                        if questData and HumanoidRootPart then
-                            local distance = (questData.Position - HumanoidRootPart.Position).Magnitude
-                            if distance > 30 then
-                                SetText("Tweening To Graveyard Quest Giver\n" .. FormatStatus(mats))
-                                Tween(CFrame.new(questData.Position))
-                            else
-                                Tween(false)
-                                SetText("Get Vampire Quest: " .. tostring(questData.RawNPCName or "Graveyard Quest Giver") .. "\n" .. FormatStatus(mats))
-                                local ok, result = pcall(function()
-                                    return COMMF_:InvokeServer("StartQuest", "ZombieQuest", 2)
-                                end)
-                                if ok and result == 0 then
-                                    task.wait(0.35)
-                                elseif not ok then
-                                    task.wait(0.6)
-                                else
-                                    task.wait(0.25)
-                                end
-                            end
-                        else
-                            SetText("Không tìm thấy Graveyard Quest Giver, chuyển sang farm Vampire trực tiếp\n" .. FormatStatus(mats))
-                            local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
-                            local vampireSpawn = spawnFolder and spawnFolder:FindFirstChild("Vampire")
+                        if isVampireQuest or level < 2200 then
                             if vampireSpawn and vampireSpawn:IsA("BasePart") then
                                 Tween(vampireSpawn.CFrame)
+                            else
+                                SetText("Không tìm thấy vị trí spawn Vampire\n" .. FormatStatus(mats))
+                            end
+
+                            for _, v in next, workspace.Enemies:GetChildren() do
+                                if MaterialFarmState.Hopping then break end
+                                if table.find({"Vampire", "Zombie"}, v.Name) then
+                                    if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then
+                                        Tween(false)
+                                        repeat
+                                            task.wait()
+                                            KillMonster(v.Name)
+                                        until IsDied(v)
+                                            or MaterialFarmState.Hopping
+                                            or getgenv().SanguineEnabled == false
+                                            or (level >= 2200 and not IsVampireQuestActive())
+                                    end
+                                end
+                            end
+                        else
+                            local questText = GetQuestTitleText()
+                            local hasQuest = IsQuestVisible()
+
+                            if hasQuest and questText ~= "" then
+                                Tween(false)
+                                SetText("Đang bỏ quest không đúng để nhận Vampire Quest\n" .. FormatStatus(mats))
+                                pcall(function()
+                                    COMMF_:InvokeServer("AbandonQuest")
+                                end)
+                                task.wait(0.6)
+                            elseif hasQuest then
+                                SetText("Đang đồng bộ Vampire Quest\n" .. FormatStatus(mats))
+                                task.wait(0.4)
+                            else
+                                local questData = questInfo or TableQuests["ZombieQuest"]
+                                if questData and HumanoidRootPart then
+                                    local distance = (questData.Position - HumanoidRootPart.Position).Magnitude
+                                    if distance > 30 then
+                                        SetText("Tweening To Graveyard Quest Giver\n" .. FormatStatus(mats))
+                                        Tween(CFrame.new(questData.Position))
+                                    else
+                                        Tween(false)
+                                        SetText("Get Vampire Quest: " .. tostring(questData.RawNPCName or "Graveyard Quest Giver") .. "\n" .. FormatStatus(mats))
+                                        local ok, result = pcall(function()
+                                            return COMMF_:InvokeServer("StartQuest", "ZombieQuest", 2)
+                                        end)
+                                        if ok and result == 0 then
+                                            task.wait(0.35)
+                                        elseif not ok then
+                                            task.wait(0.6)
+                                        else
+                                            task.wait(0.25)
+                                        end
+                                    end
+                                else
+                                    SetText("Không tìm thấy Graveyard Quest Giver, chuyển sang farm Vampire trực tiếp\n" .. FormatStatus(mats))
+                                    if vampireSpawn and vampireSpawn:IsA("BasePart") then
+                                        Tween(vampireSpawn.CFrame)
+                                    end
+                                end
                             end
                         end
                     end
-                end
-            elseif getgenv().Settings.Farm["Demonic Wisp"] and mats.demonicWisp < 20 then
-                SetText("Farm Demonic Wisp\n" .. FormatStatus(mats))
-                if CheckSea(3) then
-                    local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
-                    local demonicSpawn = spawnFolder and spawnFolder:FindFirstChild("Demonic Soul")
-                    if demonicSpawn and demonicSpawn:IsA("BasePart") then
-                        Tween(demonicSpawn.CFrame)
-                    else
+                elseif getgenv().Settings.Farm["Demonic Wisp"] and mats.demonicWisp < 20 then
+                    SetText("Farm Demonic Wisp\n" .. FormatStatus(mats))
+                    if CheckSea(3) then
+                        local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
+                        local demonicSpawn = spawnFolder and spawnFolder:FindFirstChild("Demonic Soul")
                         local locations = workspace:FindFirstChild("_WorldOrigin")
                         locations = locations and locations:FindFirstChild("Locations")
                         local hauntedCastle = locations and locations:FindFirstChild("Haunted Castle")
-                        if hauntedCastle and hauntedCastle:IsA("BasePart") then
+
+                        MaterialFarmState.Active = true
+                        MaterialFarmState.TaskName = "Demonic Wisp"
+                        MaterialFarmState.ZonePos = (demonicSpawn and demonicSpawn:IsA("BasePart") and demonicSpawn.Position)
+                            or (hauntedCastle and hauntedCastle:IsA("BasePart") and hauntedCastle.Position)
+                            or Vector3.new(-9513, 142, 5828)
+                        MaterialFarmState.ZoneRadius = 1500
+
+                        if demonicSpawn and demonicSpawn:IsA("BasePart") then
+                            Tween(demonicSpawn.CFrame)
+                        elseif hauntedCastle and hauntedCastle:IsA("BasePart") then
                             Tween(hauntedCastle.CFrame * CFrame.new(0, 325, 350))
                         else
                             SetText("Không tìm thấy vị trí Demonic Soul\n" .. FormatStatus(mats))
                         end
-                    end
-                    for _, v in next, workspace.Enemies:GetChildren() do
-                        if table.find({"Demonic Soul", "Posessed Mummy"}, v.Name) then
-                            if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then
-                                Tween(false)
-                                repeat
-                                    task.wait()
-                                    KillMonster(v.Name)
-                                until IsDied(v)
+
+                        for _, v in next, workspace.Enemies:GetChildren() do
+                            if MaterialFarmState.Hopping then break end
+                            if table.find({"Demonic Soul", "Posessed Mummy"}, v.Name) then
+                                if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then
+                                    Tween(false)
+                                    repeat
+                                        task.wait()
+                                        KillMonster(v.Name)
+                                    until IsDied(v) or MaterialFarmState.Hopping or getgenv().SanguineEnabled == false
+                                end
                             end
                         end
+                    else
+                        MaterialFarmState.Active = false
+                        MaterialFarmState.ZonePos = nil
+                        TeleportSea(3, "Teleport Sea 3 to Farm Demonic Wisp")
                     end
                 else
-                    TeleportSea(3, "Teleport Sea 3 to Farm Demonic Wisp")
+                    MaterialFarmState.Active = false
+                    MaterialFarmState.ZonePos = nil
+                    Tween(false)
+                    SetText("Đang kiểm tra nguyên liệu...\n" .. FormatStatus(mats))
+                    task.wait(1)
                 end
-            else
-                Tween(false)
-                SetText("Đang kiểm tra nguyên liệu...\n" .. FormatStatus(mats))
-                task.wait(1)
-            end
-        end, function(err)
-            warn(err)
-        end)
-    end
-end)
+            end, function(err)
+                warn(err)
+            end)
+        end
+    end)
 
-task.spawn(function()
-    while task.wait(4) do
-        xpcall(function()
-            if getgenv().SanguineEnabled == false then return end
-            if not Character or not Character:FindFirstChildOfClass("Humanoid") or Character:FindFirstChildOfClass("Humanoid").Health <= 0 then
-                pcall(function() workspace.TweenGhost:Destroy() end)
-                connection, tween, pathPart, isTweening = nil, nil, nil, false
-                return
-            end
-            if not Character:FindFirstChild("HasBuso") then
-                COMMF_:InvokeServer("Buso")
-            end
-            for _, v in next, {"Buso", "Geppo", "Soru"} do
-                if not CollectionService:HasTag(Character, v) then
-                    local cost = (v == "Geppo" and 1e4) or (v == "Buso" and 2.5e4) or (v == "Soru" and 1e5) or 0
-                    local reserve = ReadyForSanguineLocked and SANGUINE_BELI_COST or 0
-                    if LocalPlayer.Data.Beli.Value - cost >= reserve then
-                        SetText("Buy Abilities: " .. v)
-                        COMMF_:InvokeServer("BuyHaki", v)
+    task.spawn(function()
+        while task.wait(4) do
+            xpcall(function()
+                if getgenv().SanguineEnabled == false or MaterialFarmState.Hopping then return end
+                if not Character or not Character:FindFirstChildOfClass("Humanoid") or Character:FindFirstChildOfClass("Humanoid").Health <= 0 then
+                    pcall(function() workspace.TweenGhost:Destroy() end)
+                    connection, tween, pathPart, isTweening = nil, nil, nil, false
+                    return
+                end
+                if not Character:FindFirstChild("HasBuso") then
+                    COMMF_:InvokeServer("Buso")
+                end
+                for _, v in next, {"Buso", "Geppo", "Soru"} do
+                    if not CollectionService:HasTag(Character, v) then
+                        local cost = (v == "Geppo" and 1e4) or (v == "Buso" and 2.5e4) or (v == "Soru" and 1e5) or 0
+                        local reserve = ReadyForSanguineLocked and SANGUINE_BELI_COST or 0
+                        if LocalPlayer.Data.Beli.Value - cost >= reserve then
+                            SetText("Buy Abilities: " .. v)
+                            COMMF_:InvokeServer("BuyHaki", v)
+                        end
                     end
                 end
-            end
-        end, function(err)
-            warn("LL: " .. err)
-        end)
-    end
-end)
+            end, function(err)
+                warn("LL: " .. err)
+            end)
+        end
+    end)
 
-task.spawn(function()
-    while task.wait(tonumber(getgenv().TradeBonesDelay) or 0.25) do
-        if getgenv().AutoTradeBones and getgenv().SanguineEnabled ~= false then
-            -- Sử dụng biến COMMF_ đã được khai báo sẵn trong sanguine.txt
-            if COMMF_ then
-                pcall(function()
-                    COMMF_:InvokeServer("Bones", "Buy", 1, 1)
-                end)
+    task.spawn(function()
+        while task.wait(tonumber(getgenv().TradeBonesDelay) or 0.25) do
+            if getgenv().AutoTradeBones and getgenv().SanguineEnabled ~= false and not MaterialFarmState.Hopping then
+                if COMMF_ then
+                    pcall(function()
+                        COMMF_:InvokeServer("Bones", "Buy", 1, 1)
+                    end)
+                end
             end
         end
-    end
-end)
+    end)
 
-TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, message)
-    if teleportResult == Enum.TeleportResult.GameFull then inHopPP = false
-    elseif teleportResult == Enum.TeleportResult.IsTeleporting and type(message) == "string" and message:find("previous teleport", 1, true) then
-        StarterGui:SetCore("SendNotification", {Title = "Death Hop Found", Text = message, Duration = 8})
-        task.delay(10, function() game:Shutdown() end)
-    end
-end)
+    TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, message)
+        MaterialFarmState.Hopping = false
+        if teleportResult == Enum.TeleportResult.GameFull then
+            inHopPP = false
+        elseif teleportResult == Enum.TeleportResult.IsTeleporting and type(message) == "string" and message:find("previous teleport", 1, true) then
+            StarterGui:SetCore("SendNotification", {Title = "Death Hop Found", Text = message, Duration = 8})
+            task.delay(10, function() game:Shutdown() end)
+        end
+    end)
 
-GuiService.ErrorMessageChanged:Connect(newcclosure(function()
-    if GuiService:GetErrorType() == Enum.ConnectionError.DisconnectErrors then
-        while true do ReplicatedStorage:WaitForChild("__ServerBrowser"):InvokeServer('teleport', JobId) task.wait(5) end
-    end
-end))
+    GuiService.ErrorMessageChanged:Connect(newcclosure(function()
+        if GuiService:GetErrorType() == Enum.ConnectionError.DisconnectErrors then
+            while true do ReplicatedStorage:WaitForChild("__ServerBrowser"):InvokeServer('teleport', JobId) task.wait(5) end
+        end
+    end))
+end
