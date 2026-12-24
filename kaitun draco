@@ -4462,7 +4462,7 @@ local function LoadAttack()
         isFiringAttack = true
         lastAuraAttack = now
 
-        local activateGap = (delayCfg <= 0) and 0.045 or 0.16
+        local activateGap = (delayCfg <= 0.10) and 0.045 or 0.16
         if (now - lastAuraActivate >= activateGap) and (now - lastToolActivate >= activateGap) then
             lastAuraActivate = now
             lastToolActivate = now
@@ -4526,7 +4526,7 @@ local function LoadAttack()
         isFiringAttack = true
         lastAttack = now
 
-        local activateGap = (delayCfg <= 0) and 0.045 or 0.16
+        local activateGap = (delayCfg <= 0.10) and 0.045 or 0.16
         if now - lastToolActivate >= activateGap then
             lastToolActivate = now
             pcall(tool.Activate, tool)
@@ -7639,6 +7639,10 @@ getgenv().DojoRedMaxDist = tonumber(getgenv().DojoRedMaxDist) or 58000
 getgenv().DojoSailOrbitSteps = tonumber(getgenv().DojoSailOrbitSteps) or 72        -- 72 cung (5 độ/nhịp) tạo vòng tròn mượt quanh Tiki
 getgenv().DojoSailOrbitDirection = tonumber(getgenv().DojoSailOrbitDirection) or -1 -- -1: rẽ trái ngược chiều kim đồng hồ như hình vẽ | 1: rẽ phải
 
+if getgenv().DojoBoatFly == nil then getgenv().DojoBoatFly = true end          -- true: lái thuyền bay trên không | false: chạy sát mặt nước như cũ
+getgenv().DojoBoatFlyHeight = tonumber(getgenv().DojoBoatFlyHeight) or 120       -- Độ cao thuyền bay (40..350)
+getgenv().DojoBoatClimbSpeed = tonumber(getgenv().DojoBoatClimbSpeed) or 120     -- Tốc độ cất cánh / đổi độ cao
+
 local activeSailBoat = nil
 local BlacklistedBoats = setmetatable({}, { __mode = "k" })
 local NeedForceBuyNewBoat = false
@@ -7688,6 +7692,21 @@ local function ReadGameCompassMeter(currentStudsFromTiki)
         return CachedCompassMeters, CachedCompass9999Plus, CachedCompassRaw
     end
     LastCompassScanAt = tick()
+
+    -- Đọc lại đúng nhãn đã tìm thấy, chỉ quét toàn bộ PlayerGui khi nhãn đó mất
+    local quick = getgenv().__DojoCompassLabel
+    if quick and quick.Parent and IsScreenLabelVisible(quick) then
+        local raw = tostring(quick.Text or ""):gsub("<[^>]->", ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local gt, digits, p1, p2 = string.lower(raw):gsub(",", ""):gsub("%s+", ""):match("^(>?)(%d+)(%+?)m(%+?)$")
+        local num = digits and tonumber(digits)
+        if num and not ((tonumber(currentStudsFromTiki) or 0) > 10000 and num < 200) then
+            local isPlus = (p1 == "+") or (p2 == "+") or (gt == ">") or (num >= 10000)
+            CachedCompassMeters = isPlus and math.max(num, 10000) or num
+            CachedCompass9999Plus, CachedCompassRaw = isPlus, raw
+            return CachedCompassMeters, CachedCompass9999Plus, CachedCompassRaw
+        end
+    end
+    getgenv().__DojoCompassLabel = nil
 
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     if not pg then
@@ -7751,6 +7770,7 @@ local function ReadGameCompassMeter(currentStudsFromTiki)
                                         bestMeters = isPlus and math.max(num, 10000) or num
                                         bestPlus = isPlus
                                         bestRaw = clean
+                                        getgenv().__DojoCompassLabel = obj
                                     end
                                 end
                             end
@@ -8273,6 +8293,74 @@ end
 
 local Belts
 
+-- ====== THUYỀN BAY: giữ thuyền lơ lửng giữa các nhịp tween, tự hạ xuống mặt nước khi ngừng lái ======
+local BoatFly = { seat = nil, hold = nil, lastAt = 0 }
+
+function BoatFly.Release(lowerToSea)
+    local seat, hold = BoatFly.seat, BoatFly.hold
+    BoatFly.seat, BoatFly.hold = nil, nil
+    if hold then pcall(hold.Destroy, hold) end
+    if lowerToSea and seat and seat.Parent and seat.Position.Y > 30 then
+        pcall(function()
+            seat.AssemblyLinearVelocity = Vector3.zero
+            seat.CFrame = (seat.CFrame - seat.Position) + Vector3.new(seat.Position.X, 20, seat.Position.Z)
+        end)
+    end
+end
+
+function BoatFly.Keep(seat)
+    BoatFly.lastAt = tick()
+    if BoatFly.seat == seat and BoatFly.hold and BoatFly.hold.Parent == seat then return end
+    BoatFly.Release(false)
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "DojoBoatFlyHold"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.P = 12500
+    bv.Velocity = Vector3.zero
+    bv.Parent = seat
+    BoatFly.seat, BoatFly.hold = seat, bv
+end
+
+function BoatFly.Height()
+    if getgenv().DojoBoatFly == false then return 20 end
+    return math.clamp(tonumber(getgenv().DojoBoatFlyHeight) or 120, 40, 350)
+end
+
+-- Cất cánh thẳng đứng tới độ cao bay; trả về false nếu bị ngắt giữa chừng
+function BoatFly.Climb(boat, seat, targetY, stopConditionFn)
+    local dy = targetY - seat.Position.Y
+    if math.abs(dy) <= 8 then return true end
+    local dur = math.max(math.abs(dy) / math.clamp(tonumber(getgenv().DojoBoatClimbSpeed) or 120, 30, 250), 0.25)
+    local tw = TweenService:Create(seat, TweenInfo.new(dur, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+        CFrame = seat.CFrame + Vector3.new(0, dy, 0),
+    })
+    tw:Play()
+    while tw.PlaybackState == Enum.PlaybackState.Playing do
+        local hum = Humanoid()
+        if (type(stopConditionFn) == "function" and stopConditionFn() == true)
+            or not hum or hum.Health <= 0 or hum.SeatPart ~= seat
+            or IsBoatBroken(boat, seat)
+        then
+            tw:Cancel()
+            return false
+        end
+        SetBoatNoclip(boat)
+        BoatFly.Keep(seat)
+        seat.AssemblyLinearVelocity = Vector3.zero
+        seat.AssemblyAngularVelocity = Vector3.zero
+        task.wait(0.1)
+    end
+    return true
+end
+
+task.spawn(function()
+    while task.wait(0.3) do
+        if BoatFly.hold and tick() - BoatFly.lastAt > 1.5 then
+            BoatFly.Release(true)
+        end
+    end
+end)
+
 -- Lái thuyền tốc độ 250 thẳng từ Tiki ra mốc 10000m (9999+m), sau đó rẽ trái chạy thành vòng tròn 360 độ quanh tâm Tiki
 local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
     if type(stopConditionFn) == "function" and stopConditionFn() == true then
@@ -8320,7 +8408,19 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
     local orbitSteps = math.clamp(math.floor(tonumber(getgenv().DojoSailOrbitSteps) or 72), 16, 180)
     local stepAngle = (math.pi * 2) / orbitSteps
     local orbitDir = (tonumber(getgenv().DojoSailOrbitDirection) == 1) and 1 or -1
-    local sailY = 20
+    local sailY = BoatFly.Height()
+    if getgenv().DojoBoatFly ~= false then
+        BoatFly.Keep(seat)
+        if math.abs(seat.Position.Y - sailY) > 8 then
+            SetDojoStatus(string.format("🛫 Thuyền đang cất cánh lên độ cao %d...", sailY))
+        end
+        if not BoatFly.Climb(boat, seat, sailY, stopConditionFn) then
+            if type(stopConditionFn) == "function" and stopConditionFn() == true then
+                return "stopped"
+            end
+            return "ok" -- nhịp sau BuyAndSitBoat tự xử lý mất ghế / thuyền hỏng / chết
+        end
+    end
 
     local flatOrigin = Vector3.new(originPos.X, sailY, originPos.Z)
     local flatSeat = Vector3.new(seat.Position.X, sailY, seat.Position.Z)
@@ -8377,7 +8477,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
         flatTarget = flatOrigin + outUnit * aimDist
         if type(onTickStatusFn) ~= "function" then
             local label = compassRaw and ("La bàn: " .. compassRaw) or string.format("~%dm", math.floor(currentDist / 5.6))
-            SetDojoStatus(string.format("Đang lái thuyền tốc 250 ra 9999+m (%s)...", label))
+            SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m (%s)...", label))
         end
     else
         local curTheta = (currentDist > 10) and math.atan2(relVec.Z, relVec.X) or math.pi
@@ -8484,6 +8584,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
         end
 
         SetBoatNoclip(boat)
+        if getgenv().DojoBoatFly ~= false then BoatFly.Keep(seat) end
         seat.AssemblyLinearVelocity = Vector3.zero
         seat.AssemblyAngularVelocity = Vector3.zero
 
@@ -8585,7 +8686,7 @@ local function SailForSeaEvents()
                 if inOrbit then
                     SetDojoStatus(string.format("La bàn %s -> Chạy vòng tròn quanh Tiki tìm sự kiện biển (cung %d/4)...", mStr, wpIdx))
                 else
-                    SetDojoStatus(string.format("Đang lái thuyền tốc 250 ra 9999+m (La bàn: %s)...", mStr))
+                    SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m (La bàn: %s)...", mStr))
                 end
             end
         )
@@ -8674,7 +8775,7 @@ local function RunGreenBeltSea6(belt, displayBelt)
                         SetDojoStatus(string.format("%s (%s) | Biển 6 còn %02d:%02d",
                             inOrbit and "Chạy vòng 9999+m" or "Tiến thẳng ra 9999+m", mStr, mins, secs))
                     else
-                        SetDojoStatus(string.format("Đang lái thuyền tốc 250 ra 9999+m (La bàn: %s)...", mStr))
+                        SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m (La bàn: %s)...", mStr))
                     end
 
                     if now - lastQuestPoll >= 15 then
@@ -14096,7 +14197,7 @@ do
                         if inOrbit then
                             SetDojoStatus(string.format("🦈 [Đai Đỏ] La bàn %s -> Chạy vòng tìm Terrorshark (góc %d/4)...", mStr, wpIdx))
                         else
-                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền tốc 250 ra 9999+m tìm Terrorshark (%s)...", mStr))
+                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền bay ra 9999+m tìm Terrorshark (%s)...", mStr))
                         end
                     end
                 )
@@ -17465,17 +17566,19 @@ local EnsureVolcanicMagnet
     end
 end)()
 
-if getgenv().DojoVolcanoConfigVer ~= 47 then
-    getgenv().DojoVolcanoConfigVer            = 47
+if getgenv().DojoVolcanoConfigVer ~= 48 then
+    getgenv().DojoVolcanoConfigVer            = 48
+    getgenv().DojoVolcanoRockXOnly            = true -- Chỉ dùng chiêu [X] của mọi vũ khí để vá lỗ (false = xoay tua Z/X/C như bản cũ)
+    getgenv().DojoVolcanoAttackDelay          = 0.06 -- Giãn nhịp gửi remote đánh Golem để không tụt FPS (tăng = nhẹ máy hơn, giảm = đánh dồn hơn)
     getgenv().DojoVolcanoLavaSafeClearance    = 17.5 -- Độ cao an toàn trên bề mặt mesh dung nham thật
     getgenv().DojoVolcanoGolemMaxLavaHoverY   = 22.5 -- Trần bay tối đa trên đầu Golem lúc né Lava để M1/KillAura luôn trúng
-    getgenv().DojoVolcanoRelicSafeRadius      = 70.0 -- Vùng cấm quanh Đầu Lâu: đẩy & giữ mọi Golem cách Relic >= 70 studs
+    getgenv().DojoVolcanoRelicSafeRadius      = 110.0 -- Vùng cấm quanh Đầu Lâu: chặn & giữ Golem cách Relic >= 110 studs
     getgenv().DojoVolcanoRemoteBringRange     = 380  -- Tầm khóa chân & gom Golem từ xa kể cả khi đang đứng trên sườn núi vá lỗ
     getgenv().DojoVolcanoGolemLeash           = 210  -- Giới hạn kéo tối đa từ điểm spawn gốc để không mất sát thương Server
     getgenv().DojoVolcanoSimRadius            = 450  -- Mở rộng SimulationRadius bao phủ toàn bộ Đảo Núi Lửa
-    getgenv().DojoVolcanoGolemFirstBelowPct   = 75   -- Hạ xuống 65% để chủ động vá lỗ sớm khi nhiều lỗ cùng phun
-    getgenv().DojoVolcanoHighPressurePct      = 75   -- Áp suất >= 65%: chuyển sang ưu tiên vá lỗ hạ áp suất
-    getgenv().DojoVolcanoLowPressurePct       = 70   -- Hạ áp suất xuống <= 55% là quay lại quét sạch Golem
+    getgenv().DojoVolcanoGolemFirstBelowPct   = 45   -- Áp suất < 45%: diệt sạch Golem trước
+    getgenv().DojoVolcanoHighPressurePct      = 45   -- Áp suất >= 45%: có [X] là đi vá lỗ ngay
+    getgenv().DojoVolcanoLowPressurePct       = 35   -- Hạ xuống <= 35% thì quay lại quét Golem
     getgenv().DojoVolcanoPostXWaitSec         = 1.15 -- Chờ đạn X nổ, nếu lỗ chưa tắt hoặc X đang hồi thì dùng ngay C
     getgenv().DojoVolcanoRockStandDist        = 18.0 -- Tầm đứng chuẩn ngoài sườn núi để đạn tầm xa trúng tâm đá ổn định
     getgenv().DojoVolcanoRockCloseAoeDist     = 6.4  -- Đứng sát mặt đá 6.4 studs để tâm nổ Infernal Vortex [C] ôm trọn volcanorock
@@ -17487,20 +17590,20 @@ if getgenv().DojoVolcanoConfigVer ~= 47 then
     getgenv().DojoVolcanoEmergencyLungeZPct   = 92   -- Mở khóa bồi Talon [Z] khẩn cấp khi Áp suất >= 92% và không có Lava
     getgenv().DojoVolcanoKillAuraGolem        = true
     getgenv().DojoVolcanoKillAuraRange        = 550
-    getgenv().DojoVolcanoGolemAttackBurst     = 14   -- Tăng dồn sát thương M1/KillAura mỗi nhịp lên Golem
+    getgenv().DojoVolcanoGolemAttackBurst     = 5    -- Số gói đánh mỗi nhịp (bản cũ 14 gói x nhiều luồng/frame gây tụt FPS)
     getgenv().DojoVolcanoGolemMoveSpeed       = 355  -- Tăng tốc độ bay áp sát & bám mục tiêu Lava Golem
     getgenv().DojoVolcanoRockMoveSpeed        = 355  -- Tăng tốc độ bay vòng qua đỉnh/sườn núi lửa đi vá lỗ
     getgenv().DojoMaxAttackBurst              = 16
 end
 getgenv().DojoVolcanoLavaSafeClearance    = math.clamp(tonumber(getgenv().DojoVolcanoLavaSafeClearance) or 17.5, 14.0, 26.0)
 getgenv().DojoVolcanoGolemMaxLavaHoverY   = math.clamp(tonumber(getgenv().DojoVolcanoGolemMaxLavaHoverY) or 22.5, 16.0, 24.5)
-getgenv().DojoVolcanoRelicSafeRadius      = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 70.0, 48.0, 105.0)
+getgenv().DojoVolcanoRelicSafeRadius      = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 110.0, 60.0, 150.0)
 getgenv().DojoVolcanoRemoteBringRange     = math.clamp(tonumber(getgenv().DojoVolcanoRemoteBringRange) or 380, 220, 460)
 getgenv().DojoVolcanoGolemLeash           = math.clamp(tonumber(getgenv().DojoVolcanoGolemLeash) or 210, 135, 240)
 getgenv().DojoVolcanoSimRadius            = math.clamp(tonumber(getgenv().DojoVolcanoSimRadius) or 450, 280, 520)
-getgenv().DojoVolcanoGolemFirstBelowPct   = tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 75
-getgenv().DojoVolcanoHighPressurePct      = tonumber(getgenv().DojoVolcanoHighPressurePct) or 75
-getgenv().DojoVolcanoLowPressurePct       = tonumber(getgenv().DojoVolcanoLowPressurePct) or 70
+getgenv().DojoVolcanoGolemFirstBelowPct   = tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 45
+getgenv().DojoVolcanoHighPressurePct      = tonumber(getgenv().DojoVolcanoHighPressurePct) or 45
+getgenv().DojoVolcanoLowPressurePct       = tonumber(getgenv().DojoVolcanoLowPressurePct) or 35
 getgenv().DojoVolcanoPostXWaitSec         = math.clamp(tonumber(getgenv().DojoVolcanoPostXWaitSec) or 1.15, 0.85, 2.2)
 getgenv().DojoVolcanoRockStandDist        = tonumber(getgenv().DojoVolcanoRockStandDist) or 18.0
 getgenv().DojoVolcanoRockCloseAoeDist     = tonumber(getgenv().DojoVolcanoRockCloseAoeDist) or 6.4
@@ -17512,7 +17615,7 @@ getgenv().DojoVolcanoEmergencyCloseCPct   = math.clamp(tonumber(getgenv().DojoVo
 getgenv().DojoVolcanoEmergencyLungeZPct   = math.clamp(tonumber(getgenv().DojoVolcanoEmergencyLungeZPct) or 92, 75, 98)
 getgenv().DojoVolcanoKillAuraGolem     = (getgenv().DojoVolcanoKillAuraGolem == nil) and true or getgenv().DojoVolcanoKillAuraGolem
 getgenv().DojoVolcanoKillAuraRange     = tonumber(getgenv().DojoVolcanoKillAuraRange) or 550
-getgenv().DojoVolcanoGolemAttackBurst  = tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 14
+getgenv().DojoVolcanoGolemAttackBurst  = tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 5
 getgenv().DojoVolcanoGolemMoveSpeed    = tonumber(getgenv().DojoVolcanoGolemMoveSpeed) or 355
 getgenv().DojoVolcanoRockMoveSpeed     = tonumber(getgenv().DojoVolcanoRockMoveSpeed) or 340
 getgenv().DojoMaxAttackBurst           = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 6)
@@ -18151,7 +18254,7 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        if islandModel and (islandModel ~= LavaProtectState.scannedIsland or (now - LavaProtectState.lastIslandAt >= 6.0)) then
+        if islandModel and (islandModel ~= LavaProtectState.scannedIsland or (now - LavaProtectState.lastIslandAt >= 15.0)) then
             LavaProtectState.scannedIsland = islandModel
             LavaProtectState.lastIslandAt = now
             local core = islandModel:FindFirstChild("Core")
@@ -18363,7 +18466,7 @@ local RunBlackBeltVolcano = (function()
 
     local function ReadVolcanoHudStats(forceFresh)
         local now = os.clock()
-        if not forceFresh and (now - HudCache.lastReadAt < 0.10) then
+        if now - HudCache.lastReadAt < (forceFresh and 0.05 or 0.10) then
             return HudCache.visible, HudCache.pressure, HudCache.relicHp, HudCache.failed
         end
         HudCache.lastReadAt = now
@@ -18456,7 +18559,7 @@ local RunBlackBeltVolcano = (function()
         end
 
         local needEmergencyFullScan = (sawHud and (pressure >= 98 or relicHp <= 5) and (now - HudCache.lastFullScanAt >= 0.45))
-        if pg and not failed and (needEmergencyFullScan or (not sawHud and (forceFresh or (now - HudCache.lastFullScanAt >= 2.2)))) then
+        if pg and not failed and (needEmergencyFullScan or (not sawHud and (now - HudCache.lastFullScanAt >= (forceFresh and 0.6 or 2.2)))) then
             HudCache.lastFullScanAt = now
             for _, obj in ipairs(pg:GetDescendants()) do
                 if obj:IsA("TextLabel") then
@@ -18538,32 +18641,15 @@ local RunBlackBeltVolcano = (function()
         return Vector3.new(flatUnit.X * cp, sp, flatUnit.Z * cp).Unit
     end
 
-    local function IsVolcanoLavaHazardPart(inst, islandModel, leakPart, leakRock)
-        if not inst or not inst:IsA("BasePart") or inst == leakPart then
-            return false
-        end
-        if leakRock and inst:IsDescendantOf(leakRock) then
-            return false
-        end
-        local myChar = LocalPlayer.Character
-        if myChar and inst:IsDescendantOf(myChar) then
-            return false
-        end
+    -- Nhớ kết quả phân loại từng part (bản cũ quét đệ quy cả đảo 4 lần cho MỖI part, mỗi tia raycast)
+    local HazardCache = { island = nil, at = 0, verdict = setmetatable({}, { __mode = "k" }), skip = {} }
+
+    local function ClassifyVolcanoHazard(inst, islandModel)
         if islandModel and islandModel.Parent then
-            local core = islandModel:FindFirstChild("Core")
-            local rocksF = (core and core:FindFirstChild("VolcanoRocks")) or islandModel:FindFirstChild("VolcanoRocks", true)
-            local bonesF = (core and core:FindFirstChild("Bones")) or islandModel:FindFirstChild("Bones", true)
-            local relicF = (core and core:FindFirstChild("PrehistoricRelic")) or islandModel:FindFirstChild("PrehistoricRelic", true)
-            local eggsF  = (core and core:FindFirstChild("DragonEggs")) or islandModel:FindFirstChild("DragonEggs", true)
-            if (rocksF and inst:IsDescendantOf(rocksF))
-                or (bonesF and inst:IsDescendantOf(bonesF))
-                or (relicF and inst:IsDescendantOf(relicF))
-                or (eggsF and inst:IsDescendantOf(eggsF))
-            then
-                return false
+            for i = 1, #HazardCache.skip do
+                if inst:IsDescendantOf(HazardCache.skip[i]) then return false end
             end
         end
-
         local low = string.lower(inst.Name)
         local pLow = string.lower(tostring(inst.Parent and inst.Parent.Name or ""))
         if low:find("bone", 1, true) or low:find("fossil", 1, true) or low:find("egg", 1, true) or low:find("volcanorock", 1, true)
@@ -18594,6 +18680,38 @@ local RunBlackBeltVolcano = (function()
         return false
     end
 
+    local function IsVolcanoLavaHazardPart(inst, islandModel, leakPart, leakRock)
+        if not inst or not inst:IsA("BasePart") or inst == leakPart then
+            return false
+        end
+        if leakRock and inst:IsDescendantOf(leakRock) then
+            return false
+        end
+        local myChar = LocalPlayer.Character
+        if myChar and inst:IsDescendantOf(myChar) then
+            return false
+        end
+        local nowH = os.clock()
+        if HazardCache.island ~= islandModel or nowH - HazardCache.at >= 6.0 then
+            HazardCache.island, HazardCache.at = islandModel, nowH
+            table.clear(HazardCache.verdict)
+            table.clear(HazardCache.skip)
+            if islandModel and islandModel.Parent then
+                local core = islandModel:FindFirstChild("Core")
+                for _, nm in ipairs({ "VolcanoRocks", "Bones", "PrehistoricRelic", "DragonEggs" }) do
+                    local f = (core and core:FindFirstChild(nm)) or islandModel:FindFirstChild(nm, true)
+                    if f then HazardCache.skip[#HazardCache.skip + 1] = f end
+                end
+            end
+        end
+        local verdict = HazardCache.verdict[inst]
+        if verdict == nil then
+            verdict = ClassifyVolcanoHazard(inst, islandModel)
+            HazardCache.verdict[inst] = verdict
+        end
+        return verdict
+    end
+
     local lavaEscapeUntil = 0
     local lavaEscapeTargetPos = nil
     local climbingOverPeakUntil = 0
@@ -18611,7 +18729,7 @@ local RunBlackBeltVolcano = (function()
             return CachedIslandLavaParts.list
         end
         local now = os.clock()
-        if CachedIslandLavaParts.model == islandModel and #CachedIslandLavaParts.list > 0 and (now - CachedIslandLavaParts.at < 2.5) then
+        if CachedIslandLavaParts.model == islandModel and (now - CachedIslandLavaParts.at < (#CachedIslandLavaParts.list > 0 and 8.0 or 1.0)) then
             return CachedIslandLavaParts.list
         end
         CachedIslandLavaParts.model = islandModel
@@ -18622,6 +18740,11 @@ local RunBlackBeltVolcano = (function()
                 CachedIslandLavaParts.list[#CachedIslandLavaParts.list + 1] = d
             end
         end
+        -- Dựng sẵn RaycastParams 1 lần, không chép lại cả danh sách dung nham ở mỗi tia
+        local lavaRp = RaycastParams.new()
+        lavaRp.FilterType = Enum.RaycastFilterType.Include
+        lavaRp.FilterDescendantsInstances = CachedIslandLavaParts.list
+        CachedIslandLavaParts.rp = lavaRp
         return CachedIslandLavaParts.list
     end
 
@@ -18672,9 +18795,7 @@ local RunBlackBeltVolcano = (function()
         if #lavaList == 0 then
             return false
         end
-        local rp = RaycastParams.new()
-        rp.FilterType = Enum.RaycastFilterType.Include
-        rp.FilterDescendantsInstances = lavaList
+        local rp = CachedIslandLavaParts.rp
 
         -- Tia từ trên cao (+36 studs) chiếu xuyên qua pos xuống pos.Y - rad: phát hiện cả khi pos chìm dưới mặt dung nham lẫn khi bay sát mặt dung nham
         local downBottomY = pos.Y - rad
@@ -18739,9 +18860,7 @@ local RunBlackBeltVolcano = (function()
         local highOriginY = startTopY + 38.0
         local bottomY = startTopY - math.max(tonumber(castDepth) or 22.0, 4.0)
         local maxCapY = maxAllowedY and (maxAllowedY + 18.0) or nil
-        local rp = RaycastParams.new()
-        rp.FilterType = Enum.RaycastFilterType.Include
-        rp.FilterDescendantsInstances = list
+        local rp = CachedIslandLavaParts.rp
 
         local bestY = nil
         for i = 1, #LAVA_RAY_OFFSETS do
@@ -19060,6 +19179,13 @@ local RunBlackBeltVolcano = (function()
         local bestFacePos = getLeakSurfaceAlong(bestDir3D)
         local chosenDist = effBaseStandDist
         local bestScore = -1e9
+        local xOnlyRock = (getgenv().DojoVolcanoRockXOnly ~= false)
+        -- Ngân sách quét: có điểm tốt thì dừng sớm, tối đa ~10ms để không khựng hình
+        local scanStart = os.clock()
+        local function scanDone()
+            local used = os.clock() - scanStart
+            return bestScore >= 1250 or (bestScore > 0 and used > 0.004) or used > 0.010
+        end
 
         for dIdx = 1, #distPasses do
             local testDist = distPasses[dIdx]
@@ -19084,7 +19210,7 @@ local RunBlackBeltVolcano = (function()
                         local rayStart = facePos + dir3D * 1.2
 
                         local hitOut = RaycastSolidVolcanoWall(rayStart, candCam - rayStart, islandModel, leakPart, leakRock)
-                        local hitIn = (not hitOut) and RaycastSolidVolcanoWall(candCam, rayStart - candCam, islandModel, leakPart, leakRock) or true
+                        local hitIn = hitOut or RaycastSolidVolcanoWall(candCam, rayStart - candCam, islandModel, leakPart, leakRock)
 
                         if not hitOut and not hitIn
                             and not IsPointOverlappingSolidWall(candStand, 4.2, islandModel, leakPart, leakRock)
@@ -19093,7 +19219,7 @@ local RunBlackBeltVolcano = (function()
                             and not IsPointNearVolcanoLava(candCam, 7.2, islandModel, leakPart, leakRock)
                         then
                             local candClose = facePos + dir3D * testCloseDist + Vector3.new(0, heightOff * 0.22, 0)
-                            local closeClear = candClose.Y >= minSafeY
+                            local closeClear = xOnlyRock or candClose.Y >= minSafeY
                                 and not IsPointOverlappingSolidWall(candClose, 2.4, islandModel, leakPart, leakRock)
                                 and not IsPointNearVolcanoLava(candClose, 6.2, islandModel, leakPart, leakRock)
                             local underLava = RaycastVolcanoLavaSurfaceY(islandModel, candStand.X, candStand.Z, candStand.Y + 4.0, 20.0, candStand.Y + 3.0)
@@ -19111,15 +19237,15 @@ local RunBlackBeltVolcano = (function()
                                 bestFacePos = facePos
                                 chosenDist = testDist
                             end
-                            if prefAz == 0 and skyHit == nil and closeClear and clearBelowLava and pIdx <= 3 and math.abs(az) <= 16 then
+                            if (skyHit == nil and closeClear and clearBelowLava and pIdx <= 3 and math.abs(az - prefAz) <= 16) or scanDone() then
                                 break
                             end
                         end
                     end
                 end
-                if prefAz == 0 and bestScore >= 1260 then break end
+                if scanDone() then break end
             end
-            if prefAz == 0 and bestScore >= 1260 then break end
+            if scanDone() then break end
         end
 
         if bestScore < 0 then
@@ -19220,7 +19346,7 @@ local RunBlackBeltVolcano = (function()
         end
 
         -- Ưu tiên hướng bestDir3D vừa chọn cho standPos trước, sau đó quét toàn bộ nón góc ngoài sườn núi
-        do
+        if not xOnlyRock then
             local primaryClose = bestFacePos + bestDir3D * effCloseDist + Vector3.new(0, heightOff * 0.20, 0)
             primaryClose = Vector3.new(primaryClose.X, math.max(primaryClose.Y, targetMinCloseY), primaryClose.Z)
             local okP, fixedP = evalCloseCandidate(primaryClose, true)
@@ -19229,7 +19355,7 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        if not foundSafeClosePos then
+        if not foundSafeClosePos and not xOnlyRock then
             for pass = 1, 2 do
                 local strict = (pass == 1)
                 local distTry = (pass == 1) and effCloseDist or math.min(effCloseDist + 1.2, 8.8)
@@ -20188,6 +20314,24 @@ local RunBlackBeltVolcano = (function()
     local function BuildVolcanoRotationPlan(allowCloseModes)
         local meleeTool, gunTool, swordTool, fruitTool = GetVolcanoBreakerArsenal(false)
         local rotationPlan = {}
+        if getgenv().DojoVolcanoRockXOnly ~= false then
+            -- Chỉ vá lỗ bằng [X]: võ -> súng -> kiếm -> trái (bỏ qua vũ khí chưa mở khóa X)
+            local function addX(tool, enabled)
+                if enabled ~= false and tool and IsVolcanoToolSkillUnlocked(tool, Enum.KeyCode.X) then
+                    rotationPlan[#rotationPlan + 1] = { tool = tool, keys = { Enum.KeyCode.X }, mode = "ranged" }
+                end
+            end
+            addX(meleeTool, getgenv().DojoVolcanoUseMeleeSkills)
+            addX(gunTool, getgenv().DojoVolcanoUseGunSkills)
+            addX(swordTool, getgenv().DojoVolcanoUseSwordSkills)
+            if fruitTool and table.find(GetSafeVolcanoFruitKeys(fruitTool), Enum.KeyCode.X) then
+                addX(fruitTool, getgenv().DojoVolcanoUseFruitSkills)
+            end
+            if #rotationPlan > 0 then
+                return rotationPlan, meleeTool, gunTool, swordTool, fruitTool
+            end
+            -- Không vũ khí nào mở khóa X -> rơi xuống xoay tua cũ để không bỏ trống việc vá lỗ
+        end
         if getgenv().DojoVolcanoUseMeleeSkills ~= false and meleeTool then
             rotationPlan[#rotationPlan + 1] = { tool = meleeTool, keys = { Enum.KeyCode.X }, mode = "ranged" }
         end
@@ -20879,7 +21023,7 @@ local RunBlackBeltVolcano = (function()
                 return false
             end
             local lowIdleGun = preGunTool and string.lower(tostring(preGunTool.Name or "")) or ""
-            if preGunTool and preGunTool.Parent
+            if getgenv().DojoVolcanoRockXOnly == false and preGunTool and preGunTool.Parent
                 and (lowIdleGun:find("dragonstorm", 1, true)
                     or lowIdleGun:find("dragon storm", 1, true)
                     or lowIdleGun:find("skull guitar", 1, true)
@@ -20921,12 +21065,20 @@ local RunBlackBeltVolcano = (function()
                     or 185
                 local lastXSkillCastDoneAt = 0
 
+                local rockFxList, rockFxListAt = nil, 0
                 local function hasActiveEruptionEmitter(rockNode)
                     if not rockNode or not rockNode.Parent then return false end
-                    for _, d in ipairs(rockNode:GetDescendants()) do
-                        if (d:IsA("ParticleEmitter") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Beam")) and d.Enabled then
-                            return true
+                    if not rockFxList or os.clock() - rockFxListAt >= 0.5 then
+                        rockFxListAt = os.clock()
+                        rockFxList = {}
+                        for _, d in ipairs(rockNode:GetDescendants()) do
+                            if d:IsA("ParticleEmitter") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Beam") then
+                                rockFxList[#rockFxList + 1] = d
+                            end
                         end
+                    end
+                    for i = 1, #rockFxList do
+                        if rockFxList[i].Parent and rockFxList[i].Enabled then return true end
                     end
                     return false
                 end
@@ -21413,7 +21565,7 @@ local RunBlackBeltVolcano = (function()
                         task.wait(0.025)
                     end
 
-                    if tool.ToolTip == "Gun" then
+                    if tool.ToolTip == "Gun" and getgenv().DojoVolcanoRockXOnly == false then
                         fireGunBurstAtHole(tool)
                         if isCurrentHoleSealedNow(true) then
                             return true
@@ -21724,6 +21876,44 @@ local RunBlackBeltVolcano = (function()
         return CombatState.IsOwner(hrp, maxBringRange)
     end
 
+    -- Theo dõi Golem nào đang thật sự bị giữ. Kéo mà Server giật ngược lại = chưa có quyền điều khiển -> phải bay tới chặn.
+    local GolemPin = {
+        placed = setmetatable({}, { __mode = "k" }),
+        slip = setmetatable({}, { __mode = "k" }),
+    }
+
+    function GolemPin.Hold(mob, hum, hrp, holdPos, dRoot)
+        if GolemStopCFramePin[mob] or not holdPos then
+            CombatState.PrepareBroughtMob(mob, hum, hrp)
+            return
+        end
+        local slip = GolemPin.slip[mob] or 0
+        local placed = GolemPin.placed[mob]
+        if placed then
+            slip = ((hrp.Position - placed).Magnitude > 6) and math.min(slip + 2, 14) or math.max(slip - 0.5, 0)
+        end
+        if slip >= 8 then
+            if dRoot > 75 then
+                -- Ngừng kéo ảo để thấy vị trí thật, vòng lặp chính sẽ bay ra đón đầu
+                GolemPin.slip[mob] = slip
+                GolemPin.placed[mob] = nil
+                return
+            end
+            slip = 2
+        end
+        GolemPin.slip[mob] = slip
+        CombatState.PrepareBroughtMob(mob, hum, hrp)
+        if (hrp.Position - holdPos).Magnitude > 1.0 then
+            hrp.CFrame = CFrame.new(holdPos)
+        end
+        GolemPin.placed[mob] = holdPos
+    end
+
+    function GolemPin.IsLoose(mob)
+        if not mob or GolemStopCFramePin[mob] then return false end
+        return GolemPin.placed[mob] == nil or (GolemPin.slip[mob] or 0) >= 5
+    end
+
     local function GetGolemAliveAge(mob)
         local t0 = mob and GolemFirstSeenAt[mob]
         return t0 and math.max(0, os.clock() - t0) or 0
@@ -21789,7 +21979,7 @@ local RunBlackBeltVolcano = (function()
         if not relicPos then
             return pos
         end
-        local relicSafeR = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 70.0, 48.0, 105.0)
+        local relicSafeR = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 110.0, 60.0, 150.0)
         local flatNow = Vector3.new(pos.X - relicPos.X, 0, pos.Z - relicPos.Z)
         if flatNow.Magnitude >= relicSafeR then
             if not (islandRef and islandRef.Parent) or not IsPointNearVolcanoLava(pos, 5.5, islandRef, nil, nil) then
@@ -21806,7 +21996,7 @@ local RunBlackBeltVolcano = (function()
         end
         local baseDir = (prefFlat.Magnitude > 0.5) and prefFlat.Unit or Vector3.new(0, 0, 1)
         local refGroundY = (spawnOrig and spawnOrig.Y) or relicPos.Y
-        local radii = { relicSafeR + 2.0, relicSafeR + 10.0, math.max(54.0, relicSafeR - 6.0) }
+        local radii = { relicSafeR + 2.0, relicSafeR + 14.0, math.max(60.0, relicSafeR - 14.0), math.max(60.0, relicSafeR - 28.0) }
 
         for pass = 1, 2 do
             local strictLava = (pass == 1)
@@ -21838,13 +22028,13 @@ local RunBlackBeltVolcano = (function()
             return nil
         end
 
-        local relicSafeR = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 70.0, 48.0, 105.0)
+        local relicSafeR = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 110.0, 60.0, 150.0)
         local maxLeash   = math.clamp(tonumber(getgenv().DojoVolcanoGolemLeash) or 210, 135, 240)
         local now = os.clock()
 
         if GolemActiveClusterPos then
             local safeFromRelic = (not relicPos)
-                or (Vector2.new(GolemActiveClusterPos.X - relicPos.X, GolemActiveClusterPos.Z - relicPos.Z).Magnitude >= (relicSafeR - 4.0))
+                or (Vector2.new(GolemActiveClusterPos.X - relicPos.X, GolemActiveClusterPos.Z - relicPos.Z).Magnitude >= math.max(56.0, relicSafeR - 32.0))
             if safeFromRelic then
                 local inLeashCount = 0
                 local focusOk = true
@@ -21866,7 +22056,7 @@ local RunBlackBeltVolcano = (function()
             end
         end
 
-        if GolemActiveClusterPos and (now - GolemLastClusterCalcAt < 0.35) then
+        if GolemActiveClusterPos and (now - GolemLastClusterCalcAt < 1.0) then
             return GolemActiveClusterPos
         end
         GolemLastClusterCalcAt = now
@@ -21896,7 +22086,7 @@ local RunBlackBeltVolcano = (function()
         end
         local baseDir = (sumDir.Magnitude > 0.2) and sumDir.Unit or Vector3.new(0, 0, 1)
         local vCenter = CachedVolcanoGeo and CachedVolcanoGeo.center or nil
-        local radii = { relicSafeR + 2.0, relicSafeR + 12.0, math.max(56.0, relicSafeR - 5.0) }
+        local radii = { relicSafeR + 2.0, relicSafeR + 14.0, math.max(60.0, relicSafeR - 14.0), math.max(60.0, relicSafeR - 28.0) }
 
         local bestSpot, bestScore = nil, -1e9
         for pass = 1, 2 do
@@ -21954,7 +22144,7 @@ local RunBlackBeltVolcano = (function()
             return 0
         end
         local now = os.clock()
-        if now - GolemAuraLastPulseAt < 0.004 then
+        if now - GolemAuraLastPulseAt < 0.03 then
             return 0
         end
         GolemAuraLastPulseAt = now
@@ -21990,7 +22180,7 @@ local RunBlackBeltVolcano = (function()
 
         local islandRef  = GolemAuraIslandRef or (CachedIslandLookup and CachedIslandLookup.model) or nil
         local auraRange  = math.max(tonumber(getgenv().DojoVolcanoKillAuraRange) or 550, 220)
-        local relicSafeR = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 70.0, 48.0, 105.0)
+        local relicSafeR = math.clamp(tonumber(getgenv().DojoVolcanoRelicSafeRadius) or 110.0, 60.0, 150.0)
         local maxLeash   = math.clamp(tonumber(getgenv().DojoVolcanoGolemLeash) or 210, 135, 240)
         local focusMob   = CombatState.CurrentMob
 
@@ -22021,12 +22211,9 @@ local RunBlackBeltVolcano = (function()
                                     holdPos = PushSpotOutsideRelicZone(spawnOrig, spawnOrig, refPos, islandRef)
                                     GolemIndividualHoldPos[mob] = holdPos
                                 end
-                                pcall(function()
-                                    CombatState.PrepareBroughtMob(mob, hum, hrp)
-                                    if not GolemStopCFramePin[mob] and (hrp.Position - holdPos).Magnitude > 1.2 then
-                                        hrp.CFrame = CFrame.new(holdPos)
-                                    end
-                                end)
+                                pcall(GolemPin.Hold, mob, hum, hrp, holdPos, dRoot)
+                            else
+                                GolemPin.placed[mob] = nil
                             end
                         end
                     end
@@ -22052,19 +22239,9 @@ local RunBlackBeltVolcano = (function()
                     end
                 end
 
-                pcall(function()
-                    CombatState.PrepareBroughtMob(mob, hum, hrp)
-                    if targetHoldPos and not GolemStopCFramePin[mob] then
-                        local distToHold = (hrp.Position - targetHoldPos).Magnitude
-                        local tooCloseToSkull = refPos
-                            and (Vector2.new(hrp.Position.X - refPos.X, hrp.Position.Z - refPos.Z).Magnitude < (relicSafeR - 3.0))
-                        if distToHold > 1.0 or tooCloseToSkull then
-                            hrp.CFrame = CFrame.new(targetHoldPos)
-                            hrp.AssemblyLinearVelocity = Vector3.zero
-                            hrp.AssemblyAngularVelocity = Vector3.zero
-                        end
-                    end
-                end)
+                pcall(GolemPin.Hold, mob, hum, hrp, targetHoldPos, dRoot)
+            else
+                GolemPin.placed[mob] = nil
             end
         end
 
@@ -22131,16 +22308,7 @@ local RunBlackBeltVolcano = (function()
                 end)
             end
         end
-        if not GolemAuraRenderConn then
-            GolemAuraRenderConn = RunService.RenderStepped:Connect(function()
-                PulseVolcanoGolemKillAura(nil)
-            end)
-        end
-        if not GolemAuraStepConn then
-            GolemAuraStepConn = RunService.Stepped:Connect(function()
-                PulseVolcanoGolemKillAura(nil)
-            end)
-        end
+        -- 1 luồng Heartbeat là đủ (bản cũ chạy cùng lúc 3 luồng mỗi frame)
         if not GolemAuraConn then
             GolemAuraConn = RunService.Heartbeat:Connect(function()
                 PulseVolcanoGolemKillAura(nil)
@@ -22201,7 +22369,8 @@ local RunBlackBeltVolcano = (function()
                         local stickyBonus = (preferredMob ~= nil and mob == preferredMob) and -35 or 0
                         local clusterBonus = (not isStreamedOut and GolemActiveClusterPos and dRelic >= 52 and (gPos - GolemActiveClusterPos).Magnitude <= 14.0) and -25 or 0
                         local streamPenalty = isStreamedOut and 30 or 0
-                        local metric = dRelic + (dRoot * 0.25) + stickyBonus + clusterBonus + streamPenalty
+                        local looseBonus = (not isStreamedOut and GolemPin.IsLoose(mob)) and -90 or 0
+                        local metric = dRelic + (dRoot * 0.25) + stickyBonus + clusterBonus + streamPenalty + looseBonus
                         local ignoreExp = CombatState.IgnoreUntil[mob]
                         if not (ignoreExp and nowTick < ignoreExp) then
                             if metric < bestMetric then
@@ -23047,7 +23216,7 @@ local RunBlackBeltVolcano = (function()
                         if inOrbit then
                             SetDojoStatus(string.format("La bàn %s -> Chạy vòng %s (góc %d/4)...", mStr, note, wpIdx))
                         else
-                            SetDojoStatus(string.format("Đang lái thuyền tốc 250 ra 9999+m %s (%s)...", note, mStr))
+                            SetDojoStatus(string.format("Đang lái thuyền bay ra 9999+m %s (%s)...", note, mStr))
                         end
                     end
                 )
@@ -23264,8 +23433,8 @@ local RunBlackBeltVolcano = (function()
 
                 local savedVolcanoAtkDelay = getgenv().DojoAttackDelay
                 local savedVolcanoAtkBurst = getgenv().DojoAttackBurst
-                getgenv().DojoAttackDelay = 0
-                getgenv().DojoAttackBurst = math.clamp(tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 14, 6, 16)
+                getgenv().DojoAttackDelay = math.clamp(tonumber(getgenv().DojoVolcanoAttackDelay) or 0.06, 0.02, 0.25)
+                getgenv().DojoAttackBurst = math.clamp(tonumber(getgenv().DojoVolcanoGolemAttackBurst) or 5, 2, 16)
 
                 ActiveSeaSailSession = false
                 local lastLoopHp = nil
@@ -23535,7 +23704,7 @@ local RunBlackBeltVolcano = (function()
                             end
 
                             local finishingMidwayGolem = false
-                            local urgentEruptionPatch = (pressurePct >= 82) and hasReadyVolcanoSkill and (leakPart ~= nil) and (relicHpPct > 35)
+                            local urgentEruptionPatch = (pressurePct >= 75) and hasReadyVolcanoSkill and (leakPart ~= nil) and (relicHpPct > 35)
                             if engagedAlive and engagedGolemMob and engagedHRP and (not urgentEruptionPatch) then
                                 finishingMidwayGolem = true
                                 golem = engagedGolemMob
@@ -23553,7 +23722,11 @@ local RunBlackBeltVolcano = (function()
                             local relicTakingDamageNow = (nowTick < relicUnderAttackUntil) and safeToDivertForRelic
                             local relicEmergencyGolem = (golem ~= nil)
                                 and (
-                                    ((not golemUnstreamed) and ((golemRelicDist or math.huge) <= 56) and safeToDivertForRelic)
+                                    ((not golemUnstreamed) and safeToDivertForRelic and (
+                                        -- Golem chưa giữ được: chặn từ ngoài xa, không đợi nó áp sát Đầu Lâu
+                                        (GolemPin.IsLoose(golem) and (golemRelicDist or math.huge) <= (getgenv().DojoVolcanoRelicSafeRadius + 90))
+                                        or (golemRelicDist or math.huge) <= math.max(56, getgenv().DojoVolcanoRelicSafeRadius - 45)
+                                    ))
                                     or ((relicHpPct <= 40) and ((golemRelicDist or math.huge) <= 80) and (pressurePct < 95))
                                 )
 
@@ -23750,7 +23923,7 @@ local RunBlackBeltVolcano = (function()
                                                     if activelyFightingGolem and IsMidwayGolemAlive(engagedGolemMob, relicPos) then
                                                         return false
                                                     end
-                                                    if not remUnstreamed and (remDist or math.huge) <= 52 and (livePressNow < 89 or (liveRelicNow or 100) <= 40) then
+                                                    if not remUnstreamed and (remDist or math.huge) <= (GolemPin.IsLoose(remGolem) and getgenv().DojoVolcanoRelicSafeRadius or 56) and (livePressNow < 82 or (liveRelicNow or 100) <= 40) then
                                                         return false
                                                     end
                                                 end
@@ -24072,7 +24245,7 @@ local RunBlackBeltVolcano = (function()
 
                         if nowTick - eventStart > 420 then break end
                     end
-                    task.wait(eventActive and 0.008 or 0.04)
+                    task.wait(eventActive and 0.03 or 0.05)
                 end
                 getgenv().DojoAttackDelay = savedVolcanoAtkDelay
                 getgenv().DojoAttackBurst = savedVolcanoAtkBurst
@@ -29057,7 +29230,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             if inOrbit then
                                 SetDojoStatus(string.format("🐉 [Draco V3] La bàn %s -> Chạy vòng tìm Terrorshark (góc %d/4)...", mStr, wpIdx))
                             else
-                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền tốc 250 ra 9999+m tìm Terrorshark (%s)...", mStr))
+                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền bay ra 9999+m tìm Terrorshark (%s)...", mStr))
                             end
                         end
                     )
