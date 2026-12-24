@@ -17,6 +17,9 @@ local DefaultSettings = {
     ["Black Screen"] = false,
     ["Katakuri Progress"] = 70,
     ["Blacklist"] = {""},
+    ["Anti AFK"] = true,
+    ["Anti AFK Interval"] = 60,
+    ["Auto Reconnect"] = true,
     ["Distance Check Any Player"] = 1,
     ["Auto Hop Near Player"] = true,
     ["Near Player Distance"] = 150,
@@ -109,6 +112,133 @@ local COMMF_ = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
 local LocalPlayer = Players.LocalPlayer
 local PlaceId, JobId = game.PlaceId, game.JobId
 local Character, Humanoid, HumanoidRootPart
+
+-- ===== ANTI AFK =====
+do
+    if type(getgenv().__SanguineAntiAFKCleanup) == "function" then
+        pcall(getgenv().__SanguineAntiAFKCleanup)
+    end
+
+    local running = true
+    local idleConn = nil
+    local okVU, VirtualUser = pcall(function()
+        return cloneref(game:GetService("VirtualUser"))
+    end)
+
+    local safeIdleKey = nil
+    pcall(function()
+        safeIdleKey = Enum.KeyCode.F13 or Enum.KeyCode.ScrollLock
+    end)
+
+    local function IsAntiAfkEnabled()
+        if getgenv().AntiAFK ~= nil then
+            return getgenv().AntiAFK == true
+        end
+        return getgenv().Settings == nil or getgenv().Settings["Anti AFK"] ~= false
+    end
+
+    local function PulseAntiAFK(fromIdleEvent)
+        if not running or not IsAntiAfkEnabled() then
+            return
+        end
+
+        if okVU and VirtualUser then
+            pcall(function()
+                local cam = workspace.CurrentCamera
+                local cf = cam and cam.CFrame or CFrame.new()
+                VirtualUser:CaptureController()
+                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                task.wait(0.05)
+                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+                VirtualUser:ClickButton2(Vector2.new(0, 0), cf)
+            end)
+        end
+
+        if VirtualInputManager and not UserInputService:GetFocusedTextBox() then
+            local mouseDown = false
+            pcall(function()
+                mouseDown = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+            end)
+
+            if not mouseDown then
+                pcall(function()
+                    VirtualInputManager:SendMouseMoveEvent(2, 2, game)
+                    task.wait(0.03)
+                    VirtualInputManager:SendMouseMoveEvent(3, 3, game)
+                end)
+            end
+
+            if safeIdleKey and (fromIdleEvent or not mouseDown) then
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(true, safeIdleKey, false, game)
+                    task.wait(0.03)
+                    VirtualInputManager:SendKeyEvent(false, safeIdleKey, false, game)
+                end)
+            end
+        end
+    end
+
+    local function OnPlayerIdled()
+        PulseAntiAFK(true)
+    end
+
+    local function RefreshIdleConnections()
+        if not running or not LocalPlayer then
+            return
+        end
+
+        if idleConn then
+            pcall(function() idleConn:Disconnect() end)
+            idleConn = nil
+        end
+
+        if IsAntiAfkEnabled() then
+            local getconns = getconnections or get_signal_connections
+            if type(getconns) == "function" then
+                pcall(function()
+                    for _, conn in pairs(getconns(LocalPlayer.Idled)) do
+                        if conn then
+                            if type(conn.Disable) == "function" then
+                                pcall(conn.Disable, conn)
+                            elseif type(conn.Disconnect) == "function" then
+                                pcall(conn.Disconnect, conn)
+                            end
+                        end
+                    end
+                end)
+            end
+
+            pcall(function()
+                idleConn = LocalPlayer.Idled:Connect(OnPlayerIdled)
+            end)
+        end
+    end
+
+    getgenv().__SanguineAntiAFKCleanup = function()
+        running = false
+        if idleConn then
+            pcall(function() idleConn:Disconnect() end)
+            idleConn = nil
+        end
+    end
+
+    RefreshIdleConnections()
+
+    task.spawn(function()
+        while running do
+            local interval = tonumber(getgenv().Settings and getgenv().Settings["Anti AFK Interval"]) or 60
+            task.wait(math.clamp(interval, 15, 300))
+            if not running then
+                break
+            end
+            if IsAntiAfkEnabled() then
+                RefreshIdleConnections()
+                PulseAntiAFK(false)
+            end
+        end
+    end)
+end
+-- ===== END ANTI AFK =====
 
 getgenv().Config = getgenv().Config or {
     TEAM = "Marines"
@@ -4141,9 +4271,55 @@ do
         end
     end)
 
-    GuiService.ErrorMessageChanged:Connect(newcclosure(function()
-        if GuiService:GetErrorType() == Enum.ConnectionError.DisconnectErrors then
-            while true do ReplicatedStorage:WaitForChild("__ServerBrowser"):InvokeServer('teleport', JobId) task.wait(5) end
+    local reconnecting = false
+    local wrapClosure = type(newcclosure) == "function" and newcclosure or function(fn) return fn end
+
+    local function TryAutoReconnect()
+        if reconnecting or LocalChangeCompleted or LocalChangeInProgress then
+            return
+        end
+        if getgenv().Settings and getgenv().Settings["Auto Reconnect"] == false then
+            return
+        end
+        reconnecting = true
+        task.spawn(function()
+            local attempt = 0
+            while not LocalChangeCompleted and not LocalChangeInProgress do
+                attempt = attempt + 1
+                pcall(function()
+                    if attempt <= 2 and JobId and tostring(JobId) ~= "" then
+                        TeleportService:TeleportToPlaceInstance(PlaceId, JobId, LocalPlayer)
+                    else
+                        TeleportService:Teleport(PlaceId, LocalPlayer)
+                    end
+                end)
+                task.wait(5)
+            end
+        end)
+    end
+
+    GuiService.ErrorMessageChanged:Connect(wrapClosure(function()
+        local okType, errType = pcall(function()
+            return GuiService:GetErrorType()
+        end)
+        if okType and errType == Enum.ConnectionError.DisconnectErrors then
+            TryAutoReconnect()
         end
     end))
+
+    task.spawn(function()
+        local promptGui = COREGUI:WaitForChild("RobloxPromptGui", 15)
+        local overlay = promptGui and promptGui:WaitForChild("promptOverlay", 15)
+        if overlay then
+            overlay.ChildAdded:Connect(function(child)
+                if child and child.Name == "ErrorPrompt" then
+                    task.wait(1)
+                    TryAutoReconnect()
+                end
+            end)
+            if overlay:FindFirstChild("ErrorPrompt") then
+                TryAutoReconnect()
+            end
+        end
+    end)
 end
