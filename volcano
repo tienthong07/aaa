@@ -1,14 +1,12 @@
 repeat task.wait() until game:IsLoaded() and game:GetService("Players").LocalPlayer
 
 -- ============================================================================
--- STANDALONE VOLCANO ISLAND SCRIPT + COMPACT STATUS/TOGGLE UI
--- Tự tìm đảo, chống dung nham, vá vết nứt, diệt Golem, nhặt đồ & Menu điều khiển
+-- STANDALONE VOLCANO ISLAND SCRIPT + COMPACT STATUS/TOGGLE UI (FIXED v2)
+-- Vá lỗi: Mua thuyền Luxury/Fallback Guardian, Đi bộ trên nước độc lập & Lái thuyền mượt
 -- ============================================================================
 
 local Env = (type(getgenv) == "function" and getgenv()) or _G
 
--- Lưu lại cấu hình truyền từ file loader trước khi dọn luồng cũ
--- (tránh bị VolcanoCleanup của lần chạy trước ghi đè Enabled = false)
 local function DeepCopy(tbl)
     if type(tbl) ~= "table" then return tbl end
     local copy = {}
@@ -18,9 +16,14 @@ local function DeepCopy(tbl)
     return copy
 end
 
-local IncomingConfig = (type(Env.VolcanoConfig) == "table") and DeepCopy(Env.VolcanoConfig) or nil
+-- Lưu lại cấu hình từ file loader trước khi dọn luồng cũ
+local RawIncoming = (type(Env.VolcanoConfig) == "table") and DeepCopy(Env.VolcanoConfig) or nil
+if RawIncoming and RawIncoming._FromCleanup then
+    -- Nếu chạy lại trực tiếp sau khi bấm nút Đóng (X) mà không qua loader mới
+    RawIncoming.Enabled = true
+    RawIncoming._FromCleanup = nil
+end
 
--- Dọn luồng và UI cũ nếu chạy đè script
 if type(Env.VolcanoCleanup) == "function" then
     pcall(Env.VolcanoCleanup)
 end
@@ -28,17 +31,17 @@ end
 local DefaultConfig = {
     Enabled = true,               -- Bật/Tắt tổng Auto Đảo Núi Lửa
     AutoFindIsland = true,        -- Tự mua thuyền ở Tiki Outpost & chạy tìm đảo
-    BoatName = "Sentinel",        -- Tên thuyền mua ("Sentinel", "Guardian", "Beast Hunter")
-    BoatSpeed = 225,              -- Tốc độ đẩy thuyền tìm đảo
+    BoatName = "Guardian",        -- Hỗ trợ "Sentinel", "Guardian", "Grand Brigade", "Beast Hunter"...
+    BoatSpeed = 250,              -- Tốc độ đẩy thuyền tìm đảo
     WeaponName = "Dragon Talon",  -- Vũ khí ưu tiên (lùi về Melee đang có nếu chưa trang bị)
-    WalkOnWater = true,           -- Đi bộ trên mặt nước
+    WalkOnWater = true,           -- Đi bộ trên mặt nước (hoạt động độc lập cả khi tắt Auto)
     TweenSpeed = 320,             -- Tốc độ bay của nhân vật
     SafeLavaHeight = 25,          -- Độ cao an toàn tối thiểu trên mặt dung nham
     RockHoverOffset = 16,         -- Độ cao lơ lửng khi ngắm bắn vào tâm volcanorock
     MobHoverOffset = 18,          -- Độ cao lơ lửng khi đánh Lava Golem
     CruiseHeight = 95,            -- Độ cao bay vọt qua miệng núi lửa khi đổi góc xa
     TapDuration = 0.03,           -- Nhấn-thả chiêu tức thì (0.03s), tránh kẹt phím gồng
-    SeaTarget = Vector3.new(-45000, 22, 500), -- Hướng ra vùng biển cấp 6 từ Tiki
+    SeaTarget = Vector3.new(-45000, 23, 500), -- Hướng thẳng ra vùng biển cấp 6 từ Tiki
     Skills = {
         X = { Enabled = true, Cooldown = 4.5 },
         C = { Enabled = true, Cooldown = 7.5 },
@@ -46,7 +49,6 @@ local DefaultConfig = {
     }
 }
 
--- Ghi đè cấu hình mặc định bằng cấu hình từ file loader (nếu có)
 local function MergeConfig(base, override)
     if type(override) ~= "table" then return base end
     for k, v in pairs(override) do
@@ -59,7 +61,7 @@ local function MergeConfig(base, override)
     return base
 end
 
-Env.VolcanoConfig = MergeConfig(DefaultConfig, IncomingConfig)
+Env.VolcanoConfig = MergeConfig(DefaultConfig, RawIncoming)
 
 -- Dịch vụ Roblox
 local Players = game:GetService("Players")
@@ -78,27 +80,43 @@ local CommF = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
 local ScriptAlive = true
 local ActiveTween = nil
 local SteppedConn = nil
+local HeartbeatConn = nil
 local DragInputConn = nil
 local StabilizerActive = false
 local IsCastingMutex = false
+
+-- Biến điều khiển thuyền
+local BoatDriveActive = false
+local ActiveDriveBoat = nil
+local ActiveDriveSeat = nil
+local LastBoatBuyTick = 0
+local PrimaryBoatFailCount = 0
+local SessionFallbackBoat = nil
+local FallbackBoatList = { "Guardian", "Grand Brigade", "Brigade", "Sloop" }
+local FallbackIndex = 1
+
+-- Biến chiến đấu
 local LastHakiCheck = 0
-local LastBoatBuy = 0
 local LastAttackTick = 0
 local LastSkillCast = { Z = 0, X = 0, C = 0 }
 local MinKeyDebounce = 0.45
 
+-- Trạng thái UI
 local CurrentActionText = "Đang khởi tạo..."
 local CurrentIslandText = "Đảo: Đang kiểm tra..."
 local CurrentDotColor = Color3.fromRGB(235, 110, 52)
-
 local UIRefs = {}
 
 local RayParams = RaycastParams.new()
 RayParams.FilterType = Enum.RaycastFilterType.Exclude
 RayParams.IgnoreWater = true
 
+local BoatRayParams = RaycastParams.new()
+BoatRayParams.FilterType = Enum.RaycastFilterType.Exclude
+BoatRayParams.IgnoreWater = true
+
 -- ============================================================================
--- 1. QUẢN LÝ VÒNG ĐỜI, ĐI BỘ TRÊN NƯỚC & CHỐNG NGẮT CHIÊU
+-- 1. QUẢN LÝ VÒNG ĐỜI, ĐI BỘ TRÊN NƯỚC (WATERBASE-PLANE) & STABILIZER
 -- ============================================================================
 
 local function UpdateStatus(actionText, dotColor, islandText)
@@ -126,13 +144,47 @@ local function CancelActiveTween()
     end
 end
 
-local function SetWaterWalk(state)
+local function IsSittingInBoat()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return (hum and hum.Sit and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat")) and true or false
+end
+
+local function SetWaterWalk(enableWalk)
     local map = Workspace:FindFirstChild("Map")
-    local waterPlane = map and map:FindFirstChild("WaterBase-Plane")
-    if waterPlane and waterPlane:IsA("BasePart") then
-        local targetY = state and 115 or 14
-        if math.abs(waterPlane.Size.Y - targetY) > 1 then
-            waterPlane.Size = Vector3.new(2048, targetY, 2048)
+    if not map then return end
+
+    -- Khi đang ngồi lái thuyền phải hạ mặt phẳng nước về mặc định (80, không va chạm) để thuyền không bị kênh/kẹt
+    local effectiveState = enableWalk and (not IsSittingInBoat())
+    local targetY = effectiveState and 113 or 80
+
+    for _, child in ipairs(map:GetChildren()) do
+        if child.Name == "WaterBase-Plane" and child:IsA("BasePart") then
+            if math.abs(child.Size.Y - targetY) > 0.5 then
+                child.Size = Vector3.new(math.max(child.Size.X, 2048), targetY, math.max(child.Size.Z, 2048))
+            end
+            if effectiveState then
+                if not child.CanCollide then
+                    child.CanCollide = true
+                end
+            end
+        end
+    end
+
+    -- Nếu bật Đi Bộ Trên Nước khi nhân vật đã lỡ rơi chìm dưới mặt nước, nâng nhẹ lên trên mặt biển
+    if effectiveState then
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hum and hrp and hum.Health > 0 and not hum.Sit and hrp.Position.Y < -1.5 then
+            local rot = hrp.CFrame - hrp.CFrame.Position
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(hrp.Position.X, 4.2, hrp.Position.Z) * rot
+            if hum:GetState() == Enum.HumanoidStateType.Swimming then
+                pcall(function()
+                    hum:ChangeState(Enum.HumanoidStateType.Running)
+                end)
+            end
         end
     end
 end
@@ -158,8 +210,15 @@ local function ReleaseAllKeys()
     end
 end
 
+local function StopBoatDrive()
+    BoatDriveActive = false
+    ActiveDriveBoat = nil
+    ActiveDriveSeat = nil
+end
+
 local function PauseExecutionState()
     StabilizerActive = false
+    StopBoatDrive()
     CancelActiveTween()
     RemoveStabilizer()
     ReleaseAllKeys()
@@ -195,7 +254,8 @@ SteppedConn = RunService.Stepped:Connect(function()
         return
     end
 
-    SetWaterWalk(Env.VolcanoConfig.Enabled and Env.VolcanoConfig.WalkOnWater)
+    -- Đi Bộ Trên Nước hoạt động độc lập theo nút gạt WalkOnWater (kể cả khi tạm tắt Auto Đảo Núi Lửa)
+    SetWaterWalk(Env.VolcanoConfig.WalkOnWater)
 
     if not Env.VolcanoConfig.Enabled then
         return
@@ -226,10 +286,82 @@ SteppedConn = RunService.Stepped:Connect(function()
     end
 end)
 
+-- Luồng Heartbeat đẩy thuyền mượt theo từng frame và tự né đá ngầm
+HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
+    if not ScriptAlive or not BoatDriveActive then return end
+    if not Env.VolcanoConfig or not Env.VolcanoConfig.Enabled then
+        StopBoatDrive()
+        return
+    end
+
+    local boat = ActiveDriveBoat
+    local seat = ActiveDriveSeat
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+    if not boat or not boat.Parent or not seat or not seat.Parent or not hum or hum.SeatPart ~= seat then
+        StopBoatDrive()
+        return
+    end
+
+    local targetSea = Env.VolcanoConfig.SeaTarget or Vector3.new(-45000, 23, 500)
+    local currentPos = seat.Position
+    local flatVec = Vector3.new(targetSea.X - currentPos.X, 0, targetSea.Z - currentPos.Z)
+
+    if flatVec.Magnitude <= 35 then
+        return
+    end
+
+    local flatDir = flatVec.Unit
+    local speed = math.clamp(Env.VolcanoConfig.BoatSpeed or 250, 80, 400)
+    local stepDist = math.min(speed * math.min(dt, 0.1), flatVec.Magnitude)
+    local nextXZ = currentPos + flatDir * stepDist
+
+    -- Mặc định giữ độ cao mặt biển (~23) để vùng biển cấp 6 nhận diện thuyền chuẩn xác
+    local desiredY = 23
+
+    -- Nếu thuyền xuất phát từ bến trong/sau đảo Tiki (X > -16850), nâng thuyền bay qua đảo cho tới khi ra biển thoáng (X <= -17150)
+    if currentPos.X > -16850 then
+        desiredY = 145
+    elseif currentPos.X > -17150 and currentPos.Y > 45 then
+        desiredY = 145
+    else
+        -- Quét tia phía trước 85 studs để tự nâng thuyền vọt qua đá ngầm trên biển
+        local exclude = { boat }
+        if char then table.insert(exclude, char) end
+        local map = Workspace:FindFirstChild("Map")
+        local wp = map and map:FindFirstChild("WaterBase-Plane")
+        if wp then table.insert(exclude, wp) end
+        BoatRayParams.FilterDescendantsInstances = exclude
+
+        local rayOrigin = Vector3.new(currentPos.X, 28, currentPos.Z)
+        local rockHit = Workspace:Raycast(rayOrigin, flatDir * 85, BoatRayParams)
+        if rockHit and rockHit.Instance and rockHit.Instance.CanCollide then
+            desiredY = 95
+        end
+    end
+
+    -- Làm mượt chuyển đổi độ cao Y của thuyền
+    local smoothY = currentPos.Y + (desiredY - currentPos.Y) * math.min(dt * 8, 1)
+    if math.abs(desiredY - currentPos.Y) < 1.5 then
+        smoothY = desiredY
+    end
+
+    local nextPos = Vector3.new(nextXZ.X, smoothY, nextXZ.Z)
+    local nextCF = CFrame.lookAt(nextPos, nextPos + flatDir)
+
+    pcall(function()
+        seat.AssemblyLinearVelocity = Vector3.zero
+        seat.AssemblyAngularVelocity = Vector3.zero
+        boat:PivotTo(nextCF)
+    end)
+end)
+
 Env.VolcanoCleanup = function()
     ScriptAlive = false
-    if Env.VolcanoConfig then
+    if type(Env.VolcanoConfig) == "table" then
         Env.VolcanoConfig.Enabled = false
+        Env.VolcanoConfig._FromCleanup = true
     end
     PauseExecutionState()
     SetWaterWalk(false)
@@ -237,6 +369,10 @@ Env.VolcanoCleanup = function()
     if SteppedConn then
         SteppedConn:Disconnect()
         SteppedConn = nil
+    end
+    if HeartbeatConn then
+        HeartbeatConn:Disconnect()
+        HeartbeatConn = nil
     end
     if DragInputConn then
         DragInputConn:Disconnect()
@@ -303,7 +439,6 @@ local function CreateCompactUI()
     mainStroke.Thickness = 1
     mainStroke.Parent = mainFrame
 
-    -- Thanh tiêu đề (Header)
     local header = Instance.new("Frame")
     header.Name = "Header"
     header.Size = UDim2.new(1, 0, 0, 32)
@@ -368,7 +503,6 @@ local function CreateCompactUI()
     closeCorner.CornerRadius = UDim.new(0, 5)
     closeCorner.Parent = closeBtn
 
-    -- Thân Menu (Body)
     local body = Instance.new("Frame")
     body.Name = "Body"
     body.Size = UDim2.new(1, -16, 1, -40)
@@ -376,7 +510,6 @@ local function CreateCompactUI()
     body.BackgroundTransparency = 1
     body.Parent = mainFrame
 
-    -- Hộp hiển thị trạng thái
     local statusBox = Instance.new("Frame")
     statusBox.Size = UDim2.new(1, 0, 0, 44)
     statusBox.BackgroundColor3 = Color3.fromRGB(14, 16, 21)
@@ -416,7 +549,6 @@ local function CreateCompactUI()
     islandLabel.TextTruncate = Enum.TextTruncate.AtEnd
     islandLabel.Parent = statusBox
 
-    -- Hàm tạo nút gạt Bật/Tắt gọn
     local function CreateToggleRow(yOffset, labelText, configKey, onToggleCallback)
         local row = Instance.new("TextButton")
         row.Size = UDim2.new(1, 0, 0, 26)
@@ -486,25 +618,26 @@ local function CreateCompactUI()
     CreateToggleRow(50, "Auto Đảo Núi Lửa", "Enabled", function(isEnabled)
         if not isEnabled then
             PauseExecutionState()
-            SetWaterWalk(false)
+            -- Không tắt SetWaterWalk ở đây để nút Đi Bộ Trên Nước hoạt động hoàn toàn độc lập
             UpdateStatus("Đã tạm dừng (Đang tắt)", Color3.fromRGB(120, 125, 138))
         else
-            SetWaterWalk(Env.VolcanoConfig.WalkOnWater)
             UpdateStatus("Đang kích hoạt lại...", Color3.fromRGB(72, 205, 118))
         end
     end)
 
     CreateToggleRow(80, "Tự Mua Thuyền & Tìm Đảo", "AutoFindIsland", function(state)
-        if not state and Env.VolcanoConfig.Enabled then
-            CancelActiveTween()
+        if not state then
+            StopBoatDrive()
+            if Env.VolcanoConfig.Enabled then
+                CancelActiveTween()
+            end
         end
     end)
 
     CreateToggleRow(110, "Đi Bộ Trên Nước", "WalkOnWater", function(state)
-        SetWaterWalk(Env.VolcanoConfig.Enabled and state)
+        SetWaterWalk(state)
     end)
 
-    -- Thu gọn / Mở rộng
     minBtn.MouseButton1Click:Connect(function()
         isMinimized = not isMinimized
         minBtn.Text = isMinimized and "+" or "–"
@@ -516,12 +649,10 @@ local function CreateCompactUI()
         ):Play()
     end)
 
-    -- Đóng hẳn script
     closeBtn.MouseButton1Click:Connect(function()
         Env.VolcanoCleanup()
     end)
 
-    -- Kéo thả khung UI (hỗ trợ cả Chuột & Cảm ứng đa điểm không xung đột Joystick)
     local dragging = false
     local activeDragInput = nil
     local dragStartPos = nil
@@ -569,7 +700,7 @@ end
 CreateCompactUI()
 
 -- ============================================================================
--- 3. RAYCAST CHỐNG MÙ TIA DUNG NHAM & DI CHUYỂN AN TOÀN
+-- 3. RAYCAST CHỐNG MÙ TIA DUNG NHAM & DI CHUYỂN NHÂN VẬT
 -- ============================================================================
 
 local function IsLavaPart(part)
@@ -628,7 +759,7 @@ local function GetSafePosition(targetPos, hoverOffset)
     return Vector3.new(targetPos.X, safeY, targetPos.Z)
 end
 
-local function MoveCharacterTo(goalPos, lookAtPos)
+local function MoveCharacterTo(goalPos, lookAtPos, useIslandCruise)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return false end
@@ -637,7 +768,7 @@ local function MoveCharacterTo(goalPos, lookAtPos)
 
     local horizDist = (Vector3.new(goalPos.X, 0, goalPos.Z) - Vector3.new(hrp.Position.X, 0, hrp.Position.Z)).Magnitude
     local effectivePos = goalPos
-    if horizDist > 65 then
+    if useIslandCruise and horizDist > 65 then
         local currentSafe = GetSafePosition(hrp.Position, 20)
         local cruiseY = math.max(goalPos.Y + 28, currentSafe.Y, Env.VolcanoConfig.CruiseHeight)
         effectivePos = Vector3.new(goalPos.X, cruiseY, goalPos.Z)
@@ -656,10 +787,10 @@ local function MoveCharacterTo(goalPos, lookAtPos)
     end
 
     local dist = (hrp.Position - effectivePos).Magnitude
-    if dist <= 20 then
+    if dist <= 6 then
         CancelActiveTween()
         hrp.CFrame = goalCF
-        return (hrp.Position - goalPos).Magnitude <= 25
+        return (hrp.Position - goalPos).Magnitude <= 12
     end
 
     local speed = math.max(Env.VolcanoConfig.TweenSpeed or 320, 100)
@@ -670,7 +801,7 @@ local function MoveCharacterTo(goalPos, lookAtPos)
         { CFrame = goalCF }
     )
     ActiveTween:Play()
-    return false
+    return (hrp.Position - goalPos).Magnitude <= 12
 end
 
 -- ============================================================================
@@ -821,8 +952,222 @@ local function MeleeHitEnemy(tool, enemyModel)
 end
 
 -- ============================================================================
--- 5. NHẬN DIỆN THỰC THỂ TRÊN ĐẢO NÚI LỬA & TÌM ĐẢO BẰNG THUYỀN
+-- 5. NHẬN DIỆN THỰC THỂ ĐẢO NÚI LỬA & CƠ CHẾ MUA THUYỀN THÔNG MINH
 -- ============================================================================
+
+local LUXURY_BOAT_SET = {
+    ["sentinel"] = true,
+    ["the sentinel"] = true,
+    ["miracle"] = true,
+    ["enforcer"] = true,
+    ["beast hunter"] = true,
+}
+
+local function IsLuxuryBoat(boatName)
+    if type(boatName) ~= "string" then return false end
+    return LUXURY_BOAT_SET[string.lower(boatName)] == true
+end
+
+local function GetModelPosition(model)
+    if not model then return nil end
+    if model:IsA("BasePart") then return model.Position end
+    local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChild("Head")
+    if hrp and hrp:IsA("BasePart") then
+        return hrp.Position
+    end
+    local anyPart = model:FindFirstChildWhichIsA("BasePart", true)
+    if anyPart then
+        return anyPart.Position
+    end
+    local ok, pivot = pcall(function()
+        return model:GetPivot()
+    end)
+    if ok and pivot then
+        return pivot.Position
+    end
+    return nil
+end
+
+local function GetTikiDealerForBoat(boatName)
+    local needLuxury = IsLuxuryBoat(boatName)
+    local targetNpcName = needLuxury and "Luxury Boat Dealer" or "Boat Dealer"
+
+    local bestPos = nil
+    local bestX = math.huge -- Ưu tiên cầu cảng phía Tây (X âm nhất, hướng thẳng ra biển cấp 6)
+
+    for _, container in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
+        if container then
+            for _, npc in ipairs(container:GetChildren()) do
+                if npc.Name == targetNpcName then
+                    local pos = GetModelPosition(npc)
+                    -- Khu vực đảo Tiki Outpost nằm ở X < -15500
+                    if pos and pos.X < -15500 and pos.X < bestX then
+                        bestX = pos.X
+                        bestPos = pos
+                    end
+                end
+            end
+        end
+    end
+
+    if bestPos then
+        return bestPos, targetNpcName
+    end
+
+    -- Tọa độ dự phòng tách biệt cho từng NPC tại Tiki Outpost
+    if needLuxury then
+        return Vector3.new(-16917.4, 9.2, 435.0), targetNpcName
+    end
+    return Vector3.new(-16917.4, 9.2, 510.2), targetNpcName
+end
+
+local function FindMyBoat()
+    local boatsFolder = Workspace:FindFirstChild("Boats")
+    if not boatsFolder then return nil, nil end
+
+    for _, boat in ipairs(boatsFolder:GetChildren()) do
+        local owner = boat:FindFirstChild("Owner")
+        local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
+        local boatHum = boat:FindFirstChildOfClass("Humanoid")
+        local isAlive = (not boatHum) or (boatHum.Health > 0)
+
+        if owner and seat and isAlive then
+            local val = owner.Value
+            if val == LocalPlayer or tostring(val) == LocalPlayer.Name or tostring(val) == tostring(LocalPlayer.UserId) then
+                return boat, seat
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function InvokeBuyBoatVariants(boatName)
+    pcall(function()
+        CommF:InvokeServer("BuyBoat", boatName)
+    end)
+    -- Một số bản cập nhật dùng tên "The Sentinel" thay vì "Sentinel"
+    if string.lower(tostring(boatName)) == "sentinel" then
+        task.wait(0.2)
+        local b = FindMyBoat()
+        if not b then
+            pcall(function()
+                CommF:InvokeServer("BuyBoat", "The Sentinel")
+            end)
+        end
+    end
+end
+
+local function RunBoatSearchStep()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not char or not hum or not hrp or hum.Health <= 0 then return end
+
+    local boat, seat = FindMyBoat()
+
+    -- BƯỚC 1: Chưa có thuyền -> Bay tới đúng NPC bán loại thuyền tương ứng & tự động Fallback nếu thiếu Gamepass
+    if not boat or not seat then
+        StopBoatDrive()
+
+        local configuredBoat = Env.VolcanoConfig.BoatName or "Guardian"
+        local activeBoatName = SessionFallbackBoat or configuredBoat
+        local dealerPos, dealerName = GetTikiDealerForBoat(activeBoatName)
+        local dist = math.floor((hrp.Position - dealerPos).Magnitude)
+
+        UpdateStatus(
+            "Tới " .. dealerName .. " mua " .. activeBoatName .. " (" .. tostring(dist) .. "m)",
+            Color3.fromRGB(70, 165, 245),
+            "Đảo: Chưa xuất hiện"
+        )
+
+        if hum.Sit then
+            hum.Sit = false
+        end
+
+        local arrived = MoveCharacterTo(dealerPos + Vector3.new(0, 2.5, 0), nil, false)
+        if (arrived or dist <= 12) and (os.clock() - LastBoatBuyTick) > 2.2 then
+            LastBoatBuyTick = os.clock()
+            UpdateStatus("Đang mua thuyền " .. activeBoatName .. "...", Color3.fromRGB(70, 165, 245))
+
+            -- Chờ ngắn để NPC kịp stream vào Workspace nếu vừa bay từ xa tới
+            task.wait(0.2)
+            InvokeBuyBoatVariants(activeBoatName)
+            task.wait(0.45)
+
+            local spawnedBoat = FindMyBoat()
+            if not spawnedBoat then
+                if not SessionFallbackBoat then
+                    PrimaryBoatFailCount = PrimaryBoatFailCount + 1
+                    -- Sau 2 lần mua thuyền cấu hình (vd: Sentinel) không thành công -> Tự lùi sang thuyền Beli thường (Guardian)
+                    if PrimaryBoatFailCount >= 2 then
+                        SessionFallbackBoat = FallbackBoatList[FallbackIndex]
+                        UpdateStatus(
+                            "Không mua được " .. configuredBoat .. " -> Đổi sang " .. SessionFallbackBoat,
+                            Color3.fromRGB(240, 165, 55)
+                        )
+                    end
+                else
+                    -- Nếu thuyền Fallback hiện tại cũng chưa mua được (vd thiếu tiền), xoay vòng sang thuyền rẻ hơn
+                    FallbackIndex = (FallbackIndex % #FallbackBoatList) + 1
+                    SessionFallbackBoat = FallbackBoatList[FallbackIndex]
+                end
+            end
+        end
+        return
+    end
+
+    -- BƯỚC 2: Đã có thuyền nhưng chưa ngồi vào ghế lái VehicleSeat
+    if hum.SeatPart ~= seat then
+        StopBoatDrive()
+        local seatDist = (hrp.Position - seat.Position).Magnitude
+        UpdateStatus(
+            "Đang lên ghế lái thuyền (" .. tostring(math.floor(seatDist)) .. "m)...",
+            Color3.fromRGB(70, 165, 245),
+            "Đảo: Chưa xuất hiện"
+        )
+
+        -- Nếu lỡ ngồi nhầm ghế phụ/pháo trên thuyền thì đứng dậy trước
+        if hum.Sit and hum.SeatPart ~= seat then
+            hum.Sit = false
+            task.wait(0.1)
+        end
+
+        if seatDist > 14 then
+            MoveCharacterTo(seat.Position + Vector3.new(0, 4.5, 0), nil, false)
+        else
+            CancelActiveTween()
+            StabilizerActive = false
+            RemoveStabilizer(hrp)
+            hrp.CanCollide = true
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = seat.CFrame
+
+            if type(firetouchinterest) == "function" then
+                pcall(firetouchinterest, hrp, seat, 0)
+                pcall(firetouchinterest, hrp, seat, 1)
+            end
+            pcall(function()
+                seat:Sit(hum)
+            end)
+        end
+        return
+    end
+
+    -- BƯỚC 3: Đã ngồi vững trên ghế lái -> Giao cho luồng Heartbeat lướt thuyền mượt ra Biển Cấp 6
+    CancelActiveTween()
+    StabilizerActive = false
+    RemoveStabilizer(hrp)
+
+    ActiveDriveBoat = boat
+    ActiveDriveSeat = seat
+    BoatDriveActive = true
+
+    UpdateStatus(
+        "Đang lái thuyền tìm đảo (X: " .. tostring(math.floor(seat.Position.X)) .. ")",
+        Color3.fromRGB(70, 165, 245),
+        "Đảo: Đang dò vùng biển cấp 6..."
+    )
+end
 
 local function GetPrehistoricIsland()
     local map = Workspace:FindFirstChild("Map")
@@ -949,107 +1294,6 @@ local function GetStartRelicPrompt(island)
     return nil, nil
 end
 
-local function FindMyBoat()
-    local boatsFolder = Workspace:FindFirstChild("Boats")
-    if not boatsFolder then return nil end
-
-    for _, boat in ipairs(boatsFolder:GetChildren()) do
-        local owner = boat:FindFirstChild("Owner")
-        local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
-        if owner and seat then
-            if owner.Value == LocalPlayer or tostring(owner.Value) == LocalPlayer.Name then
-                return boat, seat
-            end
-        end
-    end
-    return nil, nil
-end
-
-local function GetTikiBoatDealerPos()
-    local npcs = Workspace:FindFirstChild("NPCs")
-    if npcs then
-        for _, npcName in ipairs({"Luxury Boat Dealer", "Boat Dealer"}) do
-            for _, npc in ipairs(npcs:GetChildren()) do
-                if npc.Name == npcName then
-                    local hrp = npc:FindFirstChild("HumanoidRootPart")
-                    if hrp and hrp.Position.X < -15000 then
-                        return hrp.Position
-                    end
-                end
-            end
-        end
-    end
-    return Vector3.new(-16917.4, 9.2, 510.2)
-end
-
-local function RunBoatSearchStep()
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not char or not hum or not hrp or hum.Health <= 0 then return end
-
-    local boat, seat = FindMyBoat()
-
-    if not boat or not seat then
-        local dealerPos = GetTikiBoatDealerPos()
-        local dist = math.floor((hrp.Position - dealerPos).Magnitude)
-        UpdateStatus(
-            "Đang tới NPC mua thuyền (" .. tostring(dist) .. "m)",
-            Color3.fromRGB(70, 165, 245),
-            "Đảo: Chưa xuất hiện"
-        )
-        local arrived = MoveCharacterTo(dealerPos + Vector3.new(0, 3, 0))
-        if arrived and (os.clock() - LastBoatBuy) > 3 then
-            LastBoatBuy = os.clock()
-            UpdateStatus("Đang mua thuyền " .. tostring(Env.VolcanoConfig.BoatName) .. "...", Color3.fromRGB(70, 165, 245))
-            pcall(function()
-                CommF:InvokeServer("BuyBoat", Env.VolcanoConfig.BoatName)
-            end)
-        end
-        return
-    end
-
-    if hum.SeatPart ~= seat then
-        UpdateStatus("Đang di chuyển lên ghế lái thuyền...", Color3.fromRGB(70, 165, 245), "Đảo: Chưa xuất hiện")
-        if (hrp.Position - seat.Position).Magnitude > 14 then
-            MoveCharacterTo(seat.Position + Vector3.new(0, 4, 0))
-        else
-            CancelActiveTween()
-            StabilizerActive = false
-            RemoveStabilizer(hrp)
-            hrp.CFrame = seat.CFrame + Vector3.new(0, 2, 0)
-            pcall(function()
-                seat:Sit(hum)
-            end)
-        end
-        return
-    end
-
-    CancelActiveTween()
-    StabilizerActive = false
-    RemoveStabilizer(hrp)
-
-    local targetSea = Env.VolcanoConfig.SeaTarget
-    local currentPos = seat.Position
-    local flatDir = Vector3.new(targetSea.X - currentPos.X, 0, targetSea.Z - currentPos.Z)
-
-    UpdateStatus(
-        "Đang lái thuyền tìm đảo (X: " .. tostring(math.floor(currentPos.X)) .. ")",
-        Color3.fromRGB(70, 165, 245),
-        "Đảo: Đang dò vùng biển cấp 6..."
-    )
-
-    if flatDir.Magnitude > 30 then
-        local stepDist = (Env.VolcanoConfig.BoatSpeed or 225) * 0.12
-        local nextXZ = currentPos + flatDir.Unit * math.min(stepDist, flatDir.Magnitude)
-        local nextPos = Vector3.new(nextXZ.X, math.max(currentPos.Y, 22), nextXZ.Z)
-        local nextCF = CFrame.lookAt(nextPos, Vector3.new(targetSea.X, nextPos.Y, targetSea.Z))
-        pcall(function()
-            boat:PivotTo(nextCF)
-        end)
-    end
-end
-
 -- ============================================================================
 -- 6. VÒNG LẶP ĐIỀU PHỐI CHÍNH (MAIN LOOP)
 -- ============================================================================
@@ -1069,6 +1313,7 @@ task.spawn(function()
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
 
             if not char or not hum or not hrp or hum.Health <= 0 then
+                StopBoatDrive()
                 CancelActiveTween()
                 StabilizerActive = false
                 UpdateStatus("Đang chờ nhân vật hồi sinh...", Color3.fromRGB(220, 165, 60))
@@ -1083,6 +1328,7 @@ task.spawn(function()
                 if Env.VolcanoConfig.AutoFindIsland then
                     RunBoatSearchStep()
                 else
+                    StopBoatDrive()
                     StabilizerActive = false
                     CancelActiveTween()
                     UpdateStatus(
@@ -1094,7 +1340,8 @@ task.spawn(function()
                 return
             end
 
-            -- Nhảy khỏi ghế thuyền ngay khi phát hiện đảo
+            -- Đã phát hiện đảo -> Ngắt chế độ lái thuyền & nhảy khỏi ghế ngay
+            StopBoatDrive()
             if hum.Sit then
                 hum.Sit = false
                 task.wait(0.15)
@@ -1102,14 +1349,16 @@ task.spawn(function()
 
             -- Có tín hiệu đảo từ xa nhưng Model đảo chưa tải xong
             if not island and locMarker then
-                local markerPos = locMarker:IsA("BasePart") and locMarker.Position or locMarker:GetPivot().Position
-                local dist = math.floor((hrp.Position - markerPos).Magnitude)
-                UpdateStatus(
-                    "Đang bay tới tọa độ đảo...",
-                    Color3.fromRGB(240, 150, 55),
-                    "Đảo: Phát hiện tín hiệu (" .. tostring(dist) .. "m)"
-                )
-                MoveCharacterTo(Vector3.new(markerPos.X, math.max(markerPos.Y + 60, 85), markerPos.Z))
+                local markerPos = GetModelPosition(locMarker)
+                if markerPos then
+                    local dist = math.floor((hrp.Position - markerPos).Magnitude)
+                    UpdateStatus(
+                        "Đang bay tới tọa độ đảo...",
+                        Color3.fromRGB(240, 150, 55),
+                        "Đảo: Phát hiện tín hiệu (" .. tostring(dist) .. "m)"
+                    )
+                    MoveCharacterTo(Vector3.new(markerPos.X, math.max(markerPos.Y + 60, 85), markerPos.Z), nil, false)
+                end
                 return
             end
 
@@ -1130,7 +1379,7 @@ task.spawn(function()
                 local tool = EquipCombatTool()
                 local rockCenter = activeRock.Position
                 local safeHover = GetSafePosition(rockCenter, Env.VolcanoConfig.RockHoverOffset)
-                local inRange = MoveCharacterTo(safeHover, rockCenter)
+                local inRange = MoveCharacterTo(safeHover, rockCenter, true)
                 if inRange or (hrp.Position - rockCenter).Magnitude <= 42 then
                     CastAvailableSkills(tool and tool.Name, rockCenter)
                 end
@@ -1150,7 +1399,7 @@ task.spawn(function()
                 if mobHrp then
                     local mobPos = mobHrp.Position
                     local safeHover = GetSafePosition(mobPos, Env.VolcanoConfig.MobHoverOffset)
-                    local inRange = MoveCharacterTo(safeHover, mobPos)
+                    local inRange = MoveCharacterTo(safeHover, mobPos, true)
                     if inRange or (hrp.Position - mobPos).Magnitude <= 38 then
                         MeleeHitEnemy(tool, golem)
                         CastAvailableSkills(tool and tool.Name, mobPos)
@@ -1168,7 +1417,7 @@ task.spawn(function()
                     islandInfo
                 )
                 local safeItemPos = GetSafePosition(itemPos, 6)
-                local arrived = MoveCharacterTo(safeItemPos, itemPos)
+                local arrived = MoveCharacterTo(safeItemPos, itemPos, true)
                 if arrived or (hrp.Position - itemPos).Magnitude <= 18 then
                     if itemPrompt then
                         TriggerPrompt(itemPrompt)
@@ -1185,7 +1434,7 @@ task.spawn(function()
             if relicPos and relicPrompt then
                 UpdateStatus("Đang kích hoạt Cổ vật núi lửa...", Color3.fromRGB(95, 200, 255), islandInfo)
                 local safeRelicPos = GetSafePosition(relicPos, 8)
-                local arrived = MoveCharacterTo(safeRelicPos, relicPos)
+                local arrived = MoveCharacterTo(safeRelicPos, relicPos, true)
                 if arrived or (hrp.Position - relicPos).Magnitude <= 16 then
                     TriggerPrompt(relicPrompt)
                 end
@@ -1197,7 +1446,7 @@ task.spawn(function()
             local core = island:FindFirstChild("Core")
             local standbyBase = core and core:GetPivot().Position or islandCenter
             local safeStandby = GetSafePosition(standbyBase, 35)
-            MoveCharacterTo(safeStandby)
+            MoveCharacterTo(safeStandby, nil, true)
         end)
 
         if not ok then
