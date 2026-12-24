@@ -15099,6 +15099,65 @@ local function IsBlazeEmberObjectName(lowName, isDirectWorkspaceChild)
     return false
 end
 
+-- Đếm Blaze Ember KHÔNG chờ: cộng ngay khi hiện chữ "Obtained Blaze Ember", còn kho đồ thật được đối chiếu ở luồng nền
+local EmberFast = { n = 0, synced = false, polling = false, nextAt = 0, bumpAt = -99, seenText = setmetatable({}, { __mode = "k" }) }
+
+function EmberFast.Sync()
+    local ok, v = pcall(GetMaterialCount, "Blaze Ember", true)
+    if ok and type(v) == "number" then
+        EmberFast.n, EmberFast.synced = v, true
+    end
+    EmberFast.nextAt = os.clock() + 6
+    return EmberFast.n
+end
+
+function EmberFast.Count()
+    if not EmberFast.polling and os.clock() >= EmberFast.nextAt then
+        EmberFast.polling = true
+        task.spawn(function()
+            local startedAt = os.clock()
+            local ok, v = pcall(GetMaterialCount, "Blaze Ember", true)
+            if ok and type(v) == "number" then
+                -- Vừa nhặt xong thì kho có thể chưa cập nhật kịp: không hạ số xuống
+                if v >= EmberFast.n or startedAt - EmberFast.bumpAt > 4 then
+                    EmberFast.n = v
+                end
+                EmberFast.synced = true
+            end
+            EmberFast.nextAt = os.clock() + 6
+            EmberFast.polling = false
+        end)
+    end
+    return EmberFast.n
+end
+
+-- Gọi khi nhãn thông báo đổi chữ. Mỗi lần hiện chỉ cộng 1 lần.
+function EmberFast.OnNotify(label, text)
+    if label.Parent and label.Parent:IsA("TextLabel") then return end -- bỏ nhãn bóng chữ, tránh đếm đôi
+    local clean = string.lower(tostring(text or "")):gsub("<[^>]->", "")
+    local isEmber = clean:find("obtained", 1, true) ~= nil and clean:find("ember", 1, true) ~= nil
+    if not isEmber then
+        EmberFast.seenText[label] = nil
+        return
+    end
+    if EmberFast.seenText[label] == clean then return end
+    EmberFast.seenText[label] = clean
+    EmberFast.n = EmberFast.n + (tonumber(clean:match("%((%d+)x%)")) or 1)
+    EmberFast.bumpAt = os.clock()
+    EmberFast.nextAt = math.min(EmberFast.nextAt, os.clock() + 2.5)
+end
+
+-- Chỉ hỏi kho thật (có chờ) khi bộ đếm báo đã đủ
+function EmberFast.Enough(need)
+    if EmberFast.Count() < need then return false end
+    for _ = 1, 3 do
+        if EmberFast.Sync() >= need then return true end
+        if os.clock() - EmberFast.bumpAt > 4 then break end
+        task.wait(0.6) -- vừa nhặt, kho đồ cập nhật trễ
+    end
+    return false
+end
+
 local FindAllBlazeEmberPickups, HasCollectibleBlazeEmber, CollectNearbyBlazeEmbers, SetTreeAimLockActive
 do
     local EmberOriginCF         = setmetatable({}, { __mode = "k" })
@@ -15112,8 +15171,7 @@ do
     local isCollectingByFlight  = false
     local isTreeAimLocking      = false
     local lastMagnetTickAt      = 0
-    local lastMagnetInvSyncAt   = 0
-    local magnetInvSyncQueued   = false
+    local lastEmberChildScanAt  = 0
 
     SetTreeAimLockActive = function(flag)
         isTreeAimLocking = (flag == true)
@@ -15263,21 +15321,8 @@ do
     end
 
     local function QueueMagnetInventorySync()
-        if magnetInvSyncQueued then return end
-        local now = os.clock()
-        if now - lastMagnetInvSyncAt < 0.12 then
-            magnetInvSyncQueued = true
-            task.delay(0.14, function()
-                magnetInvSyncQueued = false
-                lastMagnetInvSyncAt = os.clock()
-                pcall(GetMaterialCount, "Blaze Ember", true)
-            end)
-        else
-            lastMagnetInvSyncAt = now
-            task.spawn(function()
-                pcall(GetMaterialCount, "Blaze Ember", true)
-            end)
-        end
+        EmberFast.nextAt = math.min(EmberFast.nextAt, os.clock() + 1.5)
+        EmberFast.Count()
     end
 
     local function PulseSingleEmberMagnet(root, topObj, part)
@@ -15364,10 +15409,14 @@ do
         if not root then return end
         local nowTick = tick()
 
-        for _, ch in ipairs(Workspace:GetChildren()) do
-            if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
-                if IsBlazeEmberObjectName(string.lower(ch.Name), true) then
-                    TrackedEmberObjects[ch] = true
+        -- ChildAdded đã bắt Ember mới; chỉ quét bù 4 lần/giây
+        if now - lastEmberChildScanAt >= 0.25 then
+            lastEmberChildScanAt = now
+            for _, ch in ipairs(Workspace:GetChildren()) do
+                if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
+                    if IsBlazeEmberObjectName(string.lower(ch.Name), true) then
+                        TrackedEmberObjects[ch] = true
+                    end
                 end
             end
         end
@@ -15501,7 +15550,7 @@ do
             for _, item in ipairs(candidates) do
                 local obj, part = item.obj, item.part
                 if IsEmberPickupStillActive(obj, part) then
-                    local beforeEmber = GetMaterialCount("Blaze Ember", false)
+                    local beforeEmber = EmberFast.Count()
                     root = HumanoidRootPart()
                     local refRootPos = root and root.Position or nil
 
@@ -15546,7 +15595,7 @@ do
                         end
 
                         local step = 0
-                        local deadline = tick() + 1.35
+                        local deadline = tick() + 1.1
                         while IsEmberPickupStillActive(obj, part) and tick() < deadline do
                             root = HumanoidRootPart()
                             if not root then break end
@@ -15564,11 +15613,8 @@ do
 
                             TriggerEmberTouchAndPrompt(root, obj, part)
 
-                            if step == 6 or step == 14 or step == 24 then
-                                FetchServerInventory(false)
-                            end
                             task.wait(0.04)
-                            if step >= 3 and GetMaterialCount("Blaze Ember", false) > beforeEmber then
+                            if step >= 3 and EmberFast.Count() > beforeEmber then
                                 break
                             end
                         end
@@ -15581,7 +15627,6 @@ do
                 end
             end
 
-            GetMaterialCount("Blaze Ember", true)
             task.wait(0.04)
         end
 
@@ -16299,13 +16344,14 @@ local EnsureVolcanicMagnet
 
                 local function evaluate()
                     local rawTxt = tostring(obj.Text or "")
-                    if rawTxt == "" then return end
+                    if rawTxt == "" then
+                        EmberFast.OnNotify(obj, "")
+                        return
+                    end
                     local lowTxt = string.lower(rawTxt):gsub("<[^>]->", "")
+                    EmberFast.OnNotify(obj, rawTxt)
                     if lowTxt:find("obtained", 1, true) and lowTxt:find("blaze ember", 1, true) then
                         InvalidateInventoryCache()
-                        task.spawn(function()
-                            pcall(GetMaterialCount, "Blaze Ember", true)
-                        end)
                     end
                     if (tick() - questAcceptedAt >= 0.8) and not preExistingDoneLabels[obj] and IsHunterDoneText(rawTxt) then
                         hunterTaskCompleted = true
@@ -16659,7 +16705,8 @@ local EnsureVolcanicMagnet
             if not map then return {} end
 
             local nowClock = os.clock()
-            if forceRebuild or CachedHydraTrees.map ~= map or #CachedHydraTrees.list == 0 or (nowClock - CachedHydraTrees.at >= 6.0) then
+            local age = nowClock - CachedHydraTrees.at
+            if CachedHydraTrees.map ~= map or (forceRebuild and age >= 1.5) or (#CachedHydraTrees.list == 0 and age >= 1.5) or age >= 45.0 then
                 CachedHydraTrees.map = map
                 CachedHydraTrees.at = nowClock
                 table.clear(CachedHydraTrees.list)
@@ -16707,17 +16754,22 @@ local EnsureVolcanicMagnet
                 end
             end
 
+            -- Chọn cây nằm giữa cụm dày nhất ở gần: 1 chiêu nổ lan phá được nhiều cây
             for i = 1, #active do
                 local e = active[i]
-                local d = (e.part.Position - refPos).Magnitude
-                local hasClusterNeighbor = false
-                for j = 1, #active do
-                    if i ~= j and (active[j].part.Position - e.part.Position).Magnitude <= 18.5 then
-                        hasClusterNeighbor = true
-                        break
+                local p = e.part.Position
+                local d = (p - refPos).Magnitude
+                local neighbors = 0
+                if d <= 420 then
+                    for j = 1, #active do
+                        if i ~= j and (active[j].part.Position - p).Magnitude <= 24 then
+                            neighbors = neighbors + 1
+                            if neighbors >= 5 then break end
+                        end
                     end
                 end
-                e.score = d - (hasClusterNeighbor and 7.0 or 0)
+                e.neighbors = neighbors
+                e.score = d - neighbors * 32
             end
 
             table.sort(active, function(a, b) return a.score < b.score end)
@@ -16725,10 +16777,14 @@ local EnsureVolcanicMagnet
         end
 
         local TreeSkillCdUntil = {}
+        local TreeSkillFiredAt = {}
+        local TREE_SKILL_CD = { Z = 5, X = 8, C = 10 } -- ước lượng khi vũ khí không cầm trên tay; đang cầm thì đọc thanh hồi chiêu thật
         local function IsTreeSkillReady(tool, keyCode, keyStr)
             if not tool or not tool.Parent then return false end
             local cdKey = tostring(tool.Name) .. "_" .. keyStr
-            if tick() < (TreeSkillCdUntil[cdKey] or 0) then
+            local waitingCd = tick() < (TreeSkillCdUntil[cdKey] or 0)
+            local held = tool.Parent == LocalPlayer.Character
+            if waitingCd and (not held or tick() - (TreeSkillFiredAt[cdKey] or 0) < 1.0) then
                 return false
             end
             local pg = LocalPlayer:FindFirstChild("PlayerGui")
@@ -16749,8 +16805,9 @@ local EnsureVolcanicMagnet
                         return false
                     end
                 end
+                return true -- thanh hồi chiêu đang hiện và đã trống
             end
-            return true
+            return not waitingCd
         end
 
         local function GetTreeBreakerRotation()
@@ -16760,8 +16817,8 @@ local EnsureVolcanicMagnet
             local talon = HasDragonTalon()
             if talon then
                 plan[#plan + 1] = { tool = talon, keys = {
-                    { code = Enum.KeyCode.C, str = "C", close = true },
                     { code = Enum.KeyCode.X, str = "X", close = false },
+                    { code = Enum.KeyCode.C, str = "C", close = true },
                     { code = Enum.KeyCode.Z, str = "Z", close = false },
                 } }
             end
@@ -16797,31 +16854,32 @@ local EnsureVolcanicMagnet
 
         local function SweepFinalEmbersAfterQuest()
             local startedSweep = tick()
-            local hardDeadline = startedSweep + 2.50
-            local quietDeadline = startedSweep + 1.45
+            local hardDeadline = startedSweep + 2.20
+            local quietDeadline = startedSweep + 0.90
             while tick() < hardDeadline and tick() < quietDeadline do
                 if HasCollectibleBlazeEmber(false) then
                     CollectNearbyBlazeEmbers()
                     quietDeadline = math.min(hardDeadline, tick() + 0.65)
                 end
-                local c = GetMaterialCount("Blaze Ember", false)
+                local c = EmberFast.Count()
                 SetDojoProgress(emberQuestTitle, c, emberNeed)
                 if c >= emberNeed and not HasCollectibleBlazeEmber(false) then
                     break
                 end
-                if c >= roundTargetEmber and (tick() - startedSweep >= 0.75) and not HasCollectibleBlazeEmber(false) then
+                if c >= roundTargetEmber and (tick() - startedSweep >= 0.30) and not HasCollectibleBlazeEmber(false) then
                     break
                 end
                 task.wait(0.06)
             end
-            local finalC = GetMaterialCount("Blaze Ember", true)
+            local finalC = EmberFast.Count()
             SetDojoProgress(emberQuestTitle, finalC, emberNeed)
         end
 
-        while GetMaterialCount("Blaze Ember", true) < emberNeed do
+        EmberFast.Sync()
+        while not EmberFast.Enough(emberNeed) do
             WaitCharacterReady(15)
             CollectNearbyBlazeEmbers()
-            local curEmber = GetMaterialCount("Blaze Ember", true)
+            local curEmber = EmberFast.Count()
             if curEmber >= emberNeed then break end
 
             SetDojoProgress(emberQuestTitle, curEmber, emberNeed)
@@ -16895,7 +16953,7 @@ local EnsureVolcanicMagnet
                 continue
             end
 
-            local startEmber = GetMaterialCount("Blaze Ember", true)
+            local startEmber = EmberFast.Count()
             roundTargetEmber = math.min(emberNeed, startEmber + 3)
             questAcceptedAt = tick()
 
@@ -16926,7 +16984,7 @@ local EnsureVolcanicMagnet
                     if HasCollectibleBlazeEmber() then
                         CollectNearbyBlazeEmbers()
                     end
-                    local cNow = GetMaterialCount("Blaze Ember", true)
+                    local cNow = EmberFast.Count()
                     SetDojoProgress(emberQuestTitle, cNow, emberNeed)
                     if cNow >= emberNeed then
                         hunterTaskCompleted = true
@@ -16946,9 +17004,11 @@ local EnsureVolcanicMagnet
                 }
                 local patrolIdx = 1
 
-                while not hunterTaskCompleted and not hoppedOnTrees and (tick() - questStart < 55) do
-                    local liveC = GetMaterialCount("Blaze Ember", false)
-                    if liveC >= emberNeed or (liveC >= roundTargetEmber and not HasCollectibleBlazeEmber(false)) then
+                while not hunterTaskCompleted and not hoppedOnTrees and (tick() - questStart < 120) do
+                    local liveC = EmberFast.Count()
+                    if (liveC >= emberNeed or (liveC >= roundTargetEmber and not HasCollectibleBlazeEmber(false)))
+                        and EmberFast.Enough(roundTargetEmber)
+                    then
                         SetDojoProgress(emberQuestTitle, liveC, emberNeed)
                         hunterTaskCompleted = true
                         break
@@ -16956,9 +17016,11 @@ local EnsureVolcanicMagnet
 
                     if HasCollectibleBlazeEmber(true) then
                         CollectNearbyBlazeEmbers()
-                        local newC = GetMaterialCount("Blaze Ember", true)
+                        local newC = EmberFast.Count()
                         SetDojoProgress(emberQuestTitle, newC, emberNeed)
-                        if newC >= emberNeed or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber(false)) then
+                        if (newC >= emberNeed or (newC >= roundTargetEmber and not HasCollectibleBlazeEmber(false)))
+                            and EmberFast.Enough(roundTargetEmber)
+                        then
                             hunterTaskCompleted = true
                             break
                         end
@@ -17018,14 +17080,14 @@ local EnsureVolcanicMagnet
                         local skillsFiredOnTree = 0
 
                         for gIdx = 1, #rotation do
-                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) or GetMaterialCount("Blaze Ember", false) >= roundTargetEmber or hoppedOnTrees then
+                            if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) or EmberFast.Count() >= roundTargetEmber or hoppedOnTrees then
                                 break
                             end
                             local grp = rotation[gIdx]
                             local tool = grp.tool
                             if tool and tool.Parent then
                                 for kIdx = 1, #grp.keys do
-                                    if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) or GetMaterialCount("Blaze Ember", false) >= roundTargetEmber or hoppedOnTrees then
+                                    if not IsTreeEntryIntact(targetEntry) or CheckHunterScreenCompleted(true) or HasCollectibleBlazeEmber(true) or EmberFast.Count() >= roundTargetEmber or hoppedOnTrees then
                                         break
                                     end
                                     if CheckAndHopNearWhileTrees(tPart) then
@@ -17095,7 +17157,13 @@ local EnsureVolcanicMagnet
                                         end
                                         SetTreeAimLockActive(false)
 
-                                        TreeSkillCdUntil[tostring(tool.Name) .. "_" .. kInfo.str] = tick() + 2.0
+                                        do
+                                            local cdKey = tostring(tool.Name) .. "_" .. kInfo.str
+                                            local enNow = enObj and tonumber(enObj.Value) or nil
+                                            local fired = usedMobileTreeCast or (enBefore and enNow and enNow < enBefore) or not UserInputService.TouchEnabled
+                                            TreeSkillFiredAt[cdKey] = tick()
+                                            TreeSkillCdUntil[cdKey] = tick() + (fired and (TREE_SKILL_CD[kInfo.str] or 6) or 0.8)
+                                        end
                                         skillsFiredOnTree = skillsFiredOnTree + 1
 
                                         local checkEnd = tick() + 0.32
@@ -17103,7 +17171,7 @@ local EnsureVolcanicMagnet
                                             if not IsTreeEntryIntact(targetEntry)
                                                 or CheckHunterScreenCompleted(true)
                                                 or HasCollectibleBlazeEmber(true)
-                                                or GetMaterialCount("Blaze Ember", false) >= roundTargetEmber
+                                                or EmberFast.Count() >= roundTargetEmber
                                             then
                                                 break
                                             end
@@ -17122,11 +17190,11 @@ local EnsureVolcanicMagnet
                         end
 
                         local brokeAny = false
-                        for chkIdx = 1, math.min(#treeList, 8) do
+                        for chkIdx = 1, #treeList do
                             local nearTree = treeList[chkIdx]
-                            if not IsTreeEntryIntact(nearTree) then
+                            if (nearTree.origPos - aimTarget).Magnitude <= 60 and not IsTreeEntryIntact(nearTree) then
                                 if not BrokenTreeCooldown[nearTree.model] or tick() >= BrokenTreeCooldown[nearTree.model] then
-                                    BrokenTreeCooldown[nearTree.model] = tick() + 18
+                                    BrokenTreeCooldown[nearTree.model] = tick() + 4 -- cây mọc lại sau khoảng 5 giây
                                     TreeFailStrikes[nearTree.model] = nil
                                     treesDestroyed = treesDestroyed + 1
                                     brokeAny = true
@@ -17134,11 +17202,14 @@ local EnsureVolcanicMagnet
                             end
                         end
 
-                        if not brokeAny then
+                        if not brokeAny and skillsFiredOnTree == 0 then
+                            task.wait(0.08) -- mọi chiêu đang hồi: chờ, không tính là cây phá hụt
+                        elseif not brokeAny then
                             local strikes = (TreeFailStrikes[tModel] or 0) + 1
                             TreeFailStrikes[tModel] = strikes
                             if strikes >= 2 then
-                                BrokenTreeCooldown[tModel] = tick() + 45
+                                BrokenTreeCooldown[tModel] = tick() + 20
+                                TreeFailStrikes[tModel] = nil
                             else
                                 task.wait(0.10)
                             end
@@ -17146,11 +17217,11 @@ local EnsureVolcanicMagnet
 
                         if CheckHunterScreenCompleted(false) or HasCollectibleBlazeEmber(true) then
                             CollectNearbyBlazeEmbers()
-                            if CheckHunterScreenCompleted(false) or GetMaterialCount("Blaze Ember", true) >= roundTargetEmber then
+                            if CheckHunterScreenCompleted(false) or EmberFast.Enough(roundTargetEmber) then
                                 hunterTaskCompleted = true
                                 break
                             end
-                        elseif GetMaterialCount("Blaze Ember", false) >= roundTargetEmber and not HasCollectibleBlazeEmber(false) then
+                        elseif EmberFast.Count() >= roundTargetEmber and not HasCollectibleBlazeEmber(false) and EmberFast.Enough(roundTargetEmber) then
                             hunterTaskCompleted = true
                             break
                         end
@@ -17242,7 +17313,7 @@ local EnsureVolcanicMagnet
                         if HasCollectibleBlazeEmber(not finishedNow) then
                             CollectNearbyBlazeEmbers()
                         end
-                        local c = GetMaterialCount("Blaze Ember", false)
+                        local c = EmberFast.Count()
                         SetDojoProgress(emberQuestTitle, c, emberNeed)
 
                         if c >= emberNeed and not HasCollectibleBlazeEmber(false) then
@@ -17254,7 +17325,7 @@ local EnsureVolcanicMagnet
                             end
                             return true
                         end
-                        if c >= roundTargetEmber and not HasCollectibleBlazeEmber(false) then
+                        if c >= roundTargetEmber and not HasCollectibleBlazeEmber(false) and EmberFast.Enough(roundTargetEmber) then
                             return true
                         end
                         if deadTargetCount >= 3 then
@@ -17269,7 +17340,7 @@ local EnsureVolcanicMagnet
                                 end
                                 task.wait(0.05)
                             end
-                            c = GetMaterialCount("Blaze Ember", true)
+                            c = EmberFast.Count()
                             SetDojoProgress(emberQuestTitle, c, emberNeed)
                             if c >= emberNeed or CheckHunterScreenCompleted(false) or c >= roundTargetEmber or deadTargetCount >= 3 then
                                 return true
