@@ -8000,6 +8000,8 @@ local BoatLearn = {
     boughtAt = setmetatable({}, { __mode = "k" }),
     failBuys = 0,
     lastDumpAt = -999,
+    modeOf = setmetatable({}, { __mode = "k" }),       -- cách lái: "cframe" | "keys" | "move"
+    fwdOf = setmetatable({}, { __mode = "k" }),        -- góc lệch giữa mũi thuyền thật và hướng của ghế
     seatOf = setmetatable({}, { __mode = "k" }),       -- ghế lái tìm được sau khi tới bánh lái
 }
 
@@ -8068,7 +8070,9 @@ function BoatLearn.Reason(boat, seat)
         return seat:GetConnectedParts(true)
     end)
     if okConn and type(connParts) == "table" then
-        if #connParts > 1 then
+        if BoatLearn.Plain(seat) then
+            HealthyBoatWelds[boat] = nil
+        elseif #connParts > 1 then
             HealthyBoatWelds[boat] = true
         elseif HealthyBoatWelds[boat] and #connParts <= 1 then
             if not BoatLearn.off["welds"] then return "welds" end
@@ -8157,6 +8161,10 @@ function BoatLearn.Seat(boat)
     if known and known.Parent then return known end
     local seat = boat:FindFirstChildWhichIsA("VehicleSeat", true)
     if seat then return seat end
+    -- Update 31: "VehicleSeat" chỉ còn là một Part thường
+    for _, d in ipairs(boat:GetDescendants()) do
+        if d.Name == "VehicleSeat" and d:IsA("BasePart") then return d end
+    end
     local first = nil
     for _, d in ipairs(boat:GetDescendants()) do
         if d:IsA("Seat") then
@@ -8168,6 +8176,109 @@ function BoatLearn.Seat(boat)
         end
     end
     return first
+end
+
+function BoatLearn.Plain(seat)
+    return seat ~= nil and not seat:IsA("Seat") and not seat:IsA("VehicleSeat")
+end
+
+-- Đang cầm lái? Ghế thật thì xem SeatPart; ghế Part thường (Update 31) thì xem mối nối / tư thế ngồi / đứng sát ghế
+function BoatLearn.Seated(hum, seat)
+    if not hum or not seat or not seat.Parent then return false end
+    if hum.SeatPart == seat then return true end
+    if not BoatLearn.Plain(seat) then return false end
+    local boat = BoatLearn.Root(seat)
+    if boat and hum.SeatPart and hum.SeatPart:IsDescendantOf(boat) then return true end
+    local root = HumanoidRootPart()
+    if not root then return false end
+    local dist = (root.Position - seat.Position).Magnitude
+    if dist > 25 then return false end
+    if hum.Sit or (BoatLearn.nearOk and dist <= 18) then return true end
+    if tick() - (BoatLearn.jointAt or 0) > 0.3 then
+        BoatLearn.jointAt, BoatLearn.jointed = tick(), false
+        pcall(function()
+            for _, p in ipairs(root:GetConnectedParts(true)) do
+                if boat and p:IsDescendantOf(boat) then
+                    BoatLearn.jointed = true
+                    break
+                end
+            end
+        end)
+    end
+    return BoatLearn.jointed == true
+end
+
+-- Phím lái: chỉ gửi khi đổi trạng thái, 3 giây nhắc lại một lần
+BoatLearn.keys = {}
+function BoatLearn.Key(name, down)
+    local st = BoatLearn.keys[name]
+    if (st ~= nil) == down and (not down or tick() - st < 3) then return end
+    BoatLearn.keys[name] = down and tick() or nil
+    pcall(function() VirtualInputManager:SendKeyEvent(down, Enum.KeyCode[name], false, game) end)
+end
+
+function BoatLearn.KeysUp()
+    for _, k in ipairs({ "W", "A", "S", "D" }) do BoatLearn.Key(k, false) end
+    BoatLearn.moveVec = nil
+    if BoatLearn.moveBound then
+        BoatLearn.moveBound = false
+        pcall(function() RunService:UnbindFromRenderStep("DojoBoatMove") end)
+    end
+end
+
+-- Lái bằng cần điều khiển của nhân vật (chạy ngay sau bộ điều khiển gốc của Roblox)
+function BoatLearn.Move(vec)
+    BoatLearn.moveVec = vec
+    if BoatLearn.moveBound then return end
+    BoatLearn.moveBound = true
+    RunService:BindToRenderStep("DojoBoatMove", Enum.RenderPriority.Input.Value + 1, function()
+        local hum = Humanoid()
+        if hum and BoatLearn.moveVec then hum:Move(BoatLearn.moveVec, false) end
+    end)
+end
+
+-- Thử xem thuyền nghe theo cách lái nào
+function BoatLearn.Probe(boat, seat)
+    if BoatLearn.modeOf[boat] then return BoatLearn.modeOf[boat] end
+    if not BoatLearn.Plain(seat) and boat:GetAttribute("ServerSim") ~= true then
+        BoatLearn.modeOf[boat] = "cframe"
+        return "cframe"
+    end
+    SetDojoStatus("Đang thử cách lái thuyền mới...")
+    local result = {}
+    local function try(label, mode, back, press)
+        local p0, late = seat.Position, nil
+        press()
+        local stopAt = tick() + 3.5
+        while tick() < stopAt do
+            getgenv().__DojoSuppressWaterPadUntil = tick() + 2
+            task.wait(0.1)
+            if not late and stopAt - tick() < 0.7 then late = seat.Position end
+        end
+        local e, look = seat.Position - (late or p0), seat.CFrame.LookVector -- đo hướng ở đoạn cuối, khi thuyền đã chạy ổn định
+        BoatLearn.KeysUp()
+        local d = seat.Position - p0
+        local moved = Vector3.new(d.X, 0, d.Z).Magnitude
+        result[#result + 1] = label .. "=" .. math.floor(moved)
+        if moved < 10 then return false end
+        BoatLearn.modeOf[boat] = mode
+        -- Chỉ có thể là 0/90/180/270 độ, làm tròn để thuyền đang cua không gây sai góc
+        if Vector3.new(e.X, 0, e.Z).Magnitude < 1 then e = d end
+        local off = math.atan2(e.Z, e.X) + (back and math.pi or 0) - math.atan2(look.Z, look.X)
+        BoatLearn.fwdOf[boat] = math.floor(off / (math.pi / 2) + 0.5) * (math.pi / 2)
+        return true
+    end
+    local look = seat.CFrame.LookVector
+    local ok = try("W", "keys", false, function() BoatLearn.Key("W", true) end)
+        or try("S", "keys", true, function() BoatLearn.Key("S", true) end)
+        or try("Move", "move", false, function() BoatLearn.Move(Vector3.new(look.X, 0, look.Z)) end)
+        or try("Move lui", "move", true, function() BoatLearn.Move(Vector3.new(-look.X, 0, -look.Z)) end)
+    if not ok then BoatLearn.modeOf[boat] = "cframe" end
+    local owner = "?"
+    if type(isnetworkowner) == "function" then pcall(function() owner = tostring(isnetworkowner(seat)) end) end
+    print("[THUYEN]", "Thu lai: " .. table.concat(result, " ") .. " -> " .. BoatLearn.modeOf[boat]
+        .. " | Anchored=" .. tostring(seat.Anchored) .. " netowner=" .. owner)
+    return BoatLearn.modeOf[boat]
 end
 
 -- Bánh lái (Update 31 thay ghế lái bằng SteeringWheelRig)
@@ -8434,7 +8545,7 @@ local function TrySitOnBoatSeat(boat, seat, timeoutSec, stopConditionFn)
 
     local _, hum, root = WaitCharacterReady(5)
     if not hum or not root then return false end
-    if hum.SeatPart == seat then return true end
+    if BoatLearn.Seated(hum, seat) then return true end
 
     if (root.Position - seat.Position).Magnitude > 25 then
         TweenTo(seat.CFrame * CFrame.new(0, 4, 0), 250, false, function()
@@ -8458,7 +8569,7 @@ local function TrySitOnBoatSeat(boat, seat, timeoutSec, stopConditionFn)
             BlacklistedBoats[boat] = true
             return false
         end
-        if hum.SeatPart == seat then
+        if BoatLearn.Seated(hum, seat) then
             return true
         end
         if hum.SeatPart and hum.SeatPart ~= seat then
@@ -8495,7 +8606,7 @@ local function TrySitOnBoatSeat(boat, seat, timeoutSec, stopConditionFn)
     end
 
     hum = Humanoid()
-    return (hum ~= nil and hum.SeatPart == seat and not IsBoatBroken(boat, seat))
+    return (hum ~= nil and BoatLearn.Seated(hum, seat) and not IsBoatBroken(boat, seat))
 end
 
 -- Thuyền Update 31 không có ghế trong model: tới tận bánh lái, bấm nút lái, chờ ghế xuất hiện.
@@ -8506,10 +8617,15 @@ function BoatLearn.FindSeat(boat, stopFn)
         local hum = Humanoid()
         local part = hum and hum.SeatPart
         if part then
-            BoatLearn.seatOf[boat] = part
-            return part
+            local _, cf = BoatLearn.Helm(boat)
+            if part:IsDescendantOf(boat) or (cf and (part.Position - cf.Position).Magnitude < 40) then
+                BoatLearn.seatOf[boat] = part
+                return part
+            end
         end
-        return BoatLearn.Seat(boat)
+        local seat = BoatLearn.Seat(boat)
+        if seat and (not BoatLearn.Plain(seat) or BoatLearn.Seated(hum, seat)) then return seat end
+        return nil
     end
     local function say(lines)
         for _, line in ipairs(lines) do print("[THUYEN]", line) end
@@ -8533,19 +8649,78 @@ function BoatLearn.FindSeat(boat, stopFn)
     K4CancelMoveTween()
     EnsureCharacterCanTouch()
 
-    -- 1) Đứng cạnh bánh lái, bấm mọi nút lái có trên thuyền, chờ ghế xuất hiện
-    local endAt, pressAt = tick() + 8, 0
-    while tick() < endAt do
-        if stopped() or not boat.Parent then return nil end
-        found = seated()
-        if found then
-            say({ "Da thay ghe lai: " .. found:GetFullName() .. ":" .. found.ClassName })
-            return found
+    -- Ghi lại những gì thay đổi khi lên lái
+    local function snap()
+        local t = {}
+        local hum, root, char = Humanoid(), HumanoidRootPart(), LocalPlayer.Character
+        if hum then
+            t["hum.Sit"] = tostring(hum.Sit)
+            t["hum.State"] = tostring(hum:GetState())
+            t["hum.PlatformStand"] = tostring(hum.PlatformStand)
         end
+        if root then t["root.Anchored"] = tostring(root.Anchored) end
+        for label, inst in pairs({ char = char, boat = boat, plr = LocalPlayer }) do
+            for k, v in pairs(inst:GetAttributes()) do t[label .. "@" .. k] = tostring(v) end
+        end
+        return t
+    end
+    local base, changes, order = snap(), {}, {}
+    local function note(text)
+        if not changes[text] and #order < 40 then
+            changes[text] = true
+            order[#order + 1] = text
+        end
+    end
+    local conns = {}
+    for label, inst in pairs({ char = LocalPlayer.Character, boat = boat }) do
+        conns[#conns + 1] = inst.DescendantAdded:Connect(function(d)
+            if d:IsA("JointInstance") or d:IsA("Constraint") or d:IsA("WeldConstraint") or d:IsA("Seat") or d:IsA("VehicleSeat")
+                or d:IsA("BodyMover") or d:IsA("ValueBase") or d:IsA("ProximityPrompt") then
+                note("them " .. label .. ": " .. d.Name .. ":" .. d.ClassName)
+            end
+        end)
+    end
+    local function compare()
+        for k, v in pairs(snap()) do
+            if base[k] ~= v then note(k .. ": " .. tostring(base[k]) .. " -> " .. v) end
+        end
+    end
+    local function done(title, seat)
+        for _, c in ipairs(conns) do c:Disconnect() end
+        table.insert(order, 1, title .. " ghe=" .. (seat and (seat:GetFullName() .. ":" .. seat.ClassName) or "KHONG CO"))
+        say(order)
+        return seat
+    end
+
+    -- 1) Đứng cạnh bánh lái, bấm mọi nút lái có trên thuyền, chờ ghế xuất hiện
+    local endAt, pressAt, hopAt = tick() + 8, 0, 0
+    while tick() < endAt do
+        if stopped() or not boat.Parent then return done("=== NGUNG ===", nil) end
+        found = seated()
+        compare()
+        if found then return done("=== TU LEN LAI DUOC ===", found) end
         local root = HumanoidRootPart()
-        if not root then return nil end
+        if not root then return done("=== NGUNG ===", nil) end
+        getgenv().__DojoSuppressWaterPadUntil = tick() + 2
+        local plain = BoatLearn.Seat(boat)
+        if plain then
+            -- Rơi nhẹ xuống ghế để game tự nhận chạm
+            if tick() - hopAt > 1.2 then
+                hopAt = tick()
+                pcall(function() plain.CanTouch = true end)
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = plain.CFrame * CFrame.new(0, 3.5, 0)
+                if type(firetouchinterest) == "function" then
+                    pcall(function()
+                        firetouchinterest(root, plain, 0)
+                        task.wait()
+                        firetouchinterest(root, plain, 1)
+                    end)
+                end
+            end
+        end
         rig, helmCF = BoatLearn.Helm(boat)
-        if helmCF and (root.Position - helmCF.Position).Magnitude > 12 then
+        if not plain and helmCF and (root.Position - helmCF.Position).Magnitude > 12 then
             root.AssemblyLinearVelocity = Vector3.zero
             root.CFrame = helmCF * CFrame.new(0, 4, 0)
         end
@@ -8560,6 +8735,18 @@ function BoatLearn.FindSeat(boat, stopFn)
             end
         end
         task.wait(0.2)
+    end
+
+    -- Không có dấu hiệu ngồi nhưng thuyền vẫn nghe phím thì coi như đang cầm lái
+    local anchorPart = BoatLearn.Seat(boat) or (rig and (rig:IsA("BasePart") and rig or rig:FindFirstChildWhichIsA("BasePart", true)))
+    if anchorPart and not stopped() then
+        BoatLearn.modeOf[boat] = nil
+        if BoatLearn.Plain(anchorPart) and BoatLearn.Probe(boat, anchorPart) ~= "cframe" then
+            BoatLearn.nearOk = true
+            BoatLearn.seatOf[boat] = anchorPart
+            return done("=== THUYEN NGHE PHIM ===", anchorPart)
+        end
+        BoatLearn.modeOf[boat] = nil
     end
 
     -- 2) In cấu trúc bánh lái
@@ -8609,52 +8796,32 @@ function BoatLearn.FindSeat(boat, stopFn)
     names("Remote/Module: ", remotes, 30)
     say(lines)
 
-    -- 3) Chờ người chơi tự bấm lái, ghi lại những gì thay đổi
-    local function snap()
-        local t = {}
-        local hum, root, char = Humanoid(), HumanoidRootPart(), LocalPlayer.Character
-        if hum then
-            t["hum.Sit"] = tostring(hum.Sit)
-            t["hum.State"] = tostring(hum:GetState())
-            t["hum.PlatformStand"] = tostring(hum.PlatformStand)
-        end
-        if root then t["root.Anchored"] = tostring(root.Anchored) end
-        for label, inst in pairs({ char = char, boat = boat, plr = LocalPlayer }) do
-            for k, v in pairs(inst:GetAttributes()) do t[label .. "@" .. k] = tostring(v) end
-        end
-        return t
-    end
-    local base, changes, order = snap(), {}, {}
-    local function note(text)
-        if not changes[text] and #order < 40 then
-            changes[text] = true
-            order[#order + 1] = text
-        end
-    end
-    local conns = {}
-    for label, inst in pairs({ char = LocalPlayer.Character, boat = boat }) do
-        conns[#conns + 1] = inst.DescendantAdded:Connect(function(d)
-            if d:IsA("JointInstance") or d:IsA("Constraint") or d:IsA("WeldConstraint") or d:IsA("Seat") or d:IsA("VehicleSeat")
-                or d:IsA("BodyMover") or d:IsA("ValueBase") or d:IsA("ProximityPrompt") then
-                note("them " .. label .. ": " .. d.Name .. ":" .. d.ClassName)
-            end
-        end)
-    end
+    -- 3) Chờ người chơi tự bấm lái thuyền
+    local boatFrom = anchorPart and anchorPart.Position
     endAt = tick() + 60
     while tick() < endAt and boat.Parent and not stopped() do
         SetDojoStatus(string.format("👉 Bạn hãy TỰ BẤM LÁI thuyền và chạy vài giây (còn %ds) để script học", math.ceil(endAt - tick())))
         getgenv().__DojoSuppressWaterPadUntil = tick() + 2
         found = seated()
+        compare()
         if found then break end
-        for k, v in pairs(snap()) do
-            if base[k] ~= v then note(k .. ": " .. tostring(base[k]) .. " -> " .. v) end
+        local root = HumanoidRootPart()
+        if boatFrom and root and anchorPart.Parent and (anchorPart.Position - boatFrom).Magnitude > 40
+            and (root.Position - anchorPart.Position).Magnitude <= 18 then
+            -- Người chơi đang lái thật dù không có dấu hiệu ngồi nào
+            BoatLearn.nearOk = true
+            BoatLearn.seatOf[boat] = anchorPart
+            found = anchorPart
+            break
         end
         task.wait(0.5)
     end
-    for _, c in ipairs(conns) do c:Disconnect() end
-    table.insert(order, 1, "=== KHI TU LAI === ghe=" .. (found and (found:GetFullName() .. ":" .. found.ClassName) or "KHONG CO"))
-    say(order)
-    return found
+    if found then
+        -- Quan sát thêm vài giây lúc đang cầm lái
+        local moreAt = tick() + 5
+        while tick() < moreAt do compare() task.wait(0.5) end
+    end
+    return done("=== KHI TU LAI ===", found)
 end
 
 local MANSION_PORTAL_FOR_TIKI = Vector3.new(-12471.169921875, 374.94024658203125, -7551.677734375)
@@ -8805,7 +8972,22 @@ local function BuyAndSitBoat(stopConditionFn)
         end
     end
 
-    if hum.SeatPart ~= seat then
+    -- Ghế kiểu mới: không ngồi được cũng không bỏ thuyền, để khỏi mua lại liên tục
+    if BoatLearn.Plain(seat) and not BoatLearn.Seated(hum, seat) then
+        local okSeat, s = pcall(BoatLearn.FindSeat, boat, stopConditionFn)
+        if not okSeat then warn("[THUYEN] loi: " .. tostring(s)) end
+        if not okSeat or not s then
+            SetDojoStatus("Đã có thuyền nhưng chưa lên lái được -> giữ thuyền, không mua thêm")
+            task.wait(3)
+            return nil, nil
+        end
+        seat = s
+        BoatLearn.boughtAt[boat] = tick()
+        hum = Humanoid()
+        if not hum then return nil, nil end
+    end
+
+    if not BoatLearn.Seated(hum, seat) then
         SetDojoStatus("Đang ngồi vào ghế lái thuyền...")
         if not TrySitOnBoatSeat(boat, seat, 4.5, stopConditionFn) then
             if type(stopConditionFn) == "function" and stopConditionFn() == true then
@@ -8830,11 +9012,19 @@ local function BuyAndSitBoat(stopConditionFn)
         task.wait(0.2)
     end
 
+    if not BoatLearn.modeOf[boat] then
+        local okProbe, why = pcall(BoatLearn.Probe, boat, seat)
+        if not okProbe then
+            warn("[THUYEN] loi thu lai: " .. tostring(why))
+            BoatLearn.KeysUp()
+        end
+    end
+
     ActiveSeaSailSession = true
     LastKnownMyBoat = boat
     NeedForceBuyNewBoat = false
     activeSailBoat = boat
-    SetBoatNoclip(boat)
+    if (BoatLearn.modeOf[boat] or "cframe") == "cframe" then SetBoatNoclip(boat) end
     return boat, seat
 end
 
@@ -8929,6 +9119,9 @@ function SailPath.Point(leg)
 end
 
 function BoatDrive.Stop()
+    local wasSeat = BoatDrive.conn and BoatDrive.seat
+    BoatLearn.KeysUp()
+    BoatDrive.stuckAt, BoatDrive.backUntil = nil, nil
     if BoatDrive.conn then BoatDrive.conn:Disconnect() end
     if BoatDrive.clipConn then BoatDrive.clipConn:Disconnect() end
     BoatDrive.GiveBack()
@@ -8937,6 +9130,69 @@ function BoatDrive.Stop()
     end
     BoatDrive.conn, BoatDrive.clipConn, BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = nil, nil, nil, nil, nil
     BoatDrive.pos, BoatDrive.driftAt = nil, nil
+    -- Ghế kiểu mới: phải nhảy mới rời được lái
+    if wasSeat and BoatLearn.Plain(wasSeat) then
+        local hum = Humanoid()
+        if BoatLearn.Seated(hum, wasSeat) then
+            hum.Sit = false
+            hum.Jump = true
+            BoatLearn.Key("Space", true)
+            task.delay(0.15, function() BoatLearn.Key("Space", false) end)
+        end
+    end
+end
+
+-- Lái bằng phím như người chơi (thuyền do máy chủ mô phỏng): không bay, không xuyên tường
+function BoatDrive.StepInput(boat, seat)
+    getgenv().__DojoSuppressWaterPadUntil = tick() + 2
+    local hum = Humanoid()
+    if not hum or hum.Health <= 0 or not BoatLearn.Seated(hum, seat) then
+        BoatLearn.KeysUp()
+        BoatDrive.stuckAt = nil
+        return
+    end
+    local pos, now = seat.Position, tick()
+    local target = SailPath.Point(SailPath.leg)
+    local flat = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+    if flat.Magnitude < 400 then
+        SailPath.leg = (SailPath.leg % 4) + 1
+        Reached10000mOrbit = true
+        target = SailPath.Point(SailPath.leg)
+        flat = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+    end
+    local look = seat.CFrame.LookVector
+    local ang = math.atan2(look.Z, look.X) + (BoatLearn.fwdOf[boat] or 0)
+    local diff = (math.atan2(flat.Z, flat.X) - ang + math.pi) % (math.pi * 2) - math.pi
+
+    -- Kẹt: lùi và bẻ lái 3 giây, mỗi lần đổi bên
+    if not BoatDrive.stuckAt then BoatDrive.stuckAt, BoatDrive.stuckPos = now, pos end
+    if now - BoatDrive.stuckAt >= 4 then
+        local gone = Vector3.new(pos.X - BoatDrive.stuckPos.X, 0, pos.Z - BoatDrive.stuckPos.Z).Magnitude
+        if gone < 12 and now > (BoatDrive.backUntil or 0) then
+            BoatDrive.backUntil = now + 3
+            BoatDrive.backSide = -(BoatDrive.backSide or 1)
+        end
+        BoatDrive.stuckAt, BoatDrive.stuckPos = now, pos
+    end
+    local back = now < (BoatDrive.backUntil or 0)
+    local steer = 0
+    if back then
+        steer = BoatDrive.backSide
+    elseif math.abs(diff) > (BoatDrive.steering and 0.06 or 0.15) then
+        steer = diff > 0 and 1 or -1
+    end
+    BoatDrive.steering = steer ~= 0
+
+    if BoatDrive.mode == "keys" then
+        BoatLearn.Key("W", not back)
+        BoatLearn.Key("S", back)
+        BoatLearn.Key("D", steer > 0)
+        BoatLearn.Key("A", steer < 0)
+    else
+        local f = back and -1 or 1
+        local fx, fz = math.cos(ang), math.sin(ang)
+        BoatLearn.Move(Vector3.new(fx * f - fz * steer, 0, fz * f + fx * steer).Unit)
+    end
 end
 
 function BoatDrive.Step(dt)
@@ -8945,9 +9201,13 @@ function BoatDrive.Step(dt)
         BoatDrive.Stop()
         return
     end
+    if BoatDrive.mode ~= "cframe" then
+        BoatDrive.StepInput(boat, seat)
+        return
+    end
     BoatFly.Keep(seat)
     local hum = Humanoid()
-    if not hum or hum.Health <= 0 or hum.SeatPart ~= seat then
+    if not hum or hum.Health <= 0 or not BoatLearn.Seated(hum, seat) then
         BoatDrive.pos = nil -- văng ghế: thuyền đứng yên chờ ngồi lại
         return
     end
@@ -8994,7 +9254,12 @@ function BoatDrive.Step(dt)
     local diff = (math.atan2(dir.Z, dir.X) - cur + math.pi) % (math.pi * 2) - math.pi
     local ang = cur + math.clamp(diff, -2.2 * dt, 2.2 * dt)
     BoatDrive.pos, BoatDrive.ang = newPos, ang
-    seat.CFrame = CFrame.new(newPos, newPos + Vector3.new(math.cos(ang), 0, math.sin(ang)))
+    local goal = CFrame.new(newPos, newPos + Vector3.new(math.cos(ang), 0, math.sin(ang)))
+    if BoatLearn.Plain(seat) then
+        boat:PivotTo(goal * seat.CFrame:ToObjectSpace(boat:GetPivot())) -- ghế Part có thể không hàn cứng vào thân
+    else
+        seat.CFrame = goal
+    end
     seat.AssemblyLinearVelocity = Vector3.zero
     seat.AssemblyAngularVelocity = Vector3.zero
 end
@@ -9006,11 +9271,12 @@ function BoatDrive.Start(boat, seat)
     if activeMoveEnabled then K4CancelMoveTween() end
     BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = boat, seat, Humanoid()
     BoatDrive.pos, BoatDrive.driftAt = nil, nil
-    pcall(BoatDrive.TakeOver, boat, seat)
+    BoatDrive.mode = BoatLearn.modeOf[boat] or "cframe"
+    if BoatDrive.mode == "cframe" then pcall(BoatDrive.TakeOver, boat, seat) end
     pcall(function() seat.Throttle, seat.ThrottleFloat = 0, 0 end)
     -- Tắt va chạm ngay trước mỗi bước vật lý để đi xuyên nhà cửa / đá / cầu cảng
     BoatDrive.clipConn = RunService.Stepped:Connect(function()
-        if BoatDrive.boat == boat then SetBoatNoclip(boat) end
+        if BoatDrive.boat == boat and BoatDrive.mode == "cframe" then SetBoatNoclip(boat) end
     end)
     -- Chặn trạng thái nhảy để không tự bật khỏi ghế lái
     pcall(function() BoatDrive.hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false) end)
@@ -9032,7 +9298,7 @@ function BoatDrive.Reseat(boat, seat, stopConditionFn)
         local hum, root = Humanoid(), HumanoidRootPart()
         if not hum or not root or hum.Health <= 0 or IsBoatBroken(boat, seat) then return false end
         if type(stopConditionFn) == "function" and stopConditionFn() == true then return false end
-        if hum.SeatPart == seat then return true end
+        if BoatLearn.Seated(hum, seat) then return true end
         if (root.Position - seat.Position).Magnitude > 600 then return false end
         BoatDrive.aliveAt = tick()
         getgenv().__DojoSuppressWaterPadUntil = tick() + 0.6
@@ -9057,7 +9323,7 @@ task.spawn(function()
         if BoatFly.hold then
             local hum = Humanoid()
             -- Còn ngồi trên ghế thì giữ nguyên độ cao; chỉ hạ thuyền khi đã rời hẳn
-            if hum and hum.Health > 0 and hum.SeatPart == BoatFly.seat then
+            if hum and hum.Health > 0 and BoatLearn.Seated(hum, BoatFly.seat) then
                 BoatFly.lastAt = tick()
             elseif tick() - BoatFly.lastAt > 4 then
                 BoatFly.Release(true)
@@ -9129,7 +9395,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
             return handleBroken("⚠️ Thuyền bị phá hỏng -> Reset về Tiki mua thuyền mới...")
         end
 
-        if hum.SeatPart ~= seat then
+        if not BoatLearn.Seated(hum, seat) then
             SetDojoStatus("⚠️ Bị đánh văng khỏi ghế lái -> Ngồi lại ngay...")
             local seated = BoatDrive.Reseat(boat, seat, stopConditionFn)
             if isStopped() then return finish("stopped") end
@@ -9171,13 +9437,15 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
                 BoatStallStrikes = 0
             else
                 BoatStallStrikes = BoatStallStrikes + 1
-                if BoatStallStrikes >= 5 then
+                if BoatStallStrikes >= (BoatDrive.mode == "cframe" and 5 or 15) then
                     BoatStallStrikes = 0
                     return handleBroken("⚠️ Thuyền bị kẹt cứng 15s -> Reset về Tiki mua thuyền mới...")
                 end
                 -- Đứng dậy ngồi lại để lấy lại quyền điều khiển thuyền
-                hum.Sit = false
-                task.wait(0.15)
+                if BoatDrive.mode == "cframe" and not BoatLearn.Plain(seat) then
+                    hum.Sit = false
+                    task.wait(0.15)
+                end
             end
         end
         task.wait(0.3)
