@@ -10283,9 +10283,77 @@ function BoatDrive.Lost(boat, since)
     return boat ~= nil and boat.Parent ~= nil and not BoatLearn.Alive(boat)
 end
 
+-- Gặp Terrorshark khi đang lái: "fight" = rời lái hạ nó rồi lái tiếp (mặc định) | "fly" = bay lên cao chờ | "run" = cứ chạy
+-- Bay lên cao không làm nó biến mất: nó ở lại phá thuyền tới khi chìm.
+function BoatDrive.Shark(boat, seat, stopFn)
+    if (getgenv().DojoSharkMode or "fight") ~= "fight" or tick() < (BoatDrive.sharkAfter or 0) then return false end
+    local fight = getgenv().FightTerrorsharkOptimized
+    if type(fight) ~= "function" or type(getgenv().FindOptimalTerrorshark) ~= "function" then return false end
+    if not BoatDrive.EventNear(seat.Position) then return false end
+    local shark = getgenv().FindOptimalTerrorshark(1100)
+    local hum = Humanoid()
+    if not shark or not hum or hum.Health <= 0 then return false end
+
+    print("[THUYEN]", "Gap " .. shark.Name .. " -> roi lai danh")
+    SetDojoStatus("🦈 Gặp Terrorshark -> rời lái để hạ nó...")
+    BoatDrive.WatchSink()
+    BoatDrive.Stop()
+    local leaveBy = tick() + 2
+    repeat
+        task.wait(0.1)
+        local h = Humanoid()
+        if not h or h.Health <= 0 then return true end
+        if not BoatLearn.Seated(h, seat) then break end
+        h.Sit = false
+        h:ChangeState(Enum.HumanoidStateType.Jumping)
+    until tick() >= leaveBy
+    if BoatLearn.Seated(Humanoid(), seat) then
+        BoatDrive.sharkAfter = tick() + 8
+        return true
+    end
+    local root = HumanoidRootPart()
+    if root then root.CFrame = root.CFrame + Vector3.new(0, 70, 0) end
+
+    local fromAt, base = tick(), seat.Position
+    local bossHp, hitAt, stopAt, why = nil, tick(), 0, nil
+    CombatState.SharkAbort = function(bossHum)
+        local now = tick()
+        getgenv().__DojoSuppressWaterPadUntil = now + 2
+        if seat.Parent then base = seat.Position end
+        BoatDrive.parkedAt = base
+        if bossHum and bossHum.Parent and (bossHp == nil or bossHum.Health < bossHp - 1) then
+            bossHp, hitAt = bossHum.Health, now
+        end
+        if BoatDrive.Lost(boat, fromAt) then
+            why = "thuyen chim"
+        elseif now - fromAt > 240 then
+            why = "qua 240 giay"
+        elseif now - hitAt > 60 then
+            why = "60 giay khong gay sat thuong"
+        elseif now - stopAt > 1 then
+            stopAt = now
+            if type(stopFn) == "function" and stopFn() == true then why = "co viec khac" end
+        end
+        return why ~= nil
+    end
+    local ok, killed = pcall(fight, shark, "🦈 [Thuyền]")
+    CombatState.SharkAbort = nil
+    Farming = false
+    CurrentTargetFilter = nil
+    CombatState.CurrentMob = nil
+    K4CancelMoveTween()
+    if not ok then warn("[THUYEN] loi danh Terrorshark: " .. tostring(killed)) end
+    print("[THUYEN]", string.format("Danh Terrorshark %d giay: %s", tick() - fromAt,
+        ok and killed and "DA HA" or ("chua ha (" .. tostring(why or "mat dau / bi chet") .. ")")))
+    if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
+    -- Chưa hạ được thì lên lái chạy một đoạn đã, tránh lên xuống liên tục
+    BoatDrive.sharkAfter = tick() + ((ok and killed) and 2 or 20)
+    return true
+end
+
 -- Có nên bay lên né sự kiện lúc này không. Tắt: getgenv().DojoSeaEventFly = false
 function BoatDrive.WantDodge(seat)
-    if getgenv().DojoSeaEventFly == false or tick() < (BoatDrive.dodgeAfter or 0) then return nil end
+    if getgenv().DojoSharkMode ~= "fly" or getgenv().DojoSeaEventFly == false or tick() < (BoatDrive.dodgeAfter or 0) then return nil end
     return BoatDrive.EventNear(seat.Position)
 end
 
@@ -10582,7 +10650,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
             return handleBroken("⚠️ Thuyền bị phá hỏng -> Reset về Tiki mua thuyền mới...")
         end
 
-        if BoatLearn.Plain(seat) and (BoatDrive.Rest(seat, stopConditionFn) or BoatDrive.Fight(boat, seat, stopConditionFn)) then
+        if BoatLearn.Plain(seat) and (BoatDrive.Shark(boat, seat, stopConditionFn) or BoatDrive.Rest(seat, stopConditionFn) or BoatDrive.Fight(boat, seat, stopConditionFn)) then
             if isStopped() then return finish("stopped") end
             local hBack = Humanoid()
             if not hBack or hBack.Health <= 0 then continue end
@@ -15876,6 +15944,7 @@ do
         followOpts.ResetVelocity = nil
 
         while true do
+            if CombatState.SharkAbort and CombatState.SharkAbort(sharkHum) then break end
             local now = tick()
             local dt = math.clamp(now - lastLoopAt, 0.01, 0.20)
             lastLoopAt = now
