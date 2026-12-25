@@ -4271,6 +4271,8 @@ end
 -- Theo dõi server còn trả lời không. Đứng quá lâu thì vào lại server (tắt: getgenv().DojoStallRejoin = false)
 function CombatState.StallRejoin(why)
     if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
+    local hop = getgenv().DojoHopState
+    if hop and hop.started and not hop.failed and tick() - hop.started < 35 then return end -- đang chuyển server rồi
     CombatState.rejoinAfter = tick() + 25
     CombatState.rejoinTry = (CombatState.rejoinTry or 0) + 1
     print("[MANG]", "VAO LAI SERVER: " .. why)
@@ -14871,10 +14873,6 @@ local RunPurpleBeltElite = nil
     local ELITE_NAMES = { "Diablo", "Deandre", "Urban" }
     local ELITE_NO_QUEST_TEXT = "I don't have anything for you right now. Come back later."
 
-    local lastServersPulledAt = 0
-    local cachedServersData = nil
-    local isHoppingPurple = false
-    local triedHopJobIds = {}
     local latestQuestData = nil
     local GuideDataModule = nil
     local CompassTracker = nil
@@ -14918,17 +14916,6 @@ local RunPurpleBeltElite = nil
         end)
     end
 
-    TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, message)
-        if player and player ~= LocalPlayer then return end
-        isHoppingPurple = false
-        dismissTeleportErrorPopup()
-        if teleportResult == Enum.TeleportResult.IsTeleporting and tostring(message or ""):find("previous teleport", 1, true) then
-            task.delay(10, function()
-                pcall(function() game:Shutdown() end)
-            end)
-        end
-    end)
-
     local function normalizeEliteName(value)
         local textValue = string.lower(tostring(value or ""))
         for _, name in ipairs(ELITE_NAMES) do
@@ -14948,7 +14935,7 @@ local RunPurpleBeltElite = nil
         or nil
 
     local function fetchPublicServersViaRobloxApi(maxPlayersCap)
-        local url = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100", tostring(game.PlaceId))
+        local url = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100", tostring(game.PlaceId))
         local rawBody = nil
 
         if hopHttpFn then
@@ -14985,7 +14972,7 @@ local RunPurpleBeltElite = nil
                 local jid = srv.id
                 local playing = tonumber(srv.playing) or 0
                 local maxP = tonumber(srv.maxPlayers) or 12
-                if jid ~= game.JobId and not triedHopJobIds[jid] and playing > 0 and playing < (maxP - 1) then
+                if (not getgenv().DojoHopState or getgenv().DojoHopState.Usable(jid)) and jid ~= game.JobId and playing > 0 and playing < (maxP - 1) then
                     if playing <= cap then
                         table.insert(preferred, { JobId = jid, Players = playing })
                     else
@@ -14999,141 +14986,198 @@ local RunPurpleBeltElite = nil
     end
     getgenv().DojoPublicServers = fetchPublicServersViaRobloxApi
 
-    local function getServersFromBrowser()
-        if lastServersPulledAt > 0 and (os.time() - lastServersPulledAt < 35) and type(cachedServersData) == "table" then
-            return cachedServersData
-        end
-        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser") or ReplicatedStorage:WaitForChild("__ServerBrowser", 8)
-        if not browser then return nil end
+    -- ====== ĐỔI SERVER (dùng chung cho mọi nhiệm vụ) ======
+    -- Mỗi lần chỉ gửi 1 lệnh, chờ biết kết quả rồi mới thử server khác; server không trả lời cũng không bị treo.
+    local Hop = { file = "kaitun_server_da_vao.txt", tried = {}, busyAt = nil }
+    getgenv().DojoHopState = Hop
 
-        local merged = {}
-        local countFound = 0
-        -- Quét gộp nhiều trang (vì trang 1 thường trống hoặc chứa server vừa đầy)
-        for page = 1, 15 do
-            local ok, data = pcall(function()
-                return browser:InvokeServer(page)
-            end)
-            if ok and type(data) == "table" then
-                for jobId, info in pairs(data) do
-                    if type(jobId) == "string" and type(info) == "table" and not merged[jobId] then
-                        merged[jobId] = info
-                        countFound = countFound + 1
-                    end
-                end
-                if countFound >= 25 then
-                    break
+    -- Nhớ server đã vào trong 30 phút (ghi ra file) để không quay lại server vừa rời
+    function Hop.Load()
+        if Hop.loaded then return end
+        Hop.loaded = true
+        pcall(function()
+            if isfile and isfile(Hop.file) then
+                for id, at in string.gmatch(readfile(Hop.file), "([%w%-]+)=(%d+)") do
+                    if os.time() - tonumber(at) < 1800 then Hop.tried[id] = tonumber(at) end
                 end
             end
-            task.wait(0.08)
-        end
-
-        if countFound > 0 then
-            lastServersPulledAt = os.time()
-            cachedServersData = merged
-            return merged
-        end
-        return nil
+        end)
     end
 
-    -- LƯU Ý QUAN TRỌNG VỀ LỖI CODE 773 Ở SEA 3:
-    -- Sea 3 (PlaceId 7449423635) là Sub-place bị khóa vào trực tiếp (Restricted Place).
-    -- Gọi TeleportService:Teleport(game.PlaceId) KHÔNG CÓ JobId hoặc không qua __ServerBrowser SẼ LUÔN BÁO LỖI 773!
-    -- Vì vậy CHỈ ĐƯỢC phép Hop bằng JobId thật qua __ServerBrowser:InvokeServer("teleport", jobId)
-    -- hoặc TeleportToPlaceInstance(game.PlaceId, jobId, LocalPlayer), TUYỆT ĐỐI KHÔNG gọi Teleport(game.PlaceId) chay!
+    function Hop.Mark(id)
+        Hop.tried[id] = os.time()
+        local lines = {}
+        for k, at in pairs(Hop.tried) do
+            if os.time() - at < 1800 then lines[#lines + 1] = k .. "=" .. at end
+        end
+        pcall(function() writefile(Hop.file, table.concat(lines, "\n")) end)
+    end
+
+    function Hop.Usable(id)
+        Hop.Load()
+        return id ~= game.JobId and not (Hop.tried[id] and os.time() - Hop.tried[id] < 1800)
+    end
+
+    -- Gọi remote có giới hạn thời gian. Trả về: xong chưa, kết quả
+    function Hop.Call(remote, seconds, ...)
+        local args, done, ok, res = table.pack(...), false, false, nil
+        task.spawn(function()
+            ok, res = pcall(function() return remote:InvokeServer(table.unpack(args, 1, args.n)) end)
+            done = true
+        end)
+        local untilAt = tick() + seconds
+        while not done and tick() < untilAt do task.wait(0.05) end
+        return done and ok, res
+    end
+
+    -- Danh sách server trong game: hỏi 6 trang một lượt, tối đa ~9 giây
+    function Hop.List(cap, region)
+        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+        local good, backup, seen = {}, {}, {}
+        if not browser or CombatState.NetStalled then return good, backup end
+        local endAt, page = tick() + 9, 1
+        while page <= 60 and #good < 12 and tick() < endAt do
+            local left, answered = 6, 0
+            for p = page, page + 5 do
+                task.spawn(function()
+                    local ok, data = Hop.Call(browser, 3, p)
+                    if ok then answered = answered + 1 end
+                    if ok and type(data) == "table" then
+                        for id, info in pairs(data) do
+                            if type(id) == "string" and type(info) == "table" and not seen[id] and Hop.Usable(id) then
+                                seen[id] = true
+                                local n = tonumber(info.Count) or 99
+                                local e = { JobId = id, Players = n }
+                                if n >= 1 and n <= cap and (not region or region == "" or tostring(info.Region or "") == region) then
+                                    good[#good + 1] = e
+                                elseif n >= 1 and n <= 10 then
+                                    backup[#backup + 1] = e
+                                end
+                            end
+                        end
+                    end
+                    left = left - 1
+                end)
+            end
+            while left > 0 and tick() < endAt do task.wait(0.05) end
+            if answered == 0 then break end
+            page = page + 6
+        end
+        return good, backup
+    end
+
+    pcall(function()
+        LocalPlayer.OnTeleport:Connect(function(state)
+            if state == Enum.TeleportState.Failed then
+                Hop.failed = Hop.failed or "Failed"
+            else
+                Hop.started = tick()
+            end
+        end)
+    end)
+
+    TeleportService.TeleportInitFailed:Connect(function(player, result, message)
+        if player and player ~= LocalPlayer then return end
+        Hop.failed = tostring(result and result.Name or message or "Failed")
+        dismissTeleportErrorPopup()
+    end)
+
+    -- Chờ kết quả một lệnh: vào được thì script dừng tại đây, không được thì trả về lý do
+    function Hop.Wait(quiet)
+        local from = tick()
+        while not Hop.failed do
+            local limit = Hop.started and 35 or quiet
+            if tick() - (Hop.started or from) > limit then return "khong thay chuyen server" end
+            task.wait(0.1)
+        end
+        return Hop.failed
+    end
+
+    function Hop.Go(id, direct)
+        Hop.failed, Hop.started = nil, nil
+        dismissTeleportErrorPopup()
+        local browser = not direct and ReplicatedStorage:FindFirstChild("__ServerBrowser") or nil
+        if browser and not CombatState.NetStalled then
+            local ok, res = Hop.Call(browser, 6, "teleport", id)
+            if not Hop.started and not Hop.failed and (not ok or res == false) then return "bi tu choi" end
+        else
+            local ok, err = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, id, LocalPlayer) end)
+            if not ok then return tostring(err) end
+        end
+        return Hop.Wait(8)
+    end
+
+    function Hop.Try(pool, label, most, direct)
+        for i = #pool, 2, -1 do
+            local j = math.random(1, i)
+            pool[i], pool[j] = pool[j], pool[i]
+        end
+        local silent = 0
+        for i = 1, math.min(#pool, most) do
+            if getgenv().ManualJoiningJobId then return end
+            local e = pool[i]
+            SetDojoStatus(string.format("🚀 %s: vào server %d người [%d/%d]...", label, e.Players, i, math.min(#pool, most)))
+            Hop.Mark(e.JobId)
+            local why = Hop.Go(e.JobId, direct)
+            print("[HOP]", string.format("%s | %s nguoi | %s", string.sub(e.JobId, 1, 8), e.Players, why))
+            dismissTeleportErrorPopup()
+            if why == "IsTeleporting" then
+                task.wait(6) -- lệnh trước còn đang chạy: chờ nó xong, không gửi chồng
+            elseif why == "Flooded" then
+                task.wait(10)
+            elseif why == "bi tu choi" or why == "khong thay chuyen server" then
+                -- 3 server liền không phản ứng gì: cách này đang không dùng được
+                silent = silent + 1
+                if silent >= 3 then return end
+                task.wait(0.5)
+            else
+                silent = 0
+                task.wait(1)
+            end
+        end
+    end
+
     local function HopServerForElite(reason, maxPlayers, forcedRegion)
         if getgenv().DojoPurpleAutoHop == false then
             SetDojoStatus("Chờ Elite mới spawn (" .. tostring(reason or "") .. ")...")
             task.wait(5)
             return false
         end
-        if isHoppingPurple then return false end
-        isHoppingPurple = true
-
-        Farming = false
-        CurrentTargetFilter = nil
-        K4CancelMoveTween()
-        dismissTeleportErrorPopup()
-
-        local capPlayers = tonumber(maxPlayers) or tonumber(getgenv().DojoPurpleMaxPlayers) or 6
-        SetDojoStatus("Đang lấy danh sách Server Sea 3 (" .. tostring(reason or "Hop") .. ")...")
-
-        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
-
-        -- TẦNG 1: Lấy danh sách Server qua __ServerBrowser trong game và teleport chuẩn bằng __ServerBrowser (KHÔNG DÍNH 773)
-        local servers = getServersFromBrowser()
-        if type(servers) == "table" and browser then
-            local candidates, fallbackList = {}, {}
-            for jobId, info in pairs(servers) do
-                if type(jobId) == "string" and jobId ~= game.JobId and not triedHopJobIds[jobId] and type(info) == "table" then
-                    local pCount = tonumber(info.Count) or 12
-                    local reg = tostring(info.Region or "")
-                    local regionOk = (not forcedRegion or forcedRegion == "" or reg == forcedRegion)
-                    local entry = { JobId = jobId, Players = pCount, Region = reg }
-                    if pCount >= 1 and pCount <= capPlayers and regionOk then
-                        table.insert(candidates, entry)
-                    elseif pCount >= 1 and pCount <= 10 then
-                        table.insert(fallbackList, entry)
-                    end
-                end
-            end
-
-            local pool = (#candidates > 0) and candidates or fallbackList
-            for i = #pool, 2, -1 do
-                local j = math.random(1, i)
-                pool[i], pool[j] = pool[j], pool[i]
-            end
-
-            for idx = 1, math.min(#pool, 8) do
-                local pick = pool[idx]
-                triedHopJobIds[pick.JobId] = true
-                dismissTeleportErrorPopup()
-                SetDojoStatus(string.format("Đang Hop qua ServerBrowser (%dp) [%d/%d]...", pick.Players, idx, math.min(#pool, 8)))
-                pcall(function()
-                    browser:InvokeServer("teleport", pick.JobId)
-                end)
-                task.wait(3.2)
-            end
+        if Hop.busyAt or getgenv().ManualJoiningJobId then
+            task.wait(0.5)
+            return false
         end
+        Hop.busyAt = tick()
 
-        -- TẦNG 2: Nếu __ServerBrowser trống, gọi Roblox Games Public Server API lấy JobId thật của Sea 3
-        -- rồi ưu tiên đẩy JobId đó qua __ServerBrowser("teleport", jobId) (an toàn 100% không bị Error 773!)
-        SetDojoStatus("Đang quét JobId Server Sea 3 từ Roblox API...")
-        local apiPool = fetchPublicServersViaRobloxApi(capPlayers)
-        if type(apiPool) == "table" and #apiPool > 0 then
-            for i = #apiPool, 2, -1 do
-                local j = math.random(1, i)
-                apiPool[i], apiPool[j] = apiPool[j], apiPool[i]
+        local ok, err = pcall(function()
+            Farming = false
+            CurrentTargetFilter = nil
+            K4CancelMoveTween()
+            local cap = tonumber(maxPlayers) or tonumber(getgenv().DojoPurpleMaxPlayers) or 6
+            local label = tostring(reason or "Hop")
+            print("[HOP]", "Bat dau: " .. label)
+            Hop.Mark(game.JobId)
+
+            -- Cách 1: danh sách server của game
+            SetDojoStatus("🔎 " .. label .. ": đang tìm server vắng...")
+            local good, backup = Hop.List(cap, forcedRegion)
+            print("[HOP]", string.format("Danh sach trong game: %d vang, %d du phong", #good, #backup))
+            Hop.Try(#good > 0 and good or backup, label, 6)
+
+            -- Cách 2: danh sách công khai của Roblox, vào thẳng
+            local api = fetchPublicServersViaRobloxApi(cap)
+            print("[HOP]", string.format("Danh sach Roblox: %d server", type(api) == "table" and #api or 0))
+            if type(api) == "table" and #api > 0 then
+                Hop.Try(api, label, 5, true)
             end
-
-            for idx = 1, math.min(#apiPool, 8) do
-                local pick = apiPool[idx]
-                triedHopJobIds[pick.JobId] = true
-                dismissTeleportErrorPopup()
-                SetDojoStatus(string.format("Đang Hop sang JobId Sea 3 (%dp) [%d/%d]...", pick.Players, idx, math.min(#apiPool, 8)))
-
-                if browser then
-                    pcall(function()
-                        browser:InvokeServer("teleport", pick.JobId)
-                    end)
-                else
-                    pcall(function()
-                        TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.JobId, LocalPlayer)
-                    end)
-                end
-                task.wait(3.2)
-            end
+            SetDojoStatus("⏳ Chưa vào được server nào -> 5 giây nữa tìm lại...")
+            task.wait(5)
+        end)
+        if not ok then
+            warn("[HOP] loi: " .. tostring(err))
+            task.wait(2)
         end
-
-        -- Làm mới cache nếu tất cả các JobId vừa thử đều đầy để vòng lặp sau quét trang mới (TUYỆT ĐỐI KHÔNG gọi Teleport(game.PlaceId) gây lỗi 773!)
-        lastServersPulledAt = 0
-        cachedServersData = nil
-        if next(triedHopJobIds) ~= nil then
-            triedHopJobIds = {}
-        end
-        dismissTeleportErrorPopup()
-        SetDojoStatus("Chưa vào được server trống -> Chờ 3s quét lại danh sách Server...")
-        task.wait(3.0)
-        isHoppingPurple = false
+        Hop.busyAt = nil
         return false
     end
 
@@ -18138,52 +18182,9 @@ local EnsureVolcanicMagnet
         end
 
         local maxP = math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2)
-        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser") or ReplicatedStorage:WaitForChild("__ServerBrowser", 8)
         local tagStr = tostring(tagLabel or "Craft Mat")
 
         SetDojoStatus(string.format("⚠️ [%s] %s -> Đang tìm Server vắng (<=%dp) để Hop...", tagStr, tostring(reason or "NearPlayer"), maxP))
-
-        if browser then
-            local servers = GetCraftBrowserServers(maxP)
-            if type(servers) == "table" then
-                local preferred, backup = {}, {}
-                for jobId, v in pairs(servers) do
-                    if type(jobId) == "string" and type(v) == "table" then
-                        if (not getgenv().DontHopSameServer or jobId ~= game.JobId) and not CraftHopTriedJobIds[jobId] then
-                            local pCnt = tonumber(v.Count) or 0
-                            local entry = {
-                                JobId = jobId,
-                                Players = pCnt,
-                                Region = v.Region,
-                            }
-                            if pCnt >= 1 and pCnt <= maxP then
-                                table.insert(preferred, entry)
-                            elseif pCnt >= 1 and pCnt <= 9 then
-                                table.insert(backup, entry)
-                            end
-                        end
-                    end
-                end
-
-                local pool = (#preferred > 0) and preferred or backup
-                for i = #pool, 2, -1 do
-                    local j = math.random(1, i)
-                    pool[i], pool[j] = pool[j], pool[i]
-                end
-
-                for idx = 1, math.min(#pool, 6) do
-                    local chosen = pool[idx]
-                    CraftHopTriedJobIds[chosen.JobId] = true
-                    ClearCraftHopTeleportPopup()
-                    SetDojoStatus(string.format("🚀 [%s Hop SV] %s -> Teleport sang SV (%dp) [%d/%d]...",
-                        tagStr, tostring(reason or "NearPlayer"), chosen.Players, idx, math.min(#pool, 6)))
-                    pcall(function()
-                        browser:InvokeServer("teleport", chosen.JobId)
-                    end)
-                    task.wait(2.8)
-                end
-            end
-        end
 
         CraftHopLastPulledAt = 0
         CraftHopCachedServers = nil
@@ -30737,82 +30738,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             K4CancelMoveTween()
 
             local maxP = math.max(tonumber(getgenv().RainbowHopMaxPlayers) or 5, 2)
-            local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
             SetDojoStatus("🌈 " .. tostring(reason) .. " -> Đang Hop Server tìm Boss...")
-
-            if browser then
-                if #RainbowServerCache.Servers == 0 or (os.clock() - RainbowServerCache.UpdatedAt > 20) then
-                    local found, seen = {}, {}
-                    local maxPages = 60
-                    local completed = 0
-                    local accepting = true
-
-                    for page = 1, maxPages do
-                        task.delay((page - 1) * 0.02, function()
-                            if not accepting then
-                                completed = completed + 1
-                                return
-                            end
-                            local ok, data = pcall(function()
-                                return browser:InvokeServer(page)
-                            end)
-                            if accepting and ok and type(data) == "table" then
-                                for jobId, info in pairs(data) do
-                                    if type(jobId) == "string" and jobId ~= game.JobId and not seen[jobId]
-                                        and not RainbowServerCache.Attempted[jobId] and type(info) == "table"
-                                    then
-                                        local cnt = tonumber(info.Count) or 99
-                                        if cnt >= 1 and cnt <= maxP then
-                                            seen[jobId] = true
-                                            table.insert(found, {
-                                                JobId = jobId,
-                                                Players = cnt,
-                                                LastUpdate = tonumber(info.__LastUpdate) or 0,
-                                            })
-                                        end
-                                    end
-                                end
-                            end
-                            completed = completed + 1
-                        end)
-                    end
-
-                    local scanEnd = os.clock() + 2.2
-                    repeat
-                        if completed >= maxPages or (#found >= 12 and completed >= 8) then
-                            break
-                        end
-                        task.wait(0.03)
-                    until os.clock() >= scanEnd
-                    accepting = false
-
-                    table.sort(found, function(a, b)
-                        if a.Players == b.Players then return a.LastUpdate > b.LastUpdate end
-                        return a.Players < b.Players
-                    end)
-                    RainbowServerCache.Servers = found
-                    RainbowServerCache.UpdatedAt = os.clock()
-                end
-
-                local tries = 0
-                for _, srv in ipairs(RainbowServerCache.Servers) do
-                    if srv.JobId ~= game.JobId and not RainbowServerCache.Attempted[srv.JobId] then
-                        RainbowServerCache.Attempted[srv.JobId] = true
-                        tries = tries + 1
-                        SetDojoStatus(string.format("🌈 Đang Hop sang Server (%dp) [%d]...", srv.Players, tries))
-                        local okTp, tpRes = pcall(function()
-                            return browser:InvokeServer("teleport", srv.JobId)
-                        end)
-                        if okTp and tpRes ~= false then
-                            task.wait(5.5)
-                            return true
-                        end
-                        task.wait(0.12)
-                        if tries >= 10 then break end
-                    end
-                end
-                RainbowServerCache.Servers = {}
-            end
 
             local hopFn = getgenv().DojoHopServerSea3
             if type(hopFn) == "function" then
@@ -31918,51 +31844,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             end
 
             local maxP = math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2)
-            local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser") or ReplicatedStorage:WaitForChild("__ServerBrowser", 8)
 
             SetDojoStatus(string.format("⚠️ [Haunted] %s -> Đang tìm Server vắng (<=%dp) để Hop...", tostring(reason or "NearPlayer"), maxP))
-
-            if browser then
-                local servers = GetHauntedBrowserServers(maxP)
-                if type(servers) == "table" then
-                    local preferred, backup = {}, {}
-                    for jobId, v in pairs(servers) do
-                        if type(jobId) == "string" and type(v) == "table" then
-                            if (not getgenv().DontHopSameServer or jobId ~= game.JobId) and not HauntedHopTriedJobIds[jobId] then
-                                local pCnt = tonumber(v.Count) or 0
-                                local entry = {
-                                    JobId = jobId,
-                                    Players = pCnt,
-                                    Region = v.Region,
-                                }
-                                if pCnt >= 1 and pCnt <= maxP then
-                                    table.insert(preferred, entry)
-                                elseif pCnt >= 1 and pCnt <= 9 then
-                                    table.insert(backup, entry)
-                                end
-                            end
-                        end
-                    end
-
-                    local pool = (#preferred > 0) and preferred or backup
-                    for i = #pool, 2, -1 do
-                        local j = math.random(1, i)
-                        pool[i], pool[j] = pool[j], pool[i]
-                    end
-
-                    for idx = 1, math.min(#pool, 6) do
-                        local chosen = pool[idx]
-                        HauntedHopTriedJobIds[chosen.JobId] = true
-                        ClearRobloxTeleportErrorPopup()
-                        SetDojoStatus(string.format("🏰 [Hop SV] %s -> Teleport sang SV (%dp) [%d/%d]...",
-                            tostring(reason or "NearPlayer"), chosen.Players, idx, math.min(#pool, 6)))
-                        pcall(function()
-                            browser:InvokeServer("teleport", chosen.JobId)
-                        end)
-                        task.wait(2.8)
-                    end
-                end
-            end
 
             HauntedHopLastPulledAt = 0
             HauntedHopCachedServers = nil
@@ -33332,51 +33215,8 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 150
         end
 
         local maxP = math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2)
-        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser") or ReplicatedStorage:WaitForChild("__ServerBrowser", 8)
 
         SetDojoStatus(string.format("⚠️ [Dragon Talon] %s -> Đang tìm Server vắng (<=%dp) để Hop...", tostring(reason or "NearPlayer"), maxP))
-
-        if browser then
-            local servers = GetTalonBrowserServers(maxP)
-            if type(servers) == "table" then
-                local preferred, backup = {}, {}
-                for jobId, v in pairs(servers) do
-                    if type(jobId) == "string" and type(v) == "table" then
-                        if (not getgenv().DontHopSameServer or jobId ~= game.JobId) and not TalonHopTriedJobIds[jobId] then
-                            local pCnt = tonumber(v.Count) or 0
-                            local entry = {
-                                JobId = jobId,
-                                Players = pCnt,
-                                Region = v.Region,
-                            }
-                            if pCnt >= 1 and pCnt <= maxP then
-                                table.insert(preferred, entry)
-                            elseif pCnt >= 1 and pCnt <= 9 then
-                                table.insert(backup, entry)
-                            end
-                        end
-                    end
-                end
-
-                local pool = (#preferred > 0) and preferred or backup
-                for i = #pool, 2, -1 do
-                    local j = math.random(1, i)
-                    pool[i], pool[j] = pool[j], pool[i]
-                end
-
-                for idx = 1, math.min(#pool, 6) do
-                    local chosen = pool[idx]
-                    TalonHopTriedJobIds[chosen.JobId] = true
-                    ClearTalonTeleportErrorPopup()
-                    SetDojoStatus(string.format("🐉 [Talon Hop SV] %s -> Teleport sang SV (%dp) [%d/%d]...",
-                        tostring(reason or "NearPlayer"), chosen.Players, idx, math.min(#pool, 6)))
-                    pcall(function()
-                        browser:InvokeServer("teleport", chosen.JobId)
-                    end)
-                    task.wait(2.8)
-                end
-            end
-        end
 
         TalonHopLastPulledAt = 0
         TalonHopCachedServers = nil
