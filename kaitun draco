@@ -9476,7 +9476,7 @@ function SailPath.Point(leg)
     if len > lim then out, side = out * lim / len, side * lim / len end
     if straight then
         -- Một đường thẳng về phía bắc (hơi chếch tây), bề ngang trải sang bên trái (biển trống)
-        local a = math.rad(tonumber(getgenv().DojoSailHeading) or 9)
+        local a = math.rad(tonumber(getgenv().DojoSailHeading) or 14)
         local s, c = math.sin(a), math.cos(a)
         return Vector3.new(-15400 - out * s - side * c, 0, o.Z - out * c + side * s)
     end
@@ -10013,7 +10013,9 @@ function BoatNav.React(pos, ang, straight)
 end
 
 -- Lối ra kiểu mới: chạy thẳng ra hướng đông, rẽ TRÁI, chạy dọc bên đông đảo lên phía bắc
-BoatNav.exitsStraight = { { -15560, 433 }, { -15400, 100 }, { -15410, -800 }, { -15620, -2300 } }
+-- Qua khỏi vách là đi thẳng một mạch, không vòng
+-- (true: phải tới hẳn điểm này rồi mới được rẽ)
+BoatNav.exitsStraight = { { -15470, 433, true }, { -16060, -2300 } }
 -- Lối ra kiểu cũ: chạy thẳng ra hướng đông, rẽ PHẢI, vòng qua phía nam đảo (Tiki ở bên tay phải) rồi ra hướng tây.
 -- Có thể đổi: getgenv().DojoTikiExit = { {x, z}, ... }
 BoatNav.exits = { { -15590, 425 }, { -15330, 720 }, { -15300, 1200 }, { -15480, 1800 }, { -15900, 2350 }, { -16700, 2600 }, { -17800, 2450 } }
@@ -10046,7 +10048,7 @@ function BoatNav.Exit(boat, pos)
         local p, nxt = list[i], list[i + 1]
         local dx, dz = p[1] - pos.X, p[2] - pos.Z
         local d = math.sqrt(dx * dx + dz * dz)
-        local passed = nxt and d < 500 and (dx * (nxt[1] - p[1]) + dz * (nxt[2] - p[2])) < 0
+        local passed = nxt and not p[3] and d < 500 and (dx * (nxt[1] - p[1]) + dz * (nxt[2] - p[2])) < 0
         if d < 170 or passed then i = i + 1 else break end
     end
     if not list[i] then
@@ -10194,7 +10196,7 @@ function BoatDrive.StepInput(boat, seat)
     local steer = 0
     if back then
         steer = BoatDrive.backUntil - now > 2 and 0 or BoatDrive.backSide -- lùi thẳng ra trước, có chỗ rồi mới bẻ lái
-    elseif math.abs(diff) > (BoatDrive.steering and 0.06 or 0.15) then
+    elseif math.abs(diff) > (BoatDrive.steering and 0.04 or 0.08) then
         steer = diff > 0 and 1 or -1
     end
     local escapeAhead = false
@@ -10736,7 +10738,49 @@ function BoatDrive.Fight(boat, seat, stopFn)
         if CombatState.NetStalled then hitAt = tick() end
         return over() or tick() - hitAt > 5 or not near(m) -- đánh 5 giây không mất máu thì đổi con khác
     end
-    CombatState.HitPerSec = tonumber(getgenv().DojoSharkRemotePerSec) or 90
+    CombatState.HitPerSec = tonumber(getgenv().DojoFishRemotePerSec) or 240
+    -- Vừa đánh thường vừa xả chiêu X, Z vào con đang đánh
+    local fighting, casting = true, false
+    if getgenv().DojoBoatFightSkill ~= false then
+        task.spawn(function()
+            local nextAt, fails = {}, 0
+            while fighting and fails < 4 do
+                task.wait(0.1)
+                local trigger = getgenv().DojoTriggerMobileSkill
+                local char, root = LocalPlayer.Character, HumanoidRootPart()
+                local tool = char and char:FindFirstChild("Dragon Talon")
+                local hrp = cur and cur:FindFirstChild("HumanoidRootPart")
+                local h = cur and cur:FindFirstChildOfClass("Humanoid")
+                if type(trigger) == "function" and tool and root and hrp and h and h.Health > 0 and not CombatState.NetStalled
+                    and (hrp.Position - root.Position).Magnitude < 45 then
+                    for _, key in ipairs({ "X", "Z" }) do
+                        if fighting and tick() >= (nextAt[key] or 0) then
+                            casting = true
+                            local okCast, fired = pcall(trigger, tool, key, 0.03, function()
+                                local mp = tool:FindFirstChild("MousePos", true)
+                                if mp and hrp.Parent then
+                                    if mp:IsA("Vector3Value") then mp.Value = hrp.Position
+                                    elseif mp:IsA("CFrameValue") then mp.Value = CFrame.new(hrp.Position) end
+                                end
+                            end, hrp.Position)
+                            casting = false
+                            fired = okCast and fired == true
+                            fails = fired and 0 or fails + 1
+                            nextAt[key] = tick() + (fired and (key == "X" and 11 or 7) or 2)
+                            -- Chiêu còn giữ người lại thì gỡ để bám tiếp con cá
+                            task.wait(0.5)
+                            root = HumanoidRootPart()
+                            local hum2 = Humanoid()
+                            if fighting and root and hum2 and hrp.Parent and (hrp.Position - root.Position).Magnitude > 60 then
+                                module.Unstick(root, hum2)
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end)
+    end
     local ok, err = pcall(function()
         LoadAttack()
         CurrentTargetFilter = near
@@ -10773,6 +10817,9 @@ function BoatDrive.Fight(boat, seat, stopFn)
             task.wait(0.05)
         end
     end)
+    fighting = false
+    local castEnd = tick() + 1
+    while casting and tick() < castEnd do task.wait(0.05) end
     CombatState.AbortIf = nil
     CombatState.HoverSet = nil
     CombatState.HitPerSec = nil
