@@ -10594,62 +10594,76 @@ function BoatDrive.Rest(seat, stopFn)
 end
 
 -- Cá mập, piranha, Fish Crew bám cắn thuyền: rời lái diệt chúng rồi quay lại lái tiếp.
--- Không đánh Terrorshark, Sea Beast, tàu cướp (lâu và nguy hiểm). Mặc định tắt, bật: getgenv().DojoBoatFight = true
+-- Không đánh Terrorshark, Sea Beast, tàu cướp (lâu và nguy hiểm). Tắt hẳn: getgenv().DojoBoatFight = false
 function BoatDrive.SmallSeaMob(mob)
     local low = string.lower(tostring(mob.Name or ""))
     if low:find("terror", 1, true) or low:find("beast", 1, true) then return false end
     return low:find("shark", 1, true) ~= nil or low:find("piranha", 1, true) ~= nil or low:find("fish crew", 1, true) ~= nil
 end
 
+-- Terrorshark / Sea Beast đang ở gần: không dừng thuyền lại đánh cá con
+function BoatDrive.BigNear(at)
+    for _, name in ipairs({ "Enemies", "SeaBeasts" }) do
+        local folder = Workspace:FindFirstChild(name)
+        for _, m in ipairs(folder and folder:GetChildren() or {}) do
+            local low = string.lower(tostring(m.Name or ""))
+            if name == "SeaBeasts" or low:find("terror", 1, true) or low:find("beast", 1, true) then
+                local hrp, h = m:FindFirstChild("HumanoidRootPart"), m:FindFirstChildOfClass("Humanoid")
+                if hrp and not (h and h.Health <= 0) and (hrp.Position - at).Magnitude < 900 then return true end
+            end
+        end
+    end
+    return false
+end
+
 function BoatDrive.Fight(boat, seat, stopFn)
-    if getgenv().DojoBoatFight ~= true then return false end
+    if getgenv().DojoBoatFight == false or CombatState.NetStalled then return false end
     local now = tick()
     local hpValue = boat:FindFirstChild("Humanoid")
     local shipHp = hpValue and hpValue:IsA("ValueBase") and tonumber(hpValue.Value) or nil
     local hum = Humanoid()
     if not shipHp or not hum or hum.MaxHealth <= 0 then return false end
-    -- Chỉ đánh khi thuyền hoặc nhân vật vừa thật sự mất máu
-    local total = shipHp + hum.Health / 10
-    if BoatDrive.fightBoat ~= boat then BoatDrive.fightBoat, BoatDrive.lastTotal = boat, total end
-    if total < BoatDrive.lastTotal - 5 then BoatDrive.hurtAt = now end
-    BoatDrive.lastTotal = total
-    if now - (BoatDrive.hurtAt or -99) > 4 or now < (BoatDrive.fightAfter or 0) then return false end
-    if hum.Health / hum.MaxHealth < 0.7 then return false end
+    -- Cá con lại gần là đánh ngay, không chờ thuyền mất máu
+    if now < (BoatDrive.fightAfter or 0) or hum.Health / hum.MaxHealth < 0.5 then return false end
 
     local enemies = Workspace:FindFirstChild("Enemies")
     if not enemies then return false end
-    local count = 0
+    local count, range = 0, tonumber(getgenv().DojoBoatFightRange) or 300
     for _, m in ipairs(enemies:GetChildren()) do
         local hrp, h = m:FindFirstChild("HumanoidRootPart"), m:FindFirstChildOfClass("Humanoid")
-        if hrp and h and h.Health > 0 then
-            local d = (hrp.Position - seat.Position).Magnitude
-            local low = string.lower(m.Name)
-            if d < 900 and (low:find("terror", 1, true) or low:find("beast", 1, true)) then return false end
-            if d < 260 and BoatDrive.SmallSeaMob(m) then count = count + 1 end
-        end
+        if hrp and h and h.Health > 0 and BoatDrive.SmallSeaMob(m)
+            and (hrp.Position - seat.Position).Magnitude < range then count = count + 1 end
     end
-    if count == 0 then return false end
+    if count == 0 or BoatDrive.BigNear(seat.Position) then return false end
 
     print("[THUYEN]", string.format("Danh %d quai bam thuyen (thuyen con %d mau)", count, shipHp))
     SetDojoStatus(string.format("⚔️ Diệt %d quái đang cắn thuyền...", count))
     BoatDrive.Stop()
     task.wait(0.3)
-    local endAt = tick() + 25
+    BoatDrive.WatchSink()
+    BoatDrive.parkedAt = seat.Position
+    local fromAt, endAt = tick(), tick() + 45
+    local bigAt, bigNow, kills = 0, false, 0
     local function near(m)
         local hrp = m:FindFirstChild("HumanoidRootPart")
-        return BoatDrive.SmallSeaMob(m) and hrp ~= nil and seat.Parent ~= nil and (hrp.Position - seat.Position).Magnitude < 350
+        return BoatDrive.SmallSeaMob(m) and hrp ~= nil and seat.Parent ~= nil and (hrp.Position - seat.Position).Magnitude < range + 100
     end
     local cur, curHp, hitAt = nil, 0, 0
     local function over()
         local h = Humanoid()
-        return tick() > endAt or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.55
+        if seat.Parent and tick() - bigAt > 0.5 then
+            bigAt, bigNow = tick(), BoatDrive.BigNear(seat.Position)
+        end
+        return tick() > endAt or bigNow or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.35
             or (type(stopFn) == "function" and stopFn() == true)
     end
     CombatState.HighHover = true
     CombatState.AbortIf = function(m, mh)
         if m ~= cur or mh.Health < curHp - 0.1 then cur, curHp, hitAt = m, mh.Health, tick() end
+        if CombatState.NetStalled then hitAt = tick() end
         return over() or tick() - hitAt > 4 or not near(m) -- đánh 4 giây không mất máu thì bỏ con đó
     end
+    CombatState.HitPerSec = tonumber(getgenv().DojoSharkRemotePerSec) or 90
     local ok, err = pcall(function()
         LoadAttack()
         CurrentTargetFilter = near
@@ -10659,20 +10673,28 @@ function BoatDrive.Fight(boat, seat, stopFn)
         while not over() and misses < 3 do
             local mob = GetNearestMob(near)
             if not mob then break end
-            if not goo(mob) then misses = misses + 1 end
+            if goo(mob) then
+                kills = kills + 1
+            else
+                misses = misses + 1
+                CombatState.IgnoreUntil[mob] = tick() + 10
+            end
             task.wait(0.05)
         end
     end)
     CombatState.AbortIf = nil
     CombatState.HighHover = nil
+    CombatState.HitPerSec = nil
     Farming = false
     CurrentTargetFilter = nil
     CombatState.CurrentMob = nil
     pcall(CombatState.ReleaseBrought, true)
     K4CancelMoveTween()
     if not ok then warn("[THUYEN] loi danh quai: " .. tostring(err)) end
-    BoatDrive.fightAfter = tick() + 6
-    BoatDrive.hurtAt = nil
+    print("[THUYEN]", string.format("Diet %d ca con trong %d giay -> len lai lai", kills, tick() - fromAt))
+    if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
+    -- Không hạ được con nào thì chạy một đoạn đã, tránh đứng yên cho nó cắn
+    BoatDrive.fightAfter = tick() + (kills > 0 and 2 or 20)
     return true
 end
 
