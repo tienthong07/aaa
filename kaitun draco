@@ -9272,7 +9272,7 @@ function BoatDrive.Stop()
 end
 
 -- ====== TÌM ĐƯỜNG VÒNG TRÁNH ĐẢO (thuyền Update 31 không bay / không xuyên được) ======
-local BoatNav = { cell = 60, rock = {}, stamped = setmetatable({}, { __mode = "k" }), seen = {}, marks = {}, soft = {}, ghosts = setmetatable({}, { __mode = "k" }), path = nil, at = 0, busy = false }
+local BoatNav = { cell = 100, queue = {}, spots = {}, rock = {}, stamped = setmetatable({}, { __mode = "k" }), seen = {}, marks = {}, soft = {}, ghosts = setmetatable({}, { __mode = "k" }), path = nil, at = 0, busy = false }
 
 function BoatNav.Solid(p)
     if BoatNav.ghosts[p] then return true end
@@ -9286,12 +9286,37 @@ function BoatNav.Solid(p)
     return true
 end
 
+-- Việc nặng chỉ được chạy vài mili giây mỗi khung hình
+function BoatNav.Breather(ms)
+    local from = os.clock()
+    return function()
+        if os.clock() - from > ms / 1000 then
+            task.wait()
+            from = os.clock()
+        end
+    end
+end
+
 function BoatNav.Hit(x, z, size)
     local op = BoatNav.params
     if not op then
         op = OverlapParams.new()
-        op.MaxParts = 300
+        op.MaxParts = 120
         BoatNav.params = op
+    end
+    if tick() - (BoatNav.filterAt or -99) > 5 then
+        BoatNav.filterAt = tick()
+        -- Bỏ qua thuyền, người, quái; đá biển đã có bản đồ riêng nên khỏi dò lại
+        pcall(function()
+            local skip = { LocalPlayer.Character, BoatNav.boat }
+            for _, name in ipairs({ "Boats", "Characters", "Enemies", "NPCs", "SeaBeasts" }) do
+                skip[#skip + 1] = Workspace:FindFirstChild(name)
+            end
+            local map = Workspace:FindFirstChild("Map")
+            skip[#skip + 1] = map and map:FindFirstChild("SeaScenery")
+            op.FilterType = Enum.RaycastFilterType.Exclude
+            op.FilterDescendantsInstances = skip
+        end)
     end
     for _, p in ipairs(Workspace:GetPartBoundsInBox(CFrame.new(x, 10, z), Vector3.new(size, 18, size), op)) do
         if BoatNav.Solid(p) then return BoatNav.Exact(x, z, size) end
@@ -9326,15 +9351,19 @@ function BoatNav.Stamp(p)
     local cf, size = p.CFrame, p.Size
     local pos, now = cf.Position, tick()
     local old = BoatNav.stamped[p]
-    if old and now - old[2] < 200 and (old[1] - pos).Magnitude < 5 then return end
+    if old and now - old[2] < 900 and (old[1] - pos).Magnitude < 5 then return end
     BoatNav.stamped[p] = { pos, now }
+    -- Game gỡ rồi tạo lại cùng một khối đá khi thuyền ra/vào gần: không ghi lại lần nữa
+    local spot = math.floor(pos.X) * 1000003 + math.floor(pos.Z) * 1009 + math.floor(size.X + size.Z)
+    if BoatNav.spots[spot] and now - BoatNav.spots[spot] < 900 then return end
+    BoatNav.spots[spot] = now
     local rx, ry, rz = cf.RightVector, cf.UpVector, cf.LookVector
     local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
     local ex = math.abs(rx.X) * hx + math.abs(ry.X) * hy + math.abs(rz.X) * hz
     local eyy = math.abs(rx.Y) * hx + math.abs(ry.Y) * hy + math.abs(rz.Y) * hz
     local ez = math.abs(rx.Z) * hx + math.abs(ry.Z) * hy + math.abs(rz.Z) * hz
     if pos.Y - eyy > 60 or pos.Y + eyy < 2 then return end -- treo cao trên đầu hoặc chìm hẳn dưới nước
-    local cs, soft, hard = BoatNav.cell, 240, 95
+    local cs, soft = BoatNav.cell, 240
     local dy = math.clamp(pos.Y, 5, 60) - pos.Y
     for ix = math.floor((pos.X - ex - soft) / cs), math.ceil((pos.X + ex + soft) / cs) do
         for iz = math.floor((pos.Z - ez - soft) / cs), math.ceil((pos.Z + ez + soft) / cs) do
@@ -9345,41 +9374,57 @@ function BoatNav.Stamp(p)
             local d = math.sqrt(ax * ax + ay * ay + az * az)
             if d <= soft then
                 local key = ix * 100003 + iz
-                local v = d <= hard and 2 or 1
+                local v = d <= 60 and 2 or d <= 110 and 1.5 or 1
                 local c = BoatNav.rock[key]
-                if not c or c[1] <= v or now > c[2] then BoatNav.rock[key] = { v, now + 420 } end
+                if not c or c[1] <= v or now > c[2] then BoatNav.rock[key] = { v, now + 1500 } end
             end
         end
     end
 end
 
+function BoatNav.Take(p)
+    if not p:IsA("BasePart") or p.Transparency >= 0.95 or p.Size.Y < 6 or math.max(p.Size.X, p.Size.Z) < 12 then return false end
+    if not p.CanCollide and not string.lower(p.Name):find("rock", 1, true) then return false end
+    BoatNav.Stamp(p)
+    return true
+end
+
+-- Quét cả thư mục đá 90 giây một lần; ở giữa chỉ xử lý khối đá mới xuất hiện
 function BoatNav.Scan()
-    if BoatNav.scanning or tick() - (BoatNav.scanAt or -99) < 6 then return end
+    if BoatNav.scanning or tick() - (BoatNav.scanAt or -99) < 1.5 then return end
+    BoatNav.scanAt = tick()
+    local map = Workspace:FindFirstChild("Map")
+    local sea = map and map:FindFirstChild("SeaScenery")
+    if not sea then return end
+    if BoatNav.sea ~= sea then
+        BoatNav.sea, BoatNav.fullAt = sea, nil
+        if BoatNav.seaConn then BoatNav.seaConn:Disconnect() end
+        BoatNav.seaConn = sea.DescendantAdded:Connect(function(d)
+            if d:IsA("BasePart") then BoatNav.queue[#BoatNav.queue + 1] = d end
+        end)
+    end
+    local full = tick() - (BoatNav.fullAt or -999) > 90
+    if not full and #BoatNav.queue == 0 then return end
     BoatNav.scanning = true
     task.spawn(function()
         local ok, err = pcall(function()
-            local map = Workspace:FindFirstChild("Map")
-            local sea = map and map:FindFirstChild("SeaScenery")
-            if not sea then return end
-            local n, cells = 0, 0
-            for i, p in ipairs(sea:GetDescendants()) do
-                if p:IsA("BasePart") and p.Transparency < 0.95 and math.max(p.Size.X, p.Size.Z) >= 12 and p.Size.Y >= 6 then
-                    local low = string.lower(p.Name)
-                    if p.CanCollide or low:find("rock", 1, true) then
-                        n = n + 1
-                        BoatNav.Stamp(p)
-                    end
-                end
-                if i % 150 == 0 then task.wait() end
+            local rest = BoatNav.Breather(3)
+            local list = BoatNav.queue
+            BoatNav.queue = {}
+            if full then
+                BoatNav.fullAt = tick()
+                list = sea:GetDescendants()
             end
-            if tick() - (BoatNav.scanSayAt or -99) > 60 then
-                BoatNav.scanSayAt = tick()
-                for _ in pairs(BoatNav.rock) do cells = cells + 1 end
-                print("[THUYEN]", string.format("Ban do da bien: %d khoi da, %d o", n, cells))
+            local n = 0
+            for _, p in ipairs(list) do
+                if BoatNav.Take(p) then n = n + 1 end
+                rest()
+            end
+            if full then
+                print("[THUYEN]", string.format("Ban do da bien: %d khoi da", n))
             end
         end)
         if not ok then warn("[THUYEN] loi quet da bien: " .. tostring(err)) end
-        BoatNav.scanAt = tick()
         BoatNav.scanning = false
     end)
 end
@@ -9389,7 +9434,7 @@ function BoatNav.Rock(ix, iz)
     return c and tick() < c[2] and c[1] or 0
 end
 
--- 0: thoáng | 1: sát bờ (đi được nhưng nên tránh) | 2: có vật cản
+-- 0: thoáng | 1: gần bờ | 1.5: sát bờ (chỉ đi khi hết lối) | 2: có vật cản
 -- maxAge: đảo / đá ngoài khơi chỉ hiện ra khi tới gần, nên ô "thoáng" phải được xem lại thường xuyên
 function BoatNav.Cell(ix, iz, maxAge, rockOnly)
     local rock = BoatNav.Rock(ix, iz)
@@ -9400,8 +9445,8 @@ function BoatNav.Cell(ix, iz, maxAge, rockOnly)
     BoatNav.queries = (BoatNav.queries or 0) + 1
     local x, z = ix * BoatNav.cell, iz * BoatNav.cell
     local v = 0
-    if BoatNav.Hit(x, z, 170) then
-        v = BoatNav.Hit(x, z, 80) and 2 or 1
+    if BoatNav.Hit(x, z, 300) then
+        v = not BoatNav.Hit(x, z, 160) and 1 or BoatNav.Hit(x, z, 80) and 2 or 1.5
     end
     BoatNav.seen[key] = { v, tick() }
     return math.max(v, rock)
@@ -9435,8 +9480,8 @@ function BoatNav.Block(pos, ang)
             local ix = math.floor((pos.X + cx * ahead - cz * side) / cs + 0.5)
             local iz = math.floor((pos.Z + cz * ahead + cx * side) / cs + 0.5)
             BoatNav.marks[ix * 100003 + iz] = now + 240
-            for ox = -3, 3 do
-                for oz = -3, 3 do BoatNav.soft[(ix + ox) * 100003 + iz + oz] = now + 240 end
+            for ox = -2, 2 do
+                for oz = -2, 2 do BoatNav.soft[(ix + ox) * 100003 + iz + oz] = now + 240 end
             end
         end
     end
@@ -9454,7 +9499,7 @@ function BoatNav.Block(pos, ang)
     local names = {}
     pcall(function()
         local box = CFrame.new(pos.X + cx * 200, 40, pos.Z + cz * 200)
-        for _, p in ipairs(Workspace:GetPartBoundsInBox(box, Vector3.new(260, 90, 260), BoatNav.params)) do
+        for _, p in ipairs(Workspace:GetPartBoundsInBox(box, Vector3.new(260, 90, 260))) do
             local low = string.lower(p.Name)
             local mine = BoatNav.boat and p:IsDescendantOf(BoatNav.boat)
             if not mine and p.Transparency < 0.9 and math.max(p.Size.X, p.Size.Z) > 40 and p.Size.Y > 15
@@ -9480,16 +9525,19 @@ function BoatNav.Clear(x, z, ang, from, len)
     while d <= len do
         local ix = math.floor((x + dx * d) / BoatNav.cell + 0.5)
         local iz = math.floor((z + dz * d) / BoatNav.cell + 0.5)
-        if BoatNav.Cell(ix, iz, 1.5, d > 1100) > 0 or BoatNav.Marked(ix, iz) then return false, d end
+        local v = BoatNav.Cell(ix, iz, 2.5, d > 1100)
+        if v >= 1.5 or (v == 1 and d < 700) or BoatNav.Marked(ix, iz) then return false, d end
         d = d + BoatNav.cell
     end
     return true, len
 end
 
 function BoatNav.Plan(x, z, tx, tz)
-    local cs, range = BoatNav.cell, 6500
+    local cs, range = BoatNav.cell, 4500
     local sx, sz = math.floor(x / cs + 0.5), math.floor(z / cs + 0.5)
     local function h(ix, iz) return math.sqrt((ix * cs - tx) ^ 2 + (iz * cs - tz) ^ 2) end
+    local rest = BoatNav.Breather(5)
+    local probeTo = 1200
     local heap, n = {}, 0
     local function push(f, node)
         n = n + 1
@@ -9525,7 +9573,7 @@ function BoatNav.Plan(x, z, tx, tz)
     push(h(sx, sz), start)
     local goal, steps, nearest, nearestH = nil, 0, nil, math.huge
     BoatNav.queries = 0
-    while n > 0 and steps < 30000 do
+    while n > 0 and steps < 9000 do
         local cur = pop()
         local ck = cur.x * 100003 + cur.z
         if not closed[ck] then
@@ -9544,28 +9592,24 @@ function BoatNav.Plan(x, z, tx, tz)
                         local ix, iz = cur.x + ox, cur.z + oz
                         local k = ix * 100003 + iz
                         if not closed[k] then
-                            local v = BoatNav.Cell(ix, iz, nil, far > 1200)
+                            local v = BoatNav.Cell(ix, iz, nil, far > probeTo)
                             if v < 2 and BoatNav.Marked(ix, iz) then v = 2 end
                             if v == 0 and (BoatNav.soft[k] or 0) > tick() then v = 1 end -- giữ khoảng cách với vách vừa đâm
                             -- Ngay chỗ thuyền đang đậu có thể chạm cầu cảng: vẫn cho thoát ra nhưng rất tốn
-                            local near = (ix - sx) ^ 2 + (iz - sz) ^ 2 <= 4
-                            local mul = v == 0 and 1 or v == 1 and 5 or (near and 25 or nil)
+                            local near = (ix - sx) ^ 2 + (iz - sz) ^ 2 <= 9
+                            local mul = v == 0 and 1 or v == 1 and 2.5 or v == 1.5 and 8 or (near and 25 or nil)
                             if mul then
                                 local g = cur.g + math.sqrt(ox * ox + oz * oz) * cs * mul
                                 if not best[k] or g < best[k] then
                                     best[k] = g
-                                    push(g + h(ix, iz), { x = ix, z = iz, g = g, from = cur })
+                                    push(g + h(ix, iz) * 1.25, { x = ix, z = iz, g = g, from = cur })
                                 end
                             end
                         end
                     end
                 end
             end
-            -- Chia nhỏ để không tụt FPS
-            if BoatNav.queries >= 60 or steps % 500 == 0 then
-                BoatNav.queries = 0
-                task.wait()
-            end
+            rest() -- chia nhỏ để không tụt FPS
         end
     end
     goal = goal or nearest -- không tới được đích thì tới chỗ gần đích nhất
@@ -9584,7 +9628,7 @@ function BoatNav.Heading(boat, pos, target)
     BoatNav.Scan()
     local now = tick()
     local straight = math.atan2(target.Z - pos.Z, target.X - pos.X)
-    if now - (BoatNav.checkAt or 0) > 0.7 then
+    if now - (BoatNav.checkAt or 0) > 1 then
         BoatNav.checkAt = now
         local len = math.min(2600, Vector3.new(target.X - pos.X, 0, target.Z - pos.Z).Magnitude)
         BoatNav.open = BoatNav.Clear(pos.X, pos.Z, straight, 0, len)
@@ -9593,7 +9637,7 @@ function BoatNav.Heading(boat, pos, target)
         BoatNav.path = nil
         return straight
     end
-    if not BoatNav.busy and now - BoatNav.at > (BoatNav.path and 6 or 1.5) then
+    if not BoatNav.busy and now - BoatNav.at > (BoatNav.path and 8 or 2) then
         BoatNav.busy = true
         task.spawn(function()
             local ok, path = pcall(BoatNav.Plan, pos.X, pos.Z, target.X, target.Z)
@@ -9604,7 +9648,7 @@ function BoatNav.Heading(boat, pos, target)
         end)
     end
     local path = BoatNav.path
-    if not path or #path < 2 then return BoatNav.busy and nil or straight end
+    if not path or #path < 2 then return straight end
     -- Điểm gần nhất trên đường, rồi nhìn trước ~230 studs
     local bi, bd = 1, math.huge
     for i, p in ipairs(path) do
@@ -9642,12 +9686,6 @@ function BoatDrive.StepInput(boat, seat)
     local look = seat.CFrame.LookVector
     local ang = math.atan2(look.Z, look.X) + (BoatLearn.fwdOf[boat] or 0)
     local want = BoatNav.Heading(boat, pos, target)
-    if not want then
-        -- Đang tính đường: thả ga, đứng chờ
-        BoatLearn.KeysUp()
-        BoatDrive.stuckAt = nil
-        return
-    end
     local diff = (want - ang + math.pi) % (math.pi * 2) - math.pi
 
     if now - (BoatDrive.sayAt or 0) > 15 then
@@ -9703,8 +9741,11 @@ function BoatDrive.StepInput(boat, seat)
     end
     BoatDrive.steering = steer ~= 0
     -- Lệch hướng nhiều mà trước mũi có đá: xoay tại chỗ, không ga tới
-    local gas = back or math.abs(diff) < 0.35 or (BoatNav.Clear(pos.X, pos.Z, ang, 120, 480))
-        or (now % 1.2) < 0.4 -- nhích ga từng nhịp để bẻ lái vòng hẹp cạnh vách
+    if now - (BoatDrive.aheadAt or 0) > 0.3 then
+        BoatDrive.aheadAt = now
+        BoatDrive.ahead = BoatNav.Clear(pos.X, pos.Z, ang, 120, 480)
+    end
+    local gas = back or BoatDrive.ahead or (now % 1.2) < 0.4 -- trước mũi có đá: nhấp ga để bẻ lái vòng hẹp
 
     if BoatDrive.mode == "keys" then
         BoatLearn.Key("W", escapeAhead or (gas and not back))
@@ -9725,7 +9766,11 @@ function BoatDrive.Step(dt)
         return
     end
     if BoatDrive.mode ~= "cframe" then
-        BoatDrive.StepInput(boat, seat)
+        -- Bẻ lái 12 lần/giây là đủ, không cần chạy mỗi khung hình
+        if tick() - (BoatDrive.inputAt or 0) >= 0.08 then
+            BoatDrive.inputAt = tick()
+            BoatDrive.StepInput(boat, seat)
+        end
         return
     end
     BoatFly.Keep(seat)
