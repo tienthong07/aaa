@@ -4256,6 +4256,79 @@ do
     end
 end
 
+-- Mỗi nhịp đánh = 3 lệnh. Trả về số nhịp còn được gửi ngay lúc này
+function CombatState.HitBudget(want)
+    local now = tick()
+    local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec) or 240, 15) / 3
+    local cap = math.max(perSec / 4, 1)
+    CombatState.hitTokens = math.min(cap, (CombatState.hitTokens or cap) + (now - (CombatState.hitTokenAt or now)) * perSec)
+    CombatState.hitTokenAt = now
+    local n = math.min(want, math.floor(CombatState.hitTokens))
+    CombatState.hitTokens = CombatState.hitTokens - n
+    return n
+end
+
+-- Theo dõi server còn trả lời không. Đứng quá lâu thì vào lại server (tắt: getgenv().DojoStallRejoin = false)
+function CombatState.StallRejoin(why)
+    if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
+    CombatState.rejoinAfter = tick() + 25
+    CombatState.rejoinTry = (CombatState.rejoinTry or 0) + 1
+    print("[MANG]", "VAO LAI SERVER: " .. why)
+    if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("SERVER ĐỨNG -> vào lại: " .. why) end
+    local job = game.JobId
+    -- Lần đầu vào lại server cũ, các lần sau đổi server khác
+    if CombatState.rejoinTry > 1 and type(getgenv().DojoPublicServers) == "function" then
+        local ok, list = pcall(getgenv().DojoPublicServers, 10)
+        if ok and type(list) == "table" and #list > 0 then job = list[math.random(1, #list)].JobId end
+    end
+    local ok, err = pcall(function()
+        game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, job, LocalPlayer)
+    end)
+    if not ok then warn("[MANG] " .. tostring(err)) end
+end
+
+function CombatState.NetWatch(ask)
+    local now = tick()
+    if CombatState.askAt then
+        local waited = now - CombatState.askAt
+        if waited > 6 and CombatState.netSeen and not CombatState.NetStalled then
+            CombatState.NetStalled = true
+            print("[MANG]", "Server ngung tra loi -> tam dung danh")
+        end
+        if waited > 40 and CombatState.netSeen then
+            CombatState.StallRejoin(string.format("%d giay khong tra loi", waited))
+        end
+    elseif now - (CombatState.askDoneAt or 0) > 5 then
+        CombatState.askAt = now
+        task.spawn(function()
+            local ok, v = pcall(ask)
+            if ok and v ~= nil then
+                CombatState.netSeen = true
+                if CombatState.SetSeed then CombatState.SetSeed(v) end
+            end
+            if CombatState.NetStalled then print("[MANG]", string.format("Server tra loi lai sau %d giay", tick() - now)) end
+            CombatState.askAt, CombatState.askDoneAt, CombatState.NetStalled = nil, tick(), nil
+        end)
+    end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then
+        CombatState.deadAt = CombatState.deadAt or now
+        if now - CombatState.deadAt > 35 then CombatState.StallRejoin("chet 35 giay khong hoi sinh") end
+    else
+        CombatState.deadAt = nil
+    end
+end
+
+task.spawn(function()
+    local net = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
+    local remote = net:WaitForChild("seed")
+    while true do
+        pcall(CombatState.NetWatch, function() return remote:InvokeServer() end)
+        task.wait(1)
+    end
+end)
+
 local function LoadAttack()
     if AttackLoaded then
         return
@@ -4325,6 +4398,8 @@ local function LoadAttack()
     end
 
     local forceResetXorCache = false
+
+    CombatState.SetSeed = function(v) seed = v end
 
     CombatState.RefreshAttackFn = function()
         remoteAttack = nil
@@ -4472,6 +4547,11 @@ local function LoadAttack()
         local mainPart = hitData[1]
         local hitList = hitData[2]
         if not mainPart or not hitList then return end
+
+        -- Giới hạn tổng số lệnh đánh gửi lên server mỗi giây (gửi quá nhiều làm server ngừng trả lời)
+        if CombatState.NetStalled then return end
+        burstCount = CombatState.HitBudget(burstCount)
+        if burstCount <= 0 then return end
 
         local canEnc, encName, xorToken = prepareEncryptedHitArgs()
         local remAtk = remoteAttack
@@ -7927,6 +8007,11 @@ local function ResetCharacterAndWait()
         BlacklistedBoats[LastKnownMyBoat] = true
         LastKnownMyBoat = nil
     end
+    -- Server đang đứng thì reset sẽ kẹt ở Health 0: chờ nó trả lời lại (hoặc tự vào lại server)
+    while CombatState.NetStalled do
+        SetDojoStatus("Server không trả lời -> đang chờ / vào lại server...")
+        task.wait(0.5)
+    end
     SetDojoStatus("Đang reset nhân vật...")
 
     local char = LocalPlayer.Character
@@ -10324,6 +10409,7 @@ function BoatDrive.Shark(boat, seat, stopFn)
         if bossHum and bossHum.Parent and (bossHp == nil or bossHum.Health < bossHp - 1) then
             bossHp, hitAt = bossHum.Health, now
         end
+        if CombatState.NetStalled then hitAt = now end
         if BoatDrive.Lost(boat, fromAt) then
             why = "thuyen chim"
         elseif now - fromAt > 240 then
@@ -10336,7 +10422,9 @@ function BoatDrive.Shark(boat, seat, stopFn)
         end
         return why ~= nil
     end
+    CombatState.HitPerSec = tonumber(getgenv().DojoSharkRemotePerSec) or 90
     local ok, killed = pcall(fight, shark, "🦈 [Thuyền]")
+    CombatState.HitPerSec = nil
     CombatState.SharkAbort = nil
     Farming = false
     CurrentTargetFilter = nil
@@ -14839,6 +14927,7 @@ local RunPurpleBeltElite = nil
 
         return (#preferred > 0) and preferred or backup
     end
+    getgenv().DojoPublicServers = fetchPublicServersViaRobloxApi
 
     local function getServersFromBrowser()
         if lastServersPulledAt > 0 and (os.time() - lastServersPulledAt < 35) and type(cachedServersData) == "table" then
@@ -15787,6 +15876,9 @@ do
             wantSword = not wantSword
         end
 
+        -- Kiếm chưa luyện (chỉ số Sword thấp) đánh gần như không mất máu -> giữ Dragon Talon
+        if swordLv < 1000 or swordLv < meleeLv * 0.6 then wantSword = false end
+
         if wantSword then
             local swordTool = FindTool("Dragonheart") or FindTool("Dragon Heart")
             if not swordTool then
@@ -16122,7 +16214,7 @@ do
                 if sharkHRP.Position.Y > 14 or sharkHRP.AssemblyLinearVelocity.Y > 15 then
                     curFightH = curFightH + 18
                 end
-                local effHeight = math.max(curFightH, 46 - sharkHRP.Position.Y)
+                local effHeight = math.max(curFightH, 34 - sharkHRP.Position.Y)
                 local fightOffset = Vector3.new(
                     math.cos(fightOrbitAngle) * fightRadius,
                     effHeight,
@@ -16148,9 +16240,6 @@ do
                 if curBossHp < lastBossHp - 1 then
                     lastBossHp = curBossHp
                     lastBossDmgAt = now
-                    if dynamicFightH < baseFightH then
-                        dynamicFightH = math.min(baseFightH, dynamicFightH + 0.4)
-                    end
                 elseif curBossHp > lastBossHp then
                     lastBossHp = curBossHp
                 elseif lastDistToShark <= 75 and (now - lastBossDmgAt >= 2.0) and (now - lastRecoveryAt >= 2.0) then
