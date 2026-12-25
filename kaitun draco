@@ -7748,10 +7748,12 @@ if getgenv().DojoBoatFly == nil then getgenv().DojoBoatFly = true end          -
 getgenv().DojoBoatFlyHeight = tonumber(getgenv().DojoBoatFlyHeight) or 120       -- Độ cao thuyền bay (40..350)
 getgenv().DojoBoatClimbSpeed = tonumber(getgenv().DojoBoatClimbSpeed) or 120     -- Tốc độ cất cánh / đổi độ cao
 
--- Đường lái: Tiki -> thẳng ra 8000m (A) -> chéo ra góc xa phải (B) -> ngang về góc xa trái (C) -> chéo về góc gần phải (D) -> ngang về A -> lặp
-getgenv().DojoSailStartMeters = tonumber(getgenv().DojoSailStartMeters) or 8000  -- Khoảng cách Tiki -> điểm bắt đầu
-getgenv().DojoSailWidthMeters = tonumber(getgenv().DojoSailWidthMeters) or 5000  -- Bề ngang đường chạy
-getgenv().DojoSailDepthMeters = tonumber(getgenv().DojoSailDepthMeters) or 2500  -- Bề sâu giữa 2 cạnh ngang
+-- Đường lái (nằm trong biển cấp 6): Tiki -> thẳng ra điểm A -> chéo ra góc xa phải (B) -> ngang về góc xa trái (C) -> chéo về góc gần phải (D) -> ngang về A -> lặp
+getgenv().DojoSailStartMeters = tonumber(getgenv().DojoSailStartMeters) or 5500  -- Khoảng cách Tiki -> điểm bắt đầu
+getgenv().DojoSailWidthMeters = tonumber(getgenv().DojoSailWidthMeters) or 3000  -- Bề ngang đường chạy
+getgenv().DojoSailDepthMeters = tonumber(getgenv().DojoSailDepthMeters) or 700   -- Bề sâu giữa 2 cạnh ngang
+-- Update 31: biển có RÌA, đi quá là thuyền rơi mất. Không bao giờ ra xa Tiki hơn mốc này
+getgenv().DojoSailMaxMeters = tonumber(getgenv().DojoSailMaxMeters) or 7000
 getgenv().DojoSailSide = tonumber(getgenv().DojoSailSide) or 1                    -- 1: chạy sang phải (như hình) | -1: sang trái
 
 local activeSailBoat = nil
@@ -9290,6 +9292,32 @@ function BoatDrive.GiveBack()
     table.clear(BoatDrive.saved)
 end
 
+-- Khoảng cách xa nhất được phép (studs, tính từ Tiki)
+function SailPath.Max()
+    if SailPath.edge == nil then
+        SailPath.edge = false
+        pcall(function()
+            if isfile and isfile("kaitun_ria_bien.txt") then
+                SailPath.edge = tonumber(readfile("kaitun_ria_bien.txt")) or false
+            end
+        end)
+    end
+    local lim = math.clamp(tonumber(getgenv().DojoSailMaxMeters) or 7000, 3000, 12000) * 5.8
+    if SailPath.edge then lim = math.min(lim, math.max(SailPath.edge * 0.85, 27000)) end
+    return lim
+end
+
+-- Vừa rơi khỏi rìa: ghi nhớ (cả ra file) để mọi chuyến sau quay đầu trước chỗ đó
+function SailPath.Fell(at)
+    if not at then return end
+    local o = getgenv().DojoBoatDealerPos.Position
+    local d = math.sqrt((at.X - o.X) ^ 2 + (at.Z - o.Z) ^ 2)
+    if d < 25000 or (SailPath.edge and SailPath.edge <= d) then return end
+    SailPath.edge = d
+    print("[THUYEN]", string.format("Ria the gioi o (%d, %d), cach Tiki %d studs (~%dm). Lan sau chi ra toi %d studs", at.X, at.Z, d, d / 5.8, SailPath.Max()))
+    pcall(function() writefile("kaitun_ria_bien.txt", tostring(math.floor(d))) end)
+end
+
 function SailPath.Point(leg)
     local o = getgenv().DojoBoatDealerPos.Position
     local k = SailPath.studsPerMeter
@@ -9300,9 +9328,9 @@ function SailPath.Point(leg)
     -- Hướng ra khơi là -X, bên phải của mũi thuyền là -Z
     local out = (leg == 2 or leg == 3) and far or near
     local side = (leg == 2 or leg == 4) and wide or 0
-    -- Đã từng rơi khỏi rìa biển: các chuyến sau quay lại trước chỗ đó
-    local lim, len = SailPath.limit, math.sqrt(out * out + side * side)
-    if lim and len > lim then out, side = out * lim / len, side * lim / len end
+    -- Mọi điểm đều phải nằm trong rìa biển
+    local lim, len = SailPath.Max(), math.sqrt(out * out + side * side)
+    if len > lim then out, side = out * lim / len, side * lim / len end
     return Vector3.new(o.X - out, 0, o.Z - side)
 end
 
@@ -9923,7 +9951,20 @@ function BoatDrive.StepInput(boat, seat)
         return
     end
     local pos, now = seat.Position, tick()
+    if pos.Y > -20 then BoatDrive.lastPos = pos end
     local target = SailPath.Point(SailPath.leg)
+    -- Lỡ ra quá xa (né đá, sóng đẩy): quay đầu về phía Tiki cho tới khi an toàn
+    local home, lim = getgenv().DojoBoatDealerPos, SailPath.Max()
+    if home then
+        local out = Vector3.new(pos.X - home.Position.X, 0, pos.Z - home.Position.Z).Magnitude
+        if out > lim + 1200 and not BoatDrive.goHome then
+            BoatDrive.goHome = true
+            print("[THUYEN]", string.format("Qua gan ria bien (%d studs) -> quay dau", out))
+        elseif out < lim - 800 then
+            BoatDrive.goHome = false
+        end
+        if BoatDrive.goHome then target = home.Position end
+    end
     local flat = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
     local reach = BoatNav.Rock(math.floor(target.X / BoatNav.cell + 0.5), math.floor(target.Z / BoatNav.cell + 0.5)) > 0 and 1300 or 400
     if flat.Magnitude < reach then
@@ -10223,6 +10264,11 @@ function BoatDrive.WatchSink()
         if not d:IsA("TextLabel") then return end
         task.delay(0.15, function()
             local ok, text = pcall(function() return string.lower(d.Text) end)
+            if ok and text:find("edge of the world", 1, true) and tick() - (BoatDrive.fellAt or -99) > 10 then
+                BoatDrive.fellAt = tick()
+                BoatDrive.sankAt = tick()
+                SailPath.Fell(BoatDrive.lastPos)
+            end
             if ok and text:find("ship sank", 1, true) and tick() - (BoatDrive.sankAt or -99) > 10 then
                 BoatDrive.sankAt = tick()
                 print("[THUYEN]", "Game bao thuyen da chim")
@@ -10488,10 +10534,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
 
     local function handleBroken(reasonMsg)
         if BoatLearn.lastWhy == "fallen" and seat.Parent then
-            local at, o = seat.Position, getgenv().DojoBoatDealerPos.Position
-            local d = math.sqrt((at.X - o.X) ^ 2 + (at.Z - o.Z) ^ 2)
-            SailPath.limit = math.max(math.min(SailPath.limit or math.huge, d * 0.85), 26000)
-            print("[THUYEN]", string.format("Roi khoi ria bien tai (%d, %d), cach Tiki %d studs -> lan sau quay lai o %d", at.X, at.Z, d, SailPath.limit))
+            SailPath.Fell(seat.Position)
         end
         BoatLearn.lastWhy = nil
         print("[THUYEN]", "RESET: " .. tostring(reasonMsg))
@@ -10651,7 +10694,7 @@ local function SailForSeaEvents()
                 if inOrbit then
                     SetDojoStatus(string.format("La bàn %s -> Chạy đường chéo tìm sự kiện biển (chặng %d/4)...", mStr, wpIdx))
                 else
-                    SetDojoStatus(string.format("Đang lái thuyền ra mốc 8000m (La bàn: %s)...", mStr))
+                    SetDojoStatus(string.format("Đang lái thuyền ra biển cấp 6 (La bàn: %s)...", mStr))
                 end
             end
         )
@@ -10717,7 +10760,7 @@ local function RunGreenBeltSea6(belt, displayBelt)
         local readyToClaim = false
 
         SetDojoProgress(displayBelt, 0, targetSeconds)
-        SetDojoStatus("Chuẩn bị mua thuyền tiến ra mốc 8000m (Biển 6)...")
+        SetDojoStatus("Chuẩn bị mua thuyền tiến ra biển cấp 6...")
 
         while elapsedInSea6 < targetSeconds and not HasDojoItem(belt.itemName) and not readyToClaim do
             lastTick = tick()
@@ -10738,9 +10781,9 @@ local function RunGreenBeltSea6(belt, displayBelt)
                         local secs = remain % 60
                         SetDojoProgress(displayBelt, math.floor(elapsedInSea6), targetSeconds)
                         SetDojoStatus(string.format("%s (%s) | Biển 6 còn %02d:%02d",
-                            inOrbit and "Chạy đường chéo ngoài 8000m" or "Tiến thẳng ra mốc 8000m", mStr, mins, secs))
+                            inOrbit and "Chạy đường chéo trong biển cấp 6" or "Tiến thẳng ra biển cấp 6", mStr, mins, secs))
                     else
-                        SetDojoStatus(string.format("Đang lái thuyền ra mốc 8000m (La bàn: %s)...", mStr))
+                        SetDojoStatus(string.format("Đang lái thuyền ra biển cấp 6 (La bàn: %s)...", mStr))
                     end
 
                     if now - lastQuestPoll >= 15 then
@@ -16162,7 +16205,7 @@ do
                         if inOrbit then
                             SetDojoStatus(string.format("🦈 [Đai Đỏ] La bàn %s -> Chạy đường chéo tìm Terrorshark (chặng %d/4)...", mStr, wpIdx))
                         else
-                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền ra mốc 8000m tìm Terrorshark (%s)...", mStr))
+                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền ra biển cấp 6 tìm Terrorshark (%s)...", mStr))
                         end
                     end
                 )
@@ -25307,7 +25350,7 @@ local RunBlackBeltVolcano = (function()
                         if inOrbit then
                             SetDojoStatus(string.format("La bàn %s -> Chạy đường chéo %s (chặng %d/4)...", mStr, note, wpIdx))
                         else
-                            SetDojoStatus(string.format("Đang lái thuyền ra mốc 8000m %s (%s)...", note, mStr))
+                            SetDojoStatus(string.format("Đang lái thuyền ra biển cấp 6 %s (%s)...", note, mStr))
                         end
                     end
                 )
@@ -31344,7 +31387,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             if inOrbit then
                                 SetDojoStatus(string.format("🐉 [Draco V3] La bàn %s -> Chạy đường chéo tìm Terrorshark (chặng %d/4)...", mStr, wpIdx))
                             else
-                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền ra mốc 8000m tìm Terrorshark (%s)...", mStr))
+                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền ra biển cấp 6 tìm Terrorshark (%s)...", mStr))
                             end
                         end
                     )
