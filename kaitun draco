@@ -4854,7 +4854,7 @@ RunService.Heartbeat:Connect(BringMob)
 
 local function GetHoverHeight(mob)
     local name = tostring(mob and mob.Name or ""):lower()
-    if name:find("terrorshark", 1, true) then
+    if name:find("terrorshark", 1, true) or CombatState.HighHover then
         return 45
     elseif name:find("shark", 1, true) or name:find("piranha", 1, true) then
         return 30
@@ -9696,6 +9696,24 @@ function BoatNav.Heading(boat, pos, target)
 end
 
 -- Lái bằng phím như người chơi (thuyền do máy chủ mô phỏng): không bay, không xuyên tường
+-- Chọn hướng thoáng nhất quanh thuyền, ưu tiên hướng ít phải quay đầu
+function BoatNav.FreeWay(pos, ang)
+    local best, bestScore, bestLen = nil, -math.huge, 0
+    for i = 0, 23 do
+        local off = (i % 2 == 0 and 1 or -1) * math.ceil(i / 2) * math.pi / 12
+        local a, len = ang + off, 0
+        for d = 150, 900, 75 do
+            local ix = math.floor((pos.X + math.cos(a) * d) / BoatNav.cell + 0.5)
+            local iz = math.floor((pos.Z + math.sin(a) * d) / BoatNav.cell + 0.5)
+            if BoatNav.Cell(ix, iz, 2.5) == 2 or BoatNav.Marked(ix, iz) then break end
+            len = d
+        end
+        local score = len - math.abs(off) * 180
+        if score > bestScore then best, bestScore, bestLen = a, score, len end
+    end
+    return bestLen >= 225 and best or nil
+end
+
 function BoatDrive.StepInput(boat, seat)
     getgenv().__DojoSuppressWaterPadUntil = tick() + 2
     local hum = Humanoid()
@@ -9717,6 +9735,24 @@ function BoatDrive.StepInput(boat, seat)
     local look = seat.CFrame.LookVector
     local ang = math.atan2(look.Z, look.X) + (BoatLearn.fwdOf[boat] or 0)
     local want = BoatNav.Heading(boat, pos, target)
+    -- 12 giây mà gần như không đi được đâu: bỏ đường đang theo, chạy thẳng ra chỗ thoáng 7 giây
+    if not BoatDrive.progAt or now - (BoatDrive.stepAt or 0) > 3 then
+        BoatDrive.progAt, BoatDrive.progPos = now, pos
+    elseif now - BoatDrive.progAt >= 12 then
+        local gone = Vector3.new(pos.X - BoatDrive.progPos.X, 0, pos.Z - BoatDrive.progPos.Z).Magnitude
+        if gone < 260 then
+            BoatDrive.escapeAng = BoatNav.FreeWay(pos, ang)
+            BoatDrive.escapeUntil = now + 7
+            BoatDrive.backUntil = nil
+            BoatNav.path, BoatNav.at = nil, 0
+            print("[THUYEN]", string.format("Mac canh vach tai (%d, %d) -> %s", pos.X, pos.Z,
+                BoatDrive.escapeAng and "chay ra cho thoang" or "khong thay loi thoang"))
+        end
+        BoatDrive.progAt, BoatDrive.progPos = now, pos
+    end
+    BoatDrive.stepAt = now
+    local escaping = BoatDrive.escapeAng ~= nil and now < (BoatDrive.escapeUntil or 0)
+    if escaping then want = BoatDrive.escapeAng end
     local diff = (want - ang + math.pi) % (math.pi * 2) - math.pi
 
     if now - (BoatDrive.sayAt or 0) > 15 then
@@ -9776,7 +9812,7 @@ function BoatDrive.StepInput(boat, seat)
         BoatDrive.aheadAt = now
         BoatDrive.ahead = BoatNav.Clear(pos.X, pos.Z, ang, 120, 480)
     end
-    local gas = back or BoatDrive.ahead or (now % 1.2) < 0.4 -- trước mũi có đá: nhấp ga để bẻ lái vòng hẹp
+    local gas = back or escaping or BoatDrive.ahead or (now % 1.2) < 0.4 -- trước mũi có đá: nhấp ga để bẻ lái vòng hẹp
 
     if BoatDrive.mode == "keys" then
         BoatLearn.Key("W", escapeAhead or (gas and not back))
@@ -9980,15 +10016,48 @@ function BoatDrive.Rest(seat, stopFn)
         K4CancelMoveTween()
     end
     up()
+    -- Piranha / cá mập bay theo được lên cao: vừa bay vòng tròn cho chúng cắn trượt, vừa đánh trả
+    local bringWas, hitting, lookAt = CombatState.VolcanoBringOverride, false, 0
+    local function chaser(m)
+        local hrp, me = m:FindFirstChild("HumanoidRootPart"), HumanoidRootPart()
+        return BoatDrive.SmallSeaMob(m) and hrp ~= nil and me ~= nil and (hrp.Position - me.Position).Magnitude < 160
+    end
+    local function defend(on)
+        if on == hitting then return end
+        hitting = on
+        if on then
+            print("[THUYEN]", "Quai bay theo len cao -> vua ne vua danh tra")
+            CombatState.VolcanoBringOverride = true -- không kéo quái lại gần mình
+            pcall(LoadAttack)
+            CurrentTargetFilter = chaser
+            Farming = true
+        else
+            CombatState.VolcanoBringOverride = bringWas
+            Farming = false
+            CurrentTargetFilter = nil
+            CombatState.CurrentMob = nil
+        end
+    end
     local startAt, lastHp, checkAt = tick(), 0, tick()
     while tick() - startAt < 45 and not stopped() do
         local h, root = Humanoid(), HumanoidRootPart()
         if not h or not root or h.Health <= 0 then break end
         if h.Health / h.MaxHealth >= 0.8 or not seat.Parent then break end
         getgenv().__DojoSuppressWaterPadUntil = tick() + 2
+        if tick() - lookAt > 0.4 then
+            lookAt = tick()
+            local mob = GetNearestMob(chaser)
+            defend(mob ~= nil)
+            if mob then
+                CombatState.CurrentMob = mob
+                pcall(EquipDragonTalon)
+            end
+        end
         local p = seat.Position
+        local turn = (tick() - startAt) * 2.2 -- bán kính 130, ~290 studs/giây
+        local radius = hitting and 130 or 0
         root.AssemblyLinearVelocity = Vector3.zero
-        root.CFrame = CFrame.new(p.X, p.Y + height, p.Z)
+        root.CFrame = CFrame.new(p.X + math.cos(turn) * radius, p.Y + height, p.Z + math.sin(turn) * radius)
         if tick() - checkAt >= 6 then
             if h.Health < lastHp and height < 750 then height = height + 150 end -- vẫn bị đánh trúng thì lên cao nữa
             lastHp, checkAt = h.Health, tick()
@@ -9996,6 +10065,7 @@ function BoatDrive.Rest(seat, stopFn)
         end
         RunService.Heartbeat:Wait()
     end
+    pcall(defend, false)
     BoatDrive.restAfter = tick() + 10
     return true
 end
@@ -10052,6 +10122,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
         return tick() > endAt or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.55
             or (type(stopFn) == "function" and stopFn() == true)
     end
+    CombatState.HighHover = true
     CombatState.AbortIf = function(m, mh)
         if m ~= cur or mh.Health < curHp - 0.1 then cur, curHp, hitAt = m, mh.Health, tick() end
         return over() or tick() - hitAt > 4 or not near(m) -- đánh 4 giây không mất máu thì bỏ con đó
@@ -10070,6 +10141,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
         end
     end)
     CombatState.AbortIf = nil
+    CombatState.HighHover = nil
     Farming = false
     CurrentTargetFilter = nil
     CombatState.CurrentMob = nil
