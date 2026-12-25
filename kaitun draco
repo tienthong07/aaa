@@ -4953,6 +4953,7 @@ local function goo(mob)
             end
             break
         end
+        if CombatState.AbortIf and CombatState.AbortIf(mob, mobHum) then break end
 
         Farming = true
         local tool = EquipBestFarmWeapon()
@@ -9438,10 +9439,13 @@ end
 -- maxAge: đảo / đá ngoài khơi chỉ hiện ra khi tới gần, nên ô "thoáng" phải được xem lại thường xuyên
 function BoatNav.Cell(ix, iz, maxAge, rockOnly)
     local rock = BoatNav.Rock(ix, iz)
-    if rock == 2 or rockOnly then return rock end
+    if rock == 2 then return rock end
     local key = ix * 100003 + iz
     local c = BoatNav.seen[key]
-    if c and tick() - c[2] < (c[1] > 0 and 25 or maxAge or 6) then return math.max(c[1], rock) end
+    -- Bờ đảo đã thấy thì nhớ 10 phút, kể cả khi đã đi xa, để không tưởng nhầm là trống
+    local known = c and c[1] > 0 and tick() - c[2] < 600
+    if rockOnly then return known and math.max(c[1], rock) or rock end
+    if c and tick() - c[2] < (c[1] > 0 and 60 or maxAge or 6) then return math.max(c[1], rock) end
     BoatNav.queries = (BoatNav.queries or 0) + 1
     local x, z = ix * BoatNav.cell, iz * BoatNav.cell
     local v = 0
@@ -9486,7 +9490,6 @@ function BoatNav.Block(pos, ang)
         end
     end
     BoatNav.at, BoatNav.checkAt, BoatNav.path = 0, 0, nil
-    table.clear(BoatNav.seen)
     -- Vẫn mắc đúng chỗ cũ: lần lượt đổi kiểu thoát (lùi / tiến bẻ trái / tiến bẻ phải / lùi bẻ ngược)
     if BoatNav.trapPos and (BoatNav.trapPos - pos).Magnitude < 60 then
         BoatNav.trap = (BoatNav.trap or 0) + 1
@@ -9622,6 +9625,28 @@ function BoatNav.Plan(x, z, tx, tz)
     return path
 end
 
+-- Đường đang đi còn dùng được không: còn dài, chưa bị chặn trong 1200 studs tới, và thuyền chưa lệch xa khỏi nó
+function BoatNav.PathOk(pos, target)
+    local path, cs = BoatNav.path, BoatNav.cell
+    local bi, bd = 1, math.huge
+    for i, p in ipairs(path) do
+        local d = (p.X - pos.X) ^ 2 + (p.Z - pos.Z) ^ 2
+        if d < bd then bi, bd = i, d end
+    end
+    if bd > 500 ^ 2 then return false end
+    local run = 0
+    for i = bi + 1, #path do
+        local p = path[i]
+        run = run + (p - path[i - 1]).Magnitude
+        if run <= 1200 and run > 200 then
+            local ix, iz = math.floor(p.X / cs + 0.5), math.floor(p.Z / cs + 0.5)
+            if BoatNav.Cell(ix, iz, 2.5) == 2 or BoatNav.Marked(ix, iz) then return false end
+        end
+    end
+    local last = path[#path]
+    return run > 900 or (last.X - target.X) ^ 2 + (last.Z - target.Z) ^ 2 < 400 ^ 2
+end
+
 -- Góc nên hướng mũi thuyền tới; có đảo chắn thì đi theo đường vòng
 function BoatNav.Heading(boat, pos, target)
     BoatNav.boat = boat
@@ -9637,12 +9662,18 @@ function BoatNav.Heading(boat, pos, target)
         BoatNav.path = nil
         return straight
     end
-    if not BoatNav.busy and now - BoatNav.at > (BoatNav.path and 8 or 2) then
+    -- Đã chọn một phía để vòng thì giữ nguyên, chỉ tính lại khi đường đó bị chặn hoặc sắp hết
+    if BoatNav.path and now - (BoatNav.keepAt or 0) > 1 then
+        BoatNav.keepAt = now
+        BoatNav.keep = BoatNav.PathOk(pos, target)
+    end
+    if not BoatNav.busy and now - BoatNav.at > (BoatNav.path and 3 or 2) and not (BoatNav.path and BoatNav.keep) then
         BoatNav.busy = true
         task.spawn(function()
             local ok, path = pcall(BoatNav.Plan, pos.X, pos.Z, target.X, target.Z)
             if not ok then warn("[THUYEN] loi tim duong: " .. tostring(path)) end
             BoatNav.path = ok and path or nil
+            BoatNav.keep, BoatNav.keepAt = true, tick()
             BoatNav.at = tick()
             BoatNav.busy = false
         end)
@@ -9915,7 +9946,7 @@ end)
 function BoatDrive.Rest(seat, stopFn)
     local hum = Humanoid()
     if not hum or hum.Health <= 0 or hum.MaxHealth <= 0 then return false end
-    local low = tonumber(getgenv().DojoBoatRestAt) or 0.4
+    local low = tonumber(getgenv().DojoBoatRestAt) or 0.55
     if hum.Health / hum.MaxHealth > low or tick() < (BoatDrive.restAfter or 0) then return false end
     local function stopped() return type(stopFn) == "function" and stopFn() == true end
     SetDojoStatus("⚠️ Máu thấp -> bay lên cao chờ hồi máu...")
@@ -9923,7 +9954,7 @@ function BoatDrive.Rest(seat, stopFn)
     BoatDrive.Stop()
     local leaveBy = tick() + 1.8
     repeat
-        task.wait(0.3)
+        task.wait(0.1)
         local h = Humanoid()
         if not h or h.Health <= 0 then return false end
         if not BoatLearn.Seated(h, seat) then break end
@@ -9935,6 +9966,10 @@ function BoatDrive.Rest(seat, stopFn)
         return true
     end
     local height = tonumber(getgenv().DojoBoatRestHeight) or 450
+    do -- bật lên khỏi tầm cắn ngay, rồi mới bay tiếp
+        local root = HumanoidRootPart()
+        if root then root.CFrame = root.CFrame + Vector3.new(0, 90, 0) end
+    end
     local function up()
         getgenv().__DojoSuppressWaterPadUntil = tick() + 6
         local p = seat.Position
@@ -9962,6 +9997,87 @@ function BoatDrive.Rest(seat, stopFn)
         RunService.Heartbeat:Wait()
     end
     BoatDrive.restAfter = tick() + 10
+    return true
+end
+
+-- Cá mập, piranha, Fish Crew bám cắn thuyền: rời lái diệt chúng rồi quay lại lái tiếp.
+-- Không đánh Terrorshark, Sea Beast, tàu cướp (lâu và nguy hiểm). Tắt: getgenv().DojoBoatFight = false
+function BoatDrive.SmallSeaMob(mob)
+    local low = string.lower(tostring(mob.Name or ""))
+    if low:find("terror", 1, true) or low:find("beast", 1, true) then return false end
+    return low:find("shark", 1, true) ~= nil or low:find("piranha", 1, true) ~= nil or low:find("fish crew", 1, true) ~= nil
+end
+
+function BoatDrive.Fight(boat, seat, stopFn)
+    if getgenv().DojoBoatFight == false then return false end
+    local now = tick()
+    local hpValue = boat:FindFirstChild("Humanoid")
+    local shipHp = hpValue and hpValue:IsA("ValueBase") and tonumber(hpValue.Value) or nil
+    local hum = Humanoid()
+    if not shipHp or not hum or hum.MaxHealth <= 0 then return false end
+    -- Chỉ đánh khi thuyền hoặc nhân vật vừa thật sự mất máu
+    local total = shipHp + hum.Health / 10
+    if BoatDrive.fightBoat ~= boat then BoatDrive.fightBoat, BoatDrive.lastTotal = boat, total end
+    if total < BoatDrive.lastTotal - 5 then BoatDrive.hurtAt = now end
+    BoatDrive.lastTotal = total
+    if now - (BoatDrive.hurtAt or -99) > 4 or now < (BoatDrive.fightAfter or 0) then return false end
+    if hum.Health / hum.MaxHealth < 0.7 then return false end
+
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies then return false end
+    local count = 0
+    for _, m in ipairs(enemies:GetChildren()) do
+        local hrp, h = m:FindFirstChild("HumanoidRootPart"), m:FindFirstChildOfClass("Humanoid")
+        if hrp and h and h.Health > 0 then
+            local d = (hrp.Position - seat.Position).Magnitude
+            local low = string.lower(m.Name)
+            if d < 900 and (low:find("terror", 1, true) or low:find("beast", 1, true)) then return false end
+            if d < 260 and BoatDrive.SmallSeaMob(m) then count = count + 1 end
+        end
+    end
+    if count == 0 then return false end
+
+    print("[THUYEN]", string.format("Danh %d quai bam thuyen (thuyen con %d mau)", count, shipHp))
+    SetDojoStatus(string.format("⚔️ Diệt %d quái đang cắn thuyền...", count))
+    BoatDrive.Stop()
+    task.wait(0.3)
+    local endAt = tick() + 25
+    local function near(m)
+        local hrp = m:FindFirstChild("HumanoidRootPart")
+        return BoatDrive.SmallSeaMob(m) and hrp ~= nil and seat.Parent ~= nil and (hrp.Position - seat.Position).Magnitude < 350
+    end
+    local cur, curHp, hitAt = nil, 0, 0
+    local function over()
+        local h = Humanoid()
+        return tick() > endAt or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.55
+            or (type(stopFn) == "function" and stopFn() == true)
+    end
+    CombatState.AbortIf = function(m, mh)
+        if m ~= cur or mh.Health < curHp - 0.1 then cur, curHp, hitAt = m, mh.Health, tick() end
+        return over() or tick() - hitAt > 4 or not near(m) -- đánh 4 giây không mất máu thì bỏ con đó
+    end
+    local ok, err = pcall(function()
+        LoadAttack()
+        CurrentTargetFilter = near
+        Farming = true
+        EquipDragonTalon()
+        local misses = 0
+        while not over() and misses < 3 do
+            local mob = GetNearestMob(near)
+            if not mob then break end
+            if not goo(mob) then misses = misses + 1 end
+            task.wait(0.05)
+        end
+    end)
+    CombatState.AbortIf = nil
+    Farming = false
+    CurrentTargetFilter = nil
+    CombatState.CurrentMob = nil
+    pcall(CombatState.ReleaseBrought, true)
+    K4CancelMoveTween()
+    if not ok then warn("[THUYEN] loi danh quai: " .. tostring(err)) end
+    BoatDrive.fightAfter = tick() + 6
+    BoatDrive.hurtAt = nil
     return true
 end
 
@@ -10028,7 +10144,7 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
             return handleBroken("⚠️ Thuyền bị phá hỏng -> Reset về Tiki mua thuyền mới...")
         end
 
-        if BoatLearn.Plain(seat) and BoatDrive.Rest(seat, stopConditionFn) then
+        if BoatLearn.Plain(seat) and (BoatDrive.Rest(seat, stopConditionFn) or BoatDrive.Fight(boat, seat, stopConditionFn)) then
             BoatDrive.Start(boat, seat)
             stallAt, stallPos = tick(), seat.Position
             BoatStallStrikes = 0
@@ -15617,7 +15733,7 @@ do
                         if inOrbit then
                             SetDojoStatus(string.format("🦈 [Đai Đỏ] La bàn %s -> Chạy đường chéo tìm Terrorshark (chặng %d/4)...", mStr, wpIdx))
                         else
-                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền bay ra mốc 8000m tìm Terrorshark (%s)...", mStr))
+                            SetDojoStatus(string.format("🦈 [Đai Đỏ] Lái thuyền ra mốc 8000m tìm Terrorshark (%s)...", mStr))
                         end
                     end
                 )
@@ -30799,7 +30915,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             if inOrbit then
                                 SetDojoStatus(string.format("🐉 [Draco V3] La bàn %s -> Chạy đường chéo tìm Terrorshark (chặng %d/4)...", mStr, wpIdx))
                             else
-                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền bay ra mốc 8000m tìm Terrorshark (%s)...", mStr))
+                                SetDojoStatus(string.format("🐉 [Draco V3] Lái thuyền ra mốc 8000m tìm Terrorshark (%s)...", mStr))
                             end
                         end
                     )
