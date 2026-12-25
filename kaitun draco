@@ -9930,7 +9930,7 @@ function BoatDrive.Reseat(boat, seat, stopConditionFn)
     EnsureCharacterCanTouch()
     if BoatLearn.Plain(seat) then
         local root = HumanoidRootPart()
-        if not root or IsBoatBroken(boat, seat) or (root.Position - seat.Position).Magnitude > 1000 then return false end
+        if not root or IsBoatBroken(boat, seat) or (root.Position - seat.Position).Magnitude > 2200 then return false end
         if (root.Position - seat.Position).Magnitude > 40 then
             TweenTo(seat.CFrame * CFrame.new(0, 6, 0), 320, false, function()
                 return IsBoatBroken(boat, seat) or (type(stopConditionFn) == "function" and stopConditionFn() == true)
@@ -9978,15 +9978,62 @@ task.spawn(function()
     end
 end)
 
+-- Sự kiện biển đang ở gần thuyền: trả về tên, hoặc nil
+function BoatDrive.EventNear(at, scale)
+    for _, name in ipairs({ "Enemies", "SeaBeasts" }) do
+        local folder = Workspace:FindFirstChild(name)
+        for _, m in ipairs(folder and folder:GetChildren() or {}) do
+            local low = string.lower(tostring(m.Name or ""))
+            local range = name == "SeaBeasts" and 1000 or nil
+            if not range then
+                if low:find("beast", 1, true) then range = 1000
+                elseif low:find("terror", 1, true) or low:find("brigade", 1, true) or low:find("ghost", 1, true)
+                    or low:find("fishboat", 1, true) or low:find("fish boat", 1, true) then range = 750
+                elseif low:find("shark", 1, true) or low:find("piranha", 1, true) or low:find("fish crew", 1, true) then range = 450 end
+            end
+            if range then
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                local ok, pos = pcall(function()
+                    local hrp = m:FindFirstChild("HumanoidRootPart")
+                    return hrp and hrp.Position or m:GetPivot().Position
+                end)
+                if ok and not (hum and hum.Health <= 0)
+                    and Vector3.new(pos.X - at.X, 0, pos.Z - at.Z).Magnitude < range * (scale or 1) then
+                    return m.Name
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Có nên bay lên né sự kiện lúc này không. Tắt: getgenv().DojoSeaEventFly = false
+function BoatDrive.WantDodge(seat)
+    if getgenv().DojoSeaEventFly == false or tick() < (BoatDrive.dodgeAfter or 0) then return nil end
+    return BoatDrive.EventNear(seat.Position)
+end
+
 -- Máu nhân vật thấp (Sea Beast, bão...): rời ghế, bay lên cao trên thuyền chờ hồi máu rồi xuống lái tiếp
 function BoatDrive.Rest(seat, stopFn)
     local hum = Humanoid()
     if not hum or hum.Health <= 0 or hum.MaxHealth <= 0 then return false end
     local low = tonumber(getgenv().DojoBoatRestAt) or 0.55
-    if hum.Health / hum.MaxHealth > low or tick() < (BoatDrive.restAfter or 0) then return false end
+    local event = BoatDrive.WantDodge(seat)
+    if not event and (hum.Health / hum.MaxHealth > low or tick() < (BoatDrive.restAfter or 0)) then return false end
+    -- Cùng một sự kiện cứ quay lại thì mỗi lần chờ lâu hơn; quá 4 lần thì chạy tiếp cho thoát
+    if event then
+        if tick() - (BoatDrive.dodgeAt or -999) > 100 then BoatDrive.dodgeRound = 0 end
+        BoatDrive.dodgeRound = (BoatDrive.dodgeRound or 0) + 1
+    end
+    local minStay = event and (8 + 6 * BoatDrive.dodgeRound) or 0
     local function stopped() return type(stopFn) == "function" and stopFn() == true end
-    SetDojoStatus("⚠️ Máu thấp -> bay lên cao chờ hồi máu...")
-    print("[THUYEN]", string.format("Mau thap %d/%d -> len cao hoi mau", hum.Health, hum.MaxHealth))
+    if event then
+        SetDojoStatus("🌊 Gặp " .. event .. " -> bay lên cao chờ biến mất...")
+        print("[THUYEN]", string.format("Su kien bien: %s -> len cao (lan %d)", event, BoatDrive.dodgeRound))
+    else
+        SetDojoStatus("⚠️ Máu thấp -> bay lên cao chờ hồi máu...")
+        print("[THUYEN]", string.format("Mau thap %d/%d -> len cao hoi mau", hum.Health, hum.MaxHealth))
+    end
     BoatDrive.Stop()
     local leaveBy = tick() + 1.8
     repeat
@@ -9998,17 +10045,20 @@ function BoatDrive.Rest(seat, stopFn)
         h:ChangeState(Enum.HumanoidStateType.Jumping)
     until tick() >= leaveBy
     if BoatLearn.Seated(Humanoid(), seat) then
-        BoatDrive.restAfter = tick() + 15 -- không rời được ghế thì cứ lái tiếp cho thoát vùng nguy hiểm
+        BoatDrive.restAfter, BoatDrive.dodgeAfter = tick() + 15, tick() + 15 -- không rời được ghế thì cứ lái tiếp cho thoát vùng nguy hiểm
         return true
     end
-    local height = tonumber(getgenv().DojoBoatRestHeight) or 450
+    local height = tonumber(getgenv().DojoBoatRestHeight) or 1000
     do -- bật lên khỏi tầm cắn ngay, rồi mới bay tiếp
         local root = HumanoidRootPart()
         if root then root.CFrame = root.CFrame + Vector3.new(0, 90, 0) end
     end
+    local base = seat.Position -- ở trên cao thuyền có thể bị game ẩn đi, nên nhớ chỗ nó đậu
+    BoatDrive.parkedAt = base
+    local clearAt = nil
     local function up()
         getgenv().__DojoSuppressWaterPadUntil = tick() + 6
-        local p = seat.Position
+        local p = base
         TweenTo(CFrame.new(p.X, p.Y + height, p.Z), 320, false, function()
             local h = Humanoid()
             return stopped() or not h or h.Health <= 0
@@ -10039,13 +10089,21 @@ function BoatDrive.Rest(seat, stopFn)
         end
     end
     local startAt, lastHp, checkAt = tick(), 0, tick()
-    while tick() - startAt < 45 and not stopped() do
+    while tick() - startAt < (event and 75 or 45) and not stopped() do
         local h, root = Humanoid(), HumanoidRootPart()
         if not h or not root or h.Health <= 0 then break end
-        if h.Health / h.MaxHealth >= 0.8 or not seat.Parent then break end
+        if seat.Parent then base = seat.Position end
+        BoatDrive.parkedAt = base
         getgenv().__DojoSuppressWaterPadUntil = tick() + 2
         if tick() - lookAt > 0.4 then
             lookAt = tick()
+            if BoatDrive.EventNear(base, 1.3) then
+                clearAt = nil
+            else
+                clearAt = clearAt or tick()
+            end
+            local healed = h.Health / h.MaxHealth >= (event and 0.7 or 0.8)
+            if healed and (not event or (tick() - startAt >= minStay and clearAt and tick() - clearAt >= 3)) then break end
             local mob = GetNearestMob(chaser)
             defend(mob ~= nil)
             if mob then
@@ -10053,20 +10111,25 @@ function BoatDrive.Rest(seat, stopFn)
                 pcall(EquipDragonTalon)
             end
         end
-        local p = seat.Position
+        local p = base
         local turn = (tick() - startAt) * 2.2 -- bán kính 130, ~290 studs/giây
         local radius = hitting and 130 or 0
         root.AssemblyLinearVelocity = Vector3.zero
         root.CFrame = CFrame.new(p.X + math.cos(turn) * radius, p.Y + height, p.Z + math.sin(turn) * radius)
         if tick() - checkAt >= 6 then
-            if h.Health < lastHp and height < 750 then height = height + 150 end -- vẫn bị đánh trúng thì lên cao nữa
+            if h.Health < lastHp and height < 1500 then height = height + 150 end -- vẫn bị đánh trúng thì lên cao nữa
             lastHp, checkAt = h.Health, tick()
-            SetDojoStatus(string.format("Đang hồi máu trên cao: %d/%d", h.Health, h.MaxHealth))
+            SetDojoStatus(string.format(event and "🌊 Chờ " .. event:gsub("%%", "") .. " biến mất: máu %d/%d" or "Đang hồi máu trên cao: %d/%d", h.Health, h.MaxHealth))
         end
         RunService.Heartbeat:Wait()
     end
     pcall(defend, false)
     BoatDrive.restAfter = tick() + 10
+    if event then
+        BoatDrive.dodgeAt = tick()
+        if BoatDrive.dodgeRound >= 4 then BoatDrive.dodgeAfter, BoatDrive.dodgeRound = tick() + 30, 0 end
+        print("[THUYEN]", string.format("Xuong lai thuyen sau %d giay (%s)", tick() - startAt, clearAt and "su kien da het" or "van con su kien"))
+    end
     return true
 end
 
@@ -10217,6 +10280,36 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
         end
 
         if BoatLearn.Plain(seat) and (BoatDrive.Rest(seat, stopConditionFn) or BoatDrive.Fight(boat, seat, stopConditionFn)) then
+            if isStopped() then return finish("stopped") end
+            local hBack = Humanoid()
+            if not hBack or hBack.Health <= 0 then continue end
+            if not seat.Parent and BoatDrive.parkedAt then
+                -- Thuyền bị ẩn lúc ở trên cao: bay xuống chỗ đậu, chờ nó hiện lại rồi lên lái tiếp
+                local at = BoatDrive.parkedAt
+                TweenTo(CFrame.new(at.X, at.Y + 60, at.Z), 320, false, isStopped)
+                K4CancelMoveTween()
+                local waitBy, back = tick() + 10, nil
+                repeat
+                    local rootNow = HumanoidRootPart()
+                    if rootNow then
+                        rootNow.AssemblyLinearVelocity = Vector3.zero
+                        rootNow.CFrame = CFrame.new(at.X, at.Y + 60, at.Z)
+                    end
+                    for _, b in ipairs(BoatLearn.List(false)) do
+                        local st = BoatLearn.Owner(b) == true and BoatLearn.Alive(b) and BoatLearn.Seat(b)
+                        if st and (st.Position - at).Magnitude < 1000 then back = b end
+                    end
+                    if not back then task.wait(0.1) end
+                until back or tick() > waitBy or isStopped()
+                if back then
+                    BlacklistedBoats[back] = nil
+                    BoatLearn.modeOf[back], BoatLearn.fwdOf[back] = BoatLearn.modeOf[boat], BoatLearn.fwdOf[boat]
+                    finish("ok")
+                    return "ok" -- vòng sau tự nhận lại thuyền này và lên lái
+                end
+                if isStopped() then return finish("stopped") end
+                return handleBroken("⚠️ Không thấy lại thuyền -> Reset về Tiki mua thuyền mới...")
+            end
             BoatDrive.Start(boat, seat)
             stallAt, stallPos = tick(), seat.Position
             BoatStallStrikes = 0
