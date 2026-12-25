@@ -902,9 +902,9 @@ end
 local SetFlightStabilizer, GetSafeFlightSpeed, RegisterServerRubberband
 do
     local activeHolder = nil
-    local SessionShortCap = 285
-    local SessionMedCap = 250
-    local SessionLongCap = 225
+    local SessionShortCap = 280
+    local SessionMedCap = 245
+    local SessionLongCap = 210
     local LastDownshiftAt = 0
 
     GetSafeFlightSpeed = function(totalDist, requestedSpeed)
@@ -1162,6 +1162,9 @@ do
     local isChestTweening, isChestTouching = false, false
     local VisitedChestObjects = setmetatable({}, { __mode = "k" })
     local VisitedChestGrid = {}
+    local ChestModelsEverSeen = false
+    local STREAMED_VERIFY_RADIUS = 85
+    local MIDAIR_VERIFY_RADIUS = 80
 
     IsAnyChestFlightActive = function()
         return isChestTweening or isChestTouching
@@ -1210,53 +1213,9 @@ do
         end
     end
 
-    local function IsInstanceDisabledChest(inst)
-        if not inst or not inst.Parent then
-            return true
-        end
-        local cur = inst
-        for _ = 1, 4 do
-            if not cur or cur == workspace then
-                break
-            end
-            if cur:GetAttribute("IsDisabled") == true or cur:GetAttribute("Disabled") == true then
-                return true
-            end
-            local n = cur.Name
-            if n == "Map" or n == "ChestModels" or n == "Chests" or n == "_WorldOrigin" then
-                break
-            end
-            cur = cur.Parent
-        end
-        return false
-    end
-
-    local function FindNearbyChestModel(pos)
-        local folder = workspace:FindFirstChild("ChestModels")
-        if not folder or typeof(pos) ~= "Vector3" then
-            return nil
-        end
-        local nearest, bestDist = nil, 9
-        for _, m in ipairs(folder:GetChildren()) do
-            local ok, mPos = pcall(function()
-                return m:IsA("Model") and m:GetPivot().Position or (m:IsA("BasePart") and m.Position) or nil
-            end)
-            if ok and mPos then
-                local d = (mPos - pos).Magnitude
-                if d < bestDist then
-                    nearest, bestDist = m, d
-                end
-            end
-        end
-        return nearest
-    end
-
-    local function IsChestUnavailable(obj, pos, checkStreamedModel)
+    local function IsVisitedChest(obj, pos)
         local now = os.clock()
-        if not obj or not obj.Parent then
-            return true
-        end
-        if VisitedChestObjects[obj] and now < VisitedChestObjects[obj] then
+        if obj and VisitedChestObjects[obj] and now < VisitedChestObjects[obj] then
             return true
         end
         if typeof(pos) == "Vector3" then
@@ -1265,13 +1224,195 @@ do
                 return true
             end
         end
-        if IsInstanceDisabledChest(obj) then
+        return false
+    end
+
+    local function HasDisabledAttribute(inst)
+        if not inst then
+            return false
+        end
+        return inst:GetAttribute("IsDisabled") == true
+            or inst:GetAttribute("Disabled") == true
+            or inst:GetAttribute("Opened") == true
+            or inst:GetAttribute("Collected") == true
+    end
+
+    local function IsInstanceDisabledChest(inst)
+        if not inst or not inst.Parent or not inst:IsDescendantOf(workspace) then
             return true
         end
-        if checkStreamedModel and typeof(pos) == "Vector3" then
-            local nearModel = FindNearbyChestModel(pos)
-            if nearModel and IsInstanceDisabledChest(nearModel) then
+        local cur = inst
+        for _ = 1, 4 do
+            if not cur or cur == workspace then
+                break
+            end
+            if HasDisabledAttribute(cur) then
                 return true
+            end
+            local n = cur.Name
+            if n == "Map" or n == "ChestModels" or n == "Chests" or n == "_WorldOrigin" then
+                break
+            end
+            cur = cur.Parent
+        end
+        if inst:IsA("Model") then
+            local rp = inst:FindFirstChild("RootPart") or inst:FindFirstChild("PushBox") or inst.PrimaryPart
+            if rp and HasDisabledAttribute(rp) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function HasVisibleChestGeometry(inst)
+        if not inst or not inst.Parent then
+            return false
+        end
+        if inst:IsA("BasePart") then
+            if inst.Transparency < 0.9 then
+                return true
+            end
+            for _, child in ipairs(inst:GetChildren()) do
+                if child:IsA("BasePart") and child.Transparency < 0.9 then
+                    return true
+                end
+            end
+            return false
+        elseif inst:IsA("Model") then
+            local ok, desc = pcall(function() return inst:GetDescendants() end)
+            if ok and type(desc) == "table" then
+                for _, d in ipairs(desc) do
+                    if d:IsA("BasePart") and d.Transparency < 0.9 then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function HasTouchableChestPart(inst)
+        if not inst or not inst.Parent then
+            return false
+        end
+        if inst:IsA("BasePart") then
+            return inst.CanTouch == true
+        elseif inst:IsA("Model") then
+            local hit = inst:FindFirstChild("PushBox") or inst:FindFirstChild("RootPart") or inst.PrimaryPart
+            if hit and hit:IsA("BasePart") and hit.CanTouch then
+                return true
+            end
+            local ok, desc = pcall(function() return inst:GetDescendants() end)
+            if ok and type(desc) == "table" then
+                for _, d in ipairs(desc) do
+                    if d:IsA("TouchTransmitter") and d.Parent and d.Parent:IsA("BasePart") and d.Parent.CanTouch then
+                        return true
+                    elseif d:IsA("BasePart") and d.CanTouch and (d.Name == "PushBox" or d.Name == "RootPart" or d.Name:find("Chest")) then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function IsTaggedNodeActive(tagged)
+        if not tagged or not tagged.Parent or not tagged:IsDescendantOf(workspace) then
+            return false
+        end
+        if IsInstanceDisabledChest(tagged) then
+            return false
+        end
+        if tagged:IsA("BasePart") then
+            return tagged.CanTouch == true
+        elseif tagged:IsA("Model") then
+            return HasTouchableChestPart(tagged)
+        end
+        return false
+    end
+
+    local function ExtractChestPosition(obj)
+        if not obj or not obj.Parent then return nil end
+        if obj:IsA("BasePart") then
+            return obj.Position
+        elseif obj:IsA("Model") then
+            local pivotPart = obj:FindFirstChild("PushBox")
+                or obj:FindFirstChild("RootPart")
+                or obj.PrimaryPart
+                or obj:FindFirstChildWhichIsA("BasePart", true)
+            if pivotPart then
+                return pivotPart.Position
+            end
+            local ok, cf = pcall(function() return obj:GetPivot() end)
+            return ok and cf and cf.Position or nil
+        end
+        return nil
+    end
+
+    local function RefreshChestModelsFlag()
+        local folder = workspace:FindFirstChild("ChestModels")
+        if folder and #folder:GetChildren() > 0 then
+            ChestModelsEverSeen = true
+        end
+        return folder
+    end
+
+    local function IsValidRenderedChestModel(m)
+        if not m or not m.Parent or IsInstanceDisabledChest(m) then
+            return false
+        end
+        if not HasVisibleChestGeometry(m) then
+            return false
+        end
+        return true
+    end
+
+    local function FindActiveChestModelNear(pos, maxRadius)
+        local folder = RefreshChestModelsFlag()
+        if not folder or typeof(pos) ~= "Vector3" then
+            return nil, nil
+        end
+        local nearest, nearestPos, bestDist = nil, nil, tonumber(maxRadius) or 16
+        for _, m in ipairs(folder:GetChildren()) do
+            if IsValidRenderedChestModel(m) then
+                local mPos = ExtractChestPosition(m)
+                if mPos and not IsVisitedChest(m, mPos) then
+                    local d = (mPos - pos).Magnitude
+                    if d < bestDist then
+                        nearest, nearestPos, bestDist = m, mPos, d
+                    end
+                end
+            end
+        end
+        return nearest, nearestPos
+    end
+
+    local function IsWithinGuaranteedRenderRange(pos)
+        local root = HumanoidRootPart
+        if not root or typeof(pos) ~= "Vector3" then
+            return false
+        end
+        if (pos - root.Position).Magnitude > STREAMED_VERIFY_RADIUS then
+            return false
+        end
+        local cam = workspace.CurrentCamera
+        if cam and (pos - cam.CFrame.Position).Magnitude > (STREAMED_VERIFY_RADIUS + 40) then
+            return false
+        end
+        return true
+    end
+
+    local function HasConfirmedChestCloserThan(originPos, maxDist)
+        local folder = RefreshChestModelsFlag()
+        if not folder or typeof(originPos) ~= "Vector3" then
+            return false
+        end
+        for _, m in ipairs(folder:GetChildren()) do
+            if IsValidRenderedChestModel(m) then
+                local mPos = ExtractChestPosition(m)
+                if mPos and not IsVisitedChest(m, mPos) and (mPos - originPos).Magnitude < maxDist then
+                    return true
+                end
             end
         end
         return false
@@ -1280,7 +1421,7 @@ do
     local function CollectChestTouchParts(obj, pos)
         local parts, seen = {}, {}
         local function AddPart(p)
-            if p and p:IsA("BasePart") and p.Parent and not seen[p] then
+            if p and p:IsA("BasePart") and p.Parent and p.CanTouch and not seen[p] then
                 seen[p] = true
                 table.insert(parts, p)
             end
@@ -1308,30 +1449,20 @@ do
             ScanContainer(obj.Parent)
         end
         if typeof(pos) == "Vector3" then
-            local nearModel = FindNearbyChestModel(pos)
-            if nearModel and not IsInstanceDisabledChest(nearModel) then
+            local nearModel = FindActiveChestModelNear(pos, 16)
+            if nearModel then
                 ScanContainer(nearModel)
+            end
+            for _, tagged in ipairs(CollectionService:GetTagged("_ChestTagged")) do
+                if IsTaggedNodeActive(tagged) then
+                    local tPos = ExtractChestPosition(tagged)
+                    if tPos and (tPos - pos).Magnitude <= 16 then
+                        ScanContainer(tagged)
+                    end
+                end
             end
         end
         return parts
-    end
-
-    local function ExtractChestPosition(obj)
-        if not obj or not obj.Parent then return nil end
-        if obj:IsA("BasePart") then
-            return obj.Position
-        elseif obj:IsA("Model") then
-            local pivotPart = obj:FindFirstChild("PushBox")
-                or obj:FindFirstChild("RootPart")
-                or obj.PrimaryPart
-                or obj:FindFirstChildWhichIsA("BasePart", true)
-            if pivotPart then
-                return pivotPart.Position
-            end
-            local ok, cf = pcall(function() return obj:GetPivot() end)
-            return ok and cf and cf.Position or nil
-        end
-        return nil
     end
 
     getgenv().__SanguineResetChestCache = function()
@@ -1345,48 +1476,132 @@ do
             return {}
         end
 
-        local list, seenGrid = {}, {}
-        local function TryRegister(obj)
-            if not obj or not obj.Parent then return end
-            if not (obj:IsA("BasePart") or obj:IsA("Model")) then return end
-            if obj:IsA("BasePart") and not obj.CanTouch and not obj:FindFirstChildWhichIsA("TouchTransmitter") then
-                return
-            end
-            local pos = ExtractChestPosition(obj)
-            if not pos or pos.Y < -500 then return end
-
-            local gKey = GridKey(pos)
-            if seenGrid[gKey] then return end
-            local dist = (pos - root.Position).Magnitude
-            if IsChestUnavailable(obj, pos, dist <= 60) then
-                return
-            end
-
-            seenGrid[gKey] = true
-            table.insert(list, {
-                obj = obj,
-                pos = pos,
-                dist = dist
-            })
-        end
+        local chestModelsFolder = RefreshChestModelsFlag()
+        local disabledTaggedPositions = {}
+        local activeTaggedNodes = {}
 
         for _, tagged in ipairs(CollectionService:GetTagged("_ChestTagged")) do
-            TryRegister(tagged)
-        end
-
-        local chestModels = workspace:FindFirstChild("ChestModels")
-        if chestModels then
-            for _, m in ipairs(chestModels:GetChildren()) do
-                if m.Name:find("Chest") then
-                    TryRegister(m)
+            if tagged and tagged.Parent and tagged:IsDescendantOf(workspace) and (tagged:IsA("BasePart") or tagged:IsA("Model")) then
+                local pos = ExtractChestPosition(tagged)
+                if pos and pos.Y >= -500 then
+                    if not IsTaggedNodeActive(tagged) then
+                        table.insert(disabledTaggedPositions, pos)
+                    elseif not IsVisitedChest(tagged, pos) then
+                        table.insert(activeTaggedNodes, {
+                            obj = tagged,
+                            pos = pos,
+                            dist = (pos - root.Position).Magnitude,
+                            visible = HasVisibleChestGeometry(tagged),
+                        })
+                    end
                 end
             end
         end
 
-        table.sort(list, function(a, b)
+        local function IsNearDisabledNode(pos)
+            for _, dPos in ipairs(disabledTaggedPositions) do
+                if (dPos - pos).Magnitude <= 12 then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function FindPairedActiveTrigger(pos)
+            local best, bestD = nil, 16
+            for _, node in ipairs(activeTaggedNodes) do
+                local d = (node.pos - pos).Magnitude
+                if d < bestD then
+                    best, bestD = node.obj, d
+                end
+            end
+            return best
+        end
+
+        local confirmedList, seenGrid = {}, {}
+        local function RegisterConfirmed(obj, pos, triggerNode)
+            if not pos or pos.Y < -500 or IsVisitedChest(obj, pos) or IsNearDisabledNode(pos) then
+                return
+            end
+            if triggerNode and IsVisitedChest(triggerNode, pos) then
+                return
+            end
+            local gKey = GridKey(pos)
+            if seenGrid[gKey] then
+                return
+            end
+            seenGrid[gKey] = true
+            table.insert(confirmedList, {
+                obj = obj,
+                trigger = triggerNode,
+                pos = pos,
+                dist = (pos - root.Position).Magnitude,
+                confirmed = true,
+            })
+        end
+
+        -- Ưu tiên 1: Các rương 3D đang thực sự hiện diện trong workspace.ChestModels và chưa bị mở
+        if chestModelsFolder then
+            for _, m in ipairs(chestModelsFolder:GetChildren()) do
+                if m.Name:find("Chest") and IsValidRenderedChestModel(m) then
+                    local mPos = ExtractChestPosition(m)
+                    if mPos then
+                        RegisterConfirmed(m, mPos, FindPairedActiveTrigger(mPos))
+                    end
+                end
+            end
+        end
+
+        -- Bổ sung các node _ChestTagged đang bật CanTouch == true và có mô hình rương hiển thị
+        for _, node in ipairs(activeTaggedNodes) do
+            if node.visible then
+                RegisterConfirmed(node.obj, node.pos, node.obj)
+            else
+                local nearModel, nearPos = FindActiveChestModelNear(node.pos, 16)
+                if nearModel then
+                    RegisterConfirmed(nearModel, nearPos or node.pos, node.obj)
+                elseif ChestModelsEverSeen and IsWithinGuaranteedRenderRange(node.pos) then
+                    -- Ở ngay gần nhân vật nhưng không hề có mô hình rương 3D -> rương trống, bỏ qua ngay
+                    MarkChestVisited(node.obj, node.pos, 120)
+                end
+            end
+        end
+
+        if #confirmedList > 0 then
+            table.sort(confirmedList, function(a, b)
+                return a.dist < b.dist
+            end)
+            return confirmedList
+        end
+
+        if getgenv().Settings["Only Streamed Chests"] == true then
+            return {}
+        end
+
+        -- Ưu tiên 2: Khi quanh đảo hiện tại đã hết sạch rương 3D, chỉ chọn các node ở xa còn bật CanTouch == true
+        local distantList = {}
+        for _, node in ipairs(activeTaggedNodes) do
+            if not IsVisitedChest(node.obj, node.pos) and not IsNearDisabledNode(node.pos) then
+                if not (ChestModelsEverSeen and IsWithinGuaranteedRenderRange(node.pos)) then
+                    local gKey = GridKey(node.pos)
+                    if not seenGrid[gKey] then
+                        seenGrid[gKey] = true
+                        table.insert(distantList, {
+                            obj = node.obj,
+                            trigger = node.obj,
+                            pos = node.pos,
+                            dist = node.dist,
+                            confirmed = false,
+                        })
+                    end
+                end
+            end
+        end
+
+        table.sort(distantList, function(a, b)
             return a.dist < b.dist
         end)
-        return list
+        return distantList
     end
 
     local function DisconnectChestLoopOnly()
@@ -1405,7 +1620,7 @@ do
         end
     end
 
-    TouchChest = function(chestObj, chestPos)
+    TouchChest = function(chestObj, chestPos, triggerObj)
         local root = HumanoidRootPart
         if not root or not root.Parent then
             return false
@@ -1414,6 +1629,9 @@ do
             root.CanTouch = true
         end)
         local parts = CollectChestTouchParts(chestObj, chestPos)
+        if triggerObj and triggerObj ~= chestObj and triggerObj:IsA("BasePart") and triggerObj.Parent and triggerObj.CanTouch then
+            table.insert(parts, 1, triggerObj)
+        end
         if type(firetouchinterest) == "function" then
             for _, part in ipairs(parts) do
                 pcall(function()
@@ -1428,16 +1646,46 @@ do
     TweenChest = function(chestEntry, statusLabel)
         if getgenv().SanguineEnabled == false then return false end
         local chestObj = type(chestEntry) == "table" and chestEntry.obj or chestEntry
+        local triggerObj = type(chestEntry) == "table" and chestEntry.trigger or nil
         local chestPos = (type(chestEntry) == "table" and chestEntry.pos) or ExtractChestPosition(chestObj)
+        local isConfirmed = type(chestEntry) == "table" and chestEntry.confirmed == true
         if not chestObj or not chestPos then
             return false
         end
         if not Character or IsDied(Character) or not HumanoidRootPart then
             return false
         end
-        if IsChestUnavailable(chestObj, chestPos, true) then
+
+        if triggerObj and not IsTaggedNodeActive(triggerObj) then
             MarkChestVisited(chestObj, chestPos, 180)
-            return false
+            MarkChestVisited(triggerObj, chestPos, 180)
+            return "EMPTY_STREAMED"
+        end
+
+        if isConfirmed then
+            if IsInstanceDisabledChest(chestObj) or not HasVisibleChestGeometry(chestObj) then
+                MarkChestVisited(chestObj, chestPos, 180)
+                return "EMPTY_STREAMED"
+            end
+        else
+            if not IsTaggedNodeActive(chestObj) then
+                MarkChestVisited(chestObj, chestPos, 180)
+                return "EMPTY_STREAMED"
+            end
+            if ChestModelsEverSeen and IsWithinGuaranteedRenderRange(chestPos) then
+                local nearModel, nearPos = FindActiveChestModelNear(chestPos, 16)
+                if nearModel then
+                    triggerObj = chestObj
+                    chestObj = nearModel
+                    chestPos = nearPos or chestPos
+                    isConfirmed = true
+                elseif HasVisibleChestGeometry(chestObj) then
+                    isConfirmed = true
+                else
+                    MarkChestVisited(chestObj, chestPos, 150)
+                    return "EMPTY_STREAMED"
+                end
+            end
         end
 
         local startBeli = GetCurrentBeli()
@@ -1470,7 +1718,7 @@ do
         local rubberbandHits = 0
         local holdOffset = Vector3.new(0, 0.35, 0)
         local started = tick()
-        local alreadyOpenedAbort = false
+        local abortReason = nil
 
         isChestTweening = not arrived
         isChestTouching = arrived
@@ -1549,12 +1797,48 @@ do
                 if GetCurrentBeli() > startBeli or CheckTool("Fist of Darkness") then
                     DisconnectChestLoopOnly()
                     MarkChestVisited(chestObj, chestPos, 240)
+                    if triggerObj then MarkChestVisited(triggerObj, chestPos, 240) end
                     return true
                 end
 
-                if curDist <= 50 and curDist > radius + 2 and IsChestUnavailable(chestObj, chestPos, true) then
-                    alreadyOpenedAbort = true
+                if triggerObj and not IsTaggedNodeActive(triggerObj) then
+                    abortReason = "EMPTY_STREAMED"
                     break
+                end
+
+                if isConfirmed then
+                    if not chestObj.Parent or IsInstanceDisabledChest(chestObj) or not HasVisibleChestGeometry(chestObj) then
+                        abortReason = "EMPTY_STREAMED"
+                        break
+                    end
+                else
+                    if not IsTaggedNodeActive(chestObj) then
+                        abortReason = "EMPTY_STREAMED"
+                        break
+                    end
+
+                    -- Nếu trên đường bay có rương 3D thật vừa stream vào gần hơn hẳn mục tiêu xa -> rẽ ngay vào rương thật
+                    if curDist > MIDAIR_VERIFY_RADIUS and HasConfirmedChestCloserThan(root.Position, math.min(curDist - 45, 300)) then
+                        DisconnectChestLoopOnly()
+                        return "DIVERT"
+                    end
+
+                    -- Vừa bay vào vùng render rương (<= 80 studs) là kiểm tra mô hình 3D ngay trên không, không đáp xuống đất trống
+                    if curDist <= MIDAIR_VERIFY_RADIUS then
+                        RefreshChestModelsFlag()
+                        local nearModel, nearPos = FindActiveChestModelNear(chestPos, 16)
+                        if nearModel then
+                            triggerObj = chestObj
+                            chestObj = nearModel
+                            chestPos = nearPos or chestPos
+                            isConfirmed = true
+                        elseif HasVisibleChestGeometry(chestObj) then
+                            isConfirmed = true
+                        elseif ChestModelsEverSeen then
+                            abortReason = "EMPTY_STREAMED"
+                            break
+                        end
+                    end
                 end
 
                 if rubberbandHits >= 3 then
@@ -1565,9 +1849,15 @@ do
             until arrived or not chestObj or not chestObj.Parent or IsDied(Character) or getgenv().SanguineEnabled == false or tick() - started >= timeout
         end
 
-        if alreadyOpenedAbort or IsDied(Character) or getgenv().SanguineEnabled == false then
+        if abortReason == "EMPTY_STREAMED" then
             DisconnectChestLoopOnly()
-            MarkChestVisited(chestObj, chestPos, 180)
+            MarkChestVisited(chestObj, chestPos, 150)
+            if triggerObj then MarkChestVisited(triggerObj, chestPos, 150) end
+            return "EMPTY_STREAMED"
+        end
+
+        if IsDied(Character) or getgenv().SanguineEnabled == false then
+            DisconnectChestLoopOnly()
             return false
         end
 
@@ -1579,13 +1869,30 @@ do
                 return "RUBBERBAND"
             end
             MarkChestVisited(chestObj, chestPos, 160)
+            if triggerObj then MarkChestVisited(triggerObj, chestPos, 160) end
             return false
         end
 
+        if not isConfirmed then
+            RefreshChestModelsFlag()
+            local nearModel, nearPos = FindActiveChestModelNear(chestPos, 16)
+            if nearModel then
+                triggerObj = chestObj
+                chestObj = nearModel
+                chestPos = nearPos or chestPos
+                isConfirmed = true
+            elseif ChestModelsEverSeen and not HasVisibleChestGeometry(chestObj) then
+                DisconnectChestLoopOnly()
+                MarkChestVisited(chestObj, chestPos, 150)
+                if triggerObj then MarkChestVisited(triggerObj, chestPos, 150) end
+                return "EMPTY_STREAMED"
+            end
+        end
+
         if totalDist >= 360 then
-            task.wait(0.15)
+            task.wait(0.12)
         else
-            task.wait(0.05)
+            task.wait(0.04)
         end
 
         if not arrived then
@@ -1594,7 +1901,7 @@ do
             return "RUBBERBAND"
         end
 
-        local touchDeadline = os.clock() + 1.05
+        local touchDeadline = os.clock() + 0.95
         local offsets = {
             Vector3.new(0, 0.25, 0),
             Vector3.new(0, -0.55, 0),
@@ -1613,22 +1920,22 @@ do
                 task.wait(0.3)
                 return "RUBBERBAND"
             end
-            if GetCurrentBeli() > startBeli or CheckTool("Fist of Darkness") or IsInstanceDisabledChest(chestObj) then
+            local triggerDone = triggerObj and not IsTaggedNodeActive(triggerObj)
+            if GetCurrentBeli() > startBeli
+                or CheckTool("Fist of Darkness")
+                or triggerDone
+                or IsInstanceDisabledChest(chestObj)
+                or (isConfirmed and not HasVisibleChestGeometry(chestObj)) then
                 DisconnectChestLoopOnly()
                 MarkChestVisited(chestObj, chestPos, 240)
-                return true
-            end
-            local nearModel = FindNearbyChestModel(chestPos)
-            if nearModel and IsInstanceDisabledChest(nearModel) then
-                DisconnectChestLoopOnly()
-                MarkChestVisited(chestObj, chestPos, 240)
+                if triggerObj then MarkChestVisited(triggerObj, chestPos, 240) end
                 return true
             end
 
             step = (step % #offsets) + 1
             chestPos = ExtractChestPosition(chestObj) or chestPos
             holdOffset = offsets[step]
-            TouchChest(chestObj, chestPos)
+            TouchChest(chestObj, chestPos, triggerObj)
             task.wait(0.06)
         end
 
@@ -1637,6 +1944,7 @@ do
         local collected = GetCurrentBeli() > startBeli
             or CheckTool("Fist of Darkness")
             or not chestObj.Parent
+            or (triggerObj and not IsTaggedNodeActive(triggerObj))
             or IsInstanceDisabledChest(chestObj)
 
         if not collected then
@@ -1649,6 +1957,7 @@ do
         end
 
         MarkChestVisited(chestObj, chestPos, collected and 240 or 160)
+        if triggerObj then MarkChestVisited(triggerObj, chestPos, collected and 240 or 160) end
         return collected
     end
 end
@@ -2161,6 +2470,7 @@ local function FarmBeli()
     local getValidChests = getgenv().__SanguineGetValidChests
     local sessionCollected = 0
     local consecutiveSkips = 0
+    local midairDiverts = 0
 
     while getgenv().SanguineEnabled ~= false
         and all < maxChests
@@ -2177,8 +2487,10 @@ local function FarmBeli()
         end
 
         local targetChest = chests[1]
+        local modeTag = targetChest.confirmed and "Active Chest" or "Next Chest"
         local labelText = string.format(
-            "Collect Chests | Tween Chest | Collected: %d/%d/%d Chests (Left: %d)",
+            "Collect Chests | %s | Collected: %d/%d/%d Chests (Left: %d)",
+            modeTag,
             sessionCollected,
             all,
             maxChests,
@@ -2203,13 +2515,20 @@ local function FarmBeli()
             sessionCollected = sessionCollected + 1
             all = all + 1
             consecutiveSkips = 0
+            midairDiverts = 0
+        elseif collected == "DIVERT" or collected == "EMPTY_STREAMED" then
+            midairDiverts = midairDiverts + 1
+            if midairDiverts >= 45 then
+                break
+            end
+            task.wait()
         elseif collected == "RUBBERBAND" then
             SetText("Server rollback detected -> Tự hạ tốc độ chống giật lùi...")
             task.wait(0.2)
         else
             consecutiveSkips = consecutiveSkips + 1
-            SetText("Skip Opened/Ghost Chest (" .. tostring(consecutiveSkips) .. ")")
-            if consecutiveSkips >= 12 then
+            SetText("Skip Opened Chest (" .. tostring(consecutiveSkips) .. ")")
+            if consecutiveSkips >= 10 then
                 break
             end
         end
@@ -2217,12 +2536,12 @@ local function FarmBeli()
         if all >= maxChests then
             break
         end
-        task.wait(0.05)
+        task.wait(0.03)
     end
 
     CancelChestTween()
     if not CheckTool("Fist of Darkness") and not CheckMonster("Darkbeard") and getgenv().SanguineEnabled ~= false then
-        SetText(all >= maxChests and "Max Chests reached -> Hopping Server..." or "Hết rương hợp lệ -> Hopping Server...")
+        SetText(all >= maxChests and "Max Chests reached -> Hopping Server..." or "Hết rương hiện diện -> Hopping Server...")
         all = 0
         if type(getgenv().__SanguineResetChestCache) == "function" then
             getgenv().__SanguineResetChestCache()
