@@ -4,8 +4,8 @@ local DefaultSettings = {
     ["Timestamp"] = 20,
     ["Enabled"] = true,
     ["Toggle Key"] = "RightControl",
-    ["Tween Speed"] = 350,
-    ["Instant Teleport Distance"] = 260,
+    ["Tween Speed"] = 280,
+    ["Instant Teleport Distance"] = 25,
     ["Farm"] = {
         ["Vampire Fang"] = true,
         ["Demonic Wisp"] = true,
@@ -13,8 +13,8 @@ local DefaultSettings = {
     },
     ["Max Chests"] = 40,
     ["Skip Chest Delay"] = 1.0,
-    ["Chest Tween Speed"] = 350,
-    ["Chest Touch Radius"] = 4.5,
+    ["Chest Tween Speed"] = 280,
+    ["Chest Touch Radius"] = 4.0,
     ["Black Screen"] = false,
     ["Katakuri Progress"] = 70,
     ["Blacklist"] = {""},
@@ -51,7 +51,6 @@ for k, v in pairs(DefaultSettings) do
     end
 end
 
--- Xóa cấu hình TP Bypass cũ nếu còn lưu trong phiên chạy trước và nâng tốc độ bay mới
 for _, legacyKey in ipairs({
     "TP Bypass",
     "TP Bypass Distance",
@@ -68,14 +67,17 @@ getgenv().KaitunBypassState = nil
 if tonumber(getgenv().Settings["Raid Fruit Max Value"]) == nil or tonumber(getgenv().Settings["Raid Fruit Max Value"]) == 1000000 then
     getgenv().Settings["Raid Fruit Max Value"] = 2000000
 end
-if (tonumber(getgenv().Settings["Tween Speed"]) or 0) <= 215 then
-    getgenv().Settings["Tween Speed"] = 350
+if (tonumber(getgenv().Settings["Tween Speed"]) or 0) > 300 or (tonumber(getgenv().Settings["Tween Speed"]) or 0) <= 200 then
+    getgenv().Settings["Tween Speed"] = 280
 end
-if (tonumber(getgenv().Settings["Chest Tween Speed"]) or 0) <= 325 then
-    getgenv().Settings["Chest Tween Speed"] = 350
+if (tonumber(getgenv().Settings["Chest Tween Speed"]) or 0) > 300 or (tonumber(getgenv().Settings["Chest Tween Speed"]) or 0) <= 200 then
+    getgenv().Settings["Chest Tween Speed"] = 280
+end
+if (tonumber(getgenv().Settings["Instant Teleport Distance"]) or 260) > 35 then
+    getgenv().Settings["Instant Teleport Distance"] = 25
 end
 if (tonumber(getgenv().Settings["Chest Touch Radius"]) or 8) > 6 then
-    getgenv().Settings["Chest Touch Radius"] = 4.5
+    getgenv().Settings["Chest Touch Radius"] = 4.0
 end
 
 if getgenv().AutoTradeBones == nil then getgenv().AutoTradeBones = true end
@@ -897,9 +899,38 @@ local function HasCharacterOrBackpackItem(name)
         or (backpack and backpack:FindFirstChild(name) ~= nil)
 end
 
-local SetFlightStabilizer
+local SetFlightStabilizer, GetSafeFlightSpeed, RegisterServerRubberband
 do
     local activeHolder = nil
+    local SessionShortCap = 285
+    local SessionMedCap = 250
+    local SessionLongCap = 225
+    local LastDownshiftAt = 0
+
+    GetSafeFlightSpeed = function(totalDist, requestedSpeed)
+        local req = math.max(tonumber(requestedSpeed) or 280, 140)
+        if getgenv().Settings["Disable Anti Rubberband Clamp"] == true then
+            return req
+        end
+        if totalDist <= 360 then
+            return math.min(req, SessionShortCap)
+        elseif totalDist <= 950 then
+            return math.min(req, SessionMedCap)
+        else
+            return math.min(req, SessionLongCap)
+        end
+    end
+
+    RegisterServerRubberband = function()
+        local now = os.clock()
+        if now - LastDownshiftAt < 1.2 then
+            return
+        end
+        LastDownshiftAt = now
+        SessionShortCap = math.max(SessionShortCap - 15, 220)
+        SessionMedCap = math.max(SessionMedCap - 20, 205)
+        SessionLongCap = math.max(SessionLongCap - 15, 195)
+    end
 
     SetFlightStabilizer = function(root, enabled)
         if not enabled then
@@ -943,8 +974,25 @@ local CancelChestTween, TouchChest, TweenChest
 local IsAnyChestFlightActive = function() return false end
 
 do
-    local activeTweenGoal = nil
-    local lastInstantSnapAt = 0
+    local activeGoalCF = nil
+    local currentFlightPos = nil
+    local lastWrittenPos = nil
+    local totalFlightDist = 0
+    local pauseFlightUntil = 0
+
+    local function ComputeNextFlightStep(curPos, goalPos, totalDist, step)
+        local horizDist = Vector2.new(goalPos.X - curPos.X, goalPos.Z - curPos.Z).Magnitude
+        local steerTarget = goalPos
+        if totalDist >= 450 and horizDist > 110 and curPos.Y < 45 and goalPos.Y < 90 then
+            steerTarget = Vector3.new(goalPos.X, math.max(goalPos.Y, 38), goalPos.Z)
+        end
+        local vec = steerTarget - curPos
+        local dist = vec.Magnitude
+        if dist <= math.max(step, 3.0) then
+            return goalPos, (goalPos - curPos).Magnitude <= math.max(step, 3.5)
+        end
+        return curPos + (vec / dist) * step, false
+    end
 
     local function StopMainTweenOnly()
         if tween then pcall(function() tween:Cancel() end) tween = nil end
@@ -954,7 +1002,11 @@ do
             local ghost = workspace:FindFirstChild("TweenGhost")
             if ghost then ghost:Destroy() end
         end)
-        activeTweenGoal = nil
+        activeGoalCF = nil
+        currentFlightPos = nil
+        lastWrittenPos = nil
+        totalFlightDist = 0
+        pauseFlightUntil = 0
         isTweening = false
         if not IsAnyChestFlightActive() then
             SetFlightStabilizer(HumanoidRootPart, false)
@@ -994,23 +1046,44 @@ do
         local movingSelf = (target == nil or target == root)
         target = movingSelf and root or target
 
-        local offsetCF = (target ~= root) and CFrame.new(0, 30, 0) or CFrame.new(0, 2.5, 0)
-        local finalGoalCF = targetCFrame * offsetCF
-
-        if isTweening then
-            if activeTweenGoal and (activeTweenGoal - finalGoalCF.Position).Magnitude <= 8 then
-                return
-            end
+        if target ~= root then
             StopMainTweenOnly()
+            isTweening = true
+            local distance = (targetCFrame.Position - target.Position).Magnitude
+            local speed = math.max(tonumber(getgenv().Settings["Tween Speed"]) or 280, 140)
+            local finalGoalCF = targetCFrame * CFrame.new(0, 30, 0)
+            pathPart = Instance.new("Part", workspace)
+            pathPart.Name = "TweenGhost"
+            pathPart.Transparency = 1
+            pathPart.Anchored = true
+            pathPart.CanCollide = false
+            pathPart.CFrame = target.CFrame
+            pathPart.Size = Vector3.new(4, 4, 4)
+
+            local currentTween = TweenService:Create(
+                pathPart,
+                TweenInfo.new(math.max(distance / speed, 0.05), Enum.EasingStyle.Linear),
+                { CFrame = finalGoalCF }
+            )
+            tween = currentTween
+            connection = RunService.Heartbeat:Connect(function()
+                if target and target.Parent and pathPart and pathPart.Parent then
+                    pcall(function() target.CFrame = pathPart.CFrame end)
+                end
+            end)
+            currentTween.Completed:Connect(function()
+                if tween == currentTween then StopMainTweenOnly() end
+            end)
+            currentTween:Play()
+            return
         end
 
-        local distance = (targetCFrame.Position - target.Position).Magnitude
-        local snapRadius = tonumber(getgenv().Settings["Instant Teleport Distance"]) or 260
+        local finalGoalCF = targetCFrame * CFrame.new(0, 2.5, 0)
+        local distance = (finalGoalCF.Position - root.Position).Magnitude
+        local snapRadius = math.clamp(tonumber(getgenv().Settings["Instant Teleport Distance"]) or 25, 8, 35)
 
-        if target == root and distance <= snapRadius and (os.clock() - lastInstantSnapAt >= 0.35 or distance <= 45) then
-            if distance > 45 then
-                lastInstantSnapAt = os.clock()
-            end
+        if distance <= snapRadius then
+            StopMainTweenOnly()
             pcall(function()
                 currentHumanoid.Sit = false
                 root.AssemblyLinearVelocity = Vector3.zero
@@ -1020,55 +1093,72 @@ do
             return
         end
 
-        isTweening = true
-        activeTweenGoal = finalGoalCF.Position
-        local speed = math.max(tonumber(getgenv().Settings["Tween Speed"]) or 350, 120)
-
-        if target == root then
-            SetFlightStabilizer(root, true)
+        if isTweening and connection then
+            if activeGoalCF and (activeGoalCF.Position - finalGoalCF.Position).Magnitude > 4 then
+                activeGoalCF = finalGoalCF
+                totalFlightDist = math.max(totalFlightDist, (finalGoalCF.Position - root.Position).Magnitude)
+            end
+            return
         end
 
-        pathPart = Instance.new("Part", workspace)
-        pathPart.Name = "TweenGhost"
-        pathPart.Transparency = 1
-        pathPart.Anchored = true
-        pathPart.CanCollide = false
-        pathPart.CFrame = target.CFrame
-        pathPart.Size = Vector3.new(4, 4, 4)
+        StopMainTweenOnly()
+        isTweening = true
+        activeGoalCF = finalGoalCF
+        currentFlightPos = root.Position
+        lastWrittenPos = currentFlightPos
+        totalFlightDist = distance
+        SetFlightStabilizer(root, true)
 
-        local currentTween = TweenService:Create(
-            pathPart,
-            TweenInfo.new(math.max(distance / speed, 0.04), Enum.EasingStyle.Linear),
-            { CFrame = finalGoalCF }
-        )
-        tween = currentTween
-
-        connection = RunService.Heartbeat:Connect(function()
-            if target and target.Parent and pathPart and pathPart.Parent then
-                pcall(function()
-                    if target == root then
-                        currentHumanoid.Sit = false
-                        SetFlightStabilizer(root, true)
-                        root.AssemblyLinearVelocity = Vector3.zero
-                        root.AssemblyAngularVelocity = Vector3.zero
-                    end
-                    target.CFrame = pathPart.CFrame
-                end)
-            end
-        end)
-
-        currentTween.Completed:Connect(function()
-            if tween == currentTween then
+        connection = RunService.Heartbeat:Connect(function(dt)
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not char or not hum or hum.Health <= 0 or not hrp or not activeGoalCF or getgenv().SanguineEnabled == false then
                 StopMainTweenOnly()
+                return
             end
-        end)
 
-        currentTween:Play()
+            if lastWrittenPos and (hrp.Position - lastWrittenPos).Magnitude > 90 then
+                RegisterServerRubberband()
+                currentFlightPos = hrp.Position
+                lastWrittenPos = currentFlightPos
+                totalFlightDist = math.max(totalFlightDist, (activeGoalCF.Position - currentFlightPos).Magnitude)
+                pauseFlightUntil = os.clock() + 0.38
+            end
+
+            SetFlightStabilizer(hrp, true)
+            hum.Sit = false
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+
+            if os.clock() < pauseFlightUntil then
+                hrp.CFrame = CFrame.new(currentFlightPos) * activeGoalCF.Rotation
+                lastWrittenPos = currentFlightPos
+                return
+            end
+
+            local goalPos = activeGoalCF.Position
+            local rawSpeed = tonumber(getgenv().Settings["Tween Speed"]) or 280
+            local speed = GetSafeFlightSpeed(totalFlightDist, rawSpeed)
+            local step = speed * math.min(dt, 0.045)
+
+            local nextPos, reached = ComputeNextFlightStep(currentFlightPos, goalPos, totalFlightDist, step)
+            if reached then
+                hrp.CFrame = activeGoalCF
+                lastWrittenPos = goalPos
+                StopMainTweenOnly()
+                return
+            end
+
+            currentFlightPos = nextPos
+            lastWrittenPos = nextPos
+            hrp.CFrame = CFrame.new(nextPos) * activeGoalCF.Rotation
+        end)
     end
 end
 
 do
-    local chestTween, chestConnection, chestGhost = nil, nil, nil
+    local chestConnection = nil
     local isChestTweening, isChestTouching = false, false
     local VisitedChestObjects = setmetatable({}, { __mode = "k" })
     local VisitedChestGrid = {}
@@ -1299,21 +1389,17 @@ do
         return list
     end
 
-    CancelChestTween = function()
-        if chestTween then
-            pcall(function() chestTween:Cancel() end)
-            chestTween = nil
-        end
+    local function DisconnectChestLoopOnly()
         if chestConnection then
             pcall(function() chestConnection:Disconnect() end)
             chestConnection = nil
         end
-        if chestGhost then
-            pcall(function() chestGhost:Destroy() end)
-            chestGhost = nil
-        end
         isChestTweening = false
         isChestTouching = false
+    end
+
+    CancelChestTween = function()
+        DisconnectChestLoopOnly()
         if not isTweening then
             SetFlightStabilizer(HumanoidRootPart, false)
         end
@@ -1355,7 +1441,7 @@ do
         end
 
         local startBeli = GetCurrentBeli()
-        CancelChestTween()
+        DisconnectChestLoopOnly()
         Tween(false)
 
         local _, humanoid, root = RefreshCharacter(3)
@@ -1370,57 +1456,98 @@ do
         humanoid.Sit = false
         SetFlightStabilizer(root, true)
 
-        local speed = math.max(tonumber(getgenv().Settings["Chest Tween Speed"]) or 350, 140)
-        local radius = math.clamp(tonumber(getgenv().Settings["Chest Touch Radius"]) or 4.5, 2.5, 7)
-        local targetCFrame = CFrame.new(chestPos + Vector3.new(0, 0.35, 0))
-        local distance = (root.Position - targetCFrame.Position).Magnitude
-        local timeout = math.max(distance / speed + (tonumber(getgenv().Settings["Skip Chest Delay"]) or 1.0) + 1.5, 2.2)
+        local rawSpeed = tonumber(getgenv().Settings["Chest Tween Speed"]) or 280
+        local radius = math.clamp(tonumber(getgenv().Settings["Chest Touch Radius"]) or 4.0, 2.5, 6.0)
+        local goalPos = chestPos + Vector3.new(0, 0.35, 0)
+        local totalDist = (root.Position - goalPos).Magnitude
+        local safeSpeed = GetSafeFlightSpeed(totalDist, rawSpeed)
+        local timeout = math.max(totalDist / math.max(safeSpeed, 175) + (tonumber(getgenv().Settings["Skip Chest Delay"]) or 1.0) + 4.5, 3.5)
+
+        local currentPos = root.Position
+        local lastWrittenPos = currentPos
+        local pauseUntil = 0
+        local arrived = (totalDist <= 10)
+        local rubberbandHits = 0
+        local holdOffset = Vector3.new(0, 0.35, 0)
         local started = tick()
         local alreadyOpenedAbort = false
 
-        if distance > 40 then
-            chestGhost = Instance.new("Part")
-            chestGhost.Name = "ChestTweenGhost"
-            chestGhost.Transparency = 1
-            chestGhost.Anchored = true
-            chestGhost.CanCollide = false
-            chestGhost.Size = Vector3.new(4, 4, 4)
-            chestGhost.CFrame = root.CFrame
-            chestGhost.Parent = workspace
+        isChestTweening = not arrived
+        isChestTouching = arrived
 
-            isChestTweening = true
-            chestTween = TweenService:Create(
-                chestGhost,
-                TweenInfo.new(math.max(distance / speed, 0.04), Enum.EasingStyle.Linear),
-                {CFrame = targetCFrame}
-            )
+        chestConnection = RunService.Heartbeat:Connect(function(dt)
+            if not root or not root.Parent or not humanoid or humanoid.Health <= 0 then
+                return
+            end
 
-            chestConnection = RunService.Heartbeat:Connect(function()
-                if not chestGhost or not root or not root.Parent then
-                    return
-                end
-                pcall(function()
-                    SetFlightStabilizer(root, true)
-                    root.AssemblyLinearVelocity = Vector3.zero
-                    root.AssemblyAngularVelocity = Vector3.zero
-                    humanoid.Sit = false
-                    root.CFrame = chestGhost.CFrame
-                end)
-            end)
+            if lastWrittenPos and (root.Position - lastWrittenPos).Magnitude > 90 then
+                rubberbandHits = rubberbandHits + 1
+                RegisterServerRubberband()
+                currentPos = root.Position
+                lastWrittenPos = currentPos
+                totalDist = math.max(totalDist, (goalPos - currentPos).Magnitude)
+                arrived = false
+                isChestTweening = true
+                isChestTouching = false
+                pauseUntil = os.clock() + 0.4
+            end
 
-            chestTween:Play()
+            SetFlightStabilizer(root, true)
+            humanoid.Sit = false
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
 
+            if os.clock() < pauseUntil then
+                root.CFrame = CFrame.new(currentPos)
+                lastWrittenPos = currentPos
+                return
+            end
+
+            if arrived then
+                local lockPos = chestPos + holdOffset
+                currentPos = lockPos
+                lastWrittenPos = lockPos
+                root.CFrame = CFrame.new(lockPos)
+                return
+            end
+
+            goalPos = chestPos + Vector3.new(0, 0.35, 0)
+            local horizDist = Vector2.new(goalPos.X - currentPos.X, goalPos.Z - currentPos.Z).Magnitude
+            local steerTarget = goalPos
+            if totalDist >= 450 and horizDist > 110 and currentPos.Y < 45 and goalPos.Y < 90 then
+                steerTarget = Vector3.new(goalPos.X, math.max(goalPos.Y, 38), goalPos.Z)
+            end
+
+            local toSteer = steerTarget - currentPos
+            local steerDist = toSteer.Magnitude
+            local remToGoal = (goalPos - currentPos).Magnitude
+            local activeSpeed = GetSafeFlightSpeed(totalDist, rawSpeed)
+            local step = activeSpeed * math.min(dt, 0.045)
+
+            if remToGoal <= math.max(step, radius * 0.75) then
+                arrived = true
+                isChestTweening = false
+                isChestTouching = true
+                currentPos = goalPos
+                lastWrittenPos = goalPos
+                root.CFrame = CFrame.new(goalPos)
+                return
+            end
+
+            local nextPos = steerDist > 0.01 and (currentPos + (toSteer / steerDist) * step) or goalPos
+            currentPos = nextPos
+            lastWrittenPos = nextPos
+            root.CFrame = CFrame.new(nextPos)
+        end)
+
+        if not arrived then
             repeat
-                task.wait(0.04)
+                task.wait(0.05)
                 chestPos = ExtractChestPosition(chestObj) or chestPos
                 local curDist = (root.Position - chestPos).Magnitude
 
-                if curDist <= 12 then
-                    TouchChest(chestObj, chestPos)
-                end
-
                 if GetCurrentBeli() > startBeli or CheckTool("Fist of Darkness") then
-                    CancelChestTween()
+                    DisconnectChestLoopOnly()
                     MarkChestVisited(chestObj, chestPos, 240)
                     return true
                 end
@@ -1430,38 +1557,48 @@ do
                     break
                 end
 
-                if curDist <= radius then
-                    break
+                if rubberbandHits >= 3 then
+                    DisconnectChestLoopOnly()
+                    task.wait(0.35)
+                    return "RUBBERBAND"
                 end
-            until not chestObj or not chestObj.Parent or IsDied(Character) or getgenv().SanguineEnabled == false or tick() - started >= timeout
-
-            if chestTween then
-                pcall(function() chestTween:Cancel() end)
-                chestTween = nil
-            end
-            if chestConnection then
-                pcall(function() chestConnection:Disconnect() end)
-                chestConnection = nil
-            end
-            if chestGhost then
-                pcall(function() chestGhost:Destroy() end)
-                chestGhost = nil
-            end
-            isChestTweening = false
+            until arrived or not chestObj or not chestObj.Parent or IsDied(Character) or getgenv().SanguineEnabled == false or tick() - started >= timeout
         end
 
         if alreadyOpenedAbort or IsDied(Character) or getgenv().SanguineEnabled == false then
-            SetFlightStabilizer(root, false)
+            DisconnectChestLoopOnly()
             MarkChestVisited(chestObj, chestPos, 180)
             return false
         end
 
-        isChestTouching = true
-        local touchDeadline = os.clock() + 1.1
+        if not arrived then
+            DisconnectChestLoopOnly()
+            if (root.Position - chestPos).Magnitude > 80 then
+                RegisterServerRubberband()
+                task.wait(0.3)
+                return "RUBBERBAND"
+            end
+            MarkChestVisited(chestObj, chestPos, 160)
+            return false
+        end
+
+        if totalDist >= 360 then
+            task.wait(0.15)
+        else
+            task.wait(0.05)
+        end
+
+        if not arrived then
+            DisconnectChestLoopOnly()
+            task.wait(0.3)
+            return "RUBBERBAND"
+        end
+
+        local touchDeadline = os.clock() + 1.05
         local offsets = {
-            Vector3.new(0, 0.2, 0),
-            Vector3.new(0, -0.6, 0),
-            Vector3.new(0, 0.85, 0),
+            Vector3.new(0, 0.25, 0),
+            Vector3.new(0, -0.55, 0),
+            Vector3.new(0, 0.8, 0),
             Vector3.new(0.35, 0, -0.35),
             Vector3.new(-0.35, 0, 0.35),
         }
@@ -1471,42 +1608,45 @@ do
             if IsDied(Character) or not HumanoidRootPart or getgenv().SanguineEnabled == false then
                 break
             end
+            if not arrived then
+                DisconnectChestLoopOnly()
+                task.wait(0.3)
+                return "RUBBERBAND"
+            end
             if GetCurrentBeli() > startBeli or CheckTool("Fist of Darkness") or IsInstanceDisabledChest(chestObj) then
-                isChestTouching = false
-                if not isTweening then SetFlightStabilizer(HumanoidRootPart, false) end
+                DisconnectChestLoopOnly()
                 MarkChestVisited(chestObj, chestPos, 240)
                 return true
             end
             local nearModel = FindNearbyChestModel(chestPos)
             if nearModel and IsInstanceDisabledChest(nearModel) then
-                isChestTouching = false
-                if not isTweening then SetFlightStabilizer(HumanoidRootPart, false) end
+                DisconnectChestLoopOnly()
                 MarkChestVisited(chestObj, chestPos, 240)
                 return true
             end
 
             step = (step % #offsets) + 1
             chestPos = ExtractChestPosition(chestObj) or chestPos
-            pcall(function()
-                humanoid.Sit = false
-                SetFlightStabilizer(HumanoidRootPart, true)
-                HumanoidRootPart.AssemblyLinearVelocity = Vector3.zero
-                HumanoidRootPart.AssemblyAngularVelocity = Vector3.zero
-                HumanoidRootPart.CFrame = CFrame.new(chestPos + offsets[step])
-            end)
+            holdOffset = offsets[step]
             TouchChest(chestObj, chestPos)
             task.wait(0.06)
         end
 
-        isChestTouching = false
-        if not isTweening then
-            SetFlightStabilizer(HumanoidRootPart, false)
-        end
+        DisconnectChestLoopOnly()
 
         local collected = GetCurrentBeli() > startBeli
             or CheckTool("Fist of Darkness")
             or not chestObj.Parent
             or IsInstanceDisabledChest(chestObj)
+
+        if not collected then
+            task.wait(0.14)
+            if HumanoidRootPart and (HumanoidRootPart.Position - chestPos).Magnitude > 80 then
+                RegisterServerRubberband()
+                task.wait(0.25)
+                return "RUBBERBAND"
+            end
+        end
 
         MarkChestVisited(chestObj, chestPos, collected and 240 or 160)
         return collected
@@ -2059,10 +2199,13 @@ local function FarmBeli()
             return
         end
 
-        if collected then
+        if collected == true then
             sessionCollected = sessionCollected + 1
             all = all + 1
             consecutiveSkips = 0
+        elseif collected == "RUBBERBAND" then
+            SetText("Server rollback detected -> Tự hạ tốc độ chống giật lùi...")
+            task.wait(0.2)
         else
             consecutiveSkips = consecutiveSkips + 1
             SetText("Skip Opened/Ghost Chest (" .. tostring(consecutiveSkips) .. ")")
@@ -2077,6 +2220,7 @@ local function FarmBeli()
         task.wait(0.05)
     end
 
+    CancelChestTween()
     if not CheckTool("Fist of Darkness") and not CheckMonster("Darkbeard") and getgenv().SanguineEnabled ~= false then
         SetText(all >= maxChests and "Max Chests reached -> Hopping Server..." or "Hết rương hợp lệ -> Hopping Server...")
         all = 0
@@ -2746,7 +2890,6 @@ local function MoveResourceTo(target, radius)
     if not ResourceMoveTarget
         or (ResourceMoveTarget - targetCFrame.Position).Magnitude > 5
         or not isTweening then
-        Tween(false)
         ResourceMoveTarget = targetCFrame.Position
         Tween(targetCFrame)
     end
@@ -4244,8 +4387,8 @@ do
                     end
                 elseif mats.darkFragment < 2 then
                     if CheckSea(2) then
-                        Tween(false)
                         if CheckMonster("Darkbeard") then
+                            Tween(false)
                             MaterialFarmState.Active = false
                             MaterialFarmState.ZonePos = nil
                             for _, v2 in next, {workspace.Enemies, ReplicatedStorage} do
@@ -4268,7 +4411,6 @@ do
                             local summoner = arena and arena:FindFirstChild("Summoner")
                             local detection = summoner and summoner:FindFirstChild("Detection")
 
-                            Tween(false)
                             SetText("Farm Dark Fragment\nSpawn Darkbeard\n" .. FormatStatus(mats))
                             if detection and detection:IsA("BasePart") then
                                 Tween(detection.CFrame)
@@ -4303,7 +4445,6 @@ do
                                         end
                                     end
                                 else
-                                    Tween(false)
                                     local spawns = {}
                                     local worldOrigin = workspace:FindFirstChild("_WorldOrigin")
                                     local playerSpawns = worldOrigin and worldOrigin:FindFirstChild("PlayerSpawns")
