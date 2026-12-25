@@ -9501,6 +9501,7 @@ end
 -- Bị chặn thật: dựng một "bức tường" trước mũi thuyền. Bị chặn tiếp gần đó thì tường dài thêm
 function BoatNav.Block(pos, ang)
     local now, cs = tick(), BoatNav.cell
+    BoatNav.blocks = (BoatNav.blocks or 0) + 1
     local last = BoatNav.lastBlock
     if last and now - last.at < 150 and (last.pos - pos).Magnitude < 1200 then
         last.count, last.at, last.pos = last.count + 1, now, pos
@@ -9806,11 +9807,55 @@ function BoatNav.React(pos, ang, straight)
     return best, bestLen, BoatNav.frontLen
 end
 
+-- Lối ra cố định từ bến Tiki (bến quay mặt về hướng đông, mốc 8000m ở hướng tây nên phải vòng qua phía bắc đảo).
+-- Có thể đổi: getgenv().DojoTikiExit = { {x, z}, ... }
+BoatNav.exits = { { -15740, 400 }, { -15600, -50 }, { -15640, -620 }, { -16020, -1080 }, { -16700, -1250 }, { -17700, -1250 } }
+function BoatNav.Exit(boat, pos)
+    local list = type(getgenv().DojoTikiExit) == "table" and getgenv().DojoTikiExit or BoatNav.exits
+    if BoatNav.exitBoat ~= boat then
+        BoatNav.exitBoat, BoatNav.exitIdx, BoatNav.exitBlocks = boat, nil, BoatNav.blocks or 0
+        local last = list[#list]
+        if (pos.X + 16133) ^ 2 + (pos.Z - 433) ^ 2 < 450 ^ 2 then
+            BoatNav.exitIdx = 1
+        elseif pos.X > last[1] + 200 and (pos.X + 16206) ^ 2 + (pos.Z - 474) ^ 2 < 2300 ^ 2 then
+            -- Đang ở lưng chừng (ví dụ lên lái lại): vào tiếp từ điểm gần nhất
+            local bestD = 900 ^ 2
+            for i, p in ipairs(list) do
+                local d = (p[1] - pos.X) ^ 2 + (p[2] - pos.Z) ^ 2
+                if d < bestD then BoatNav.exitIdx, bestD = i, d end
+            end
+        end
+    end
+    local i = BoatNav.exitIdx
+    if not i then return nil end
+    -- Mắc đá 3 lần ở lối này thì bỏ, chuyển sang tự tìm đường
+    if (BoatNav.blocks or 0) - BoatNav.exitBlocks >= 3 then
+        BoatNav.exitIdx = nil
+        BoatNav.planUntil = tick() + 60
+        print("[THUYEN]", "Loi ra Tiki bi vuong -> tu tim duong")
+        return nil
+    end
+    while list[i] do
+        local p, nxt = list[i], list[i + 1]
+        local dx, dz = p[1] - pos.X, p[2] - pos.Z
+        local d = math.sqrt(dx * dx + dz * dz)
+        local passed = nxt and d < 500 and (dx * (nxt[1] - p[1]) + dz * (nxt[2] - p[2])) < 0
+        if d < 170 or passed then i = i + 1 else break end
+    end
+    if not list[i] then
+        BoatNav.exitIdx = nil
+        print("[THUYEN]", "Da ra khoi Tiki")
+        return nil
+    end
+    BoatNav.exitIdx = i
+    return math.atan2(list[i][2] - pos.Z, list[i][1] - pos.X)
+end
+
 -- Khi nào cần tính đường vòng dài: còn sát Tiki, bị vây kín, hoặc lách mãi không tiến được
 function BoatNav.Mode(pos, flat, len)
     local now = tick()
     local dealer = getgenv().DojoBoatDealerPos
-    if dealer and Vector3.new(pos.X - dealer.Position.X, 0, pos.Z - dealer.Position.Z).Magnitude < 2500 then return "plan" end
+    if dealer and pos.X > dealer.Position.X - 1300 and Vector3.new(pos.X - dealer.Position.X, 0, pos.Z - dealer.Position.Z).Magnitude < 2500 then return "plan" end
     if not BoatNav.bestAt or BoatNav.bestLeg ~= SailPath.leg or now - (BoatNav.modeAt or 0) > 5 then
         BoatNav.bestAt, BoatNav.bestLeft, BoatNav.bestLeg = now, flat, SailPath.leg
     elseif flat < BoatNav.bestLeft - 400 then
@@ -9865,8 +9910,9 @@ function BoatDrive.StepInput(boat, seat)
     BoatNav.boat = boat
     BoatNav.Scan()
     local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, math.atan2(flat.Z, flat.X))
-    local mode = BoatNav.Mode(pos, flat.Magnitude, reactLen)
-    local want = mode == "plan" and BoatNav.Heading(boat, pos, target) or reactAng
+    local exitAng = BoatNav.Exit(boat, pos)
+    local mode = exitAng and "exit" or BoatNav.Mode(pos, flat.Magnitude, reactLen)
+    local want = exitAng or mode == "plan" and BoatNav.Heading(boat, pos, target) or reactAng
     -- 12 giây mà gần như không đi được đâu: bỏ đường đang theo, chạy thẳng ra chỗ thoáng 7 giây
     if not BoatDrive.progAt or now - (BoatDrive.stepAt or 0) > 3 then
         BoatDrive.progAt, BoatDrive.progPos = now, pos
@@ -9890,7 +9936,8 @@ function BoatDrive.StepInput(boat, seat)
     if now - (BoatDrive.sayAt or 0) > 15 then
         BoatDrive.sayAt = now
         print("[THUYEN]", string.format("Lai %s: (%d, %d) con %d studs, lech %d do, %s", BoatDrive.mode, pos.X, pos.Z, flat.Magnitude,
-            math.deg(diff), mode == "react" and (BoatNav.side and "dang lach vat can" or "chay thang")
+            math.deg(diff), mode == "exit" and ("loi ra Tiki diem " .. BoatNav.exitIdx)
+                or mode == "react" and (BoatNav.side and "dang lach vat can" or "chay thang")
                 or BoatNav.path and ("di vong " .. #BoatNav.path .. " diem") or BoatNav.open and "di thang" or "CHUA CO DUONG"))
     end
 
@@ -9945,7 +9992,7 @@ function BoatDrive.StepInput(boat, seat)
         BoatDrive.aheadAt = now
         BoatDrive.ahead = BoatNav.Clear(pos.X, pos.Z, ang, 120, 480)
     end
-    local gas = back or escaping or (mode == "react" and frontLen >= 300) or (mode == "plan" and BoatDrive.ahead) or (now % 1.2) < 0.4 -- trước mũi có đá: nhấp ga để bẻ lái vòng hẹp
+    local gas = back or escaping or mode == "exit" or (mode == "react" and frontLen >= 300) or (mode == "plan" and BoatDrive.ahead) or (now % 1.2) < 0.4 -- trước mũi có đá: nhấp ga để bẻ lái vòng hẹp
 
     if BoatDrive.mode == "keys" then
         BoatLearn.Key("W", escapeAhead or (gas and not back))
