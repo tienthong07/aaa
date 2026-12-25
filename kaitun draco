@@ -19409,13 +19409,14 @@ local EnsureVolcanicMagnet
 
                                         SetTreeAimLockActive(true)
                                         local usedMobileTreeCast = false
-                                        if UserInputService.TouchEnabled and type(getgenv().DojoTriggerMobileSkill) == "function" then
+                                        local hasTrigger = type(getgenv().DojoTriggerMobileSkill) == "function"
+                                        if hasTrigger then
                                             lockTreeAim(false)
                                             usedMobileTreeCast = getgenv().DojoTriggerMobileSkill(tool, kInfo.str, 0.03, function()
                                                 lockTreeAim(false)
                                             end, aimTarget) == true
                                         end
-                                        if not usedMobileTreeCast and not UserInputService.TouchEnabled then
+                                        if not hasTrigger then
                                             lockTreeAim(true)
                                             local sentTreeKey = VirtualInputManager:SendKeyEvent(true, kInfo.code, false, game)
                                             if sentTreeKey then
@@ -19427,16 +19428,30 @@ local EnsureVolcanicMagnet
                                         end
                                         SetTreeAimLockActive(false)
 
+                                        local fired
                                         do
                                             local cdKey = tostring(tool.Name) .. "_" .. kInfo.str
                                             local enNow = enObj and tonumber(enObj.Value) or nil
-                                            local fired = usedMobileTreeCast or (enBefore and enNow and enNow < enBefore) or not UserInputService.TouchEnabled
+                                            fired = usedMobileTreeCast or (enBefore and enNow and enNow < enBefore) or not hasTrigger
                                             TreeSkillFiredAt[cdKey] = tick()
                                             TreeSkillCdUntil[cdKey] = tick() + (fired and (TREE_SKILL_CD[kInfo.str] or 6) or 0.8)
                                         end
-                                        skillsFiredOnTree = skillsFiredOnTree + 1
+                                        if fired then
+                                            skillsFiredOnTree = skillsFiredOnTree + 1
+                                            CombatState.treeDry = 0
+                                        else
+                                            CombatState.treeDry = (CombatState.treeDry or 0) + 1
+                                            if CombatState.treeDry >= 4 then
+                                                -- Bấm mãi không ra chiêu: cất vũ khí rồi cầm lại
+                                                CombatState.treeDry = 0
+                                                pcall(function() hum:UnequipTools() end)
+                                                task.wait(0.25)
+                                                pcall(function() hum:EquipTool(tool) end)
+                                                task.wait(0.3)
+                                            end
+                                        end
 
-                                        local checkEnd = tick() + 0.32
+                                        local checkEnd = tick() + (fired and 0.9 or 0.05)
                                         while tick() < checkEnd do
                                             if not IsTreeEntryIntact(targetEntry)
                                                 or CheckHunterScreenCompleted(true)
@@ -19468,6 +19483,7 @@ local EnsureVolcanicMagnet
                                     TreeFailStrikes[nearTree.model] = nil
                                     treesDestroyed = treesDestroyed + 1
                                     brokeAny = true
+                                    print("[CAY]", string.format("Vo cay %d: %s", treesDestroyed, nearTree.model:GetFullName()))
                                 end
                             end
                         end
@@ -19477,6 +19493,7 @@ local EnsureVolcanicMagnet
                         elseif not brokeAny then
                             local strikes = (TreeFailStrikes[tModel] or 0) + 1
                             TreeFailStrikes[tModel] = strikes
+                            print("[CAY]", string.format("Da danh %d chieu, cay chua vo: %s", skillsFiredOnTree, tModel:GetFullName()))
                             if strikes >= 2 then
                                 BrokenTreeCooldown[tModel] = tick() + 20
                                 TreeFailStrikes[tModel] = nil
@@ -23195,7 +23212,7 @@ local RunBlackBeltVolcano = (function()
         return disarmedAny
     end
 
-    local function TriggerMobileUseSkillButton(tool, keyStr, _holdSec, onHoldStepFn, aimVecOrFn)
+    CombatState.TapSkill = function(tool, keyStr, _holdSec, onHoldStepFn, aimVecOrFn)
         local useBtn, slotBtn, dedicatedRowUse = FindMobileUseButtonForSkill(tool, keyStr)
         if not useBtn and not slotBtn then return false end
 
@@ -23333,6 +23350,73 @@ local RunBlackBeltVolcano = (function()
             return false
         end
         return HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore)
+    end
+
+    -- Bấm phím Z/X/C như bàn phím (giữ đủ lâu để máy FPS thấp vẫn nhận)
+    CombatState.KeySkill = function(tool, keyStr, _, onStep, aim)
+        local kc = KEYCODE_BY_STR[tostring(keyStr or "")]
+        if not kc then return false end
+        pcall(function()
+            local x, y = Compute3DAimViewportXY(tool, aim)
+            VirtualInputManager:SendMouseMoveEvent(x, y, game)
+        end)
+        if type(onStep) == "function" then pcall(onStep) end
+        if not VirtualInputManager:SendKeyEvent(true, kc, false, game) then return false end
+        local untilAt, frames = tick() + 0.1, 0
+        repeat
+            task.wait()
+            frames = frames + 1
+            if type(onStep) == "function" then pcall(onStep) end
+        until tick() >= untilAt and frames >= 2
+        VirtualInputManager:SendKeyEvent(false, kc, false, game)
+        return true
+    end
+
+    -- Kích thẳng tín hiệu của nút Use / ô chiêu
+    CombatState.SignalSkill = function(tool, keyStr, _, onStep)
+        local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
+        local btn = useBtn or slotBtn
+        if not btn or not btn:IsA("GuiButton") then return false end
+        if type(onStep) == "function" then pcall(onStep) end
+        for _, n in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
+            pcall(function() SafeFireSignal(btn[n]) end)
+        end
+        return true
+    end
+
+    -- Ra chiêu: thử phím -> chạm nút -> tín hiệu nút, cách nào ra chiêu thật (tốn năng lượng / vào hồi chiêu) thì nhớ để dùng tiếp
+    local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onStep, aim)
+        local ways = { "KeySkill", "TapSkill", "SignalSkill" }
+        local ch = LocalPlayer.Character
+        local en = ch and ch:FindFirstChild("Energy")
+        local before = en and tonumber(en.Value) or nil
+        local good = CombatState.skillWay
+        local list = good and (CombatState.skillMiss or 0) < 3 and { good } or ways
+        for _, way in ipairs(list) do
+            local ok, sent = pcall(CombatState[way], tool, keyStr, holdSec, onStep, aim)
+            local endAt = tick() + (ok and sent and 0.6 or 0.05)
+            repeat
+                if HasMobileSkillConsumedOrStarted(tool, keyStr, before) then
+                    if CombatState.skillWay ~= way then
+                        print("[CHIEU]", string.format("%s [%s] ra chieu bang cach %s", tostring(tool.Name), tostring(keyStr), way))
+                    end
+                    CombatState.skillWay, CombatState.skillMiss = way, 0
+                    return true
+                end
+                if type(onStep) == "function" then pcall(onStep) end
+                task.wait(0.03)
+            until tick() >= endAt
+        end
+        CombatState.skillMiss = (CombatState.skillMiss or 0) + 1
+        if tick() - (CombatState.skillSayAt or 0) > 6 then
+            CombatState.skillSayAt = tick()
+            local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
+            local busy = ch and ch:FindFirstChild("Busy")
+            print("[CHIEU]", string.format("%s [%s] KHONG RA: nut Use %s, o chieu %s, Busy %s, nang luong %s, cam tren tay %s",
+                tostring(tool.Name), tostring(keyStr), useBtn and "co" or "khong", slotBtn and "co" or "khong",
+                tostring(busy and busy.Value), tostring(before), tostring(tool.Parent == ch)))
+        end
+        return false
     end
 
     getgenv().DojoTriggerMobileSkill = TriggerMobileUseSkillButton
