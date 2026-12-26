@@ -9868,8 +9868,135 @@ function BoatNav.Scan()
 end
 
 function BoatNav.Rock(ix, iz)
-    local c = BoatNav.rock[ix * 100003 + iz]
-    return c and tick() < c[2] and c[1] or 0
+    local key = ix * 100003 + iz
+    local c = BoatNav.rock[key]
+    local v = c and tick() < c[2] and c[1] or 0
+    local m = BoatNav.mapCells and BoatNav.mapCells[key]
+    return m and m > v and m or v
+end
+
+-- ---------- ĐỌC BẢN ĐỒ TRÊN LA BÀN ----------
+-- La bàn vẽ sẵn vách đá / đảo ở xa hơn tầm nhìn: đưa vào bản đồ để tính đường vòng từ sớm
+function BoatNav.CompassLog(text)
+    print("[LA BAN]", text)
+    if getgenv().DojoShip and getgenv().DojoShip.Log then getgenv().DojoShip.Log("La ban: " .. text) end
+end
+
+-- Tỉ lệ bản đồ -> thế giới. Trả về nil nếu không chắc (thà bỏ qua còn hơn dựng vách ảo)
+function BoatNav.CompassScale(cam, pos)
+    if math.abs(cam.X - pos.X) < 80 and math.abs(cam.Z - pos.Z) < 80 then return 1 end
+    if math.abs(pos.X) < 3000 or math.abs(pos.Z) < 1500 then return nil end
+    local a, b = cam.X / pos.X, cam.Z / pos.Z
+    if a > 0.0005 and a < 1 and b > 0 and math.abs(a - b) < a * 0.02 then return a end
+    return nil
+end
+
+function BoatNav.CompassDump(frame)
+    if BoatNav.mapDumped then return end
+    BoatNav.mapDumped = true
+    local n = 0
+    for _, o in ipairs(frame:GetDescendants()) do
+        n = n + 1
+        if n <= 45 then
+            local extra = ""
+            pcall(function()
+                if o:IsA("GuiObject") then
+                    extra = string.format(" (%d,%d) %dx%d xoay %d", o.AbsolutePosition.X, o.AbsolutePosition.Y, o.AbsoluteSize.X, o.AbsoluteSize.Y, o.Rotation)
+                elseif o:IsA("BasePart") then
+                    extra = string.format(" (%.1f, %.1f, %.1f) %.1fx%.1fx%.1f", o.Position.X, o.Position.Y, o.Position.Z, o.Size.X, o.Size.Y, o.Size.Z)
+                elseif o:IsA("Camera") then
+                    extra = string.format(" (%.1f, %.1f, %.1f) goc nhin %d", o.CFrame.X, o.CFrame.Y, o.CFrame.Z, o.FieldOfView)
+                end
+            end)
+            BoatNav.CompassLog(o.ClassName .. " " .. o.Name .. " < " .. (o.Parent and o.Parent.Name or "") .. extra)
+        end
+    end
+    BoatNav.CompassLog("tong " .. n .. " vat trong la ban")
+end
+
+function BoatNav.Compass(pos)
+    if getgenv().DojoCompassMap == false or BoatNav.mapOff or BoatNav.mapBusy or tick() - (BoatNav.mapAt or -99) < 6 then return end
+    BoatNav.mapAt, BoatNav.mapBusy = tick(), true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
+            local compass = main and main:FindFirstChild("Compass")
+            if not compass then return end
+            local view = compass:FindFirstChildWhichIsA("ViewportFrame", true)
+            local cam = view and view.CurrentCamera
+            if not cam then
+                BoatNav.CompassDump(compass)
+                return
+            end
+            local k = BoatNav.CompassScale(cam.CFrame.Position, pos)
+            if not k then
+                BoatNav.CompassDump(compass)
+                return
+            end
+            local rest, cells, n = BoatNav.Breather(2), {}, 0
+            local cs, seen = BoatNav.cell, BoatNav.mapSeen or {}
+            local now = {}
+            for _, p in ipairs(view:GetDescendants()) do
+                if p:IsA("BasePart") and p.Transparency < 0.95 then
+                    local cf, z = p.CFrame, p.Size / k
+                    local at = cf.Position / k
+                    local rx, ry, rz = cf.RightVector, cf.UpVector, cf.LookVector
+                    local ex = (math.abs(rx.X) * z.X + math.abs(ry.X) * z.Y + math.abs(rz.X) * z.Z) / 2
+                    local ez = (math.abs(rx.Z) * z.X + math.abs(ry.Z) * z.Y + math.abs(rz.Z) * z.Z) / 2
+                    local spot = math.floor(at.X / 40) * 100003 + math.floor(at.Z / 40)
+                    now[p] = spot
+                    -- Chỉ lấy vật đứng yên qua 2 lần đọc (bỏ mũi tên, thuyền, mặt nước), không lấy vật đang trùm lên thuyền
+                    if seen[p] == spot and math.max(ex, ez) > 15 and math.max(ex, ez) < 4000
+                        and not (math.abs(pos.X - at.X) < ex and math.abs(pos.Z - at.Z) < ez) then
+                        n = n + 1
+                        -- Hướng nằm ngang của khối (đủ đúng cho vách thẳng đứng)
+                        local a = math.atan2(rx.Z, rx.X)
+                        local c, sn = math.cos(a), math.sin(a)
+                        local flat = math.abs(ry.Y) > 0.7
+                        local hx, hz = flat and z.X / 2 or ex, flat and z.Z / 2 or ez
+                        if not flat then c, sn = 1, 0 end
+                        for ix = math.floor((at.X - ex - 240) / cs), math.ceil((at.X + ex + 240) / cs) do
+                            for iz = math.floor((at.Z - ez - 240) / cs), math.ceil((at.Z + ez + 240) / cs) do
+                                local dx, dz = ix * cs - at.X, iz * cs - at.Z
+                                local ax = math.max(math.abs(dx * c + dz * sn) - hx, 0)
+                                local az = math.max(math.abs(-dx * sn + dz * c) - hz, 0)
+                                local d = math.sqrt(ax * ax + az * az)
+                                if d < 230 then
+                                    local key, v = ix * 100003 + iz, d <= 60 and 2 or d <= 120 and 1.5 or 1
+                                    if (cells[key] or 0) < v then cells[key] = v end
+                                end
+                            end
+                            rest()
+                        end
+                    end
+                end
+            end
+            BoatNav.mapSeen = now
+            local first = BoatNav.mapCells == nil and n > 0
+            -- Thuyền đang ở giữa ô bị coi là đá: đọc sai tỉ lệ -> bỏ hẳn
+            if cells[math.floor(pos.X / cs + 0.5) * 100003 + math.floor(pos.Z / cs + 0.5)] == 2 then
+                BoatNav.mapWrong = (BoatNav.mapWrong or 0) + 1
+                if BoatNav.mapWrong >= 2 then
+                    BoatNav.mapOff, BoatNav.mapCells = true, nil
+                    BoatNav.CompassLog("vi tri khong khop -> khong dung ban do la ban")
+                    BoatNav.CompassDump(compass)
+                end
+                return
+            end
+            BoatNav.mapWrong = 0
+            if n > 0 then BoatNav.mapCells = cells end
+            if first then
+                BoatNav.path, BoatNav.at = nil, 0
+                BoatNav.CompassLog(string.format("doc duoc %d khoi tu ban do la ban (ti le %.4f)", n, k))
+            end
+        end)
+        if not ok then
+            BoatNav.mapErr = (BoatNav.mapErr or 0) + 1
+            if BoatNav.mapErr <= 2 then BoatNav.CompassLog("loi: " .. tostring(err)) end
+            if BoatNav.mapErr >= 5 then BoatNav.mapOff = true end
+        end
+        BoatNav.mapBusy = false
+    end)
 end
 
 -- 0: thoáng | 1: gần bờ | 1.5: sát bờ (chỉ đi khi hết lối) | 2: có vật cản
@@ -10169,6 +10296,38 @@ function BoatNav.Reach(pos, a, len)
 end
 
 -- Lái phản xạ: cứ chạy thẳng, vật cản vào tầm ~900 studs thì lách sang bên ít lệch nhất rồi về lại hướng cũ
+-- Nhìn xa 5.000 studs trên bản đồ (đá đã quét + la bàn): thấy vách chắn đường thì chếch mũi từ sớm, khỏi tới sát mới bẻ lái
+function BoatNav.FarLen(pos, a, lim)
+    local dx, dz, cs = math.cos(a), math.sin(a), BoatNav.cell
+    for d = 300, lim, cs do
+        if BoatNav.Rock(math.floor((pos.X + dx * d) / cs + 0.5), math.floor((pos.Z + dz * d) / cs + 0.5)) >= 1.5 then return d end
+    end
+    return lim
+end
+
+function BoatNav.Far(pos, straight, dist)
+    local now = tick()
+    if getgenv().DojoFarLook == false or dist < 900 then return straight end
+    if now - (BoatNav.farAt or -9) < 1.5 then return straight + (BoatNav.farOff or 0) end
+    BoatNav.farAt = now
+    local lim = math.min(dist, 5000)
+    local bestOff, bestCost = 0, math.huge
+    for i = 0, 36 do
+        local off = (i % 2 == 0 and 1 or -1) * math.ceil(i / 2) * math.rad(5)
+        local len = BoatNav.FarLen(pos, straight + off, lim)
+        local cost = math.abs(off) * 1.2 + (lim - len) / lim * 3
+        -- Đang vòng bên nào thì giữ bên đó
+        if BoatNav.farOff and BoatNav.farOff ~= 0 and off ~= 0 and (off > 0) ~= (BoatNav.farOff > 0) then cost = cost + 0.4 end
+        if cost < bestCost then bestOff, bestCost = off, cost end
+        if i == 0 and len >= lim then break end
+    end
+    if bestOff ~= 0 and (BoatNav.farOff or 0) == 0 then
+        print("[THUYEN]", string.format("Thay vach chan phia xa -> chech mui %d do", math.deg(bestOff)))
+    end
+    BoatNav.farOff = bestOff
+    return straight + bestOff
+end
+
 function BoatNav.React(pos, ang, straight)
     local now = tick()
     if now - (BoatNav.nearAt or 0) > 1 then
@@ -10373,7 +10532,8 @@ function BoatDrive.StepInput(boat, seat)
     local ang = math.atan2(look.Z, look.X) + (BoatLearn.fwdOf[boat] or 0)
     BoatNav.boat = boat
     BoatNav.Scan()
-    local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, math.atan2(flat.Z, flat.X))
+    BoatNav.Compass(pos)
+    local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, BoatNav.Far(pos, math.atan2(flat.Z, flat.X), flat.Magnitude))
     local exitAng = BoatNav.Exit(boat, pos)
     local mode = exitAng and "exit" or BoatNav.Mode(pos, flat.Magnitude, reactLen)
     local want = exitAng or mode == "plan" and BoatNav.Heading(boat, pos, target) or reactAng
@@ -10993,8 +11153,8 @@ function BoatDrive.Fight(boat, seat, stopFn)
         h.Sit = false
         h:ChangeState(Enum.HumanoidStateType.Jumping)
     until tick() >= leaveBy
-    local fromAt, endAt = tick(), tick() + 45
-    local bigAt, bigNow, kills = 0, false, 0
+    local fromAt, endAt = tick(), tick() + 75
+    local bigAt, bigNow, kills, dmgAt = 0, false, 0, tick()
     local function near(m)
         local hrp = m:FindFirstChild("HumanoidRootPart")
         return BoatDrive.SmallSeaMob(m) and hrp ~= nil and seat.Parent ~= nil and (hrp.Position - seat.Position).Magnitude < range + 100
@@ -11005,14 +11165,31 @@ function BoatDrive.Fight(boat, seat, stopFn)
         if seat.Parent and tick() - bigAt > 0.5 then
             bigAt, bigNow = tick(), BoatDrive.BigNear(seat.Position)
         end
-        return tick() > endAt or bigNow or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.35
+        return tick() > endAt or tick() - dmgAt > 30 or bigNow or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.35
             or (type(stopFn) == "function" and stopFn() == true)
     end
     CombatState.AbortIf = function(m, mh)
+        if m == cur and mh.Health < curHp - 0.1 then dmgAt = tick() end
         if m ~= cur or mh.Health < curHp - 0.1 then cur, curHp, hitAt = m, mh.Health, tick() end
-        if CombatState.NetStalled then hitAt = tick() end
-        return over() or tick() - hitAt > 5 or not near(m) -- đánh 5 giây không mất máu thì đổi con khác
+        if CombatState.NetStalled then hitAt, dmgAt = tick(), tick() end
+        return over() or tick() - hitAt > 8 or not near(m) -- đánh 8 giây không mất máu thì đổi con khác
     end
+    -- Cá bơi vòng quanh thuyền rất nhanh, bay theo thường không kịp: dính thẳng vào lưng nó từng khung hình
+    local stick = RunService.Heartbeat:Connect(function()
+        local hrp = cur and cur.Parent and cur:FindFirstChild("HumanoidRootPart")
+        local ch, root, h = cur and cur:FindFirstChildOfClass("Humanoid"), HumanoidRootPart(), Humanoid()
+        if not hrp or not ch or ch.Health <= 0 or not root or not h or h.Health <= 0 or h.Sit then return end
+        local at, v = hrp.Position, hrp.AssemblyLinearVelocity
+        if (at - root.Position).Magnitude > 420 then return end
+        -- Không ăn đòn thì đổi độ cao: 14 -> 20 -> 9
+        local step = math.floor(math.max(tick() - hitAt, 0) / 2) % 3
+        local high = h.Health / h.MaxHealth < 0.55 and 30 or step == 0 and 14 or step == 1 and 20 or 9
+        if v.Magnitude > 90 then v = v.Unit * 90 end
+        local y = math.max(at.Y + high, 9)
+        getgenv().__DojoSuppressWaterPadUntil = tick() + 1
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.new(Vector3.new(at.X + v.X * 0.08, y, at.Z + v.Z * 0.08 + 1), Vector3.new(at.X, y - 2, at.Z))
+    end)
     CombatState.HitPerSec = tonumber(getgenv().DojoFishRemotePerSec) or 240
     -- Vừa đánh thường vừa xả chiêu X, Z vào con đang đánh
     local fighting, casting = true, false
@@ -11070,7 +11247,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
             end
             return false
         end
-        while not over() and misses < 4 do
+        while not over() and misses < 10 do
             local mob = GetNearestMob(near)
             if mob then
                 quietAt = nil
@@ -11089,7 +11266,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
                     misses = 0
                 else
                     misses = misses + 1
-                    CombatState.IgnoreUntil[mob] = tick() + 2
+                    CombatState.IgnoreUntil[mob] = tick() + 0.6
                 end
             else
                 quietAt = quietAt or tick()
@@ -11099,6 +11276,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
         end
     end)
     fighting = false
+    stick:Disconnect()
     local castEnd = tick() + 1
     while casting and tick() < castEnd do task.wait(0.05) end
     CombatState.AbortIf = nil
@@ -11111,9 +11289,13 @@ function BoatDrive.Fight(boat, seat, stopFn)
     K4CancelMoveTween()
     if not ok then warn("[THUYEN] loi danh quai: " .. tostring(err)) end
     print("[THUYEN]", string.format("Diet %d ca con trong %d giay -> len lai lai", kills, tick() - fromAt))
+    if getgenv().DojoShip and getgenv().DojoShip.grinding then
+        getgenv().DojoShip.Log(string.format("Danh ca: thay %d, ha %d trong %d giay%s", count, kills, tick() - fromAt,
+            bigNow and " (dung vi co Terrorshark / Sea Beast gan)" or tick() > endAt and " (het gio)" or ""))
+    end
     if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
     -- Không hạ được con nào thì chạy một đoạn đã, tránh đứng yên cho nó cắn
-    BoatDrive.fightAfter = tick() + (kills > 0 and 2 or 20)
+    BoatDrive.fightAfter = tick() + (kills > 0 and 1 or (getgenv().DojoShip and getgenv().DojoShip.grinding) and 5 or 12)
     return true
 end
 
