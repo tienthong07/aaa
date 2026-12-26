@@ -9470,13 +9470,24 @@ local function BuyAndSitBoat(stopConditionFn)
         local before = {}
         for _, b in ipairs(BoatLearn.List(true)) do before[b] = true end
         local commf = CommF()
-        local buyAt = tick()
+        local buyAt, pickAt = tick(), nil
         if commf then
             pcall(function() commf:InvokeServer("SetSpawnPoint") end)
             local w = BoatLearn.Watch()
             w.moneyBefore = BoatLearn.Money()
+            local ship = getgenv().DojoShip
+            if ship and ship.UseGalleon() then
+                local okCall, at = pcall(ship.CallGalleon, before, dealerCF.Position)
+                if okCall and at then
+                    pickAt = at
+                elseif (HumanoidRootPart() and (HumanoidRootPart().Position - dealerCF.Position).Magnitude or 0) > 60 then
+                    SafeFlyTo(dealerCF, 350)
+                    K4CancelMoveTween()
+                end
+            end
             buyAt = tick()
             local okBuy, reply = pcall(function()
+                if pickAt then return "Galleon" end
                 return commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
             end)
             w.reply = okBuy and (tostring(reply) .. " (" .. typeof(reply) .. ")") or ("LOI: " .. tostring(reply))
@@ -9485,7 +9496,7 @@ local function BuyAndSitBoat(stopConditionFn)
         local deadline = tick() + 9
         repeat
             task.wait(0.25)
-            local b, s = BoatLearn.PickBought(before, dealerCF.Position, tick() - buyAt)
+            local b, s = BoatLearn.PickBought(before, pickAt or dealerCF.Position, tick() - buyAt)
             if b and s then
                 -- Game có thể tái dùng chiếc cũ vừa bị đánh dấu bỏ
                 BlacklistedBoats[b] = nil
@@ -9494,7 +9505,7 @@ local function BuyAndSitBoat(stopConditionFn)
                 BoatLearn.failBuys = 0
                 boat, seat = b, s
             elseif tick() - buyAt >= 2 then
-                seatless = BoatLearn.Seatless(dealerCF.Position)
+                seatless = BoatLearn.Seatless(pickAt or dealerCF.Position)
             end
         until (boat and seat) or seatless or tick() >= deadline
         BoatLearn.Unwatch()
@@ -10366,12 +10377,26 @@ function BoatNav.Gap(x, z)
     return best
 end
 
+-- Thuyền to hơn Guardian (Galleon) thì chừa khoảng cách với đá nhiều hơn
+function BoatNav.Wide()
+    local boat = BoatNav.boat
+    if BoatNav.wideOf ~= boat then
+        BoatNav.wideOf, BoatNav.wide = boat, 0
+        if boat and string.lower(boat.Name):find("galleon", 1, true) then
+            local ok, size = pcall(function() return boat:GetExtentsSize() end)
+            BoatNav.wide = ok and math.clamp(math.min(size.X, size.Z) / 2 - 15, 10, 35) or 20
+        end
+    end
+    return BoatNav.wide or 0
+end
+
 -- Đi theo góc a thì được bao xa trước khi thân thuyền chạm vật cản
 function BoatNav.Reach(pos, a, len)
     local cx, cz, cs = math.cos(a), math.sin(a), BoatNav.cell
+    local wide = BoatNav.Wide()
     for d = 60, len, 45 do
         local x, z = pos.X + cx * d, pos.Z + cz * d
-        if BoatNav.Gap(x, z) < (d < 150 and 42 or 62) then return d end
+        if BoatNav.Gap(x, z) < (d < 150 and 42 or 62) + wide then return d end
         if d % 90 < 45 then
             local ix, iz = math.floor(x / cs + 0.5), math.floor(z / cs + 0.5)
             if BoatNav.Marked(ix, iz) then return d end
@@ -33572,7 +33597,7 @@ local function StartLiveDojoUiSync()
 end
 
 -- ====== THỢ ĐÓNG THUYỀN (SHIPWRIGHT): học nghề, lên Blueprint Specialist III, tự sửa thuyền ======
--- Đang TẮT để test. Bật lại: getgenv().AutoShipwright = true
+-- Thứ tự: học nghề -> mua thuyền Galleon -> Plank Scavenger III -> Blueprint Specialist III. Tắt hẳn: getgenv().AutoShipwright = false
 -- Bọc trong hàm riêng: khối lệnh chính của file đã gần chạm giới hạn 200 biến cục bộ
 ;(function()
     local HttpService = game:GetService("HttpService")
@@ -33700,9 +33725,11 @@ end
     end
 
     -- Chọn câu trả lời khi nói chuyện với thầy dạy nghề
+    S.npcTitle, S.npcWord = "shipwright teacher", "shipwright"
     S.NO = { "nevermind", "never mind", "cancel", "goodbye", "bye", "reset", "respec", "refund", "leave", "forget", "not now", "hull mechanic", "heavy hammer" }
     S.WANT = {
         learn = { "shipwright", "learn", "accept", "quest", "claim", "purchase", "buy", "become", "yes", "sure", "begin", "start", "continue", "next", "okay", "ok" },
+        galleon = { "galleon", "craft", "build", "buy", "purchase", "spawn", "confirm", "yes", "sure", "ship", "boat", "continue", "next", "okay", "ok" },
         upgrade = { "TARGET", "upgrade", "abilit", "skill", "purchase", "buy", "confirm", "yes", "sure", "continue", "next", "okay", "ok" },
     }
     function S.Pick(options, goal, used)
@@ -33721,7 +33748,9 @@ end
                     if t == w or t:find("%f[%a]" .. w) then rank = r break end
                 end
                 rank = rank + (used[t] or 0) * 40
-                if not bestRank or rank < bestRank then best, bestRank = i, rank end
+                -- Crew Dealer: chỉ bấm nút liên quan tới thuyền, không đụng tới việc lập / rời băng
+                local skip = goal == "galleon" and (rank == 90 or t:find("create", 1, true) or t:find("disband", 1, true) or t:find("invite", 1, true))
+                if not skip and (not bestRank or rank < bestRank) then best, bestRank = i, rank end
             end
         end
         return best
@@ -33734,17 +33763,17 @@ end
         local old = main and main:FindFirstChild("Dialogue")
         if old and old.Visible then return old end
         local title = S.boxTitle
-        if title and title.Parent and S.OnScreen(title) and S.Text(title) == "shipwright teacher" then return S.box end
+        if title and title.Parent and S.OnScreen(title) and S.Text(title) == S.npcTitle then return S.box end
         S.boxTitle, S.box = nil, nil
         if not pg or tick() - (S.boxAt or -9) < 0.3 then return nil end
         S.boxAt = tick()
         for _, o in ipairs(pg:GetDescendants()) do
-            if (o:IsA("TextLabel") or o:IsA("TextButton")) and S.Text(o) == "shipwright teacher" and S.OnScreen(o) then
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and S.Text(o) == S.npcTitle and S.OnScreen(o) then
                 -- Đi ngược lên tới khung có thêm chữ khác ngoài dòng tên
                 local cur = o.Parent
                 while cur and cur ~= pg do
                     for _, x in ipairs(cur:GetDescendants()) do
-                        if x ~= o and (x:IsA("TextLabel") or x:IsA("TextButton")) and S.Text(x) ~= "" and S.Text(x) ~= "shipwright teacher" and S.Shown(x) then
+                        if x ~= o and (x:IsA("TextLabel") or x:IsA("TextButton")) and S.Text(x) ~= "" and S.Text(x) ~= S.npcTitle and S.Shown(x) then
                             S.boxTitle, S.box = o, cur
                             if S.boxLogged ~= cur:GetFullName() then
                                 S.boxLogged = cur:GetFullName()
@@ -33814,7 +33843,7 @@ end
         if not dlg then return nil end
         local groups, order, loose = {}, {}, {}
         for _, o in ipairs(dlg:GetDescendants()) do
-            if (o:IsA("TextButton") or o:IsA("TextLabel")) and tostring(o.Text) ~= "" and S.Shown(o) and S.Text(o) ~= "shipwright teacher" then
+            if (o:IsA("TextButton") or o:IsA("TextLabel")) and tostring(o.Text) ~= "" and S.Shown(o) and S.Text(o) ~= S.npcTitle then
                 local btn = o:IsA("TextButton") and o or o:FindFirstAncestorWhichIsA("GuiButton")
                 if btn and not btn:IsDescendantOf(dlg) then btn = nil end
                 if not btn then
@@ -33876,7 +33905,7 @@ end
     function S.FindTeacher()
         for _, c in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
             for _, n in ipairs(c:GetChildren()) do
-                if string.lower(n.Name):find("shipwright", 1, true) then return n end
+                if string.lower(n.Name):find(S.npcWord, 1, true) then return n end
             end
         end
         return nil
@@ -33892,8 +33921,8 @@ end
 
     -- Ghi nội dung hội thoại của thầy ra log (1 lần) để biết đúng chữ trong game
     function S.DumpDialogue(name, data)
-        if S.dlgDumped then return end
-        S.dlgDumped = true
+        if S.dlgDumped == name then return end
+        S.dlgDumped = name
         local n, seen = 0, {}
         local function walk(v, path, depth)
             if n >= 70 or depth > 7 then return end
@@ -33924,7 +33953,7 @@ end
             local name, data = npc.Name, list[npc.Name]
             if data == nil then
                 for k, v in pairs(list) do
-                    if string.lower(tostring(k)):gsub("%s", ""):find("shipwright", 1, true) then name, data = tostring(k), v break end
+                    if string.lower(tostring(k)):gsub("%s", ""):find((S.npcWord:gsub("%s", "")), 1, true) then name, data = tostring(k), v break end
                 end
             end
             if data == nil then error("khong co hoi thoai ten " .. npc.Name) end
@@ -34088,9 +34117,9 @@ end
 
     -- Tới gặp thầy dạy, nói chuyện theo mục tiêu. Trả về: "no_npc" / "no_dialogue" / toàn bộ lời thoại
     function S.Talk(goal)
-        local far = S.FarTalk(goal)
+        local far = goal ~= "galleon" and S.FarTalk(goal)
         if far then return far end
-        SetDojoStatus("🔨 Đang tới gặp Shipwright Teacher ở Tiki...")
+        SetDojoStatus(goal == "galleon" and "⛵ Đang tới gặp Crew Dealer ở Tiki..." or "🔨 Đang tới gặp Shipwright Teacher ở Tiki...")
         local npc = S.FindTeacher()
         if not npc then
             SafeFlyTo(getgenv().DojoBoatDealerPos, 350)
@@ -34214,7 +34243,7 @@ end
             SetDojoStatus("🗨️ Thầy: " .. all[#all]:sub(1, 110))
             task.wait(1.5)
         end
-        if goal == "upgrade" then S.BuyInMenu() end
+        if goal == "upgrade" or goal == "galleon" then S.BuyInMenu() end
         return table.concat(all, " ## ")
     end
 
@@ -34236,7 +34265,7 @@ end
             for _, o in ipairs(gui and gui:GetDescendants() or {}) do
                 if o:IsA("TextButton") and S.Shown(o) then
                     local t = S.Text(o)
-                    if t == "buy" or t == "purchase" or t == "upgrade" or t == "unlock" or t == "confirm" or t == "yes" or t == "learn" then seen = o break end
+                    if t == "buy" or t == "purchase" or t == "upgrade" or t == "unlock" or t == "confirm" or t == "yes" or t == "learn" or t == "craft" or t == "spawn" then seen = o break end
                 end
             end
             if not seen then break end
@@ -34257,7 +34286,7 @@ end
         for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
             if o:IsA("RemoteFunction") or o:IsA("RemoteEvent") or o:IsA("ModuleScript") then
                 local low = string.lower(o.Name)
-                for _, w in ipairs({ "shipwright", "subclass", "repair", "plank", "valor", "hammer" }) do
+                for _, w in ipairs({ "shipwright", "subclass", "repair", "plank", "valor", "hammer", "galleon", "crewdealer", "buyboat", "spawnboat" }) do
                     if low:find(w, 1, true) then
                         n = n + 1
                         if n <= 40 then S.Log("Remote: " .. o.ClassName .. " " .. o:GetFullName()) end
@@ -34460,7 +34489,7 @@ end
 
     -- Gọi liên tục lúc lái thuyền. Trả về true nếu đã rời lái (để bên lái ngồi lại)
     function S.OnBoat(boat, seat, stopFn)
-        if getgenv().AutoShipwright ~= true or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
+        if getgenv().AutoShipwright == false or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
         local hp, max, bar = S.ShipBar()
         if not hp or max <= 0 then return false end
         local limit = S.grinding and 0.985 or (tonumber(getgenv().DojoRepairAt) or 0.85)
@@ -34899,8 +34928,8 @@ end
 
     -- Trước mỗi chuyến đi biển: hết ván thì đi nhặt thêm
     function S.BeforeBoat(stopFn)
-        if getgenv().AutoShipwright ~= true or not S.st.owned or S.busyPlank or tick() < (S.plankAfter or 0) then return end
-        if S.Planks(true) >= 10 then return end
+        if getgenv().AutoShipwright == false or not S.st.owned or S.busyPlank or tick() < (S.plankAfter or 0) then return end
+        if S.Planks(true) >= (S.st.galleon and S.st.gPay and 25 or 10) then return end
         S.busyPlank, S.plankAfter = true, tick() + 1200
         local ok, err = pcall(S.FarmPlanks, tonumber(getgenv().DojoPlankGoal) or 60, 420, stopFn)
         S.busyPlank = false
@@ -36040,9 +36069,186 @@ end
         end
     end
 
+    -- ---------- THUYỀN GALLEON ----------
+    -- Crew Dealer ở Tiki: 300 Valor + 15 Wooden Plank, 6.100 máu. Tắt: getgenv().DojoUseGalleon = false
+    S.GAL = { valor = 300, planks = 15 }
+
+    function S.NeedGalleon()
+        return getgenv().DojoUseGalleon ~= false and not S.st.galleon and (S.galFails or 0) < 3
+    end
+
+    -- Chuyến này có dùng Galleon không
+    function S.UseGalleon()
+        if getgenv().AutoShipwright == false or getgenv().DojoUseGalleon == false or not S.st.galleon or tick() < (S.galOffUntil or 0) then return false end
+        -- Nếu game bắt trả nguyên liệu mỗi lần gọi thuyền thì chỉ dùng khi đủ
+        if S.st.gPay then
+            local v = S.Valor()
+            if (v and v < S.GAL.valor) or S.Planks(true) < S.GAL.planks then return false end
+        end
+        return true
+    end
+
+    -- Tạm đổi các hàm nói chuyện sang Crew Dealer rồi trả lại như cũ
+    function S.Crew(fn)
+        local goal, title, word = S.goal, S.npcTitle, S.npcWord
+        S.goal, S.npcTitle, S.npcWord, S.boxTitle, S.box = { word = "galleon" }, "crew dealer", "crew dealer", nil, nil
+        local ok, a, b = pcall(fn)
+        S.goal, S.npcTitle, S.npcWord, S.boxTitle, S.box = goal, title, word, nil, nil
+        if not ok then S.Log("Loi Crew Dealer: " .. tostring(a)) return nil end
+        return a, b
+    end
+
+    -- Có Galleon của mình vừa hiện ra gần đây không
+    function S.NewGalleon(before, at)
+        for _, b in ipairs(BoatLearn.List(false)) do
+            if not before[b] then
+                local owner = BoatLearn.Owner(b)
+                local named = string.lower(b.Name):find("galleon", 1, true) ~= nil
+                local ok, p = pcall(function() return b:GetPivot().Position end)
+                local d = ok and (p - at).Magnitude or math.huge
+                if (owner == true and d < 1500) or (owner == nil and named and d < 400) then return b end
+            end
+        end
+        return nil
+    end
+
+    function S.OldBoats()
+        local t = {}
+        for _, b in ipairs(BoatLearn.List(false)) do t[b] = true end
+        return t
+    end
+
+    function S.AskGalleon(before, at, seconds)
+        local commf = CommF()
+        local ok, reply = pcall(function() return commf:InvokeServer("BuyBoat", "Galleon") end)
+        local by, boat = tick() + (seconds or 3.5), nil
+        repeat
+            task.wait(0.25)
+            boat = S.NewGalleon(before, at)
+        until boat or tick() > by
+        S.Log("BuyBoat Galleon: " .. tostring(ok) .. " " .. tostring(reply) .. (boat and " -> CO THUYEN " .. boat.Name or " -> khong thay thuyen"))
+        return boat
+    end
+
+    function S.GoCrewDealer()
+        local npc = S.FindTeacher()
+        if not npc then
+            SafeFlyTo(getgenv().DojoBoatDealerPos, 350)
+            task.wait(1.5)
+            npc = S.FindTeacher()
+        end
+        local cf = npc and S.NpcCF(npc)
+        if not cf then S.Log("Khong tim thay Crew Dealer") return nil end
+        SafeFlyTo(cf * CFrame.new(0, 0, -4), 350)
+        K4CancelMoveTween()
+        task.wait(0.6)
+        return cf.Position
+    end
+
+    -- Mua lần đầu. Thành công khi nguyên liệu bị trừ, có thuyền hiện ra, hoặc NPC nói đã có
+    function S.BuyGalleon()
+        return S.Crew(function()
+            local at = S.GoCrewDealer()
+            if not at then return false end
+            local v0, p0, before = S.Valor(), S.Planks(true), S.OldBoats()
+            local function bought(said)
+                if S.NewGalleon(before, at) then return true end
+                local v = S.Valor()
+                if v0 and v and v0 - v >= 250 and v0 - v <= 350 then return true end
+                if p0 - S.Planks(true) >= 12 then return true end
+                return said ~= nil and S.Has(said, "galleon") and (S.Has(said, "already own") or S.Has(said, "already have"))
+            end
+            S.AskGalleon(before, at)
+            local ok = bought()
+            for _ = 1, 2 do
+                if ok then break end
+                local said = S.Talk("galleon")
+                if said == "no_dialogue" then S.BuyInMenu() end
+                task.wait(1.5)
+                ok = bought(said)
+            end
+            S.Log(string.format("Mua Galleon: %s | Valor %s -> %s | van %d -> %d", ok and "DUOC" or "CHUA DUOC", tostring(v0), tostring(S.Valor()), p0, S.Planks(true)))
+            return ok
+        end) == true
+    end
+
+    -- Kiếm đủ 300 Valor + 15 ván rồi mua
+    function S.Galleon()
+        SetDojoProgress("Mua thuyền Galleon (300 Valor + 15 ván)", math.min(S.Planks(true), S.GAL.planks), S.GAL.planks)
+        local valor = S.Valor()
+        if (valor and valor < S.GAL.valor) or (not valor and (S.valorGot or 0) < S.GAL.valor) then
+            local had = valor or S.valorGot or 0
+            S.Sea(20, string.format("Kiếm Valor mua Galleon (%d/%d)", had, S.GAL.valor), function()
+                return (S.valorNow or S.valorGot or 0) >= S.GAL.valor
+            end, true)
+            local now = S.Valor() or S.valorGot or 0
+            S.galDry = now > had and 0 or (S.galDry or 0) + 1
+            if S.galDry >= 3 then
+                S.Log("Ba chuyen lien Valor khong tang -> tam bo qua Galleon")
+                S.galFails = 3
+            end
+            return
+        end
+        if S.Planks(true) < S.GAL.planks then
+            S.FarmPlanks(45, 420) -- dư một ít để còn sửa thuyền
+            if S.Planks(true) < S.GAL.planks then S.galFails = (S.galFails or 0) + 1 end
+            return
+        end
+        if S.BuyGalleon() then
+            S.st.galleon = true
+            S.Save()
+            S.Log("DA MUA GALLEON -> tu gio dung thay Guardian")
+            SetDojoStatus("✅ Đã mua Galleon -> dùng thay Guardian")
+            task.wait(1)
+        else
+            S.galFails = (S.galFails or 0) + 1
+            if S.galFails >= 3 then
+                S.Log("Ba lan khong mua duoc Galleon -> van dung Guardian, nang ky nang truoc")
+            end
+        end
+    end
+
+    -- Gọi Galleon ra thay cho Guardian. Trả về vị trí để nhận thuyền, nil = không gọi được (mua Guardian như cũ)
+    function S.CallGalleon(before, dockAt)
+        local p0 = S.Planks(true)
+        SetDojoStatus("⛵ Đang gọi thuyền Galleon...")
+        local at = S.st.gWay ~= 2 and S.AskGalleon(before, dockAt) and dockAt or nil
+        if at then
+            S.st.gWay = 1
+        else
+            at = S.Crew(function()
+                local npcAt = S.GoCrewDealer()
+                if not npcAt then return nil end
+                if S.AskGalleon(before, npcAt) then return npcAt end
+                S.Talk("galleon")
+                local by = tick() + 4
+                while tick() < by do
+                    if S.NewGalleon(before, npcAt) then return npcAt end
+                    task.wait(0.25)
+                end
+                return nil
+            end)
+            if at then S.st.gWay = 2 end
+        end
+        if at then
+            S.galMiss = 0
+            if p0 - S.Planks(true) >= 12 and not S.st.gPay then
+                S.st.gPay = true
+                S.Log("Moi lan goi Galleon deu ton nguyen lieu -> thieu thi dung Guardian")
+            end
+            S.Save()
+        else
+            S.galMiss = (S.galMiss or 0) + 1
+            if S.st.gWay then S.st.gWay = nil end
+            if S.galMiss >= 2 then S.galMiss, S.galOffUntil = 0, tick() + 1800 end
+            S.Log("Khong goi duoc Galleon -> dung Guardian chuyen nay")
+        end
+        return at
+    end
+
     -- Chạy trước đai đen và trước khi đi đảo tiền sử. Không học được thì bỏ qua, không chặn nhiệm vụ chính
     function S.Run()
-        if getgenv().AutoShipwright ~= true or S.running or S.skip then return end
+        if getgenv().AutoShipwright == false or S.running or S.skip then return end
         S.running = true
         local ok, err = pcall(function()
             S.DumpRemotes()
@@ -36052,9 +36258,10 @@ end
                 S.Tyrant(st.need)
             end
             S.Detect()
-            while S.fails < 3 and S.Next() do
-                SetDojoProgress("Nghề sửa thuyền (Plank III + Blueprint III)", S.st.owned and 1 + (S.st.ps or 0) + S.st.bp or 0, 7)
-                if S.st.owned then S.Upgrade() else S.Learn() end
+            while S.fails < 3 and (S.Next() or S.NeedGalleon()) do
+                SetDojoProgress("Nghề sửa thuyền (Galleon + Plank III + Blueprint III)", S.st.owned and 1 + (S.st.galleon and 1 or 0) + (S.st.ps or 0) + (S.st.bp or 0) or 0, 8)
+                -- Học nghề -> mua Galleon -> mới nâng 2 kỹ năng
+                if not S.st.owned then S.Learn() elseif S.NeedGalleon() then S.Galleon() else S.Upgrade() end
                 task.wait(0.3)
             end
         end)
