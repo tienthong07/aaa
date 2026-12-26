@@ -34612,11 +34612,37 @@ end
         local function shipHp()
             return v and v:IsA("ValueBase") and tonumber(v.Value) or S.ShipBar() or hp
         end
+        -- Đứng giữa boong, cách ghế lái hơn 20 studs, để không bị hút ngồi lại vào ghế
+        local look = seat.CFrame.LookVector
+        local face = math.atan2(look.Z, look.X) + (BoatLearn.fwdOf[boat] or 0)
+        local spot = Vector3.new(math.cos(face) * 22, 9, math.sin(face) * 22)
+        pcall(function()
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Include
+            rp.FilterDescendantsInstances = { boat }
+            for _, ahead in ipairs({ 22, 28, 18, -18 }) do
+                local off = Vector3.new(math.cos(face) * ahead, 0, math.sin(face) * ahead)
+                local hit = Workspace:Raycast(seat.Position + off + Vector3.new(0, 14, 0), Vector3.new(0, -40, 0), rp)
+                if hit then
+                    spot = hit.Position + Vector3.new(0, 3.2, 0) - seat.Position
+                    break
+                end
+            end
+        end)
+        local function noSeat(on)
+            local h = Humanoid()
+            if h then pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Seated, not on) end) end
+        end
+        noSeat(true)
         local function stand()
-            local root = HumanoidRootPart()
+            local root, h = HumanoidRootPart(), Humanoid()
+            if h and (h.Sit or h.SeatPart) then
+                h.Sit = false
+                h:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
             if root and seat.Parent then
                 root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = CFrame.new(seat.Position + Vector3.new(0, 11, 0))
+                root.CFrame = CFrame.new(seat.Position + spot)
             end
         end
         stand()
@@ -34660,6 +34686,7 @@ end
             task.wait(0.4)
         end
         holding = false
+        noSeat(false)
         local me = Humanoid()
         if me then pcall(function() me:UnequipTools() end) end
         S.plankAt = 0
@@ -34683,7 +34710,7 @@ end
         if getgenv().AutoShipwright == false or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
         local hp, max, bar = S.ShipBar()
         if not hp or max <= 0 then return false end
-        local limit = S.grinding and 0.985 or (tonumber(getgenv().DojoRepairAt) or 0.85)
+        local limit = S.grinding and 0.93 or (tonumber(getgenv().DojoRepairAt) or 0.85)
         if hp / max >= limit then return false end
         if S.Planks(false) < 1 then
             S.repairAfter = tick() + 30
@@ -34738,7 +34765,9 @@ end
         return left
     end
 
-    -- ---------- NHẶT VÁN GỖ: phá cây trên đảo Hydra ----------
+    -- ---------- NHẶT VÁN GỖ: phá cây ở Castle on the Sea (khu Pirate Raid), không có cây thì sang Hydra ----------
+    local CASTLE_WOODS, CASTLE_GATE = Vector3.new(-5450, 330, -2900), Vector3.new(-5085.23681640625, 316.5072021484375, -3156.202880859375)
+    S.woods = "castle"
     local HYDRA_ARENA_POS = HYDRA_MOB_POS.Position
     local GetHydraDestroyableTrees, IsTreeEntryIntact, ComputeClearTreeStandPositions, BrokenTreeCooldown
     do
@@ -34749,6 +34778,7 @@ end
             ["map"] = true, ["waterfall"] = true, ["trees"] = true, ["tree"] = true,
             ["forest"] = true, ["foliage"] = true, ["plants"] = true, ["nature"] = true,
             ["island"] = true, ["hydraisland"] = true, ["hydra"] = true,
+            ["boat castle"] = true, ["boatcastle"] = true, ["castle on the sea"] = true,
         }
         local BLOCKED_ARCH_KEYWORDS = {
             "dojo", "house", "home", "building", "hut", "cabin", "shop", "inn",
@@ -34989,37 +35019,56 @@ end
             return farStandPos, closeStandPos, bestDir, aimTarget
         end
 
+        -- Cây ở Castle: game đặt tên có chữ "tree" thì nhận luôn, không xét kỹ hình dáng như bên Hydra
+        local function InspectTree(obj)
+            local part = InspectSingleHydraTree(obj)
+            if part or S.woods ~= "castle" or not string.lower(obj.Name):find("tree", 1, true) or string.lower(obj.Name) == "trees"
+                or IsBlockedHydraArchitecture(obj) then return part end
+            local best, count = nil, 0
+            for _, d in ipairs(obj:GetDescendants()) do
+                if d:IsA("Model") and string.lower(d.Name):find("tree", 1, true) then return nil end -- cụm nhiều cây: xét từng cây con
+                if d:IsA("BasePart") then
+                    count = count + 1
+                    if count > 40 then return nil end
+                    if d.CanCollide and d.Anchored and d.Transparency < 0.45 and (not best or d.Position.Y < best.Position.Y) then best = d end
+                end
+            end
+            return best
+        end
+
+        local function InWoods(pos)
+            if S.woods == "castle" then
+                return (pos.X - CASTLE_WOODS.X) ^ 2 + (pos.Z - CASTLE_WOODS.Z) ^ 2 < 1300 ^ 2 and pos.Y > 5 and pos.Y < 800
+            end
+            -- Chỉ quét tầng rừng cây thật trên mặt sân Hydra (Y từ 780 đến 1175)
+            local far = (pos - DRAGON_HUNTER_POS.Position).Magnitude
+            return pos.X > 3800 and pos.X < 7200 and pos.Z > -1450 and pos.Z < 1450 and pos.Y > 780 and pos.Y < 1175 and far >= 135 and far <= 2650
+        end
+
         function GetHydraDestroyableTrees(forceRebuild)
             local map = Workspace:FindFirstChild("Map")
             if not map then return {} end
 
             local nowClock = os.clock()
             local age = nowClock - CachedHydraTrees.at
-            if CachedHydraTrees.map ~= map or (forceRebuild and age >= 1.5) or (#CachedHydraTrees.list == 0 and age >= 1.5) or age >= 45.0 then
-                CachedHydraTrees.map = map
+            if CachedHydraTrees.map ~= map or CachedHydraTrees.woods ~= S.woods or (forceRebuild and age >= 1.5) or (#CachedHydraTrees.list == 0 and age >= 1.5) or age >= 45.0 then
+                CachedHydraTrees.map, CachedHydraTrees.woods = map, S.woods
                 CachedHydraTrees.at = nowClock
                 table.clear(CachedHydraTrees.list)
 
-                local dojoPos = DRAGON_HUNTER_POS.Position
-                for _, obj in ipairs(map:GetDescendants()) do
-                    if obj:IsA("Model") then
-                        local part = InspectSingleHydraTree(obj)
-                        if part then
-                            local pos = part.Position
-                            local distDojo = (pos - dojoPos).Magnitude
-                            -- Chỉ quét tầng rừng cây thật trên mặt sân Hydra (Y từ 780 đến 1175)
-                            if pos.X > 3800 and pos.X < 7200 and pos.Z > -1450 and pos.Z < 1450
-                                and pos.Y > 780 and pos.Y < 1175 and distDojo >= 135 and distDojo <= 2650
-                            then
-                                CachedHydraTrees.list[#CachedHydraTrees.list + 1] = {
-                                    model = obj,
-                                    part = part,
-                                    origPos = pos,
-                                }
+                local function scan(box)
+                    for _, obj in ipairs(box:GetDescendants()) do
+                        if obj:IsA("Model") then
+                            local part = InspectTree(obj)
+                            if part and InWoods(part.Position) then
+                                CachedHydraTrees.list[#CachedHydraTrees.list + 1] = { model = obj, part = part, origPos = part.Position }
                             end
                         end
                     end
                 end
+                local castle = S.woods == "castle" and map:FindFirstChild("Boat Castle")
+                if castle then scan(castle) end
+                if #CachedHydraTrees.list == 0 then scan(map) end
             end
 
             local now = tick()
@@ -35031,7 +35080,7 @@ end
                 local entry = CachedHydraTrees.list[i]
                 if (not BrokenTreeCooldown[entry.model] or now >= BrokenTreeCooldown[entry.model]) then
                     if not IsTreeEntryIntact(entry) then
-                        local refreshedPart = entry.model and entry.model.Parent and InspectSingleHydraTree(entry.model) or nil
+                        local refreshedPart = entry.model and entry.model.Parent and InspectTree(entry.model) or nil
                         if refreshedPart then
                             entry.part = refreshedPart
                             entry.origPos = refreshedPart.Position
@@ -35071,8 +35120,31 @@ end
         local endAt, broken, startN = tick() + seconds, 0, S.Planks(false)
         local trigger = getgenv().DojoTriggerMobileSkill
         if type(trigger) ~= "function" then return false end
-        SafeFlyTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 25, 0)), 1250, false, stopFn)
+        local function travel()
+            if S.woods == "castle" then
+                SetDojoStatus("🪵 Đang tới Castle on the Sea phá cây lấy ván gỗ...")
+                local root = HumanoidRootPart()
+                if root and (root.Position - CASTLE_WOODS).Magnitude > 3500 then
+                    local commf = CommF()
+                    if commf then
+                        pcall(function() commf:InvokeServer("requestEntrance", CASTLE_GATE) end)
+                        task.wait(0.8)
+                    end
+                end
+                SafeFlyTo(CFrame.new(CASTLE_WOODS), 450, false, stopFn)
+            else
+                SafeFlyTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 25, 0)), 1250, false, stopFn)
+            end
+        end
+        S.woods = getgenv().DojoPlankPlace == "hydra" and "hydra" or S.noCastle and "hydra" or "castle"
+        travel()
+        local emptyAt, gainAt, gainN = nil, tick(), S.Planks(true)
         while tick() < endAt and S.Planks(false) < goal do
+            if S.Planks(false) > gainN then gainAt, gainN = tick(), S.Planks(false) end
+            if tick() - gainAt > 300 then
+                S.Log("5 phut khong them duoc van nao -> dung pha cay")
+                break
+            end
             if stopFn and stopFn() then break end
             local hum, root = Humanoid(), HumanoidRootPart()
             if not hum or not root or hum.Health <= 0 then
@@ -35080,11 +35152,23 @@ end
             else
                 EquipDragonTalon()
                 SetDojoStatus(string.format("🪵 Đang phá cây lấy ván gỗ (%d/%d ván, vỡ %d cây)...", S.Planks(false), goal, broken))
-                local entry = GetHydraDestroyableTrees(false)[1]
+                local list = GetHydraDestroyableTrees(false)
+                local entry = list[1]
+                if entry and S.woodsLogged ~= S.woods then
+                    S.woodsLogged = S.woods
+                    S.Log(string.format("Pha cay o %s: thay %d cay, vi du %s", S.woods, #list, entry.model:GetFullName()))
+                end
                 if not entry then
+                    emptyAt = emptyAt or tick()
                     GetHydraDestroyableTrees(true)
                     task.wait(1.5)
+                    if S.woods == "castle" and tick() - emptyAt > 25 then
+                        S.Log("Castle khong thay cay nao -> sang Hydra")
+                        S.noCastle, S.woods, emptyAt = broken == 0, "hydra", nil
+                        travel()
+                    end
                 else
+                    emptyAt = nil
                     local stand, _, _, aim = ComputeClearTreeStandPositions(entry.model, entry.part, root.Position - entry.part.Position)
                     TweenTo(CFrame.new(stand, Vector3.new(aim.X, stand.Y, aim.Z)), 220, false, stopFn)
                     local tries = 0
@@ -35117,13 +35201,32 @@ end
         return S.Planks(false) >= goal
     end
 
-    -- Trước mỗi chuyến đi biển: hết ván thì đi nhặt thêm
+    -- Phá cây tới khi đầy 99 ván
+    function S.FillPlanks(stopFn)
+        return S.FarmPlanks(math.clamp(tonumber(getgenv().DojoPlankGoal) or 99, 5, 99), 1500, stopFn)
+    end
+
+    -- Hết sạch ván thật chưa (đọc kho 2 lần cách nhau, tránh đọc hụt)
+    function S.PlanksGone()
+        if getgenv().AutoShipwright == false or not S.st.owned or S.st.gPay or S.busyPlank or tick() < (S.plankAfter or 0) then return false end
+        if S.Planks(false) > 0 then S.goneAt = nil return false end
+        if S.goneAt ~= S.plankAt then
+            local again = S.goneAt ~= nil
+            S.goneAt = S.plankAt
+            return again
+        end
+        return false
+    end
+
+    -- Trước mỗi chuyến đi biển: dùng hết ván rồi thì đi nhặt đầy lại
     function S.BeforeBoat(stopFn)
         if getgenv().AutoShipwright == false or not S.st.owned or S.busyPlank or tick() < (S.plankAfter or 0) then return end
-        if S.Planks(true) >= (S.st.galleon and S.st.gPay and 25 or 10) then return end
-        S.busyPlank, S.plankAfter = true, tick() + 1200
-        local ok, err = pcall(S.FarmPlanks, tonumber(getgenv().DojoPlankGoal) or 60, 420, stopFn)
+        if S.Planks(true) >= (S.st.galleon and S.st.gPay and 20 or 3) then return end
+        S.busyPlank = true
+        local ok, err = pcall(S.FillPlanks, stopFn)
         S.busyPlank = false
+        -- Phá mãi không ra ván thì 20 phút sau mới thử lại
+        S.plankAfter = tick() + (S.Planks(true) >= 10 and 30 or 1200)
         if not ok then S.Log("Loi nhat van: " .. tostring(err)) end
     end
 
@@ -36033,12 +36136,26 @@ end
         SailPath.Cap(getgenv().DojoLearnMaxSea or 5)
         S.grinding, CombatState.ValorHunt = true, hunt == true and getgenv().DojoValorHunt ~= false or nil
         while not stop() do
-            local ok, err = pcall(SailBoat10000mStep, stop, function(_, _, dist)
+            local gone = false
+            local ok, err = pcall(SailBoat10000mStep, function()
+                gone = gone or S.PlanksGone()
+                return gone or stop()
+            end, function(_, _, dist)
                 SetDojoStatus(string.format("🔨 %s | còn %d phút (cá %d, valor %s, sửa %d lần)", title, math.ceil((endAt - tick()) / 60),
                     CombatState.fishKills or 0, S.valorNow and tostring(S.valorNow) or "+" .. S.valorGot, S.repairs))
                 if tick() - (S.valorAt or 0) > 8 then S.valorAt, S.valorNow = tick(), S.Valor() end
             end)
             if not ok then S.Log("Loi di bien: " .. tostring(err)) task.wait(3) end
+            if gone and not stop() then
+                -- Hết 99 ván giữa chuyến: về phá cây đầy lại rồi đi tiếp, không tính vào thời gian chuyến
+                local from = tick()
+                S.Log("Dung het van -> ve pha cay lay tiep")
+                activeSailBoat, S.goneAt = nil, nil
+                ResetCharacterAndWait()
+                WaitCharacterReady(15)
+                S.BeforeBoat(doneFn)
+                endAt = endAt + (tick() - from)
+            end
             task.wait(0.1)
         end
         S.grinding, CombatState.ValorHunt = false, nil
@@ -36214,7 +36331,7 @@ end
         S.NeedFrags(cost[1])
         local valor = S.Valor()
         if valor and valor < cost[2] then
-            if S.Planks(true) < 20 then S.FarmPlanks(60, 420) end
+            if S.Planks(true) < 3 then S.FillPlanks() end
             -- Kiếm luôn đủ cho các cấp còn lại của kỹ năng này (game giữ tối đa 5.000) để khỏi chạy đi chạy lại
             local goal = 0
             for t = tier, 3 do goal = goal + k.cost[t][2] end
@@ -36247,7 +36364,7 @@ end
         if S.Has(said, "max") and S.Has(said, k.word) then S.st[k.key] = 3 S.Save() return end
         -- Chưa đủ cấp nghề: kiếm kinh nghiệm bằng cách sửa thuyền
         local r0 = S.repairs
-        if S.Planks(true) < 20 then S.FarmPlanks(60, 420) end
+        if S.Planks(true) < 3 then S.FillPlanks() end
         -- Vừa sửa thuyền lấy kinh nghiệm vừa gom Valor
         S.Sea(15, valor and string.format("Sửa thuyền lên cấp nghề (%s cần cấp %d)", k.name, k.level) or string.format("Kiếm Valor + cấp nghề (%s %d)", k.name, tier),
             function() return valor == nil and S.valorGot >= cost[2] end, true)
@@ -36381,7 +36498,7 @@ end
             return
         end
         if S.Planks(true) < S.GAL.planks then
-            S.FarmPlanks(45, 420) -- dư một ít để còn sửa thuyền
+            S.FillPlanks() -- dư ra để còn sửa thuyền
             if S.Planks(true) < S.GAL.planks then S.galFails = (S.galFails or 0) + 1 end
             return
         end
