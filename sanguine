@@ -4,7 +4,7 @@ local DefaultSettings = {
     ["Timestamp"] = 20,
     ["Enabled"] = true,
     ["Toggle Key"] = "RightControl",
-    ["Tween Speed"] = 300,
+    ["Tween Speed"] = 280,
     ["Instant Teleport Distance"] = 25,
     ["Farm"] = {
         ["Vampire Fang"] = true,
@@ -2846,9 +2846,37 @@ end
 
 local GetServers, HopServer
 do
+    local ROOT_START_PLACE_ID = 2753915549
     local LastServersDataPulled = 0
     local CachedServers = nil
     local HopBusy = false
+
+    local function GetServerBrowser(waitSec)
+        return ReplicatedStorage:FindFirstChild("__ServerBrowser")
+            or ReplicatedStorage:WaitForChild("__ServerBrowser", tonumber(waitSec) or 5)
+    end
+
+    local function IsRootStartPlace(pid)
+        return tonumber(pid or game.PlaceId) == ROOT_START_PLACE_ID
+    end
+
+    local function ClearNonDisconnectPrompt()
+        local okType, errType = pcall(function()
+            return GuiService:GetErrorType()
+        end)
+        if not okType or errType ~= Enum.ConnectionError.DisconnectErrors then
+            pcall(function()
+                GuiService:ClearError()
+            end)
+        end
+    end
+
+    getgenv().__SanguineHopUtil = {
+        ROOT_START_PLACE_ID = ROOT_START_PLACE_ID,
+        GetServerBrowser = GetServerBrowser,
+        IsRootStartPlace = IsRootStartPlace,
+        ClearNonDisconnectPrompt = ClearNonDisconnectPrompt,
+    }
 
     local function HttpFetchText(url)
         local okGet, resGet = pcall(function()
@@ -2882,7 +2910,7 @@ do
             local url = string.format(
                 "https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100%s",
                 tostring(game.PlaceId),
-                tostring(sortOrder or "Asc"),
+                tostring(sortOrder or "Desc"),
                 cursor ~= "" and ("&cursor=" .. tostring(cursor)) or ""
             )
             local body = HttpFetchText(url)
@@ -2901,7 +2929,7 @@ do
                     local jid = tostring(srv.id or "")
                     local playing = tonumber(srv.playing)
                     local maxP = tonumber(srv.maxPlayers) or 12
-                    if jid ~= "" and playing and playing < maxP then
+                    if jid ~= "" and playing and playing >= 1 and playing < maxP then
                         result[jid] = {
                             Count = playing,
                             MaxPlayers = maxP,
@@ -2921,21 +2949,37 @@ do
     end
 
     local function MergeBrowserData(target, raw)
-        if type(raw) ~= "table" then return end
+        if type(raw) ~= "table" then return 0 end
+        local added = 0
         local source = type(raw.Servers) == "table" and raw.Servers or raw
         for k, v in pairs(source) do
             if type(v) == "table" then
                 local jid = tostring(v.JobId or v.id or (type(k) == "string" and k) or "")
                 local count = tonumber(v.Count or v.Playing or v.Players or v.playing)
-                if jid ~= "" and #jid >= 20 and count then
+                local maxP = tonumber(v.MaxPlayers or v.maxPlayers) or 12
+                if jid ~= "" and #jid >= 20 and count and count >= 1 and count < maxP then
+                    if not target[jid] then
+                        added = added + 1
+                    end
                     target[jid] = {
                         Count = count,
-                        MaxPlayers = tonumber(v.MaxPlayers or v.maxPlayers) or 12,
+                        MaxPlayers = maxP,
                         Region = v.Region
                     }
                 end
             end
         end
+        return added
+    end
+
+    local function CountLowPopServers(servers, cap)
+        local n = 0
+        for jid, info in pairs(servers) do
+            if jid ~= tostring(game.JobId) and type(info) == "table" and (tonumber(info.Count) or 99) <= cap then
+                n = n + 1
+            end
+        end
+        return n
     end
 
     GetServers = function(forceRefresh)
@@ -2944,31 +2988,63 @@ do
             return CachedServers
         end
 
-        local combined = FetchPublicApiServers("Asc")
-        if not IfTableHaveIndex(combined) then
-            combined = FetchPublicApiServers("Desc")
-        end
+        local combined = {}
+        local targetCap = tonumber(getgenv().HopMaxPlayers) or tonumber(getgenv().Settings["Hop Max Players"]) or 8
+        local browser = GetServerBrowser(5)
 
-        local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
-        if not IfTableHaveIndex(combined) and browser then
-            local pagesToProbe = {
-                math.random(20, 45),
-                math.random(46, 80),
-                math.random(6, 19),
-                3,
+        -- Ưu tiên 1: Lấy danh sách trực tiếp từ __ServerBrowser của game để JobId khớp với Sea hiện tại
+        if browser then
+            local probePages, seenPage = {}, {}
+            for _, p in ipairs({
                 1,
-            }
-            for _, page in ipairs(pagesToProbe) do
+                2,
+                3,
+                math.random(4, 10),
+                math.random(11, 24),
+                math.random(25, 50),
+            }) do
+                if not seenPage[p] then
+                    seenPage[p] = true
+                    table.insert(probePages, p)
+                end
+            end
+
+            for _, page in ipairs(probePages) do
                 local ok, data = pcall(function()
                     return browser:InvokeServer(page)
                 end)
                 if ok and type(data) == "table" then
                     MergeBrowserData(combined, data)
-                    if IfTableHaveIndex(combined) then
+                    if CountLowPopServers(combined, targetCap) >= 6 then
                         break
                     end
                 end
-                task.wait(0.35)
+                task.wait(0.06)
+            end
+
+            if not IfTableHaveIndex(combined) then
+                for page = 1, 30 do
+                    if not seenPage[page] then
+                        local ok, data = pcall(function()
+                            return browser:InvokeServer(page)
+                        end)
+                        if ok and type(data) == "table" then
+                            MergeBrowserData(combined, data)
+                            if IfTableHaveIndex(combined) then
+                                break
+                            end
+                        end
+                        task.wait(0.05)
+                    end
+                end
+            end
+        end
+
+        -- Ưu tiên 2: Chỉ dùng Public API làm dự phòng khi __ServerBrowser chưa trả dữ liệu
+        if not IfTableHaveIndex(combined) then
+            combined = FetchPublicApiServers("Desc")
+            if not IfTableHaveIndex(combined) then
+                combined = FetchPublicApiServers("Asc")
             end
         end
 
@@ -2999,10 +3075,11 @@ do
             if Humanoid then
                 pcall(function() Humanoid.Sit = false end)
             end
+            ClearNonDisconnectPrompt()
             SetText("Fetching Server" .. (Reason and (" (" .. tostring(Reason) .. ")") or "") .. "...")
 
             local function CollectCandidates(servers)
-                local preferred, fallback = {}, {}
+                local preferred, singlePlayer, fallback = {}, {}, {}
                 if type(servers) == "table" then
                     for jobId, info in pairs(servers) do
                         if type(info) == "table" then
@@ -3014,14 +3091,21 @@ do
                             if validJob and count and count >= 1 and count < maxP
                                 and (not ForcedRegion or region == ForcedRegion or region == "Public") then
                                 local entry = { JobId = jid, Players = count, Region = region }
-                                if count <= MaxPlayers then
+                                if count >= 2 and count <= MaxPlayers then
                                     table.insert(preferred, entry)
-                                elseif count <= maxP - 2 then
+                                elseif count == 1 then
+                                    table.insert(singlePlayer, entry)
+                                elseif count <= maxP - 1 then
                                     table.insert(fallback, entry)
                                 end
                             end
                         end
                     end
+                end
+                table.sort(preferred, function(a, b) return a.Players < b.Players end)
+                table.sort(fallback, function(a, b) return a.Players < b.Players end)
+                for _, s in ipairs(singlePlayer) do
+                    table.insert(preferred, s)
                 end
                 return preferred, fallback
             end
@@ -3029,6 +3113,8 @@ do
             local servers = GetServers(false)
             local candidates, fallback = CollectCandidates(servers)
             if #candidates == 0 and #fallback == 0 then
+                visited = { [tostring(game.JobId)] = true }
+                getgenv().__SanguineVisitedJobs = visited
                 servers = GetServers(true)
                 candidates, fallback = CollectCandidates(servers)
             end
@@ -3036,84 +3122,175 @@ do
                 candidates = fallback
             end
 
-            table.sort(candidates, function(a, b)
-                return a.Players < b.Players
-            end)
-
-            local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+            local browser = GetServerBrowser(5)
             local teleportFailed = false
+            local teleportStarted = false
             local failResult = nil
+            local onTpSupported = false
+
             local failConn = TeleportService.TeleportInitFailed:Connect(function(plr, tpRes)
                 if not plr or plr == LocalPlayer then
                     teleportFailed = true
                     failResult = tpRes
+                    ClearNonDisconnectPrompt()
                 end
             end)
 
-            local maxTries = math.min(#candidates, 5)
+            local onTpConn = nil
+            pcall(function()
+                onTpConn = LocalPlayer.OnTeleport:Connect(function(tpState)
+                    if tpState == Enum.TeleportState.Failed then
+                        teleportFailed = true
+                        ClearNonDisconnectPrompt()
+                    elseif tpState == Enum.TeleportState.RequestedFromServer
+                        or tpState == Enum.TeleportState.Started
+                        or tpState == Enum.TeleportState.WaitingForServer
+                        or tpState == Enum.TeleportState.InProgress then
+                        teleportStarted = true
+                    end
+                end)
+                if onTpConn then
+                    onTpSupported = true
+                end
+            end)
+
+            local function DisconnectHopSignals()
+                pcall(function() if failConn then failConn:Disconnect() end end)
+                pcall(function() if onTpConn then onTpConn:Disconnect() end end)
+            end
+
+            local function TryHopToJob(jobId, labelMsg, waitSec)
+                teleportFailed = false
+                teleportStarted = false
+                failResult = nil
+                ClearNonDisconnectPrompt()
+                if labelMsg then
+                    SetText(labelMsg)
+                end
+
+                local invokeDone = false
+                local invokeRejected = false
+
+                if browser then
+                    -- Đi qua __ServerBrowser trên Sea 2 / Sea 3 để tránh Error Code: 773 (Restricted Place)
+                    task.spawn(function()
+                        local okInv, resInv = pcall(function()
+                            return browser:InvokeServer("teleport", jobId)
+                        end)
+                        if not okInv or resInv == false then
+                            invokeRejected = true
+                        end
+                        invokeDone = true
+                    end)
+                elseif IsRootStartPlace() then
+                    local okTP = pcall(function()
+                        TeleportService:TeleportToPlaceInstance(ROOT_START_PLACE_ID, jobId, LocalPlayer)
+                    end)
+                    if not okTP then
+                        invokeRejected = true
+                    end
+                    invokeDone = true
+                else
+                    return false
+                end
+
+                local deadline = os.clock() + (tonumber(waitSec) or 4.8)
+                while os.clock() < deadline do
+                    if teleportFailed then
+                        ClearNonDisconnectPrompt()
+                        if failResult == Enum.TeleportResult.IsTeleporting then
+                            task.wait(2.5)
+                            return true
+                        end
+                        return false
+                    end
+                    if invokeDone and invokeRejected then
+                        return false
+                    end
+                    if teleportStarted then
+                        local confirmEnd = os.clock() + 2.5
+                        while os.clock() < confirmEnd do
+                            if teleportFailed then
+                                ClearNonDisconnectPrompt()
+                                return failResult == Enum.TeleportResult.IsTeleporting
+                            end
+                            task.wait(0.15)
+                        end
+                        return true
+                    end
+                    task.wait(0.15)
+                end
+
+                if onTpSupported then
+                    return teleportStarted and not teleportFailed
+                end
+                return not teleportFailed and not invokeRejected
+            end
+
+            local maxTries = math.min(#candidates, 6)
             for attempt = 1, maxTries do
-                local poolCap = math.min(#candidates, 10)
-                local pickIdx = attempt == 1 and math.random(1, math.min(poolCap, 4)) or math.random(1, poolCap)
+                local poolCap = math.min(#candidates, 8)
+                local pickIdx = attempt == 1 and math.random(1, math.min(poolCap, 3)) or math.random(1, poolCap)
                 local selected = table.remove(candidates, pickIdx)
                 if not selected then
                     break
                 end
 
                 visited[selected.JobId] = true
-                teleportFailed = false
-                failResult = nil
-                SetText(string.format(
+                local msg = string.format(
                     "Teleport server (%s) | Players: %s | Try %d/%d",
                     tostring(Reason or "Hop"),
                     tostring(selected.Players),
                     attempt,
                     maxTries
-                ))
+                )
 
-                local invokedTP = pcall(function()
-                    TeleportService:TeleportToPlaceInstance(game.PlaceId, selected.JobId, LocalPlayer)
-                end)
-
-                if not invokedTP and browser then
-                    pcall(function()
-                        browser:InvokeServer("teleport", selected.JobId)
-                    end)
-                end
-
-                local waitUntil = os.clock() + 4.2
-                while os.clock() < waitUntil do
-                    if teleportFailed then
-                        break
-                    end
-                    task.wait(0.2)
-                end
-
-                if teleportFailed and failResult ~= Enum.TeleportResult.GameFull and failResult ~= Enum.TeleportResult.IsTeleporting and browser then
-                    teleportFailed = false
-                    pcall(function()
-                        browser:InvokeServer("teleport", selected.JobId)
-                    end)
-                    task.wait(2.2)
-                end
-
-                if not teleportFailed then
-                    pcall(function() failConn:Disconnect() end)
+                if TryHopToJob(selected.JobId, msg, 4.8) then
+                    DisconnectHopSignals()
                     return true
+                end
+                if CachedServers then
+                    CachedServers[selected.JobId] = nil
                 end
                 task.wait(0.4)
             end
 
-            pcall(function() failConn:Disconnect() end)
-
-            SetText("Đang đổi server trực tiếp (Fallback Teleport)...")
+            -- Fallback: Làm mới danh sách từ __ServerBrowser thay vì gọi TeleportService:Teleport vào Sub-place
+            SetText("Đang làm mới danh sách server (__ServerBrowser)...")
             LastServersDataPulled = 0
             CachedServers = nil
             getgenv().__SanguineVisitedJobs = { [tostring(game.JobId)] = true }
-            local okDirect = pcall(function()
-                TeleportService:Teleport(game.PlaceId, LocalPlayer)
-            end)
-            task.wait(3.5)
-            return okDirect
+            visited = getgenv().__SanguineVisitedJobs
+
+            local freshServers = GetServers(true)
+            local freshPref, freshFall = CollectCandidates(freshServers)
+            for _, item in ipairs(freshFall) do
+                table.insert(freshPref, item)
+            end
+
+            for idx = 1, math.min(#freshPref, 3) do
+                local pick = freshPref[idx]
+                if pick then
+                    visited[pick.JobId] = true
+                    if TryHopToJob(pick.JobId, "Fallback ServerBrowser | Players: " .. tostring(pick.Players), 4.8) then
+                        DisconnectHopSignals()
+                        return true
+                    end
+                    task.wait(0.4)
+                end
+            end
+
+            DisconnectHopSignals()
+
+            if not browser and IsRootStartPlace() then
+                local okRoot = pcall(function()
+                    TeleportService:Teleport(ROOT_START_PLACE_ID, LocalPlayer)
+                end)
+                task.wait(3.5)
+                return okRoot
+            end
+
+            return false
         end, function(err)
             warn("[HopServer] " .. tostring(err))
             return false
@@ -3129,6 +3306,7 @@ local function API(xnorquest, bool)
     local URL = tostring(getgenv().Settings.URL_API or "")
     local limitTime = tonumber(getgenv().Settings.Timestamp) or 20
     local requestFunction = GetRequestFunction()
+    local hopUtil = getgenv().__SanguineHopUtil
     if URL ~= "" and requestFunction then
         local requestOk, res = pcall(requestFunction, {
             Url = URL,
@@ -3162,12 +3340,12 @@ local function API(xnorquest, bool)
                     and timestamp
                     and jobId ~= ""
                     and jobId ~= tostring(game.JobId)
-                    and placeId
+                    and (not placeId or placeId == tonumber(game.PlaceId))
                     and players
                     and (now - timestamp) <= limitTime then
                     table.insert(valid, {
                         jobid = jobId,
-                        placeid = placeId,
+                        placeid = placeId or game.PlaceId,
                         Players = players
                     })
                 end
@@ -3176,12 +3354,29 @@ local function API(xnorquest, bool)
         if #valid == 0 then return false end
 
         local picked = valid[math.random(1, #valid)]
-        local teleportOk = pcall(function()
-            TeleportService:TeleportToPlaceInstance(picked.placeid, picked.jobid, LocalPlayer)
-        end)
-        if not teleportOk then return false end
-        task.wait(4)
-        return true
+        local browser = hopUtil and hopUtil.GetServerBrowser(5) or ReplicatedStorage:FindFirstChild("__ServerBrowser")
+        if hopUtil and hopUtil.ClearNonDisconnectPrompt then
+            hopUtil.ClearNonDisconnectPrompt()
+        end
+        if browser then
+            local teleportOk = pcall(function()
+                task.spawn(function()
+                    pcall(function()
+                        browser:InvokeServer("teleport", picked.jobid)
+                    end)
+                end)
+            end)
+            if not teleportOk then return false end
+            task.wait(4.5)
+            return true
+        elseif hopUtil and hopUtil.IsRootStartPlace(picked.placeid) then
+            local teleportOk = pcall(function()
+                TeleportService:TeleportToPlaceInstance(hopUtil.ROOT_START_PLACE_ID, picked.jobid, LocalPlayer)
+            end)
+            if not teleportOk then return false end
+            task.wait(4)
+            return true
+        end
     end
     return false
 end
@@ -5735,6 +5930,9 @@ task.spawn(function()
             return false
         end
 
+        local hopUtil = getgenv().__SanguineHopUtil
+        local clearPrompt = hopUtil and hopUtil.ClearNonDisconnectPrompt or function() end
+
         joiningJobBusy = true
         StopManualDarkArena(true)
         getgenv().__SanguineManualJobJoin = true
@@ -5745,6 +5943,7 @@ task.spawn(function()
         if Humanoid then
             pcall(function() Humanoid.Sit = false end)
         end
+        clearPrompt()
 
         JoinJobBtn.Text = "ĐANG JOIN..."
         JoinJobBtn.BackgroundColor3 = Color3.fromRGB(211, 130, 35)
@@ -5753,113 +5952,131 @@ task.spawn(function()
 
         task.spawn(function()
             local tpFailed = false
+            local tpStarted = false
             local tpFailReason = nil
             local tpFailMsg = ""
+            local onTpSupported = false
 
             local failConn = TeleportService.TeleportInitFailed:Connect(function(plr, tpRes, msg)
                 if not plr or plr == LocalPlayer then
                     tpFailed = true
                     tpFailReason = tpRes
                     tpFailMsg = tostring(msg or "")
+                    clearPrompt()
                 end
             end)
 
-            local placeCandidates, seenPlaces = {}, {}
-            local function AddPlace(pid)
-                pid = tonumber(pid)
-                if pid and not seenPlaces[pid] then
-                    seenPlaces[pid] = true
-                    table.insert(placeCandidates, pid)
+            local onTpConn = nil
+            pcall(function()
+                onTpConn = LocalPlayer.OnTeleport:Connect(function(tpState)
+                    if tpState == Enum.TeleportState.Failed then
+                        tpFailed = true
+                        clearPrompt()
+                    elseif tpState == Enum.TeleportState.RequestedFromServer
+                        or tpState == Enum.TeleportState.Started
+                        or tpState == Enum.TeleportState.WaitingForServer
+                        or tpState == Enum.TeleportState.InProgress then
+                        tpStarted = true
+                    end
+                end)
+                if onTpConn then
+                    onTpSupported = true
                 end
-            end
+            end)
 
-            if hintedPlaceId then
-                AddPlace(hintedPlaceId)
-            end
-            AddPlace(game.PlaceId)
-            local curSea = GetCurrentSea()
-            if curSea and type(SEA_PLACE_IDS[curSea]) == "table" then
-                for pid in pairs(SEA_PLACE_IDS[curSea]) do
-                    AddPlace(pid)
-                end
-            end
-            for _, seaMap in pairs(SEA_PLACE_IDS) do
-                for pid in pairs(seaMap) do
-                    AddPlace(pid)
-                end
-            end
-
-            local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+            local browser = (hopUtil and hopUtil.GetServerBrowser(5)) or ReplicatedStorage:FindFirstChild("__ServerBrowser")
             local succeeded = false
 
-            for idx, pid in ipairs(placeCandidates) do
-                tpFailed = false
-                tpFailReason = nil
-
-                local okCall = pcall(function()
-                    TeleportService:TeleportToPlaceInstance(pid, targetJobId, LocalPlayer)
-                end)
-
-                if not okCall and idx == 1 and browser then
-                    pcall(function()
-                        browser:InvokeServer("teleport", targetJobId)
-                    end)
-                end
-
-                local waitDeadline = os.clock() + 4.0
-                while os.clock() < waitDeadline do
-                    if tpFailed then
-                        break
-                    end
-                    task.wait(0.15)
-                end
-
-                if not tpFailed then
-                    succeeded = true
-                    break
-                end
-
-                if tpFailReason == Enum.TeleportResult.GameFull then
-                    SetMiniStatus("✗ Server đã đầy (GameFull)!", Color3.fromRGB(245, 105, 105))
-                    SetText("JOIN JOB ID THẤT BẠI\nServer này đã đầy người (GameFull)")
-                    pcall(function()
-                        StarterGui:SetCore("SendNotification", {
-                            Title = "Join Job ID",
-                            Text = "Server đã đầy (GameFull)!",
-                            Duration = 4
-                        })
-                    end)
-                    break
-                elseif tpFailReason == Enum.TeleportResult.IsTeleporting then
-                    succeeded = true
-                    break
-                end
-
-                if idx == 1 and browser then
+            -- Đi qua __ServerBrowser để tránh Error Code: 773 ở Sea 2 / Sea 3
+            if browser then
+                for attempt = 1, 2 do
                     tpFailed = false
-                    pcall(function()
-                        browser:InvokeServer("teleport", targetJobId)
+                    tpStarted = false
+                    tpFailReason = nil
+                    local invokeDone = false
+                    local invokeRejected = false
+
+                    task.spawn(function()
+                        local okInv, resInv = pcall(function()
+                            return browser:InvokeServer("teleport", targetJobId)
+                        end)
+                        if not okInv or resInv == false then
+                            invokeRejected = true
+                        end
+                        invokeDone = true
                     end)
-                    local bWait = os.clock() + 2.5
-                    while os.clock() < bWait do
-                        if tpFailed then break end
+
+                    local waitDeadline = os.clock() + 5.0
+                    while os.clock() < waitDeadline do
+                        if tpFailed or (invokeDone and invokeRejected) then
+                            break
+                        end
+                        if tpStarted then
+                            local confirmEnd = os.clock() + 2.5
+                            while os.clock() < confirmEnd do
+                                if tpFailed then break end
+                                task.wait(0.15)
+                            end
+                            break
+                        end
                         task.wait(0.15)
                     end
-                    if not tpFailed then
+
+                    if not tpFailed and not invokeRejected and (tpStarted or not onTpSupported) then
                         succeeded = true
                         break
                     end
+
+                    if tpFailReason == Enum.TeleportResult.GameFull then
+                        SetMiniStatus("✗ Server đã đầy (GameFull)!", Color3.fromRGB(245, 105, 105))
+                        SetText("JOIN JOB ID THẤT BẠI\nServer này đã đầy người (GameFull)")
+                        pcall(function()
+                            StarterGui:SetCore("SendNotification", {
+                                Title = "Join Job ID",
+                                Text = "Server đã đầy (GameFull)!",
+                                Duration = 4
+                            })
+                        end)
+                        break
+                    elseif tpFailReason == Enum.TeleportResult.IsTeleporting then
+                        succeeded = true
+                        break
+                    end
+
+                    task.wait(0.4)
                 end
             end
 
-            pcall(function() failConn:Disconnect() end)
+            -- Chỉ gọi TeleportToPlaceInstance trực tiếp khi đích là Root Place Sea 1 (2753915549)
+            local isRootTarget = hopUtil and hopUtil.IsRootStartPlace(hintedPlaceId)
+            local isRootHere = hopUtil and hopUtil.IsRootStartPlace(game.PlaceId)
+            if not succeeded and tpFailReason ~= Enum.TeleportResult.GameFull and (isRootTarget and (not browser or isRootHere)) then
+                tpFailed = false
+                tpFailReason = nil
+                local okCall = pcall(function()
+                    TeleportService:TeleportToPlaceInstance(hopUtil.ROOT_START_PLACE_ID, targetJobId, LocalPlayer)
+                end)
+                if okCall then
+                    local waitDeadline = os.clock() + 4.5
+                    while os.clock() < waitDeadline do
+                        if tpFailed then break end
+                        task.wait(0.15)
+                    end
+                    if not tpFailed or tpFailReason == Enum.TeleportResult.IsTeleporting then
+                        succeeded = true
+                    end
+                end
+            end
+
+            pcall(function() if failConn then failConn:Disconnect() end end)
+            pcall(function() if onTpConn then onTpConn:Disconnect() end end)
 
             if not succeeded and tpFailReason ~= Enum.TeleportResult.GameFull then
-                SetMiniStatus("✗ Không vào được Job ID (" .. tostring(tpFailReason or "Không tồn tại") .. ")", Color3.fromRGB(245, 105, 105))
+                SetMiniStatus("✗ Không vào được Job ID (Khác Sea hoặc đã đóng)", Color3.fromRGB(245, 105, 105))
                 pcall(function()
                     StarterGui:SetCore("SendNotification", {
                         Title = "Join Job ID thất bại",
-                        Text = tpFailMsg ~= "" and tpFailMsg or "Job ID không tồn tại hoặc đã đóng!",
+                        Text = tpFailMsg ~= "" and tpFailMsg or "Job ID không tồn tại, khác Sea hiện tại hoặc đã đóng!",
                         Duration = 4
                     })
                 end)
@@ -6708,6 +6925,55 @@ do
     local reconnecting = false
     local wrapClosure = type(newcclosure) == "function" and newcclosure or function(fn) return fn end
 
+    local function ClearTeleportPromptSafe()
+        local hopUtil = getgenv().__SanguineHopUtil
+        if hopUtil and hopUtil.ClearNonDisconnectPrompt then
+            hopUtil.ClearNonDisconnectPrompt()
+        else
+            pcall(function() GuiService:ClearError() end)
+        end
+    end
+
+    local function InspectPromptIsDisconnect(promptFrame)
+        local okType, errType = pcall(function()
+            return GuiService:GetErrorType()
+        end)
+        if okType then
+            if errType == Enum.ConnectionError.DisconnectErrors then
+                return true
+            elseif errType == Enum.ConnectionError.TeleportErrors then
+                return false
+            end
+        end
+
+        if promptFrame then
+            local combinedText = ""
+            pcall(function()
+                for _, desc in ipairs(promptFrame:GetDescendants()) do
+                    if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and type(desc.Text) == "string" then
+                        combinedText = combinedText .. " " .. desc.Text:lower()
+                    end
+                end
+            end)
+            if combinedText:find("teleport", 1, true)
+                or combinedText:find("773", 1, true)
+                or combinedText:find("772", 1, true)
+                or combinedText:find("769", 1, true)
+                or combinedText:find("restricted", 1, true) then
+                return false
+            end
+            if combinedText:find("disconnected", 1, true)
+                or combinedText:find("lost connection", 1, true)
+                or combinedText:find("277", 1, true)
+                or combinedText:find("267", 1, true)
+                or combinedText:find("279", 1, true) then
+                return true
+            end
+        end
+
+        return false
+    end
+
     local function TryAutoReconnect()
         if reconnecting or LocalChangeCompleted or LocalChangeInProgress then
             return
@@ -6717,14 +6983,25 @@ do
         end
         reconnecting = true
         task.spawn(function()
+            local hopUtil = getgenv().__SanguineHopUtil
+            local rootStartPlace = (hopUtil and hopUtil.ROOT_START_PLACE_ID) or 2753915549
             local attempt = 0
             while not LocalChangeCompleted and not LocalChangeInProgress do
                 attempt = attempt + 1
+                local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+                if attempt <= 2 and browser and JobId and tostring(JobId) ~= "" then
+                    task.spawn(function()
+                        pcall(function()
+                            browser:InvokeServer("teleport", JobId)
+                        end)
+                    end)
+                end
+                -- Khi rớt mạng hẳn, kết nối lại qua Root Place Sea 1 (2753915549) để không dính lỗi 773 của Sub-place Sea 2/3
                 pcall(function()
-                    if attempt <= 2 and JobId and tostring(JobId) ~= "" then
-                        TeleportService:TeleportToPlaceInstance(PlaceId, JobId, LocalPlayer)
+                    if tonumber(PlaceId) == rootStartPlace and attempt <= 2 and JobId and tostring(JobId) ~= "" then
+                        TeleportService:TeleportToPlaceInstance(rootStartPlace, JobId, LocalPlayer)
                     else
-                        TeleportService:Teleport(PlaceId, LocalPlayer)
+                        TeleportService:Teleport(rootStartPlace, LocalPlayer)
                     end
                 end)
                 task.wait(5)
@@ -6738,6 +7015,8 @@ do
         end)
         if okType and errType == Enum.ConnectionError.DisconnectErrors then
             TryAutoReconnect()
+        elseif okType and errType == Enum.ConnectionError.TeleportErrors then
+            task.delay(0.25, ClearTeleportPromptSafe)
         end
     end))
 
@@ -6745,14 +7024,23 @@ do
         local promptGui = COREGUI:WaitForChild("RobloxPromptGui", 15)
         local overlay = promptGui and promptGui:WaitForChild("promptOverlay", 15)
         if overlay then
-            overlay.ChildAdded:Connect(function(child)
-                if child and child.Name == "ErrorPrompt" then
-                    task.wait(1)
-                    TryAutoReconnect()
+            local function HandleErrorPrompt(child)
+                if not child or child.Name ~= "ErrorPrompt" then
+                    return
                 end
-            end)
-            if overlay:FindFirstChild("ErrorPrompt") then
-                TryAutoReconnect()
+                task.wait(0.35)
+                if InspectPromptIsDisconnect(child) then
+                    TryAutoReconnect()
+                else
+                    -- Chỉ là thông báo Teleport Failed (773 / GameFull) khi vẫn đang trong game -> đóng thông báo, KHÔNG gọi Auto Reconnect
+                    ClearTeleportPromptSafe()
+                end
+            end
+
+            overlay.ChildAdded:Connect(HandleErrorPrompt)
+            local existing = overlay:FindFirstChild("ErrorPrompt")
+            if existing then
+                HandleErrorPrompt(existing)
             end
         end
     end)
