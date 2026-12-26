@@ -4,7 +4,7 @@ local DefaultSettings = {
     ["Timestamp"] = 20,
     ["Enabled"] = true,
     ["Toggle Key"] = "RightControl",
-    ["Tween Speed"] = 300,
+    ["Tween Speed"] = 280,
     ["Instant Teleport Distance"] = 25,
     ["Farm"] = {
         ["Vampire Fang"] = true,
@@ -3623,109 +3623,498 @@ local function FarmBeli()
     end
 end
 
-local CurrentQuestData = nil
-local QuestUpdateRemote = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("QuestUpdate")
+local IsQuestVisible, GetQuestTitleText, IsVampireQuestActive
+local AbandonActiveQuest, TryStartQuestAndLatch, CheckTargetQuestActive, InvalidateQuestGuiCache, GetQuestDirectFarmFallback
+do
+    local CurrentQuestData = nil
+    local QuestUpdateRemote = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("QuestUpdate")
 
-if QuestUpdateRemote and QuestUpdateRemote:IsA("RemoteEvent") then
-    QuestUpdateRemote.OnClientEvent:Connect(function(data)
-        CurrentQuestData = type(data) == "table" and data or nil
-    end)
-end
+    local QuestStateLatch = {
+        InternalName = nil,
+        QuestIndex = nil,
+        TargetKeyword = nil,
+        StartedAt = 0,
+        GuiConfirmed = false,
+        GuiMissingSince = 0,
+        FailStreak = 0,
+        DirectFarmUntil = 0,
+    }
 
-local function GetMainQuestGui()
-    local playerGui = LocalPlayer:FindFirstChildWhichIsA("PlayerGui")
-    local main = playerGui and (playerGui:FindFirstChild("Main") or playerGui:FindFirstChild("Main (minimal)"))
-    return main and main:FindFirstChild("Quest") or nil
-end
+    if QuestUpdateRemote and QuestUpdateRemote:IsA("RemoteEvent") then
+        QuestUpdateRemote.OnClientEvent:Connect(function(a, b)
+            if type(a) == "table" then
+                CurrentQuestData = a
+            elseif type(b) == "table" then
+                CurrentQuestData = b
+            else
+                CurrentQuestData = nil
+            end
+        end)
+    end
 
-local function GetTrackedQuestGui()
-    local playerGui = LocalPlayer:FindFirstChildWhichIsA("PlayerGui")
-    return playerGui and playerGui:FindFirstChild("TrackedQuestFrame") or nil
-end
+    local IGNORED_QUEST_SCREENGUIS = {
+        ["Blank"] = true,
+        ["SanguineToggle"] = true,
+        ["ServerHop"] = true,
+        ["Chat"] = true,
+        ["BubbleChat"] = true,
+        ["Freecam"] = true,
+        ["TouchGui"] = true,
+        ["Backpack"] = true,
+    }
 
-local function IsQuestVisible()
-    if CurrentQuestData then
+    local EXCLUDED_ANCESTOR_PATTERNS = {
+        "dialogue",
+        "chooseteam",
+        "leaderboard",
+        "playerlist",
+    }
+
+    local lastScanClock = -math.huge
+    local cachedVisible = false
+    local cachedText = ""
+
+    InvalidateQuestGuiCache = function()
+        lastScanClock = -math.huge
+    end
+
+    GetQuestDirectFarmFallback = function(activateSeconds)
+        if tonumber(activateSeconds) and tonumber(activateSeconds) > 0 then
+            QuestStateLatch.DirectFarmUntil = os.clock() + tonumber(activateSeconds)
+        end
+        return os.clock() < (tonumber(QuestStateLatch.DirectFarmUntil) or 0)
+    end
+
+    local function CleanGuiText(raw)
+        if type(raw) ~= "string" or raw == "" then
+            return ""
+        end
+        return raw:gsub("<[^>]->", ""):gsub("^%s+", ""):gsub("%s+$", "")
+    end
+
+    local function ReadLabelCleanText(obj)
+        local raw = ""
+        pcall(function()
+            local ct = obj.ContentText
+            if type(ct) == "string" and ct ~= "" then
+                raw = ct
+            else
+                raw = tostring(obj.Text or "")
+            end
+        end)
+        return CleanGuiText(raw)
+    end
+
+    local function IsGuiChainVisible(obj, playerGui)
+        if not obj or not obj.Parent then
+            return false
+        end
+        local cur = obj
+        local hop = 0
+        while cur and cur ~= playerGui and hop < 18 do
+            hop = hop + 1
+            if cur:IsA("LayerCollector") then
+                if cur.Enabled == false or IGNORED_QUEST_SCREENGUIS[cur.Name] then
+                    return false
+                end
+            elseif cur:IsA("GuiObject") then
+                if cur.Visible == false then
+                    return false
+                end
+                if cur:IsA("CanvasGroup") and cur.GroupTransparency >= 0.95 then
+                    return false
+                end
+                local uiScale = cur:FindFirstChildOfClass("UIScale")
+                if uiScale and uiScale.Scale <= 0.05 then
+                    return false
+                end
+                local lowName = cur.Name:lower()
+                for _, pat in ipairs(EXCLUDED_ANCESTOR_PATTERNS) do
+                    if lowName:find(pat, 1, true) then
+                        return false
+                    end
+                end
+            end
+            cur = cur.Parent
+        end
+        return cur == playerGui
+    end
+
+    local function IsTextLabelReadable(obj, playerGui)
+        if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then
+            return false
+        end
+        if obj.TextTransparency >= 0.95 then
+            return false
+        end
+        if not IsGuiChainVisible(obj, playerGui) then
+            return false
+        end
+        local okBounds, validBounds = pcall(function()
+            local sz = obj.AbsoluteSize
+            local pos = obj.AbsolutePosition
+            if sz.X <= 1 or sz.Y <= 1 then
+                return false
+            end
+            if (pos.X + sz.X) < -50 or (pos.Y + sz.Y) < -50 then
+                return false
+            end
+            local cam = workspace.CurrentCamera
+            if cam and cam.ViewportSize.X > 100 and pos.X > (cam.ViewportSize.X + 50) then
+                return false
+            end
+            return true
+        end)
+        if okBounds and not validBounds then
+            return false
+        end
         return true
     end
 
-    local tracked = GetTrackedQuestGui()
-    if tracked and tracked.Parent then
-        return true
-    end
-
-    local quest = GetMainQuestGui()
-    return quest and quest.Visible == true or false
-end
-
-local function AddQuestGuiText(gui, output)
-    if not gui then
-        return
-    end
-
-    if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and tostring(gui.Text or "") ~= "" then
-        table.insert(output, tostring(gui.Text))
-    end
-
-    for _, object in ipairs(gui:GetDescendants()) do
-        if (object:IsA("TextLabel") or object:IsA("TextButton")) and tostring(object.Text or "") ~= "" then
-            table.insert(output, tostring(object.Text))
+    local function CollectVisibleLinesFromContainer(container, playerGui, out, seen)
+        if not container or not IsGuiChainVisible(container, playerGui) then
+            return
         end
-    end
-end
-
-local function GetQuestTitleText()
-    local output = {}
-
-    if type(CurrentQuestData) == "table" then
-        local internalName = CurrentQuestData.InternalQuestName
-        local info = CurrentQuestData.Info
-
-        if type(internalName) == "string" and internalName ~= "" then
-            table.insert(output, internalName)
-        end
-
-        if type(info) == "table" then
-            if type(info.Name) == "string" and info.Name ~= "" then
-                table.insert(output, info.Name)
-            end
-
-            if type(info.CustomTitle) == "string" and info.CustomTitle ~= "" then
-                table.insert(output, info.CustomTitle)
-            end
-
-            if type(info.Task) == "table" then
-                for targetName in pairs(info.Task) do
-                    table.insert(output, tostring(targetName))
+        local function TryPush(node)
+            if IsTextLabelReadable(node, playerGui) then
+                local txt = ReadLabelCleanText(node)
+                if txt ~= "" and not seen[txt] then
+                    seen[txt] = true
+                    table.insert(out, txt)
                 end
             end
         end
-    end
-
-    AddQuestGuiText(GetTrackedQuestGui(), output)
-    AddQuestGuiText(GetMainQuestGui(), output)
-
-    return table.concat(output, "\n")
-end
-
-local function IsVampireQuestActive()
-    if type(CurrentQuestData) == "table" then
-        local info = CurrentQuestData.Info
-        if CurrentQuestData.InternalQuestName == "ZombieQuest" and type(info) == "table" then
-            if info.Name == "Vampire" then
-                return true
-            end
-            if type(info.Task) == "table" and tonumber(info.Task.Vampire) and tonumber(info.Task.Vampire) > 0 then
-                return true
+        TryPush(container)
+        local ok, desc = pcall(function() return container:GetDescendants() end)
+        if ok and type(desc) == "table" then
+            for _, d in ipairs(desc) do
+                TryPush(d)
             end
         end
     end
 
-    if not IsQuestVisible() then
+    local function AscendQuestClusterRoot(labelObj, playerGui)
+        local best = labelObj
+        local cur = labelObj.Parent
+        local steps = 0
+        while cur and cur ~= playerGui and not cur:IsA("LayerCollector") and steps < 4 do
+            steps = steps + 1
+            if cur:IsA("GuiObject") then
+                local n = cur.Name:lower()
+                if n == "main" or n == "main (minimal)" or n == "hud" or n == "left" or n == "lefthud" then
+                    break
+                end
+                local okSz, tooBig = pcall(function()
+                    return cur.AbsoluteSize.X > 850 and cur.AbsoluteSize.Y > 550
+                end)
+                if okSz and tooBig then
+                    break
+                end
+                best = cur
+                if n:find("quest", 1, true) then
+                    break
+                end
+            end
+            cur = cur.Parent
+        end
+        return best or labelObj
+    end
+
+    local function LooksLikeActiveQuestBlob(blobLower)
+        if blobLower == "" then
+            return false
+        end
+        if blobLower:find("defeat%s+")
+            or blobLower:find("tiêu diệt")
+            or blobLower:find("đánh bại") then
+            return true
+        end
+        if blobLower:find("%(%d+%s*/%s*%d+%)") then
+            return true
+        end
+        if (blobLower:find("reward", 1, true) or blobLower:find("thưởng", 1, true))
+            and blobLower:find("exp", 1, true) then
+            return true
+        end
         return false
     end
 
-    local text = GetQuestTitleText():lower()
-    return text:find("vampire", 1, true) ~= nil
+    local function ScanActiveQuestGui(force)
+        local now = os.clock()
+        if not force and (now - lastScanClock) < 0.18 then
+            return cachedVisible, cachedText
+        end
+        lastScanClock = now
+
+        local playerGui = LocalPlayer:FindFirstChildWhichIsA("PlayerGui")
+        if not playerGui then
+            cachedVisible, cachedText = false, ""
+            return false, ""
+        end
+
+        local lines, seen = {}, {}
+
+        -- 1. Kiểm tra khung Quest truyền thống nếu đang hiển thị thật sự
+        local main = playerGui:FindFirstChild("Main") or playerGui:FindFirstChild("Main (minimal)")
+        local legacyQuest = main and main:FindFirstChild("Quest")
+        if legacyQuest and IsGuiChainVisible(legacyQuest, playerGui) then
+            CollectVisibleLinesFromContainer(legacyQuest, playerGui, lines, seen)
+        end
+
+        local directTracked = playerGui:FindFirstChild("TrackedQuestFrame")
+        if directTracked and IsGuiChainVisible(directTracked, playerGui) then
+            CollectVisibleLinesFromContainer(directTracked, playerGui, lines, seen)
+        end
+
+        -- 2. Quét sâu toàn bộ ScreenGui trong PlayerGui để bắt HUD Quest mới của Update 31 (v31.0.2+)
+        local matchedContainers = {}
+        for _, screen in ipairs(playerGui:GetChildren()) do
+            if screen:IsA("LayerCollector") and screen.Enabled ~= false and not IGNORED_QUEST_SCREENGUIS[screen.Name] then
+                local okDesc, descendants = pcall(function() return screen:GetDescendants() end)
+                if okDesc and type(descendants) == "table" then
+                    for _, d in ipairs(descendants) do
+                        if d:IsA("GuiObject") then
+                            local dName = d.Name:lower()
+                            if (dName == "trackedquestframe" or dName == "questtracker" or dName == "trackedquest" or dName == "questhud")
+                                and not matchedContainers[d]
+                                and IsGuiChainVisible(d, playerGui) then
+                                matchedContainers[d] = true
+                            elseif (d:IsA("TextLabel") or d:IsA("TextButton")) and IsTextLabelReadable(d, playerGui) then
+                                local txt = ReadLabelCleanText(d)
+                                if txt ~= "" then
+                                    local low = txt:lower()
+                                    local isObjectiveLine = low:find("^defeat%s+") ~= nil
+                                        or low:find("^tiêu diệt%s+") ~= nil
+                                        or low:find("^đánh bại%s+") ~= nil
+                                        or (low:find("%(%d+%s*/%s*%d+%)") ~= nil and not low:find("^mastery"))
+                                    local isQuestHeader = (low == "quest" or low == "nhiệm vụ" or low == "reward:" or low == "phần thưởng:")
+
+                                    if isObjectiveLine or isQuestHeader then
+                                        local cluster = AscendQuestClusterRoot(d, playerGui)
+                                        if cluster and not matchedContainers[cluster] then
+                                            matchedContainers[cluster] = true
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for container in pairs(matchedContainers) do
+            local tempLines, tempSeen = {}, {}
+            CollectVisibleLinesFromContainer(container, playerGui, tempLines, tempSeen)
+            local blob = table.concat(tempLines, "\n")
+            if LooksLikeActiveQuestBlob(blob:lower()) then
+                for _, ln in ipairs(tempLines) do
+                    if not seen[ln] then
+                        seen[ln] = true
+                        table.insert(lines, ln)
+                    end
+                end
+            end
+        end
+
+        local finalBlob = table.concat(lines, "\n")
+        local active = LooksLikeActiveQuestBlob(finalBlob:lower())
+        cachedVisible = active
+        cachedText = active and finalBlob or ""
+        return cachedVisible, cachedText
+    end
+
+    local function ClearQuestStateLatch()
+        QuestStateLatch.InternalName = nil
+        QuestStateLatch.QuestIndex = nil
+        QuestStateLatch.TargetKeyword = nil
+        QuestStateLatch.StartedAt = 0
+        QuestStateLatch.GuiConfirmed = false
+        QuestStateLatch.GuiMissingSince = 0
+    end
+
+    AbandonActiveQuest = function()
+        CurrentQuestData = nil
+        ClearQuestStateLatch()
+        pcall(function()
+            COMMF_:InvokeServer("AbandonQuest")
+        end)
+        InvalidateQuestGuiCache()
+    end
+
+    TryStartQuestAndLatch = function(internalName, questIndex, targetKeyword)
+        local ok, result = pcall(function()
+            return COMMF_:InvokeServer("StartQuest", internalName, questIndex)
+        end)
+        InvalidateQuestGuiCache()
+
+        if ok and tonumber(result) == 0 then
+            QuestStateLatch.InternalName = internalName
+            QuestStateLatch.QuestIndex = questIndex
+            QuestStateLatch.TargetKeyword = tostring(targetKeyword or ""):lower()
+            QuestStateLatch.StartedAt = os.clock()
+            QuestStateLatch.GuiConfirmed = false
+            QuestStateLatch.GuiMissingSince = 0
+            QuestStateLatch.FailStreak = 0
+            QuestStateLatch.DirectFarmUntil = 0
+            return true, result
+        end
+
+        local guiVis, guiTxt = ScanActiveQuestGui(true)
+        if guiVis and targetKeyword and guiTxt:lower():find(tostring(targetKeyword):lower(), 1, true) then
+            QuestStateLatch.InternalName = internalName
+            QuestStateLatch.QuestIndex = questIndex
+            QuestStateLatch.TargetKeyword = tostring(targetKeyword):lower()
+            QuestStateLatch.StartedAt = os.clock()
+            QuestStateLatch.GuiConfirmed = true
+            QuestStateLatch.GuiMissingSince = 0
+            QuestStateLatch.FailStreak = 0
+            return true, "GUI_ALREADY_ACTIVE"
+        end
+
+        QuestStateLatch.FailStreak = (tonumber(QuestStateLatch.FailStreak) or 0) + 1
+        if QuestStateLatch.FailStreak >= 3 then
+            AbandonActiveQuest()
+            task.wait(0.35)
+            local okRetry, resRetry = pcall(function()
+                return COMMF_:InvokeServer("StartQuest", internalName, questIndex)
+            end)
+            InvalidateQuestGuiCache()
+            if okRetry and tonumber(resRetry) == 0 then
+                QuestStateLatch.InternalName = internalName
+                QuestStateLatch.QuestIndex = questIndex
+                QuestStateLatch.TargetKeyword = tostring(targetKeyword or ""):lower()
+                QuestStateLatch.StartedAt = os.clock()
+                QuestStateLatch.GuiConfirmed = false
+                QuestStateLatch.GuiMissingSince = 0
+                QuestStateLatch.FailStreak = 0
+                return true, resRetry
+            end
+            if QuestStateLatch.FailStreak >= 5 then
+                QuestStateLatch.FailStreak = 0
+                QuestStateLatch.DirectFarmUntil = os.clock() + 25
+            end
+        end
+
+        return false, result
+    end
+
+    IsQuestVisible = function()
+        if type(CurrentQuestData) == "table" and next(CurrentQuestData) ~= nil then
+            return true
+        end
+        local guiVis = ScanActiveQuestGui(false)
+        if guiVis then
+            return true
+        end
+        if QuestStateLatch.InternalName and (os.clock() - QuestStateLatch.StartedAt) < 4.0 and not QuestStateLatch.GuiConfirmed then
+            return true
+        end
+        return false
+    end
+
+    GetQuestTitleText = function()
+        local output = {}
+
+        if type(CurrentQuestData) == "table" then
+            local internalName = CurrentQuestData.InternalQuestName
+            local info = CurrentQuestData.Info
+
+            if type(internalName) == "string" and internalName ~= "" then
+                table.insert(output, internalName)
+            end
+
+            if type(info) == "table" then
+                if type(info.Name) == "string" and info.Name ~= "" then
+                    table.insert(output, info.Name)
+                end
+                if type(info.CustomTitle) == "string" and info.CustomTitle ~= "" then
+                    table.insert(output, info.CustomTitle)
+                end
+                if type(info.Task) == "table" then
+                    for targetName in pairs(info.Task) do
+                        table.insert(output, tostring(targetName))
+                    end
+                end
+            end
+        end
+
+        local guiVis, guiText = ScanActiveQuestGui(false)
+        if guiVis and guiText ~= "" then
+            table.insert(output, guiText)
+        end
+
+        if #output == 0 and QuestStateLatch.InternalName and (os.clock() - QuestStateLatch.StartedAt) < 4.0 then
+            table.insert(output, tostring(QuestStateLatch.InternalName) .. " " .. tostring(QuestStateLatch.TargetKeyword or ""))
+        end
+
+        return table.concat(output, "\n")
+    end
+
+    CheckTargetQuestActive = function(internalName, targetKeyword)
+        local kw = tostring(targetKeyword or ""):lower()
+        local now = os.clock()
+
+        if type(CurrentQuestData) == "table" and next(CurrentQuestData) ~= nil then
+            local info = CurrentQuestData.Info
+            if CurrentQuestData.InternalQuestName == internalName then
+                if type(info) ~= "table" then
+                    return true
+                end
+                if type(info.Name) == "string" and info.Name:lower():find(kw, 1, true) then
+                    return true
+                end
+                if type(info.Task) == "table" then
+                    for k, v in pairs(info.Task) do
+                        if tostring(k):lower():find(kw, 1, true) and (tonumber(v) or 1) > 0 then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+
+        local guiVis, guiText = ScanActiveQuestGui(false)
+        if guiVis then
+            local low = guiText:lower()
+            if low:find(kw, 1, true) or low:find(internalName:lower(), 1, true) then
+                if QuestStateLatch.InternalName == internalName then
+                    QuestStateLatch.GuiConfirmed = true
+                    QuestStateLatch.GuiMissingSince = 0
+                end
+                return true
+            else
+                if QuestStateLatch.InternalName == internalName then
+                    ClearQuestStateLatch()
+                end
+                return false
+            end
+        end
+
+        if QuestStateLatch.InternalName == internalName then
+            if QuestStateLatch.GuiConfirmed then
+                if QuestStateLatch.GuiMissingSince == 0 then
+                    QuestStateLatch.GuiMissingSince = now
+                end
+                if (now - QuestStateLatch.GuiMissingSince) < 1.1 then
+                    return true
+                end
+                ClearQuestStateLatch()
+                return false
+            else
+                if (now - QuestStateLatch.StartedAt) < 65 then
+                    return true
+                end
+                ClearQuestStateLatch()
+            end
+        end
+
+        return false
+    end
+
+    IsVampireQuestActive = function()
+        return CheckTargetQuestActive("ZombieQuest", "vampire")
+    end
 end
 
 local function ReadDataNumber(name)
@@ -4307,24 +4696,7 @@ local function GetHauntedCastleCFrame()
 end
 
 local function IsHauntedBoneQuestActive()
-    if type(CurrentQuestData) == "table" then
-        local info = CurrentQuestData.Info
-        if CurrentQuestData.InternalQuestName ~= "HauntedQuest2" then
-            return false
-        end
-        if type(info) ~= "table" or type(info.Task) ~= "table" then
-            return true
-        end
-        return tonumber(info.Task["Demonic Soul"]) ~= nil
-    end
-
-    if not IsQuestVisible() then
-        return false
-    end
-
-    local text = GetQuestTitleText():lower()
-    return text:find("demonic soul", 1, true) ~= nil
-        or text:find("hauntedquest2", 1, true) ~= nil
+    return CheckTargetQuestActive("HauntedQuest2", "demonic soul")
 end
 
 local function GetAliveMonsterByPriority(names)
@@ -4333,6 +4705,7 @@ local function GetAliveMonsterByPriority(names)
         return nil
     end
 
+    local curRoot = (LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")) or HumanoidRootPart
     for _, name in ipairs(names) do
         local nearest = nil
         local nearestDistance = math.huge
@@ -4340,7 +4713,7 @@ local function GetAliveMonsterByPriority(names)
             local humanoid = enemy:FindFirstChildOfClass("Humanoid")
             local root = enemy:FindFirstChild("HumanoidRootPart")
             if enemy.Name == name and humanoid and humanoid.Health > 0 and root then
-                local distance = HumanoidRootPart and (root.Position - HumanoidRootPart.Position).Magnitude or 0
+                local distance = curRoot and (root.Position - curRoot.Position).Magnitude or 0
                 if distance < nearestDistance then
                     nearest = enemy
                     nearestDistance = distance
@@ -4367,18 +4740,17 @@ local function FarmBoneForBeli(mats, targetBeli)
         return
     end
 
-    if IsQuestVisible() and not IsHauntedBoneQuestActive() then
+    local hauntedActive = IsHauntedBoneQuestActive()
+    if not hauntedActive and IsQuestVisible() then
         Tween(false)
         ResourceMoveTarget = nil
         SetText("FARM BELI - HAUNTED CASTLE\nĐang bỏ quest không đúng\nBeli: " .. tostring(mats.beli or 0) .. "/" .. tostring(targetBeli))
-        pcall(function()
-            COMMF_:InvokeServer("AbandonQuest")
-        end)
+        AbandonActiveQuest()
         task.wait(0.5)
         return
     end
 
-    if not IsHauntedBoneQuestActive() then
+    if not hauntedActive and not GetQuestDirectFarmFallback() then
         local questData = TableQuests["HauntedQuest2"]
         local questPosition = questData and questData.Position
         if questPosition then
@@ -4396,10 +4768,8 @@ local function FarmBoneForBeli(mats, targetBeli)
         Tween(false)
         ResourceMoveTarget = nil
         SetText("FARM BELI - FARM BONE\nNhận HauntedQuest2 - Demonic Soul\nBeli: " .. tostring(mats.beli or 0) .. "/" .. tostring(targetBeli))
-        pcall(function()
-            COMMF_:InvokeServer("StartQuest", "HauntedQuest2", 1)
-        end)
-        task.wait(0.45)
+        local started = TryStartQuestAndLatch("HauntedQuest2", 1, "demonic soul")
+        task.wait(started and 0.25 or 0.45)
         return
     end
 
@@ -6348,6 +6718,15 @@ do
                     CancelChestTween()
                     return
                 end
+                if IsDied(LocalPlayer.Character or Character) then
+                    Tween(false)
+                    CancelChestTween()
+                    ResourceMoveTarget = nil
+                    SetText("Nhân vật đang hồi sinh, vui lòng chờ...")
+                    RefreshCharacter(8)
+                    InvalidateQuestGuiCache()
+                    return
+                end
 
                 local mats = GetMaterialStatus()
                 local readyToBuy = UpdateSanguineReadyLock(mats)
@@ -6726,130 +7105,140 @@ do
                         TeleportSea(2, "Travel to Sea 2 for Dark Fragment")
                     end
                 elseif getgenv().Settings.Farm["Vampire Fang"] and mats.vampireFang < 20 then
-                    SetText("Farm Vampire Fang\n" .. FormatStatus(mats))
                     if not CheckSea(2) then
                         MaterialFarmState.Active = false
                         MaterialFarmState.ZonePos = nil
+                        SetText("Farm Vampire Fang\nĐang chuyển về Sea 2...\n" .. FormatStatus(mats))
                         COMMF_:InvokeServer("TravelDressrosa")
                         task.wait(5)
                     else
+                        local VAMPIRE_CAVE_FALLBACK = CFrame.new(-6033, 15, -1317)
                         local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
-                        local vampireSpawn = spawnFolder and spawnFolder:FindFirstChild("Vampire")
+                        local vampireSpawns = {}
+                        if spawnFolder then
+                            for _, ch in ipairs(spawnFolder:GetChildren()) do
+                                if ch.Name == "Vampire" and ch:IsA("BasePart") then
+                                    table.insert(vampireSpawns, ch.CFrame)
+                                end
+                            end
+                        end
+                        local vampireSpawnCF = (#vampireSpawns > 0 and vampireSpawns[(math.floor(os.clock() / 3.5) % #vampireSpawns) + 1]) or VAMPIRE_CAVE_FALLBACK
                         local questInfo = HumanoidRootPart and TableQuests["ZombieQuest"] or nil
 
                         MaterialFarmState.Active = true
                         MaterialFarmState.TaskName = "Vampire Fang"
-                        MaterialFarmState.ZonePos = (vampireSpawn and vampireSpawn:IsA("BasePart") and vampireSpawn.Position)
-                            or (questInfo and questInfo.Position)
-                            or Vector3.new(-5494, 48, -794)
+                        MaterialFarmState.ZonePos = (#vampireSpawns > 0 and vampireSpawns[1].Position) or VAMPIRE_CAVE_FALLBACK.Position
                         MaterialFarmState.ZoneRadius = 1500
 
-                        local level = LocalPlayer.Data.Level.Value
+                        local level = ReadDataNumber("Level")
                         local isVampireQuest = IsVampireQuestActive()
+                        local directFallback = GetQuestDirectFarmFallback()
 
-                        if isVampireQuest or level < 2200 then
-                            if vampireSpawn and vampireSpawn:IsA("BasePart") then
-                                Tween(vampireSpawn.CFrame)
+                        if isVampireQuest or level < 2200 or directFallback then
+                            local liveVampire = GetAliveMonsterByPriority({"Vampire"})
+                            if liveVampire then
+                                repeat
+                                    task.wait()
+                                    local vHum = liveVampire:FindFirstChildOfClass("Humanoid")
+                                    local hpPct = (vHum and vHum.MaxHealth > 0) and math.floor(vHum.Health / vHum.MaxHealth * 100) or 0
+                                    SetText("Farm Vampire Fang | Killing Vampire (" .. tostring(hpPct) .. "%)\n" .. FormatStatus(mats))
+                                    KillMonster("Vampire")
+                                until IsDied(liveVampire)
+                                    or IsDied(LocalPlayer.Character or Character)
+                                    or MaterialFarmState.Hopping
+                                    or getgenv().SanguineEnabled == false
+                                    or getgenv().__SanguineManualDarkArena
+                                    or getgenv().__SanguineManualJobJoin
+                                    or (level >= 2200 and not directFallback and not IsVampireQuestActive())
                             else
-                                SetText("Không tìm thấy vị trí spawn Vampire\n" .. FormatStatus(mats))
-                            end
-
-                            for _, v in next, workspace.Enemies:GetChildren() do
-                                if MaterialFarmState.Hopping then break end
-                                if table.find({"Vampire", "Zombie"}, v.Name) then
-                                    if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then
-                                        Tween(false)
-                                        repeat
-                                            task.wait()
-                                            KillMonster(v.Name)
-                                        until IsDied(v)
-                                            or MaterialFarmState.Hopping
-                                            or getgenv().SanguineEnabled == false
-                                            or getgenv().__SanguineManualDarkArena
-                                            or getgenv().__SanguineManualJobJoin
-                                            or (level >= 2200 and not IsVampireQuestActive())
-                                    end
+                                local repVampire = CheckMonster("Vampire")
+                                local waitCF = (repVampire and ToCFrame(repVampire)) or vampireSpawnCF
+                                local curRoot = (LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")) or HumanoidRootPart
+                                if curRoot and (curRoot.Position - waitCF.Position).Magnitude > 140 then
+                                    task.spawn(function()
+                                        pcall(function()
+                                            if type(LocalPlayer.RequestStreamAroundAsync) == "function" then
+                                                LocalPlayer:RequestStreamAroundAsync(waitCF.Position, 1.2)
+                                            else
+                                                workspace:RequestStreamAroundAsync(waitCF.Position, 1.2)
+                                            end
+                                        end)
+                                    end)
                                 end
+                                SetText("Farm Vampire Fang | Đang bay tới bãi Vampire...\n" .. FormatStatus(mats))
+                                Tween(waitCF * CFrame.new(0, 15, 0))
                             end
                         else
-                            local questText = GetQuestTitleText()
-                            local hasQuest = IsQuestVisible()
-
-                            if hasQuest and questText ~= "" then
+                            local hasOtherQuest = IsQuestVisible()
+                            if hasOtherQuest then
                                 Tween(false)
                                 SetText("Đang bỏ quest không đúng để nhận Vampire Quest\n" .. FormatStatus(mats))
-                                pcall(function()
-                                    COMMF_:InvokeServer("AbandonQuest")
-                                end)
-                                task.wait(0.6)
-                            elseif hasQuest then
-                                SetText("Đang đồng bộ Vampire Quest\n" .. FormatStatus(mats))
-                                task.wait(0.4)
+                                AbandonActiveQuest()
+                                task.wait(0.5)
                             else
                                 local questData = questInfo or TableQuests["ZombieQuest"]
-                                if questData and HumanoidRootPart then
-                                    local distance = (questData.Position - HumanoidRootPart.Position).Magnitude
-                                    if distance > 30 then
-                                        SetText("Tweening To Graveyard Quest Giver\n" .. FormatStatus(mats))
+                                local curRoot = (LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")) or HumanoidRootPart
+                                if questData and curRoot then
+                                    local distance = (questData.Position - curRoot.Position).Magnitude
+                                    if distance > 26 then
+                                        SetText(string.format("Tweening To Graveyard Quest Giver (%dm)\n%s", math.floor(distance), FormatStatus(mats)))
                                         Tween(CFrame.new(questData.Position))
                                     else
                                         Tween(false)
                                         SetText("Get Vampire Quest: " .. tostring(questData.RawNPCName or "Graveyard Quest Giver") .. "\n" .. FormatStatus(mats))
-                                        local ok, result = pcall(function()
-                                            return COMMF_:InvokeServer("StartQuest", "ZombieQuest", 2)
-                                        end)
-                                        if ok and result == 0 then
-                                            task.wait(0.35)
-                                        elseif not ok then
-                                            task.wait(0.6)
-                                        else
-                                            task.wait(0.25)
-                                        end
+                                        local started = TryStartQuestAndLatch("ZombieQuest", 2, "vampire")
+                                        task.wait(started and 0.2 or 0.4)
                                     end
                                 else
                                     SetText("Không tìm thấy Graveyard Quest Giver, chuyển sang farm Vampire trực tiếp\n" .. FormatStatus(mats))
-                                    if vampireSpawn and vampireSpawn:IsA("BasePart") then
-                                        Tween(vampireSpawn.CFrame)
-                                    end
+                                    GetQuestDirectFarmFallback(15)
+                                    Tween(vampireSpawnCF * CFrame.new(0, 15, 0))
                                 end
                             end
                         end
                     end
                 elseif getgenv().Settings.Farm["Demonic Wisp"] and mats.demonicWisp < 20 then
-                    SetText("Farm Demonic Wisp\n" .. FormatStatus(mats))
                     if CheckSea(3) then
                         local spawnFolder = ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder")
-                        local demonicSpawn = spawnFolder and spawnFolder:FindFirstChild("Demonic Soul")
+                        local demonicSpawns = {}
+                        if spawnFolder then
+                            for _, ch in ipairs(spawnFolder:GetChildren()) do
+                                if ch.Name == "Demonic Soul" and ch:IsA("BasePart") then
+                                    table.insert(demonicSpawns, ch.CFrame)
+                                end
+                            end
+                        end
                         local locations = workspace:FindFirstChild("_WorldOrigin")
                         locations = locations and locations:FindFirstChild("Locations")
                         local hauntedCastle = locations and locations:FindFirstChild("Haunted Castle")
+                        local demonicWaitCF = (#demonicSpawns > 0 and demonicSpawns[(math.floor(os.clock() / 3.5) % #demonicSpawns) + 1])
+                            or (hauntedCastle and hauntedCastle:IsA("BasePart") and (hauntedCastle.CFrame * CFrame.new(0, 325, 350)))
+                            or CFrame.new(-9513, 142, 5828)
 
                         MaterialFarmState.Active = true
                         MaterialFarmState.TaskName = "Demonic Wisp"
-                        MaterialFarmState.ZonePos = (demonicSpawn and demonicSpawn:IsA("BasePart") and demonicSpawn.Position)
-                            or (hauntedCastle and hauntedCastle:IsA("BasePart") and hauntedCastle.Position)
-                            or Vector3.new(-9513, 142, 5828)
+                        MaterialFarmState.ZonePos = (#demonicSpawns > 0 and demonicSpawns[1].Position) or demonicWaitCF.Position
                         MaterialFarmState.ZoneRadius = 1500
 
-                        if demonicSpawn and demonicSpawn:IsA("BasePart") then
-                            Tween(demonicSpawn.CFrame)
-                        elseif hauntedCastle and hauntedCastle:IsA("BasePart") then
-                            Tween(hauntedCastle.CFrame * CFrame.new(0, 325, 350))
+                        local liveDemonic = GetAliveMonsterByPriority({"Demonic Soul"})
+                        if liveDemonic then
+                            repeat
+                                task.wait()
+                                local dHum = liveDemonic:FindFirstChildOfClass("Humanoid")
+                                local hpPct = (dHum and dHum.MaxHealth > 0) and math.floor(dHum.Health / dHum.MaxHealth * 100) or 0
+                                SetText("Farm Demonic Wisp | Killing Demonic Soul (" .. tostring(hpPct) .. "%)\n" .. FormatStatus(mats))
+                                KillMonster("Demonic Soul")
+                            until IsDied(liveDemonic)
+                                or IsDied(LocalPlayer.Character or Character)
+                                or MaterialFarmState.Hopping
+                                or getgenv().SanguineEnabled == false
+                                or getgenv().__SanguineManualDarkArena
+                                or getgenv().__SanguineManualJobJoin
                         else
-                            SetText("Không tìm thấy vị trí Demonic Soul\n" .. FormatStatus(mats))
-                        end
-
-                        for _, v in next, workspace.Enemies:GetChildren() do
-                            if MaterialFarmState.Hopping then break end
-                            if table.find({"Demonic Soul", "Posessed Mummy"}, v.Name) then
-                                if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then
-                                    Tween(false)
-                                    repeat
-                                        task.wait()
-                                        KillMonster(v.Name)
-                                    until IsDied(v) or MaterialFarmState.Hopping or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin
-                                end
-                            end
+                            local repDemonic = CheckMonster("Demonic Soul")
+                            local destCF = (repDemonic and ToCFrame(repDemonic)) or demonicWaitCF
+                            SetText("Farm Demonic Wisp | Đang chờ Demonic Soul...\n" .. FormatStatus(mats))
+                            Tween(destCF * CFrame.new(0, 15, 0))
                         end
                     else
                         MaterialFarmState.Active = false
