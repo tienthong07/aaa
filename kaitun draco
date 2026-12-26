@@ -34085,85 +34085,213 @@ end
         return lit, all, S.eyeAt
     end
 
-    -- Chum / bình còn nguyên quanh khu tượng
-    function S.Jars(near)
-        local out, seen = {}, {}
-        for _, o in ipairs(S.TikiModel() and S.TikiModel():GetDescendants() or {}) do
-            local low = string.lower(o.Name)
-            if (o:IsA("Model") or o:IsA("BasePart")) and (low:find("vase", 1, true) or low:find("jar", 1, true) or low:find("urn", 1, true) or low:match("^pots?%d*$")) then
-                local part = o:IsA("BasePart") and o or o:FindFirstChildWhichIsA("BasePart", true)
-                if part and not seen[part] and part.Transparency < 0.5 and part.CanCollide and (not near or (part.Position - near).Magnitude < 700) then
-                    seen[part] = true
-                    out[#out + 1] = part
+    -- ---------- CHUM QUANH TƯỢNG ----------
+    -- Không dựa vào tên: nhận theo tên / nhãn / màu đỏ sẫm + kích thước, và tự học loại vật thể nào vỡ ra sau mỗi chiêu
+    S.JAR_WORDS = { "vase", "jar", "urn", "pot", "jug", "vessel", "clay", "amphora", "breakable", "destruct" }
+    S.st.jar = type(S.st.jar) == "table" and S.st.jar or {}
+    S.JAR_RANGE = 240
+
+    function S.Sig(p)
+        local z = p.Size
+        local t = { math.floor(z.X + 0.5), math.floor(z.Y + 0.5), math.floor(z.Z + 0.5) }
+        table.sort(t)
+        return p.Name .. "|" .. table.concat(t, "x")
+    end
+
+    function S.Intact(r)
+        local p = r.part
+        return p.Parent ~= nil and p.Transparency < 0.5 and p.CanCollide and (p.Position - r.at).Magnitude < 1.5
+    end
+
+    function S.Maroon(c)
+        return c.R > 0.16 and c.R < 0.62 and c.G < c.R * 0.55 and c.B < c.R * 0.95 and c.B > c.R * 0.2
+    end
+
+    -- Mọi vật thể cỡ cái chum quanh khu tượng
+    function S.ScanArena(center)
+        local out, count = {}, {}
+        for _, p in ipairs(Workspace:GetPartBoundsInRadius(center, S.JAR_RANGE)) do
+            local z = p.Size
+            local big, small = math.max(z.X, z.Y, z.Z), math.min(z.X, z.Y, z.Z)
+            if p.Anchored and p.CanCollide and p.Transparency < 0.5 and big >= 2.5 and big <= 18 and small >= 1.2 then
+                local top = p:FindFirstAncestorWhichIsA("Folder")
+                local fn = top and top.Name
+                if fn ~= "Characters" and fn ~= "Enemies" and fn ~= "NPCs" and fn ~= "Boats" then
+                    local r = { part = p, at = p.Position, sig = S.Sig(p) }
+                    count[r.sig] = (count[r.sig] or 0) + 1
+                    out[#out + 1] = r
                 end
             end
         end
-        return out
+        for _, r in ipairs(out) do
+            local p, n = r.part, count[r.sig]
+            local names = string.lower(p.Name .. " " .. (p.Parent and p.Parent.Name or "") .. " " .. (p.Parent and p.Parent.Parent and p.Parent.Parent.Name or ""))
+            r.score = 0
+            if S.st.jar[r.sig] then
+                r.score = 100
+            else
+                for _, w in ipairs(S.JAR_WORDS) do
+                    if names:find(w, 1, true) and not names:find("outpost", 1, true) then r.score = 60 break end
+                end
+                for _, holder in ipairs({ p, p.Parent }) do
+                    local ok, tags = pcall(function() return game:GetService("CollectionService"):GetTags(holder) end)
+                    for _, t in ipairs(ok and tags or {}) do
+                        local low = string.lower(t)
+                        if low:find("break", 1, true) or low:find("destr", 1, true) or low:find("vase", 1, true) or low:find("pot", 1, true) then r.score = math.max(r.score, 70) end
+                    end
+                end
+                if S.Maroon(p.Color) and n >= 2 and n <= 60 then r.score = r.score + 40 end
+            end
+        end
+        return out, count
     end
 
-    function S.HitSpot(at)
+    -- Ghi bảng vật thể quanh tượng ra file log (1 lần) để sửa chính xác theo tên thật
+    function S.DumpArena(list, count)
+        if S.arenaLogged then return end
+        S.arenaLogged = true
+        local seen, rows = {}, {}
+        for _, r in ipairs(list) do
+            if not seen[r.sig] and count[r.sig] <= 80 then
+                seen[r.sig] = true
+                rows[#rows + 1] = r
+            end
+        end
+        table.sort(rows, function(x, y) return x.score > y.score end)
+        S.Log(string.format("Quanh tuong: %d vat the, %d loai", #list, #rows))
+        for i = 1, math.min(#rows, 45) do
+            local r, c = rows[i], rows[i].part.Color
+            S.Log(string.format("  %s x%d diem %d mau (%d,%d,%d) %s", r.sig, count[r.sig], r.score, c.R * 255, c.G * 255, c.B * 255, r.part:GetFullName()))
+        end
+    end
+
+    -- So trước / sau khi đánh: thứ gì biến mất thì chính là chum
+    function S.LearnBroken(list, at)
+        local broke = 0
+        for _, r in ipairs(list) do
+            if not r.gone and (r.at - at).Magnitude < 70 and not S.Intact(r) then
+                r.gone = true
+                local c = r.part.Color
+                local leafy = c.G > c.R * 1.05 and c.G > c.B * 1.1
+                if S.st.jar[r.sig] then
+                    broke = broke + 1
+                elseif not leafy then
+                    S.st.jar[r.sig] = true
+                    S.Save()
+                    broke = broke + 1
+                    S.Log("Hoc duoc chum: " .. r.sig)
+                end
+            end
+        end
+        return broke
+    end
+
+    -- Đánh 1 chỗ: đứng phía trong sân, đấm thường liên tục + chiêu nào hồi xong thì xả
+    function S.HitSpot(at, r, center)
         local tool, trigger = HasDragonTalon(), getgenv().DojoTriggerMobileSkill
-        if type(trigger) ~= "function" or not tool then return false end
-        local hum = Humanoid()
-        if hum and tool.Parent ~= LocalPlayer.Character then pcall(function() hum:EquipTool(tool) end) end
-        for _, key in ipairs({ "X", "C", "Z" }) do
-            if tick() >= (S.tries[key] or 0) then
-                local ok, fired = pcall(trigger, tool, key, 0.03, function()
-                    local r = HumanoidRootPart()
-                    if r then
-                        local p = at + Vector3.new(0, 5, 7)
-                        r.CFrame = CFrame.new(p, Vector3.new(at.X, p.Y, at.Z))
-                    end
-                end, at)
-                S.tries[key] = tick() + (ok and fired and (key == "X" and 10 or key == "C" and 16 or 6) or 2)
-                return ok and fired == true
+        local hum, root = Humanoid(), HumanoidRootPart()
+        if not tool or not hum or not root then return false end
+        if tool.Parent ~= LocalPlayer.Character then pcall(function() hum:EquipTool(tool) end) end
+        local flat = Vector3.new(center.X - at.X, 0, center.Z - at.Z)
+        flat = flat.Magnitude > 1 and flat.Unit or Vector3.new(0, 0, 1)
+        local p = at + flat * 6 + Vector3.new(0, 2.5, 0)
+        local stand = CFrame.new(p, Vector3.new(at.X, p.Y, at.Z))
+        local function hold()
+            local me = HumanoidRootPart()
+            if me then
+                me.AssemblyLinearVelocity = Vector3.zero
+                me.CFrame = stand
+            end
+            if r and r.part.Parent and type(CombatState.FireKillAuraHits) == "function" then
+                pcall(CombatState.FireKillAuraHits, { { r.part:FindFirstAncestorOfClass("Model") or r.part, r.part, 6 } })
+            end
+        end
+        hold()
+        if type(trigger) == "function" then
+            for _, key in ipairs({ "X", "Z", "C" }) do
+                if tick() >= (S.tries[key] or 0) then
+                    local ok, fired = pcall(trigger, tool, key, 0.03, hold, at)
+                    S.tries[key] = tick() + (ok and fired and (key == "X" and 10 or key == "C" and 16 or 6) or 2)
+                    return ok and fired == true
+                end
             end
         end
         return false
     end
 
+    -- Chọn chỗ đánh: loại chắc nhất trước; cùng loại thì cụm dày + gần nhất. Loại chưa biết chỉ thử 1 cái
+    function S.PickJar(list, from, tested)
+        local best, bestV
+        for _, r in ipairs(list) do
+            if r.score > 0 and not r.gone and tick() >= (r.skip or 0) and S.Intact(r) and not (r.score < 100 and (tested[r.sig] or 0) >= 2) then
+                local near = 0
+                for _, o in ipairs(list) do
+                    if o ~= r and o.score >= r.score and not o.gone and (o.at - r.at).Magnitude < 22 then near = near + 1 end
+                end
+                local v = r.score * 100 + math.min(near, 6) * 25 - (r.at - from).Magnitude
+                if not bestV or v > bestV then best, bestV = r, v end
+            end
+        end
+        return best
+    end
+
     function S.BreakJars(seconds)
-        local _, _, center = S.Eyes()
-        local endAt, broke, blind = tick() + seconds, 0, 0
+        LoadAttack()
+        local _, _, eyes = S.Eyes()
+        local endAt, broke, tested, list, scanAt, waitAt = tick() + seconds, 0, {}, {}, 0, nil
+        if not eyes then S.Log("Khong thay mat tuong nen khong biet cho dap chum") return false end
+        -- Mắt nằm trên cao: lấy mặt sân bên dưới làm tâm
+        local ray = Workspace:Raycast(eyes, Vector3.new(0, -400, 0))
+        local center = ray and Vector3.new(eyes.X, ray.Position.Y + 3, eyes.Z) or eyes
+        local me = HumanoidRootPart()
+        if me and (me.Position - center).Magnitude > 150 then SafeFlyTo(CFrame.new(center + Vector3.new(0, 25, 0)), 350) end
         while tick() < endAt and not GetNearestMob(S.IsTyrant) do
             local h, root = Humanoid(), HumanoidRootPart()
             if not h or not root or h.Health <= 0 then
                 WaitCharacterReady(20)
+                scanAt = 0
             else
-                local list = S.Jars(center)
-                if not S.jarLogged then
-                    S.jarLogged = true
-                    for i = 1, math.min(#list, 12) do S.Log("Chum: " .. list[i]:GetFullName()) end
-                    if #list == 0 then S.Log("Khong thay chum nao quanh tuong") end
+                if tick() - scanAt > 4 then
+                    local count
+                    local skip = {}
+                    for _, r in ipairs(list) do if r.skip then skip[r.part] = r.skip end end
+                    list, count = S.ScanArena(center)
+                    for _, r in ipairs(list) do r.skip = skip[r.part] end
+                    scanAt = tick()
+                    S.DumpArena(list, count)
                 end
-                SetDojoStatus(string.format("🏺 Đập chum gọi Tyrant of the Skies (còn %d, đã vỡ %d)...", #list, broke))
-                table.sort(list, function(a, b) return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude end)
-                local jar = list[1]
-                if jar then
-                    local at = jar.Position
-                    TweenTo(CFrame.new(at + Vector3.new(0, 5, 7)), 220)
-                    local by = tick() + 14
-                    while tick() < by and jar.Parent and jar.Transparency < 0.5 and jar.CanCollide do
-                        S.HitSpot(at)
-                        task.wait(0.4)
+                local r = S.PickJar(list, root.Position, tested)
+                if r then
+                    waitAt = nil
+                    SetDojoStatus(string.format("🏺 Đập chum gọi Tyrant of the Skies (đã vỡ %d)...", broke))
+                    if (root.Position - r.at).Magnitude > 14 then TweenTo(CFrame.new(r.at + Vector3.new(0, 6, 0)), 300) end
+                    local by, shots = tick() + 7, 0
+                    while tick() < by and S.Intact(r) and shots < 3 do
+                        if S.HitSpot(r.at, r, center) then shots = shots + 1 end
+                        local w = tick() + 0.35
+                        while tick() < w and S.Intact(r) do task.wait(0.05) end
                     end
-                    if not (jar.Parent and jar.Transparency < 0.5 and jar.CanCollide) then broke = broke + 1 end
+                    task.wait(0.15)
+                    broke = broke + S.LearnBroken(list, r.at)
+                    if S.Intact(r) then
+                        tested[r.sig] = (tested[r.sig] or 0) + 1
+                        r.skip = tick() + 25
+                    end
                 else
-                    -- Chum đang mọc lại (cần 3 lượt) hoặc mang tên khác: đánh vòng quanh khu tượng
-                    blind = blind + 1
-                    if center then
-                        local a = blind * 0.9
-                        local at = center + Vector3.new(math.cos(a) * 45, 0, math.sin(a) * 45)
-                        local ray = Workspace:Raycast(at + Vector3.new(0, 60, 0), Vector3.new(0, -300, 0))
-                        at = ray and ray.Position or at
-                        TweenTo(CFrame.new(at + Vector3.new(0, 5, 7)), 220)
-                        S.HitSpot(at)
+                    -- Đập hết lượt này: đứng giữa sân chờ chum mọc lại (cần 3 lượt)
+                    waitAt = waitAt or tick()
+                    SetDojoStatus(string.format("⏳ Chờ chum mọc lại (đã vỡ %d)...", broke))
+                    if (root.Position - center).Magnitude > 30 then TweenTo(CFrame.new(center + Vector3.new(0, 8, 0)), 250) end
+                    if tick() - waitAt > 45 then
+                        if broke == 0 then break end
+                        tested, waitAt = {}, tick()
                     end
-                    task.wait(1.5)
+                    task.wait(0.5)
                 end
             end
-            task.wait(0.05)
+            task.wait(0.03)
         end
+        K4CancelMoveTween()
         S.Log(string.format("Dap chum: vo %d, boss %s", broke, GetNearestMob(S.IsTyrant) and "DA RA" or "chua ra"))
         return GetNearestMob(S.IsTyrant) ~= nil
     end
