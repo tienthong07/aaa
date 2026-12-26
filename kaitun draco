@@ -26144,6 +26144,7 @@ local RunBlackBeltVolcano = (function()
     end
 
     local function MarkIslandIgnored(islandModel, refPos)
+        if CombatState.Magnet then CombatState.Magnet.Reset() end
         if islandModel then IgnoredFailedIslands[islandModel] = true end
         local p = refPos or (islandModel and GetObjCFrame(islandModel) and GetObjCFrame(islandModel).Position)
             or (FindPrehistoricMarker() and GetObjCFrame(FindPrehistoricMarker()) and GetObjCFrame(FindPrehistoricMarker()).Position)
@@ -26165,6 +26166,101 @@ local RunBlackBeltVolcano = (function()
         return false
     end
 
+    -- ---------- NAM CHÂM MẤT = ĐẢO CỦA MÌNH ĐÃ RA ----------
+    -- Đảo ra là game trừ Volcanic Magnet. Canh kho lúc lái: vừa mất nam châm thì đảo chắc chắn là của mình,
+    -- không bỏ qua vì ở xa hay có người khác, cũng không bỏ về chế nam châm mới khi chưa tìm quanh đó.
+    local Magnet = { seen = false, zero = 0, nextAt = 0, trail = {} }
+    CombatState.Magnet = Magnet
+
+    function Magnet.Log(text)
+        local ship = getgenv().DojoShip
+        if type(ship) == "table" and type(ship.Log) == "function" then ship.Log(text) else print("[THO]", text) end
+    end
+
+    -- true = còn, false = hết, nil = kho chưa đọc được
+    function Magnet.Read()
+        local ok, inv, ready, explicit, hasStacks = pcall(FetchServerInventory, true)
+        if not ok or not ready or not hasStacks then return nil end
+        for _, map in ipairs({ explicit or {}, inv or {} }) do
+            for _, key in ipairs({ "volcanic magnet", "volcanicmagnet" }) do
+                if (tonumber(map[key]) or 0) > 0 then return true end
+            end
+        end
+        return false
+    end
+
+    function Magnet.Reset()
+        Magnet.seen, Magnet.zero, Magnet.spentAt, Magnet.searched, Magnet.trail = false, 0, nil, nil, {}
+    end
+
+    function Magnet.Spent()
+        return Magnet.spentAt ~= nil and tick() - Magnet.spentAt < 420
+    end
+
+    function Magnet.Check()
+        local has = Magnet.Read()
+        local root = HumanoidRootPart()
+        if has then
+            Magnet.seen, Magnet.zero = true, 0
+            -- Chỗ cuối cùng còn nam châm: đảo ra ở quanh đoạn từ đây tới lúc mất
+            Magnet.trail = { root and root.Position }
+        elseif has == false and Magnet.seen and not Magnet.spentAt then
+            Magnet.zero = Magnet.zero + 1
+            if Magnet.zero >= 2 then
+                Magnet.spentAt, Magnet.searched = tick(), nil
+                table.clear(IgnoredIslandPositions)
+                CraftedMagnetSessionFlag = false
+                local marker = FindPrehistoricMarker()
+                local cf = marker and GetObjCFrame(marker)
+                Magnet.Log("Nam cham vua bi tru -> dao tien su da ra | moc dao: "
+                    .. ((cf and root) and string.format("cach %d studs", math.floor((cf.Position - root.Position).Magnitude)) or "chua thay"))
+            end
+        end
+    end
+
+    -- Gọi liên tục lúc lái: đọc kho 12 giây một lần, thấy mốc đảo hoặc vừa đọc ra 0 thì đọc dồn
+    function Magnet.Watch()
+        if getgenv().DojoMagnetWatch == false or Magnet.spentAt then return end
+        local root = HumanoidRootPart()
+        local last = Magnet.trail[#Magnet.trail]
+        if Magnet.seen and root and (not last or (root.Position - last).Magnitude > 700) then
+            table.insert(Magnet.trail, root.Position)
+            if #Magnet.trail > 14 then table.remove(Magnet.trail, 2) end
+        end
+        if Magnet.busy or tick() < Magnet.nextAt then return end
+        Magnet.busy = true
+        task.spawn(function()
+            pcall(Magnet.Check)
+            Magnet.nextAt = tick() + ((Magnet.zero > 0 or FindPrehistoricMarker()) and 2.5 or 12)
+            Magnet.busy = false
+        end)
+    end
+
+    -- Nam châm đã mất mà chưa thấy đảo: bay ngược lại đoạn vừa chạy để đảo hiện ra (tối đa 75 giây)
+    function Magnet.Search()
+        if not Magnet.Spent() or Magnet.searched then return false end
+        Magnet.searched = true
+        local by = tick() + 75
+        local function found()
+            return FindPrehistoricMarker() ~= nil or FindPrehistoricIslandModel() ~= nil
+        end
+        Magnet.Log("Chua thay dao -> bay nguoc lai tim, so diem: " .. #Magnet.trail)
+        for i = #Magnet.trail, 1, -1 do
+            local at = Magnet.trail[i]
+            if found() or tick() > by then break end
+            SetDojoStatus("Nam châm đã mất = đảo đã ra -> Bay ngược lại tìm đảo...")
+            local hum = Humanoid()
+            if not hum or hum.Health <= 0 then break end
+            if hum.SeatPart then hum.Sit = false task.wait(0.2) end
+            task.spawn(function() pcall(function() LocalPlayer:RequestStreamAroundAsync(at, 4) end) end)
+            TweenTo(CFrame.new(at.X, 350, at.Z), 320, false, function() return found() or tick() > by end)
+        end
+        K4CancelMoveTween()
+        local ok = found()
+        Magnet.Log(ok and "Da tim lai duoc dao" or "Khong tim lai duoc dao -> che nam cham moi")
+        return ok
+    end
+
     -- Chặn nhảy khỏi thuyền khi Đảo Núi Lửa của Tab khác spawn ở xa (> 3200 studs) hoặc đã có người khác đứng sẵn trên đảo
     local function IsVolcanoTargetNearby(islandModel, markerObj)
         if not islandModel and not markerObj then
@@ -26183,6 +26279,9 @@ local RunBlackBeltVolcano = (function()
         end
         local refPos = refCF.Position
         local myFlatD = Vector2.new(myRoot.Position.X - refPos.X, myRoot.Position.Z - refPos.Z).Magnitude
+        if Magnet.Spent() and myFlatD <= 8500 then
+            return true -- đảo của mình, xa cũng tới
+        end
         if myFlatD > 3200 then
             return false
         end
@@ -26289,6 +26388,13 @@ local RunBlackBeltVolcano = (function()
                     magnetOkUntil = 0
                     BoatDrive.Stop()
                     activeSailBoat = nil
+                    if Magnet.seen and not Magnet.spentAt then
+                        Magnet.Check()
+                        task.wait(1)
+                        Magnet.Check()
+                    end
+                    if Magnet.Search() then continue end
+                    Magnet.Reset()
                     if not EnsureVolcanicMagnet() then
                         task.wait(1)
                         continue
@@ -26303,6 +26409,8 @@ local RunBlackBeltVolcano = (function()
                 SailBoat10000mStep(
                     function()
                         if IsGoalReached(false) then return true end
+                        Magnet.Watch()
+                        if Magnet.Spent() and not Magnet.searched then magnetOkUntil = 0 return true end
                         return IsVolcanoTargetNearby(FindPrehistoricIslandModel(), FindPrehistoricMarker())
                     end,
                     function(_, inOrbit, displayDist, wpIdx, liveRaw)
@@ -26330,6 +26438,7 @@ local RunBlackBeltVolcano = (function()
                 CraftedMagnetSessionFlag = false
                 magnetOkUntil = 0
                 activeSailBoat = nil
+                Magnet.seen, Magnet.zero, Magnet.searched = false, 0, true
                 local hum = Humanoid()
                 if hum and hum.SeatPart then
                     hum.Sit = false
@@ -33463,7 +33572,7 @@ local function StartLiveDojoUiSync()
 end
 
 -- ====== THỢ ĐÓNG THUYỀN (SHIPWRIGHT): học nghề, lên Blueprint Specialist III, tự sửa thuyền ======
--- Tắt hẳn: getgenv().AutoShipwright = false
+-- Đang TẮT để test. Bật lại: getgenv().AutoShipwright = true
 -- Bọc trong hàm riêng: khối lệnh chính của file đã gần chạm giới hạn 200 biến cục bộ
 ;(function()
     local HttpService = game:GetService("HttpService")
@@ -34351,7 +34460,7 @@ end
 
     -- Gọi liên tục lúc lái thuyền. Trả về true nếu đã rời lái (để bên lái ngồi lại)
     function S.OnBoat(boat, seat, stopFn)
-        if getgenv().AutoShipwright == false or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
+        if getgenv().AutoShipwright ~= true or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
         local hp, max, bar = S.ShipBar()
         if not hp or max <= 0 then return false end
         local limit = S.grinding and 0.985 or (tonumber(getgenv().DojoRepairAt) or 0.85)
@@ -34790,7 +34899,7 @@ end
 
     -- Trước mỗi chuyến đi biển: hết ván thì đi nhặt thêm
     function S.BeforeBoat(stopFn)
-        if getgenv().AutoShipwright == false or not S.st.owned or S.busyPlank or tick() < (S.plankAfter or 0) then return end
+        if getgenv().AutoShipwright ~= true or not S.st.owned or S.busyPlank or tick() < (S.plankAfter or 0) then return end
         if S.Planks(true) >= 10 then return end
         S.busyPlank, S.plankAfter = true, tick() + 1200
         local ok, err = pcall(S.FarmPlanks, tonumber(getgenv().DojoPlankGoal) or 60, 420, stopFn)
@@ -35933,7 +36042,7 @@ end
 
     -- Chạy trước đai đen và trước khi đi đảo tiền sử. Không học được thì bỏ qua, không chặn nhiệm vụ chính
     function S.Run()
-        if getgenv().AutoShipwright == false or S.running or S.skip then return end
+        if getgenv().AutoShipwright ~= true or S.running or S.skip then return end
         S.running = true
         local ok, err = pcall(function()
             S.DumpRemotes()
