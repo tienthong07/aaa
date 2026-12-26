@@ -9595,7 +9595,34 @@ function SailPath.Max()
     end
     local lim = math.clamp(tonumber(getgenv().DojoSailMaxMeters) or 7000, 3000, 12000) * 5.8
     if SailPath.edge then lim = math.min(lim, math.max(SailPath.edge * 0.85, 27000)) end
+    if SailPath.capSea then lim = math.min(lim, SailPath.capDist or 23000) end
     return lim
+end
+
+-- Giới hạn cấp biển (1..5). nil / 6 = không giới hạn. Số studs tính từ bến Tiki tới giữa mỗi cấp
+SailPath.seaDist = { 6500, 11000, 15300, 18300, 23000 }
+function SailPath.Cap(sea)
+    sea = tonumber(sea)
+    if not sea or sea >= 6 then
+        SailPath.capSea, SailPath.capDist = nil, nil
+    else
+        SailPath.capSea = math.clamp(math.floor(sea), 1, 5)
+        SailPath.capDist = SailPath.seaDist[SailPath.capSea]
+    end
+end
+
+-- Cấp biển game đang hiện cạnh la bàn (biển 6 có lúc ghi "???")
+function SailPath.Sea()
+    if tick() - (SailPath.seaAt or -9) < 0.5 then return SailPath.seaNow end
+    SailPath.seaAt, SailPath.seaNow = tick(), nil
+    pcall(function()
+        local box = LocalPlayer.PlayerGui.Main.Compass.Frame.DangerLevel
+        if box.Visible then
+            local t = tostring(box.TextLabel.Text):gsub("<[^>]->", "")
+            SailPath.seaNow = tonumber(t:match("%d+")) or (t:find("?", 1, true) and 6) or nil
+        end
+    end)
+    return SailPath.seaNow
 end
 
 -- Vừa rơi khỏi rìa: ghi nhớ (cả ra file) để mọi chuyến sau quay đầu trước chỗ đó
@@ -9624,6 +9651,11 @@ function SailPath.Point(leg)
     local near = math.clamp(tonumber(getgenv().DojoSailStartMeters) or 8000, 1000, 12000) * k
     local far = near + math.clamp(tonumber(getgenv().DojoSailDepthMeters) or 2500, 300, 6000) * k
     local wide = math.clamp(tonumber(getgenv().DojoSailWidthMeters) or 5000, 500, 9000) * k
+    if SailPath.capSea then
+        -- Chạy vòng trong biển được phép: ra tới gần giới hạn rồi vòng lại
+        far = SailPath.Max()
+        near, wide = far * 0.82, far * 0.4
+    end
     if tonumber(getgenv().DojoSailSide) == -1 then wide = -wide end
     local out = (leg == 2 or leg == 3) and far or near
     local side = (leg == 2 or leg == 4) and wide or 0
@@ -10313,7 +10345,15 @@ function BoatDrive.StepInput(boat, seat)
     local home, lim = getgenv().DojoBoatDealerPos, SailPath.Max()
     if home then
         local out = Vector3.new(pos.X - home.Position.X, 0, pos.Z - home.Position.Z).Magnitude
-        if out > lim + 1200 and not BoatDrive.goHome then
+        local sea = SailPath.capSea and SailPath.Sea()
+        if sea and sea > SailPath.capSea and out > 4000 then
+            -- Game báo đã sang biển cấp cao hơn: thu giới hạn lại rồi quay đầu
+            if not BoatDrive.goHome then
+                print("[THUYEN]", string.format("Da sang bien %d (cach Tiki %d) -> quay lai bien %d", sea, out, SailPath.capSea))
+            end
+            SailPath.capDist = math.max(math.min(SailPath.capDist, out - 1500), 5000)
+            lim, BoatDrive.goHome = SailPath.Max(), true
+        elseif out > lim + 1200 and not BoatDrive.goHome then
             BoatDrive.goHome = true
             print("[THUYEN]", string.format("Qua gan ria bien (%d studs) -> quay dau", out))
         elseif out < lim - 800 then
@@ -35129,6 +35169,8 @@ end
         S.valorAt, S.valorNow = tick(), v0
         local function stop() return tick() > endAt or (doneFn ~= nil and doneFn() == true) end
         local conn = S.WatchValor()
+        -- Lúc học nghề / kiếm Valor chỉ đi tối đa biển 5
+        SailPath.Cap(getgenv().DojoLearnMaxSea or 5)
         S.grinding, CombatState.ValorHunt = true, hunt == true and getgenv().DojoValorHunt ~= false or nil
         while not stop() do
             local ok, err = pcall(SailBoat10000mStep, stop, function(_, _, dist)
@@ -35140,6 +35182,7 @@ end
             task.wait(0.1)
         end
         S.grinding, CombatState.ValorHunt = false, nil
+        SailPath.Cap(nil)
         if conn then conn:Disconnect() end
         S.valorNow = S.Valor()
         S.Log(string.format("Xong chuyen bien: Valor %s -> %s (thong bao +%d)", tostring(v0), tostring(S.valorNow), S.valorGot))
@@ -35368,6 +35411,7 @@ end
             end
         end)
         S.running, S.grinding, CombatState.ValorHunt = false, false, nil
+        SailPath.Cap(nil)
         if not ok then S.Log("Loi: " .. tostring(err)) end
         if not S.Next() then
             SetDojoStatus("✅ Đã đạt Plank Scavenger III + Blueprint Specialist III")
