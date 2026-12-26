@@ -7646,7 +7646,7 @@ local function DojoResetAndWait()
         if conn then conn:Disconnect() end
     end)
     if hum and hum.Health > 0 then
-        hum.Health = 0
+        CombatState.Die(function() return respawned end)
     end
     local deadline = tick() + 15
     while not respawned and tick() < deadline do
@@ -8196,6 +8196,74 @@ local function WaitCharacterReady(timeoutSec)
     return nil, nil, nil
 end
 
+-- Cho nhân vật chết để hồi sinh ở Tiki. Bản 31.0.2 có lúc không nhận lệnh Health = 0 (máu vẫn đầy), nên thử lần lượt nhiều cách.
+-- done(): đã hồi sinh chưa. Trả về true nếu chết / hồi sinh được
+CombatState.dieWays = {
+    { "dat mau ve 0", 2.5, function(_, hum)
+        hum.Health = 0
+    end },
+    { "chon lai phe", 4, function()
+        local team = LocalPlayer.Team and LocalPlayer.Team.Name
+        local commf = CommF()
+        if commf and (team == "Pirates" or team == "Marines") then
+            task.spawn(function() pcall(function() commf:InvokeServer("SetTeam", team) end) end)
+        end
+    end },
+    { "roi xuong day the gioi", 4, function(char, _, done)
+        local deep = tonumber(Workspace.FallenPartsDestroyHeight)
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root or not deep or deep ~= deep or deep < -60000 then return end
+        local back, by = root.CFrame, tick() + 2.5
+        while tick() < by and not done() and root.Parent do
+            root.AssemblyLinearVelocity = Vector3.new(0, -500, 0)
+            root.CFrame = CFrame.new(back.Position.X, deep - 60, back.Position.Z)
+            RunService.Heartbeat:Wait()
+        end
+        if not done() and root.Parent then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = back + Vector3.new(0, 60, 0)
+        end
+    end },
+    { "trang thai Dead", 2, function(_, hum)
+        hum:SetStateEnabled(Enum.HumanoidStateType.Dead, true)
+        hum:ChangeState(Enum.HumanoidStateType.Dead)
+        hum.Health = 0
+    end },
+}
+function CombatState.Die(done)
+    local order, ways = {}, CombatState.dieWays
+    if CombatState.dieWay then order[1] = CombatState.dieWay end
+    for i = 1, #ways do if i ~= CombatState.dieWay then order[#order + 1] = i end end
+    -- Lần trước thử hết mà không được: lần này chỉ thử 2 cách đầu cho nhanh
+    for n, i in ipairs(order) do
+        if CombatState.cantDie and n > 2 then break end
+        local way = ways[i]
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if done() or not hum or hum.Health <= 0 then return true end
+        pcall(way[3], char, hum, done)
+        local by = tick() + way[2]
+        while tick() < by do
+            task.wait(0.1)
+            local h = char.Parent and char:FindFirstChildOfClass("Humanoid")
+            -- Phải chết thật: máu về 0 và đứng yên ở 0, không phải tụt rồi hồi lại
+            if done() or not h then
+                CombatState.dieWay, CombatState.cantDie = i, nil
+            elseif h.Health <= 0 then
+                task.wait(0.7)
+                if done() or not h.Parent or h.Health <= 0 then CombatState.dieWay = i end
+            end
+            if CombatState.dieWay == i and (done() or not h or h.Health <= 0) then
+                print("[RESET]", "Reset duoc bang cach: " .. way[1])
+                return true
+            end
+        end
+        print("[RESET]", "Khong chet bang cach: " .. way[1])
+    end
+    CombatState.dieWay, CombatState.cantDie = nil, true
+    return false
+end
+
 local function ResetCharacterAndWait()
     K4CancelMoveTween()
     activeSailBoat = nil
@@ -8221,20 +8289,25 @@ local function ResetCharacterAndWait()
         if conn then conn:Disconnect() end
     end)
 
+    local died = true
     if hum and hum.Health > 0 then
-        hum.Health = 0
+        died = CombatState.Die(function() return respawned end)
     end
 
-    local deadline = tick() + 15
+    local deadline = tick() + (died and 15 or 0)
     while not respawned and tick() < deadline do
         task.wait(0.2)
     end
     if conn then conn:Disconnect() end
+    if not died then
+        -- Game không cho chết: khỏi chờ, bay thẳng về bến mua thuyền
+        SetDojoStatus("⚠️ Không reset được -> bay thẳng về Tiki mua thuyền...")
+    end
 
     local newChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
     newChar:WaitForChild("HumanoidRootPart", 15)
     newChar:WaitForChild("Humanoid", 15)
-    task.wait(1.2)
+    task.wait(died and 1.2 or 0.1)
     EnsureCharacterCanTouch()
 end
 
@@ -11101,6 +11174,8 @@ end
 function BoatDrive.SmallSeaMob(mob)
     local low = string.lower(tostring(mob.Name or ""))
     if low:find("terror", 1, true) or low:find("beast", 1, true) then return false end
+    -- Đang làm nhiệm vụ 20 cá mập: chỉ đánh đúng cá mập, bỏ qua piranha / Fish Crew / cá mập ma
+    if CombatState.OnlySharks then return low:find("shark", 1, true) ~= nil and low:find("ghost", 1, true) == nil end
     return low:find("shark", 1, true) ~= nil or low:find("piranha", 1, true) ~= nil or low:find("fish crew", 1, true) ~= nil
         or (CombatState.ValorHunt == true and low:find("haunted crew", 1, true) ~= nil)
 end
@@ -11141,7 +11216,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
     if count == 0 or BoatDrive.BigNear(seat.Position) then return false end
 
     print("[THUYEN]", string.format("Danh %d quai bam thuyen (thuyen con %d mau)", count, shipHp))
-    SetDojoStatus(string.format("⚔️ Diệt %d quái đang cắn thuyền...", count))
+    SetDojoStatus(string.format(CombatState.OnlySharks and "🦈 Đánh %d cá mập (nhiệm vụ)..." or "⚔️ Diệt %d quái đang cắn thuyền...", count))
     BoatDrive.Stop()
     BoatDrive.WatchSink()
     BoatDrive.parkedAt = seat.Position
@@ -12170,7 +12245,7 @@ local RunBlueBeltRelay = nil;
             if conn then conn:Disconnect() end
         end)
 
-        hum.Health = 0
+        CombatState.Die(function() return respawned end)
 
         local deadline = tick() + 14
         while not respawned and tick() < deadline do
@@ -35468,6 +35543,7 @@ end
     -- Săn cho đủ 20 cá mập, nhớ số đã hạ để vào lại game không phải đếm lại
     function S.HuntSharks()
         local base, from, peeks = tonumber(S.st.sharks) or 0, CombatState.sharkKills or 0, 0
+        CombatState.OnlySharks = getgenv().DojoQuestOnlySharks ~= false or nil
         S.Sea(20, "Nhiệm vụ 20 cá mập", function()
             local n = base + (CombatState.sharkKills or 0) - from
             if S.calls.check and tick() - (S.quietAt or 0) > 40 then
@@ -35494,6 +35570,7 @@ end
             end
             return n >= 20
         end)
+        CombatState.OnlySharks = nil
     end
 
     function S.Learn()
@@ -35632,7 +35709,7 @@ end
                 task.wait(0.3)
             end
         end)
-        S.running, S.grinding, CombatState.ValorHunt = false, false, nil
+        S.running, S.grinding, CombatState.ValorHunt, CombatState.OnlySharks = false, false, nil, nil
         SailPath.Cap(nil)
         if not ok then S.Log("Loi: " .. tostring(err)) end
         if not S.Next() then
