@@ -33388,48 +33388,87 @@ end
         return S.Shown(o) and y > -80 and y < h - 40
     end
 
+    -- Bản 31 vẽ câu thoại từng chữ cái một (mỗi chữ là một nhãn riêng): ghép lại theo vị trí trên màn hình
+    function S.Join(items)
+        local list = {}
+        for _, o in ipairs(items) do
+            local p, z = o.AbsolutePosition, o.AbsoluteSize
+            local raw = tostring(o.Text):gsub("<[^>]->", "")
+            local t = S.Text(o)
+            if t ~= "" or raw:find("^%s+$") then
+                list[#list + 1] = { t = t ~= "" and t or " ", x = p.X, w = z.X, y = p.Y + z.Y / 2, h = math.max(z.Y, 1) }
+            end
+        end
+        table.sort(list, function(m, n) return m.y < n.y end)
+        local rows = {}
+        for _, e in ipairs(list) do
+            local row = rows[#rows]
+            if not row or e.y - row.y > math.min(e.h, row.h) * 0.6 then
+                row = { y = e.y, h = e.h }
+                rows[#rows + 1] = row
+            end
+            row[#row + 1] = e
+        end
+        local out = {}
+        for _, row in ipairs(rows) do
+            table.sort(row, function(m, n) return m.x < n.x end)
+            local text, prev = "", nil
+            for _, e in ipairs(row) do
+                if prev and (#e.t > 1 or #prev.t > 1 or e.x - (prev.x + prev.w) > row.h * 0.18) then text = text .. " " end
+                text, prev = text .. e.t, e
+            end
+            out[#out + 1] = text
+        end
+        return (table.concat(out, " "):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+    end
+
+    -- So chữ, bỏ qua khoảng trắng (ghép chữ có thể thiếu dấu cách)
+    function S.Has(text, word)
+        return text:gsub("%s", ""):find((word:gsub("%s", "")), 1, true) ~= nil
+    end
+
     -- Trả về: các nút trả lời, chữ trên nút, câu thầy nói, nút/khung chứa câu nói (bấm vào để qua trang)
     function S.Dialogue()
         local dlg = S.FindBox()
         if not dlg then return nil end
-        local found = {}
+        local groups, order, loose = {}, {}, {}
         for _, o in ipairs(dlg:GetDescendants()) do
-            if (o:IsA("TextButton") or o:IsA("TextLabel")) and S.Shown(o) then
-                local t = S.Text(o)
-                if t ~= "" and t ~= "shipwright teacher" then
-                    local btn = o:IsA("TextButton") and o or o:FindFirstAncestorWhichIsA("GuiButton")
-                    if btn and not btn:IsDescendantOf(dlg) then btn = nil end
-                    found[#found + 1] = { o = o, t = t, btn = btn, y = o.AbsolutePosition.Y }
+            if (o:IsA("TextButton") or o:IsA("TextLabel")) and tostring(o.Text) ~= "" and S.Shown(o) and S.Text(o) ~= "shipwright teacher" then
+                local btn = o:IsA("TextButton") and o or o:FindFirstAncestorWhichIsA("GuiButton")
+                if btn and not btn:IsDescendantOf(dlg) then btn = nil end
+                if not btn then
+                    loose[#loose + 1] = o
+                else
+                    if not groups[btn] then
+                        groups[btn] = {}
+                        order[#order + 1] = btn
+                    end
+                    table.insert(groups[btn], o)
                 end
             end
         end
-        if #found == 0 then return {}, {}, "", dlg end
-        table.sort(found, function(a, b) return a.y < b.y end)
-        -- Câu thầy nói: chữ không nằm trong nút; nếu cái nào cũng nằm trong nút thì là cái trên cùng
-        local body
-        for _, f in ipairs(found) do if not f.btn then body = f break end end
-        body = body or found[1]
-        local btns, texts, says, used = {}, {}, {}, {}
-        for _, f in ipairs(found) do
-            if f == body or not f.btn or f.btn == body.btn then
-                says[#says + 1] = f.t
-            elseif not used[f.btn] then
-                used[f.btn] = true
-                btns[#btns + 1], texts[#texts + 1] = f.btn, f.t
-            end
-        end
-        local box = body.btn
-        if not box then
+        table.sort(order, function(m, n) return m.AbsolutePosition.Y < n.AbsolutePosition.Y end)
+        local says, box = S.Join(loose), loose[1]
+        -- Câu nói nằm hẳn trong một nút: là nút trên cùng
+        if says == "" and order[1] then
+            box = table.remove(order, 1)
+            says = S.Join(groups[box])
+        elseif box then
             -- Khung là một nút trong suốt nằm chồng lên câu nói
-            local c = body.o.AbsolutePosition + body.o.AbsoluteSize / 2
+            local c = box.AbsolutePosition + box.AbsoluteSize / 2
             for _, o in ipairs(dlg:GetDescendants()) do
-                if o:IsA("GuiButton") and not used[o] and S.Shown(o) then
+                if o:IsA("GuiButton") and not groups[o] and S.Shown(o) then
                     local p, z = o.AbsolutePosition, o.AbsoluteSize
                     if c.X >= p.X and c.X <= p.X + z.X and c.Y >= p.Y and c.Y <= p.Y + z.Y then box = o break end
                 end
             end
         end
-        return btns, texts, table.concat(says, " | "), box or body.o
+        local btns, texts = {}, {}
+        for _, btn in ipairs(order) do
+            local t = S.Join(groups[btn])
+            if t ~= "" then btns[#btns + 1], texts[#texts + 1] = btn, t end
+        end
+        return btns, texts, says, box or dlg
     end
 
     -- Bảng của script nằm đè lên khung thoại: ẩn đi trong lúc nói chuyện, xong hiện lại
@@ -35193,16 +35232,17 @@ end
 
     function S.HasMenu(said)
         for _, w in ipairs({ "hull mechanic", "heavy hammer", "plank scavenger", "blueprint" }) do
-            if said:find(w, 1, true) then return true end
+            if S.Has(said, w) then return true end
         end
-        return said:find("already", 1, true) ~= nil and said:find("shipwright", 1, true) ~= nil
+        return S.Has(said, "already") and S.Has(said, "shipwright")
     end
 
     -- "You've got to kill 13 more Sharks, kid." -> 13
     function S.SharksLeft(said)
-        local n = said:gsub(",", ""):match("(%d+)%s+more%s+shark")
+        local t = said:gsub("[%s,]", "")
+        local n = t:match("(%d+)moreshark")
         if n then return tonumber(n) end
-        local have = said:match("(%d+)%s*/%s*20")
+        local have = t:match("(%d+)/20")
         return have and math.max(20 - tonumber(have), 0) or nil
     end
 
@@ -35317,7 +35357,7 @@ end
             return false
         end
         local left = S.SharksLeft(said)
-        if said:find("how did you", 1, true) or said:find("50 sea event", 1, true) then
+        if S.Has(said, "how did you") or S.Has(said, "50 sea event") then
             S.Sea(15, "Chưa đủ 50 sự kiện biển -> đi biển thêm", nil, true)
             S.seaRounds = (S.seaRounds or 0) + 1
             if S.seaRounds > 12 then S.fails = 99 end
@@ -35325,16 +35365,16 @@ end
             -- Lấy đúng số thầy nói
             S.st.quest, S.st.sharks = true, math.clamp(20 - left, 0, 20)
             S.Log(string.format("Nhiem vu ca map: %d/20, con thieu %d", S.st.sharks, left))
-        elseif said:gsub(",", ""):find("3000", 1, true) or said:find("fragment", 1, true) then
+        elseif S.Has((said:gsub(",", "")), "3000") or S.Has(said, "fragment") then
             -- Thầy đã chào bán nghề: nhiệm vụ xong, chỉ còn thiếu fragment
             S.offers = (S.offers or 0) + 1
             if S.offers > 6 then S.fails = 99 end
             -- Đủ tiền mà vẫn không mua được = nhiệm vụ cá mập chưa xong
-            S.st.sharks = (f0 >= 3000 or not S.st.quest and not said:find("scroll", 1, true) and said:find("shark", 1, true)) and 0 or 20
+            S.st.sharks = (f0 >= 3000 or not S.st.quest and not S.Has(said, "scroll") and S.Has(said, "shark")) and 0 or 20
             S.st.quest = true
         elseif S.st.quest then
             -- Mình đếm đủ mà thầy chưa chịu: săn thêm 5 con
-            S.st.sharks = 15
+            if (tonumber(S.st.sharks) or 0) >= 20 then S.st.sharks = 15 end
         else
             S.st.quest, S.st.sharks = true, 0
             S.Log("DA NOI CHUYEN NHAN NHIEM VU 20 CA MAP")
@@ -35375,13 +35415,13 @@ end
             return
         end
         if said == "no_npc" or said == "no_dialogue" then S.fails = S.fails + 1 return end
-        if not S.HasMenu(said) and (said:find("shark", 1, true) or said:find("quest", 1, true)) then
+        if not S.HasMenu(said) and (S.Has(said, "shark") or S.Has(said, "quest")) then
             S.Log("Thay con giao nhiem vu -> chua co nghe, hoc lai tu dau")
             S.st.owned, S.st.quest, S.st.sharks = false, false, 0
             S.Save()
             return
         end
-        if said:find("max", 1, true) and said:find(k.word, 1, true) then S.st[k.key] = 3 S.Save() return end
+        if S.Has(said, "max") and S.Has(said, k.word) then S.st[k.key] = 3 S.Save() return end
         -- Chưa đủ cấp nghề: kiếm kinh nghiệm bằng cách sửa thuyền
         local r0 = S.repairs
         if S.Planks(true) < 20 then S.FarmPlanks(60, 420) end
