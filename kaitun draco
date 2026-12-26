@@ -2769,8 +2769,9 @@ do
                         local pos = myRoot.Position
                         if pos.X <= -14800 and pos.X >= -18300 and pos.Z >= -1200 and pos.Z <= 2800 then
                             if type(sethiddenproperty) == "function" then
-                                local needClamp = true
-                                if type(gethiddenproperty) == "function" then
+                                -- Đang gom quái thì để rộng, khoá lại là quái đứng xa không kéo được
+                                local needClamp = os.clock() - (getgenv().DojoGatherAt or -99) > 4
+                                if needClamp and type(gethiddenproperty) == "function" then
                                     local okR, curR = pcall(gethiddenproperty, plr, "SimulationRadius")
                                     if okR and type(curR) == "number" and curR <= 165 then
                                         needClamp = false
@@ -3940,6 +3941,7 @@ do
         end
         CombatState.LastSimExpandAt = now
         local simR = math.clamp(tonumber(getgenv().DojoSimRadius) or 380, 180, 520)
+        getgenv().DojoGatherAt = now
         if type(sethiddenproperty) == "function" then
             pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", simR)
             pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", simR)
@@ -4027,6 +4029,17 @@ do
                 end
             end
         end
+        return true
+    end
+
+    -- Máy mình có đang thật sự điều khiển con quái này không. Kéo con không thuộc quyền mình thì chỉ máy mình thấy nó dời chỗ, đánh không trúng
+    function CombatState.RealOwner(part)
+        if type(isnetworkowner) == "function" then
+            local ok, v = pcall(isnetworkowner, part)
+            if ok and v == true then return true end
+        end
+        local ok, age = pcall(function() return part.ReceiveAge end)
+        if ok and type(age) == "number" then return age == 0 end
         return true
     end
 
@@ -4144,7 +4157,6 @@ do
             end
         end
 
-        local sumPos = anchorOrigin
         local count = 1
         for _, v in ipairs(enemiesFolder:GetChildren()) do
             if v ~= focusMob and CombatState.CanGroupWithFocus(v, focusMob) and not CombatState.NoBring[v] then
@@ -4155,8 +4167,7 @@ do
                     if vh and vr and vh.Health > 0 then
                         local vOrig = CombatState.TrackOrigin(v) or vr.Position
                         local dOrig = (vOrig - anchorOrigin).Magnitude
-                        if dOrig <= bringRadius and math.abs(vOrig.Y - anchorOrigin.Y) <= 85 then
-                            sumPos = sumPos + vOrig
+                        if dOrig <= math.min(bringRadius, maxLeash) and math.abs(vOrig.Y - anchorOrigin.Y) <= 85 then
                             count = count + 1
                         end
                     end
@@ -4169,13 +4180,9 @@ do
             return focusHRP.Position, false
         end
 
-        local centroid = sumPos / count
-        local fromAnchor = centroid - anchorOrigin
-        local safeAnchorLeash = math.max(maxLeash - 15, 120)
-        if fromAnchor.Magnitude > safeAnchorLeash then
-            centroid = anchorOrigin + fromAnchor.Unit * safeAnchorLeash
-        end
-        centroid = Vector3.new(centroid.X, anchorOrigin.Y, centroid.Z)
+        -- Gom về ngay chỗ con đang đánh: tới nơi là đánh luôn, mấy con khác kéo dần vào
+        local centroid = focusHRP.Position
+        if (centroid - anchorOrigin).Magnitude > 60 then centroid = Vector3.new(anchorOrigin.X, centroid.Y, anchorOrigin.Z) end
         CombatState.ActiveClusterPos = centroid
         return centroid, true
     end
@@ -5017,11 +5024,21 @@ do
     end
 end
 
+CombatState.PileWatch = setmetatable({}, { __mode = "k" })
+
+-- Dời con quái một đoạn về phía chỗ gom
+function CombatState.PullTo(from, to, step)
+    local d = to - from
+    if d.Magnitude <= step then return CFrame.new(to) end
+    return CFrame.new(from + d.Unit * step)
+end
+
 local function BringMob()
     if not Farming or getgenv().DojoBringMob == false or CombatState.VolcanoBringOverride == true then return end
     local now = tick()
     if now < (CombatState.VolcanoBringOverrideUntil or 0) then return end
     if now - CombatState.LastBringAt < 0.04 then return end
+    local pullStep = math.clamp(now - CombatState.LastBringAt, 0.04, 0.2) * (tonumber(getgenv().DojoBringSpeed) or 330)
     CombatState.LastBringAt = now
 
     local char = plr.Character
@@ -5064,15 +5081,16 @@ local function BringMob()
     end
 
     local maxLeash = math.clamp(tonumber(getgenv().DojoBringLeash) or 235, 130, 250)
-    local targetCF = CFrame.new(targetPos)
 
     if not CombatState.NoBring[focusMob] and CombatState.IsOwner(focusHRP, 360) then
         CombatState.PrepareBroughtMob(focusMob, focusHum, focusHRP)
-        if isClustered and not CombatState.ForceFocusAnchor and (focusHRP.Position - targetPos).Magnitude > 1.5 then
-            focusHRP.CFrame = targetCF
+        if isClustered and not CombatState.ForceFocusAnchor and (focusHRP.Position - targetPos).Magnitude > 1.5 and CombatState.RealOwner(focusHRP) then
+            focusHRP.CFrame = CombatState.PullTo(focusHRP.Position, targetPos, pullStep)
         end
     end
 
+    -- Chọn những con gần nhất quanh chỗ gom (tối đa DojoBringCount con kể cả con đang đánh)
+    local near = {}
     for _, v in ipairs(enemiesFolder:GetChildren()) do
         if v ~= focusMob and CombatState.CanGroupWithFocus(v, focusMob) and not CombatState.NoBring[v] then
             local ignoreExp = CombatState.IgnoreUntil[v]
@@ -5081,19 +5099,45 @@ local function BringMob()
                 local hrp = v:FindFirstChild("HumanoidRootPart")
                 if hum and hrp and hum.Health > 0 then
                     local vOrig = CombatState.TrackOrigin(v) or hrp.Position
-                    local leashDist = (vOrig - targetPos).Magnitude
                     local liveDist = (hrp.Position - targetPos).Magnitude
-                    if leashDist <= maxLeash and math.abs(vOrig.Y - targetPos.Y) <= 90 and liveDist <= 360 and CombatState.IsOwner(hrp, 360) then
-                        if not CombatState.Brought[v] then
-                            CombatState.Brought[v] = true
-                            CombatState.BroughtStartHp[v] = hum.Health
-                        end
-                        CombatState.PrepareBroughtMob(v, hum, hrp)
-                        if liveDist > 1.5 then
-                            hrp.CFrame = targetCF
-                        end
+                    if (vOrig - targetPos).Magnitude <= maxLeash and math.abs(vOrig.Y - targetPos.Y) <= 90 and liveDist <= 360 then
+                        near[#near + 1] = { v, hum, hrp, liveDist }
                     end
                 end
+            end
+        end
+    end
+    table.sort(near, function(a, b) return a[4] < b[4] end)
+    local room = math.clamp(tonumber(getgenv().DojoBringCount) or 6, 2, 12) - 1
+    for _, e in ipairs(near) do
+        if room <= 0 then break end
+        local v, hum, hrp, liveDist = e[1], e[2], e[3], e[4]
+        if CombatState.IsOwner(hrp, 360) and CombatState.RealOwner(hrp) then
+            room = room - 1
+            if not CombatState.Brought[v] then
+                CombatState.Brought[v] = true
+                CombatState.BroughtStartHp[v] = hum.Health
+            end
+            CombatState.PrepareBroughtMob(v, hum, hrp)
+            if liveDist > 1.5 then
+                hrp.CFrame = CombatState.PullTo(hrp.Position, targetPos, pullStep)
+            end
+            -- Đã vào chỗ gom, con chính mất máu mà nó thì không: server vẫn thấy nó ở chỗ cũ -> thả ra, lát đánh riêng
+            local w = CombatState.PileWatch[v]
+            if liveDist > 8 then
+                CombatState.PileWatch[v] = nil
+            elseif not w or hum.Health < w.hp - 1 then
+                CombatState.PileWatch[v] = { hp = hum.Health, at = now, focus = focusMob, focusHp = focusHum.Health }
+            elseif w.focus ~= focusMob then
+                w.focus, w.focusHp, w.at = focusMob, focusHum.Health, now
+            elseif now - w.at > 2.5 and focusHum.Health < w.focusHp - 1 then
+                CombatState.PileWatch[v] = nil
+                CombatState.NoBring[v] = true
+                CombatState.Brought[v] = nil
+                hum.WalkSpeed = 16
+                local home = CombatState.OrigPos[v]
+                if home then hrp.CFrame = CFrame.new(home) end
+                task.delay(25, function() CombatState.NoBring[v] = nil end)
             end
         end
     end
@@ -10997,6 +11041,8 @@ function BoatDrive.Fight(boat, seat, stopFn)
                 if goo(mob) then
                     kills = kills + 1
                     CombatState.fishKills = (CombatState.fishKills or 0) + 1
+                    local low = string.lower(mob.Name)
+                    if low:find("shark", 1, true) and not low:find("ghost", 1, true) then CombatState.sharkKills = (CombatState.sharkKills or 0) + 1 end
                     misses = 0
                 else
                     misses = misses + 1
@@ -33126,6 +33172,11 @@ end
             for k, v in pairs(HttpService:JSONDecode(readfile(STATE_FILE))) do S.st[k] = v end
         end
     end)
+    if S.st.ver ~= 2 then
+        -- Bản cũ thấy có ván gỗ là tưởng đã học nghề -> xoá, kiểm tra lại với thầy
+        local real = (tonumber(S.st.ps) or 0) > 0 or (tonumber(S.st.bp) or 0) > 0
+        S.st.ver, S.st.owned, S.st.quest, S.st.sharks = 2, real, false, 0
+    end
     function S.Save() pcall(function() writefile(STATE_FILE, HttpService:JSONEncode(S.st)) end) end
 
     function S.Log(text)
@@ -33164,29 +33215,54 @@ end
         return best
     end
 
-    -- Đọc dữ liệu nhân vật xem đã có nghề chưa
-    function S.Detect()
-        if S.st.owned then return true end
-        local found = S.Planks(true) > 0
-        local d = LocalPlayer:FindFirstChild("Data")
-        for _, root in ipairs({ d, LocalPlayer }) do
-            for k, v in pairs(root:GetAttributes()) do
-                if string.lower(k .. "=" .. tostring(v)):find("shipwright", 1, true) then found = found or v ~= false end
-            end
+    function S.Net()
+        local r = ReplicatedStorage:FindFirstChild("Remotes")
+        local net = r and r:FindFirstChild("SubclassNetwork")
+        return net, net and net:FindFirstChild("UseSubclass")
+    end
+
+    -- Xin búa sửa thuyền: chỉ người đã học Shipwright mới được đưa búa
+    function S.GetHammer(seconds)
+        local char = LocalPlayer.Character
+        local hammer = char and char:FindFirstChild("_RepairHammer")
+        if hammer then return hammer end
+        local _, use = S.Net()
+        if not use or not char then return nil end
+        local reply, done = nil, false
+        task.spawn(function()
+            local ok, v = pcall(function() return use:InvokeServer({ Action = "RequestHammer" }) end)
+            reply, done = tostring(ok) .. " " .. tostring(v), true
+        end)
+        local by = tick() + (seconds or 3)
+        repeat
+            task.wait(0.1)
+            hammer = char:FindFirstChild("_RepairHammer")
+        until hammer or tick() > by
+        if S.hammerSaid ~= reply then
+            S.hammerSaid = reply
+            S.Log("Xin bua: " .. tostring(reply) .. (hammer and " -> CO BUA" or " -> khong co bua"))
         end
+        return hammer
+    end
+
+    -- Đã có nghề chưa: chỉ tin khi được đưa búa, hoặc game ghi đúng tên nghề (có ván gỗ KHÔNG có nghĩa là đã học)
+    function S.Detect()
+        local d = LocalPlayer:FindFirstChild("Data")
         for _, v in ipairs(d and d:GetDescendants() or {}) do
             local low = string.lower(v.Name)
-            if v:IsA("ValueBase") then
-                if tostring(v.Value):lower():find("shipwright", 1, true) or (low:find("shipwright", 1, true) and v.Value ~= false and v.Value ~= 0 and v.Value ~= "") then
-                    found = true
-                end
-                if low:find("subclass", 1, true) or low:find("shipwright", 1, true) or low:find("valor", 1, true) then
-                    S.Log("Du lieu: " .. v:GetFullName() .. " = " .. tostring(v.Value))
-                end
+            if v:IsA("ValueBase") and (low:find("subclass", 1, true) or low:find("shipwright", 1, true) or low:find("valor", 1, true)) then
+                S.Log("Du lieu: " .. v:GetFullName() .. " = " .. tostring(v.Value))
+                if low:find("subclass", 1, true) and string.lower(tostring(v.Value)) == "shipwright" then S.st.owned = true end
             end
         end
-        if found then S.st.owned = true S.Save() end
-        return found
+        if not S.st.owned and S.GetHammer(3) then
+            S.st.owned = true
+            local hum = Humanoid()
+            if hum then pcall(function() hum:UnequipTools() end) end
+        end
+        S.Log("Nghe Shipwright: " .. (S.st.owned and "DA CO" or "CHUA CO"))
+        S.Save()
+        return S.st.owned
     end
 
     -- ---------- GIAO DIỆN ----------
@@ -33264,6 +33340,56 @@ end
         return ok and cf or nil
     end
 
+    -- Ghi nội dung hội thoại của thầy ra log (1 lần) để biết đúng chữ trong game
+    function S.DumpDialogue(name, data)
+        if S.dlgDumped then return end
+        S.dlgDumped = true
+        local n, seen = 0, {}
+        local function walk(v, path, depth)
+            if n >= 70 or depth > 7 then return end
+            if type(v) == "table" then
+                if seen[v] then return end
+                seen[v] = true
+                for k, x in pairs(v) do walk(x, path .. "." .. tostring(k), depth + 1) end
+            elseif type(v) == "string" then
+                n = n + 1
+                S.Log("Hoi thoai" .. path .. " = " .. v:sub(1, 160))
+            elseif type(v) == "function" and type(getconstants) == "function" then
+                local ok, list = pcall(getconstants, v)
+                local words = {}
+                for _, c in pairs(ok and type(list) == "table" and list or {}) do
+                    if type(c) == "string" and #words < 25 then words[#words + 1] = c:sub(1, 60) end
+                end
+                n = n + 1
+                S.Log("Hoi thoai" .. path .. " (ham): " .. table.concat(words, ", "))
+            end
+        end
+        pcall(walk, data, "[" .. name .. "]", 0)
+    end
+
+    function S.StartDialogue(npc)
+        local ok, err = pcall(function()
+            local list = require(ReplicatedStorage:FindFirstChild("DialoguesList"))
+            local ctl = require(ReplicatedStorage:FindFirstChild("DialogueController"))
+            local name, data = npc.Name, list[npc.Name]
+            if data == nil then
+                for k, v in pairs(list) do
+                    if string.lower(tostring(k)):gsub("%s", ""):find("shipwright", 1, true) then name, data = tostring(k), v break end
+                end
+            end
+            if data == nil then error("khong co hoi thoai ten " .. npc.Name) end
+            S.DumpDialogue(name, data)
+            task.spawn(function()
+                local ok2, err2 = pcall(function() ctl:Start(data) end)
+                if not ok2 then S.Log("Mo hoi thoai loi: " .. tostring(err2)) end
+            end)
+        end)
+        if not ok then S.Log("Khong mo thang duoc hoi thoai: " .. tostring(err)) return false end
+        local by = tick() + 2.5
+        while not S.Dialogue() and tick() < by do task.wait(0.1) end
+        return S.Dialogue() ~= nil
+    end
+
     -- Tới gặp thầy dạy, nói chuyện theo mục tiêu. Trả về: "no_npc" / "no_dialogue" / toàn bộ lời thoại
     function S.Talk(goal)
         SetDojoStatus("🔨 Đang tới gặp Shipwright Teacher ở Tiki...")
@@ -33290,6 +33416,7 @@ end
         task.wait(0.5)
 
         local openBy = tick() + 8
+        if not S.Dialogue() then S.StartDialogue(npc) end
         while not S.Dialogue() and tick() < openBy do
             for _, d in ipairs(npc:GetDescendants()) do
                 if d:IsA("ProximityPrompt") and fireproximityprompt then pcall(fireproximityprompt, d) end
@@ -33311,28 +33438,60 @@ end
         end
         if not S.Dialogue() then return "no_dialogue" end
 
-        local all, used, quiet = {}, {}, 0
-        for _ = 1, 16 do
+        local all, used, quiet, idle, picks = {}, {}, 0, 0, 0
+        local talkBy = tick() + 45
+        while tick() < talkBy and picks < 16 do
             local btns, texts, says = S.Dialogue()
             if not btns then
                 quiet = quiet + 1
-                if quiet >= 2 then break end
-                task.wait(0.6)
+                if quiet >= 3 then break end
+                task.wait(0.5)
             else
                 quiet = 0
                 local line = says .. " || " .. table.concat(texts, " / ")
-                if all[#all] ~= line then
-                    all[#all + 1] = line
-                    S.Log("Thay day: " .. line)
+                if #texts == 0 then
+                    -- Chữ đang chạy, chưa hiện câu trả lời: chờ, rồi bấm vào khung thoại để qua trang
+                    idle = idle + 1
+                    if idle % 3 == 0 then
+                        if all[#all] ~= line then all[#all + 1] = line S.Log("Thay day: " .. line) end
+                        local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
+                        local dlg = main and main:FindFirstChild("Dialogue")
+                        if dlg then
+                            local at = dlg.AbsolutePosition + dlg.AbsoluteSize / 2
+                            VirtualInputManager:SendMouseButtonEvent(at.X, at.Y, 0, true, game, 1)
+                            task.wait(0.06)
+                            VirtualInputManager:SendMouseButtonEvent(at.X, at.Y, 0, false, game, 1)
+                        end
+                    end
+                    if idle > 24 then break end
+                    task.wait(0.35)
+                else
+                    idle = 0
+                    -- Đợi chữ chạy xong để ghi được cả câu
+                    task.wait(0.4)
+                    local b2, t2, s2 = S.Dialogue()
+                    if b2 and #t2 > 0 then btns, texts, line = b2, t2, s2 .. " || " .. table.concat(t2, " / ") end
+                    if all[#all] ~= line then
+                        all[#all + 1] = line
+                        S.Log("Thay day: " .. line)
+                    end
+                    local i = S.Pick(texts, goal, used)
+                    if not i or (used[texts[i]] or 0) >= 3 then
+                        -- Hết câu cần bấm: đóng hội thoại cho gọn
+                        ClickGuiButton(btns[#btns])
+                        break
+                    end
+                    used[texts[i]] = (used[texts[i]] or 0) + 1
+                    picks = picks + 1
+                    S.Log("-> bam: " .. texts[i])
+                    ClickGuiButton(btns[i])
+                    task.wait(0.9)
                 end
-                local i = S.Pick(texts, goal, used)
-                if not i then break end
-                used[texts[i]] = (used[texts[i]] or 0) + 1
-                if used[texts[i]] > 3 then break end
-                S.Log("-> bam: " .. texts[i])
-                ClickGuiButton(btns[i])
-                task.wait(1.0)
             end
+        end
+        if all[1] then
+            SetDojoStatus("🗨️ Thầy: " .. all[#all]:sub(1, 110))
+            task.wait(1.5)
         end
         if goal == "upgrade" then S.BuyInMenu() end
         return table.concat(all, " ## ")
@@ -33372,6 +33531,8 @@ end
         if S.dumped then return end
         S.dumped = true
         local n = 0
+        local net = S.Net()
+        for _, o in ipairs(net and net:GetChildren() or {}) do S.Log("SubclassNetwork: " .. o.ClassName .. " " .. o.Name) end
         for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
             if o:IsA("RemoteFunction") or o:IsA("RemoteEvent") or o:IsA("ModuleScript") then
                 local low = string.lower(o.Name)
@@ -33503,6 +33664,79 @@ end
         return hits
     end
 
+    -- Sửa bằng búa của game: rời lái, đứng trên thuyền, xin búa rồi gõ tới khi đầy / hết ván
+    function S.NetRepair(boat, seat, hp, max, stopFn)
+        BoatDrive.WatchSink()
+        BoatDrive.Stop()
+        BoatDrive.parkedAt = seat.Position
+        local fromAt, by = tick(), tick() + 1.5
+        repeat
+            local h = Humanoid()
+            if not h or not BoatLearn.Seated(h, seat) then break end
+            h.Sit = false
+            h:ChangeState(Enum.HumanoidStateType.Jumping)
+            task.wait(0.1)
+        until tick() >= by
+        local v = boat:FindFirstChild("Humanoid")
+        local function shipHp()
+            return v and v:IsA("ValueBase") and tonumber(v.Value) or S.ShipBar() or hp
+        end
+        local function stand()
+            local root = HumanoidRootPart()
+            if root and seat.Parent then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.new(seat.Position + Vector3.new(0, 11, 0))
+            end
+        end
+        stand()
+        local holding = true
+        task.spawn(function() while holding do stand() task.wait() end end)
+        local start, best, gainAt, miss, checkAt = shipHp(), shipHp(), tick(), 0, 0
+        while tick() - fromAt < 60 and seat.Parent do
+            local h, now = Humanoid(), shipHp()
+            if not h or h.Health <= 0 or now <= 0 or now >= max * 0.995 then break end
+            if now > best then best, gainAt = now, tick() end
+            if tick() - gainAt > 14 then break end
+            if tick() - checkAt > 1.5 then
+                checkAt = tick()
+                if BoatDrive.BigNear(seat.Position) or BoatDrive.Lost(boat, fromAt) or (type(stopFn) == "function" and stopFn() == true) then break end
+                SetDojoStatus(string.format("🔨 Đang gõ búa sửa thuyền (%d/%d, còn %d ván)...", now, max, S.Planks(false)))
+                if (S.plankN or 0) < 1 then break end
+            end
+            local hammer = S.GetHammer(3)
+            if not hammer then
+                miss = miss + 1
+                if miss >= 3 then break end
+            else
+                miss = 0
+                local up, dn = hammer:FindFirstChild("M1UP"), hammer:FindFirstChild("M1Down")
+                if up then
+                    up:Destroy()
+                elseif dn and not hammer:GetAttribute("Repairing") then
+                    pcall(function() dn:FireServer("Default") end)
+                end
+            end
+            task.wait(0.4)
+        end
+        holding = false
+        local me = Humanoid()
+        if me then pcall(function() me:UnequipTools() end) end
+        S.plankAt = 0
+        local after = shipHp()
+        S.Log(string.format("Sua thuyen bang bua: %d -> %d/%d trong %d giay, con %d van%s", start, after, max, tick() - fromAt, S.Planks(true),
+            miss >= 3 and " (khong xin duoc bua)" or ""))
+        if after > start then
+            S.repairs, S.netBad, S.badRepair = S.repairs + 1, 0, 0
+            S.repairAfter = tick() + 3
+        else
+            if miss >= 3 then S.netBad = (S.netBad or 0) + 1 end
+            S.badRepair = (S.badRepair or 0) + 1
+            S.repairAfter = tick() + (S.badRepair >= 3 and 300 or 25)
+        end
+        if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
+        return true
+    end
+
     -- Gọi liên tục lúc lái thuyền. Trả về true nếu đã rời lái (để bên lái ngồi lại)
     function S.OnBoat(boat, seat, stopFn)
         if getgenv().AutoShipwright == false or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
@@ -33520,6 +33754,7 @@ end
             return false
         end
         SetDojoStatus(string.format("🔨 Đang sửa thuyền (%d/%d, còn %d ván)...", hp, max, S.plankN or 0))
+        if select(2, S.Net()) and (S.netBad or 0) < 2 then return S.NetRepair(boat, seat, hp, max, stopFn) end
         BoatLearn.KeysUp()
         local left = false
         local hammer, sure = S.FindHammer(bar)
@@ -34652,35 +34887,72 @@ end
         WaitCharacterReady(15)
     end
 
+    function S.HasMenu(said)
+        for _, w in ipairs({ "hull mechanic", "heavy hammer", "plank scavenger", "blueprint" }) do
+            if said:find(w, 1, true) then return true end
+        end
+        return said:find("already", 1, true) ~= nil and said:find("shipwright", 1, true) ~= nil
+    end
+
+    -- Săn cho đủ 20 cá mập, nhớ số đã hạ để vào lại game không phải đếm lại
+    function S.HuntSharks()
+        local base, from = tonumber(S.st.sharks) or 0, CombatState.sharkKills or 0
+        S.Sea(20, "Nhiệm vụ 20 cá mập", function()
+            local n = base + (CombatState.sharkKills or 0) - from
+            if n ~= S.st.sharks then
+                S.st.sharks = n
+                S.Save()
+                S.Log(string.format("Ca map nhiem vu: %d/20", n))
+            end
+            return n >= 20
+        end)
+    end
+
     function S.Learn()
-        S.NeedFrags(3000)
+        if S.st.quest and (tonumber(S.st.sharks) or 0) < 20 then
+            S.learnRounds = (S.learnRounds or 0) + 1
+            if S.learnRounds > 8 then S.fails = 99 return false end
+            S.HuntSharks()
+            return false
+        end
+        -- Chỉ khi đã làm xong nhiệm vụ mới cần 3.000 fragment để mua nghề
+        if S.st.quest then S.NeedFrags(3000) end
         local f0 = S.Frags()
         local said = S.Talk("learn")
         local paid = f0 - S.Frags()
-        if paid >= 2500 or said:find("already", 1, true) and said:find("shipwright", 1, true) then
+        if paid >= 2500 or S.HasMenu(said) then
             S.st.owned, S.st.quest = true, false
             S.Save()
             S.Log("DA HOC NGHE SHIPWRIGHT")
             return true
         end
-        if said == "no_npc" or said == "no_dialogue" then
+        if said == "no_npc" or said == "no_dialogue" or said == "" then
             S.fails = S.fails + 1
             S.Log("Khong noi chuyen duoc voi thay day: " .. said)
             return false
         end
-        if said:find("how did you", 1, true) or said:find("sea event", 1, true) then
+        local seen = said:gsub(",", ""):match("(%d+)%s*/%s*20")
+        if said:find("how did you", 1, true) or said:find("50 sea event", 1, true) then
             S.Sea(15, "Chưa đủ 50 sự kiện biển -> đi biển thêm", nil, true)
             S.seaRounds = (S.seaRounds or 0) + 1
             if S.seaRounds > 12 then S.fails = 99 end
-        else
-            -- Đã nhận nhiệm vụ 20 cá mập
+        elseif seen then
+            S.st.quest, S.st.sharks = true, tonumber(seen)
+        elseif said:gsub(",", ""):find("3000", 1, true) or said:find("fragment", 1, true) then
+            -- Thầy đã chào bán nghề: nhiệm vụ xong, chỉ còn thiếu fragment
+            S.offers = (S.offers or 0) + 1
+            if S.offers > 6 then S.fails = 99 end
+            -- Đủ tiền mà vẫn không mua được = nhiệm vụ cá mập chưa xong
+            S.st.sharks = (f0 >= 3000 or not S.st.quest and not said:find("scroll", 1, true) and said:find("shark", 1, true)) and 0 or 20
             S.st.quest = true
-            S.Save()
-            local from = CombatState.fishKills or 0
-            S.Sea(20, "Nhiệm vụ 20 cá mập", function() return (CombatState.fishKills or 0) - from >= 20 end)
-            S.learnRounds = (S.learnRounds or 0) + 1
-            if S.learnRounds > 6 then S.fails = 99 end
+        elseif S.st.quest then
+            -- Mình đếm đủ mà thầy chưa chịu: săn thêm 5 con
+            S.st.sharks = 15
+        else
+            S.st.quest, S.st.sharks = true, 0
+            S.Log("DA NOI CHUYEN NHAN NHIEM VU 20 CA MAP")
         end
+        S.Save()
         return false
     end
 
@@ -34716,6 +34988,12 @@ end
             return
         end
         if said == "no_npc" or said == "no_dialogue" then S.fails = S.fails + 1 return end
+        if not S.HasMenu(said) and (said:find("shark", 1, true) or said:find("quest", 1, true)) then
+            S.Log("Thay con giao nhiem vu -> chua co nghe, hoc lai tu dau")
+            S.st.owned, S.st.quest, S.st.sharks = false, false, 0
+            S.Save()
+            return
+        end
         if said:find("max", 1, true) and said:find(k.word, 1, true) then S.st[k.key] = 3 S.Save() return end
         -- Chưa đủ cấp nghề: kiếm kinh nghiệm bằng cách sửa thuyền
         local r0 = S.repairs
