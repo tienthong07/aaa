@@ -34431,7 +34431,7 @@ end
             SetDojoStatus("🗨️ Thầy: " .. all[#all]:sub(1, 110))
             task.wait(1.5)
         end
-        if goal == "upgrade" or goal == "galleon" then S.BuyInMenu() end
+        if goal == "upgrade" then S.BuyInMenu() end
         return table.concat(all, " ## ")
     end
 
@@ -36724,14 +36724,129 @@ end
         return false
     end
 
+    -- ---------- CRAFT THẲNG, KHÔNG MỞ BẢNG ----------
+    -- Tên công thức trong game chưa chắc là "Galleon": thử các tên có thể, rồi các tên có chữ galleon trong dữ liệu game
+    function S.GalleonKeys()
+        local keys, seen = {}, {}
+        local function add(k)
+            if type(k) == "string" and k ~= "" and not seen[k] then
+                seen[k] = true
+                keys[#keys + 1] = k
+            end
+        end
+        add(S.st.galKey)
+        for _, k in ipairs({ "Galleon", "GalleonBoat", "Galleon Boat", "GalleonShip", "Galleon Ship", "CrewGalleon", "CrewBoat" }) do add(k) end
+        pcall(function()
+            for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+                if #keys < 14 and #o.Name < 40 and string.lower(o.Name):find("galleon", 1, true) then add(o.Name) end
+            end
+        end)
+        return keys
+    end
+
+    function S.Fresh()
+        pcall(function() InvalidateInventoryCache() end)
+        S.plankAt = 0
+    end
+
+    -- check(): đã trừ nguyên liệu chưa
+    function S.CraftGalleon(check)
+        local mods = ReplicatedStorage:FindFirstChild("Modules")
+        local net = mods and mods:FindFirstChild("Net")
+        local rf, commf = net and net:FindFirstChild("RF/Craft"), CommF()
+        local function show(v)
+            if type(v) ~= "table" then return tostring(v) end
+            local t = {}
+            for k, x in pairs(v) do if #t < 8 then t[#t + 1] = tostring(k) .. "=" .. tostring(x) end end
+            return "{" .. table.concat(t, ", ") .. "}"
+        end
+        local function call(remote, ...)
+            local args, out, done = table.pack(...), nil, false
+            task.spawn(function()
+                local ok, v = pcall(function() return remote:InvokeServer(table.unpack(args, 1, args.n)) end)
+                out, done = ok and v or nil, true
+            end)
+            local by = tick() + 4
+            while not done and tick() < by do task.wait(0.05) end
+            return out
+        end
+        local function crafted(key)
+            S.Fresh()
+            for _ = 1, 3 do
+                task.wait(0.6)
+                if check() then
+                    S.st.galKey = key
+                    S.Log("CRAFT THANG DUOC GALLEON, ten cong thuc: " .. key)
+                    return true
+                end
+            end
+            return false
+        end
+        local keys = S.GalleonKeys()
+        for _, key in ipairs(keys) do
+            if rf then
+                call(rf, "PossibleHardcode", key)
+                local info = call(rf, "Check", key)
+                -- Sai tên thì game không trả về công thức: khỏi gửi lệnh craft
+                if type(info) == "table" then
+                    local recipe = type(info.Result) == "table" and info.Result.Recipe or key
+                    local reply = call(rf, "Craft", recipe, 1, {})
+                    S.Log("Craft " .. key .. ": check " .. show(info) .. " | tra loi " .. show(reply))
+                    if crafted(key) then return true end
+                elseif not S.craftSaid then
+                    S.Log("Check " .. key .. ": " .. show(info))
+                end
+            end
+        end
+        -- Lệnh craft kiểu cũ (thuyền Beast Hunter cũng craft bằng lệnh này)
+        if commf then
+            for _, key in ipairs(keys) do
+                local info = call(commf, "CraftItem", "Check", key)
+                if info ~= nil and info ~= false then
+                    local reply = call(commf, "CraftItem", "Craft", key)
+                    S.Log("CraftItem " .. key .. ": check " .. show(info) .. " | tra loi " .. show(reply))
+                    if crafted(key) then return true end
+                end
+            end
+        end
+        S.craftSaid = true
+        return false
+    end
+
+    -- Dự phòng: bảng CRAFT đang mở thì bấm nút "Craft" màu vàng ở dưới
+    function S.PressCraft(check)
+        for try = 1, 3 do
+            local btn, low
+            for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+                if (o:IsA("TextLabel") or o:IsA("TextButton")) and S.Text(o) == "craft" and S.Shown(o) then
+                    local b = o:IsA("GuiButton") and o or o:FindFirstAncestorWhichIsA("GuiButton")
+                    -- Chữ CRAFT trên tiêu đề nằm cao hơn nút
+                    local y = o.AbsolutePosition.Y + (b and 5000 or 0)
+                    if not low or y > low then btn, low = b or o, y end
+                end
+            end
+            if not btn then return false end
+            S.Log("-> bam nut Craft: " .. btn:GetFullName())
+            S.Cover(false)
+            S.Press(btn, try)
+            task.wait(0.5)
+            S.Cover(true)
+            S.Fresh()
+            for _ = 1, 3 do
+                task.wait(0.6)
+                if check() then return true end
+            end
+        end
+        return false
+    end
+
     -- Mua lần đầu. Thành công khi nguyên liệu bị trừ, có thuyền hiện ra, hoặc NPC nói đã có
     function S.BuyGalleon()
         return S.Crew(function()
-            local at = S.GoCrewDealer()
-            local seen = at ~= nil
             local root = HumanoidRootPart()
-            at = at or root and root.Position
+            local at = root and root.Position
             if not at then return false end
+            S.Fresh()
             local v0, p0, before = S.Valor(), S.Planks(true), S.OldBoats()
             local function bought(said)
                 if S.NewGalleon(before, at) then return true end
@@ -36740,23 +36855,30 @@ end
                 if p0 - S.Planks(true) >= 12 then return true end
                 return said ~= nil and S.Has(said, "galleon") and (S.Has(said, "already own") or S.Has(said, "already have"))
             end
-            S.AskGalleon(before, at)
-            local ok = bought()
+            -- 1) Đứng đâu cũng gửi lệnh craft thẳng
+            SetDojoStatus("⛵ Đang craft thẳng Galleon (không mở bảng)...")
+            local ok = S.CraftGalleon(bought)
+            -- 2) Game bắt đứng gần: tới Crew Dealer rồi gửi lại, vẫn không mở bảng
+            local npcAt
+            if not ok then
+                npcAt = S.GoCrewDealer()
+                at = npcAt or at
+                if npcAt then ok = S.CraftGalleon(bought) end
+            end
+            -- 3) Cuối cùng mới mở bảng và tự bấm nút Craft
             for _ = 1, 2 do
                 if ok then break end
-                -- Không thấy NPC thì mở thẳng hội thoại của ông ấy từ xa
                 local said
-                if seen then
+                if npcAt then
                     said = S.Talk("galleon")
                 else
                     S.Cover(false)
                     said = S.StartDialogue({ Name = "Crew Dealer" }) and S.Converse("galleon") or "no_dialogue"
                     S.Cover(true)
                 end
-                if said == "no_dialogue" then S.BuyInMenu() end
-                task.wait(1.5)
                 ok = bought(said)
                 if not ok and S.NeedsCrew(said) then break end
+                if not ok then ok = S.PressCraft(bought) end
             end
             S.Log(string.format("Mua Galleon: %s | Valor %s -> %s | van %d -> %d", ok and "DUOC" or "CHUA DUOC", tostring(v0), tostring(S.Valor()), p0, S.Planks(true)))
             return ok
