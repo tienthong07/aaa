@@ -9223,6 +9223,7 @@ local function BuyAndSitBoat(stopConditionFn)
             end
         end
 
+        if getgenv().DojoShip then getgenv().DojoShip.BeforeBoat(stopConditionFn) end
         SetDojoStatus("Đang bay tới Tiki mua thuyền mới...")
         SafeFlyTo(dealerCF, 350)
         K4CancelMoveTween()
@@ -10896,6 +10897,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
                     or math.clamp(tonumber(getgenv().DojoBoatFightHeight) or 24, 12, 45)
                 if goo(mob) then
                     kills = kills + 1
+                    CombatState.fishKills = (CombatState.fishKills or 0) + 1
                     misses = 0
                 else
                     misses = misses + 1
@@ -10998,7 +11000,8 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
             return handleBroken("⚠️ Thuyền bị phá hỏng -> Reset về Tiki mua thuyền mới...")
         end
 
-        if BoatLearn.Plain(seat) and (BoatDrive.Shark(boat, seat, stopConditionFn) or BoatDrive.Rest(seat, stopConditionFn) or BoatDrive.Fight(boat, seat, stopConditionFn)) then
+        if BoatLearn.Plain(seat) and (BoatDrive.Shark(boat, seat, stopConditionFn) or BoatDrive.Rest(seat, stopConditionFn) or BoatDrive.Fight(boat, seat, stopConditionFn)
+            or (getgenv().DojoShip and getgenv().DojoShip.OnBoat(boat, seat, stopConditionFn))) then
             if isStopped() then return finish("stopped") end
             local hBack = Humanoid()
             if not hBack or hBack.Health <= 0 then continue end
@@ -32998,6 +33001,1160 @@ local function StartLiveDojoUiSync()
     end)
 end
 
+-- ====== THỢ ĐÓNG THUYỀN (SHIPWRIGHT): học nghề, lên Blueprint Specialist III, tự sửa thuyền ======
+-- Tắt hẳn: getgenv().AutoShipwright = false
+do
+    local HttpService = game:GetService("HttpService")
+    local S = { fails = 0, logs = 0, tries = {}, st = { owned = false, bp = 0, quest = false, sharks = 0 }, repairs = 0 }
+    getgenv().DojoShip = S
+    local STATE_FILE, LOG_FILE = "kaitun_tho_thuyen_" .. tostring(LocalPlayer.UserId) .. ".json", "kaitun_tho_thuyen_log.txt"
+    S.COST = { { 1500, 1000 }, { 1000, 1300 }, { 500, 1800 } } -- {fragment, valor} cho Blueprint Specialist I / II / III
+
+    pcall(function()
+        if isfile and isfile(STATE_FILE) then
+            for k, v in pairs(HttpService:JSONDecode(readfile(STATE_FILE))) do S.st[k] = v end
+        end
+    end)
+    function S.Save() pcall(function() writefile(STATE_FILE, HttpService:JSONEncode(S.st)) end) end
+
+    function S.Log(text)
+        S.logs = S.logs + 1
+        if S.logs > 400 then return end
+        print("[THO]", text)
+        pcall(function()
+            if appendfile and isfile and isfile(LOG_FILE) then appendfile(LOG_FILE, text .. "\n") else writefile(LOG_FILE, text .. "\n") end
+        end)
+    end
+
+    function S.Frags()
+        local d = LocalPlayer:FindFirstChild("Data")
+        local f = d and d:FindFirstChild("Fragments")
+        return tonumber(f and f.Value) or 0
+    end
+
+    function S.Valor()
+        local d = LocalPlayer:FindFirstChild("Data")
+        local v = d and d:FindFirstChild("Valor", true)
+        if v and v:IsA("ValueBase") then return tonumber(v.Value) end
+        local a = LocalPlayer:GetAttribute("Valor") or (d and d:GetAttribute("Valor"))
+        if tonumber(a) then return tonumber(a) end
+        local ok, n = pcall(GetMaterialCount, "Valor", true)
+        return ok and tonumber(n) and n > 0 and n or nil -- nil = không đọc được
+    end
+
+    function S.Planks(fresh)
+        if not fresh and tick() - (S.plankAt or 0) < 5 then return S.plankN or 0 end
+        local best = 0
+        for _, name in ipairs({ "Wooden Plank", "Wooden Planks" }) do
+            local ok, n = pcall(GetMaterialCount, name, true)
+            if ok and tonumber(n) and n > best then best = n end
+        end
+        S.plankAt, S.plankN = tick(), best
+        return best
+    end
+
+    -- Đọc dữ liệu nhân vật xem đã có nghề chưa
+    function S.Detect()
+        if S.st.owned then return true end
+        local found = S.Planks(true) > 0
+        local d = LocalPlayer:FindFirstChild("Data")
+        for _, root in ipairs({ d, LocalPlayer }) do
+            for k, v in pairs(root:GetAttributes()) do
+                if string.lower(k .. "=" .. tostring(v)):find("shipwright", 1, true) then found = found or v ~= false end
+            end
+        end
+        for _, v in ipairs(d and d:GetDescendants() or {}) do
+            local low = string.lower(v.Name)
+            if v:IsA("ValueBase") then
+                if tostring(v.Value):lower():find("shipwright", 1, true) or (low:find("shipwright", 1, true) and v.Value ~= false and v.Value ~= 0 and v.Value ~= "") then
+                    found = true
+                end
+                if low:find("subclass", 1, true) or low:find("shipwright", 1, true) or low:find("valor", 1, true) then
+                    S.Log("Du lieu: " .. v:GetFullName() .. " = " .. tostring(v.Value))
+                end
+            end
+        end
+        if found then S.st.owned = true S.Save() end
+        return found
+    end
+
+    -- ---------- GIAO DIỆN ----------
+    function S.Shown(o)
+        return not (StatusGui and o:IsDescendantOf(StatusGui)) and IsScreenLabelVisible(o)
+    end
+
+    function S.Text(o)
+        local ok, t = pcall(function() return o.Text end)
+        return ok and string.lower((tostring(t):gsub("<[^>]->", ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))) or ""
+    end
+
+    -- Chọn câu trả lời khi nói chuyện với thầy dạy nghề
+    S.NO = { "nevermind", "never mind", "cancel", "goodbye", "bye", "reset", "respec", "refund", "leave", "forget", "not now", "plank scavenger", "hull mechanic", "heavy hammer" }
+    S.WANT = {
+        learn = { "shipwright", "learn", "accept", "quest", "claim", "purchase", "buy", "become", "yes", "sure", "begin", "start", "continue", "next", "okay", "ok" },
+        upgrade = { "blueprint", "upgrade", "abilit", "skill", "purchase", "buy", "confirm", "yes", "sure", "continue", "next", "okay", "ok" },
+    }
+    function S.Pick(options, goal, used)
+        local best, bestRank
+        for i, t in ipairs(options) do
+            local bad = t == "" or t == "no" or t:sub(1, 3) == "no " or t:sub(1, 3) == "no,"
+            for _, n in ipairs(S.NO) do if t:find(n, 1, true) then bad = true end end
+            if not bad then
+                local rank = 90
+                for r, w in ipairs(S.WANT[goal]) do
+                    if t == w or t:find("%f[%a]" .. w) then rank = r break end
+                end
+                rank = rank + (used[t] or 0) * 40
+                if not bestRank or rank < bestRank then best, bestRank = i, rank end
+            end
+        end
+        return best
+    end
+
+    function S.Dialogue()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local dlg = main and main:FindFirstChild("Dialogue")
+        if not dlg or not dlg.Visible then return nil end
+        local btns, texts, says = {}, {}, {}
+        for _, o in ipairs(dlg:GetDescendants()) do
+            if (o:IsA("TextButton") or o:IsA("TextLabel")) and S.Shown(o) then
+                local t = S.Text(o)
+                local btn = o:IsA("TextButton") and o or o:FindFirstAncestorWhichIsA("GuiButton")
+                if t ~= "" and btn and btn:IsDescendantOf(dlg) then
+                    btns[#btns + 1], texts[#texts + 1] = btn, t
+                elseif t ~= "" then
+                    says[#says + 1] = t
+                end
+            end
+        end
+        return btns, texts, table.concat(says, " | ")
+    end
+
+    function S.FindTeacher()
+        for _, c in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
+            for _, n in ipairs(c:GetChildren()) do
+                if string.lower(n.Name):find("shipwright", 1, true) then return n end
+            end
+        end
+        return nil
+    end
+
+    function S.NpcCF(npc)
+        local ok, cf = pcall(function()
+            local r = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChildWhichIsA("BasePart", true)
+            return r and r.CFrame or npc:GetPivot()
+        end)
+        return ok and cf or nil
+    end
+
+    -- Tới gặp thầy dạy, nói chuyện theo mục tiêu. Trả về: "no_npc" / "no_dialogue" / toàn bộ lời thoại
+    function S.Talk(goal)
+        SetDojoStatus("🔨 Đang tới gặp Shipwright Teacher ở Tiki...")
+        local npc = S.FindTeacher()
+        if not npc then
+            SafeFlyTo(getgenv().DojoBoatDealerPos, 350)
+            task.wait(1.5)
+            npc = S.FindTeacher()
+        end
+        local cf = npc and S.NpcCF(npc)
+        if not cf then return "no_npc" end
+        SafeFlyTo(cf * CFrame.new(0, 0, -4), 350)
+        task.wait(0.6)
+        npc = S.FindTeacher() or npc
+        cf = S.NpcCF(npc) or cf
+        local hum, root = Humanoid(), HumanoidRootPart()
+        if not hum or not root then return "no_dialogue" end
+        pcall(function() hum:UnequipTools() end)
+        K4CancelMoveTween()
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.new((cf * CFrame.new(0, 0, -4)).Position, cf.Position)
+        local cam = Workspace.CurrentCamera
+        if cam then pcall(function() cam.CFrame = CFrame.new((cf * CFrame.new(0, 3, -12)).Position, cf.Position) end) end
+        task.wait(0.5)
+
+        local openBy = tick() + 8
+        while not S.Dialogue() and tick() < openBy do
+            for _, d in ipairs(npc:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and fireproximityprompt then pcall(fireproximityprompt, d) end
+                if d:IsA("ClickDetector") and fireclickdetector then pcall(fireclickdetector, d) end
+            end
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+            task.wait(0.18)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            task.wait(0.7)
+            if not S.Dialogue() and cam then
+                local v, on = cam:WorldToViewportPoint(cf.Position)
+                if on then
+                    VirtualInputManager:SendMouseButtonEvent(v.X, v.Y, 0, true, game, 1)
+                    task.wait(0.08)
+                    VirtualInputManager:SendMouseButtonEvent(v.X, v.Y, 0, false, game, 1)
+                    task.wait(0.6)
+                end
+            end
+        end
+        if not S.Dialogue() then return "no_dialogue" end
+
+        local all, used, quiet = {}, {}, 0
+        for _ = 1, 16 do
+            local btns, texts, says = S.Dialogue()
+            if not btns then
+                quiet = quiet + 1
+                if quiet >= 2 then break end
+                task.wait(0.6)
+            else
+                quiet = 0
+                local line = says .. " || " .. table.concat(texts, " / ")
+                if all[#all] ~= line then
+                    all[#all + 1] = line
+                    S.Log("Thay day: " .. line)
+                end
+                local i = S.Pick(texts, goal, used)
+                if not i then break end
+                used[texts[i]] = (used[texts[i]] or 0) + 1
+                if used[texts[i]] > 3 then break end
+                S.Log("-> bam: " .. texts[i])
+                ClickGuiButton(btns[i])
+                task.wait(1.0)
+            end
+        end
+        if goal == "upgrade" then S.BuyInMenu() end
+        return table.concat(all, " ## ")
+    end
+
+    -- Bảng kỹ năng (nếu mở ra bảng riêng): chọn Blueprint Specialist rồi bấm nút mua
+    function S.BuyInMenu()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return end
+        local label
+        for _, o in ipairs(pg:GetDescendants()) do
+            if (o:IsA("TextLabel") or o:IsA("TextButton")) and S.Text(o):find("blueprint", 1, true) and S.Shown(o) then label = o break end
+        end
+        if not label then return end
+        S.Log("Bang ky nang: " .. label:GetFullName())
+        ClickGuiButton(label)
+        task.wait(0.8)
+        local gui, before = label:FindFirstAncestorOfClass("ScreenGui"), S.Frags()
+        for _ = 1, 2 do
+            local seen
+            for _, o in ipairs(gui and gui:GetDescendants() or {}) do
+                if o:IsA("TextButton") and S.Shown(o) then
+                    local t = S.Text(o)
+                    if t == "buy" or t == "purchase" or t == "upgrade" or t == "unlock" or t == "confirm" or t == "yes" or t == "learn" then seen = o break end
+                end
+            end
+            if not seen then break end
+            S.Log("-> bam nut: " .. S.Text(seen))
+            ClickGuiButton(seen)
+            task.wait(1.2)
+            if S.Frags() < before then break end
+        end
+    end
+
+    -- In tên các remote liên quan để lần sau gọi thẳng
+    function S.DumpRemotes()
+        if S.dumped then return end
+        S.dumped = true
+        local n = 0
+        for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+            if o:IsA("RemoteFunction") or o:IsA("RemoteEvent") or o:IsA("ModuleScript") then
+                local low = string.lower(o.Name)
+                for _, w in ipairs({ "shipwright", "subclass", "repair", "plank", "valor", "hammer" }) do
+                    if low:find(w, 1, true) then
+                        n = n + 1
+                        if n <= 40 then S.Log("Remote: " .. o.ClassName .. " " .. o:GetFullName()) end
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- ---------- SỬA THUYỀN ----------
+    -- Thanh "Ship 2492/2497" trên màn hình
+    function S.ShipBar()
+        local function read(o)
+            if not o or not o.Parent or not S.Shown(o) then return nil end
+            local a, b = S.Text(o):gsub(",", ""):match("ship%s+(%d+)%s*/%s*(%d+)")
+            if a then return tonumber(a), tonumber(b), o end
+        end
+        local a, b, o = read(S.bar)
+        if a then return a, b, o end
+        if tick() - (S.barAt or -9) < 3 then return nil end
+        S.barAt = tick()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        for _, l in ipairs(pg and pg:GetDescendants() or {}) do
+            if l:IsA("TextLabel") then
+                a, b, o = read(l)
+                if a then S.bar = l return a, b, o end
+            end
+        end
+        return nil
+    end
+
+    function S.FindHammer(bar)
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local p, z = bar.AbsolutePosition, bar.AbsoluteSize
+        local near, nearD
+        for _, o in ipairs(pg and pg:GetDescendants() or {}) do
+            if o:IsA("GuiButton") and S.Shown(o) then
+                local path = string.lower(o.Name .. " " .. (o.Parent and o.Parent.Name or ""))
+                if path:find("repair", 1, true) or path:find("hammer", 1, true) or path:find("shipwright", 1, true) then return o, true end
+                -- Nút nằm ngang hàng, sát hai đầu thanh máu thuyền
+                local c, s = o.AbsolutePosition + o.AbsoluteSize / 2, o.AbsoluteSize
+                local dy = math.abs(c.Y - (p.Y + z.Y / 2))
+                local dx = math.max(p.X - c.X, c.X - (p.X + z.X))
+                if s.X < 90 and s.Y < 90 and dy < math.max(z.Y, 18) and dx > -10 and dx < 90 and (not nearD or dx < nearD) then near, nearD = o, dx end
+            end
+        end
+        return near, false
+    end
+
+    -- Màu xanh lá / cam của hai thanh trong trò canh búa
+    function S.Hue(o)
+        local ok, c = pcall(function()
+            if (o:IsA("ImageLabel") or o:IsA("ImageButton")) and o.BackgroundTransparency > 0.9 then return o.ImageColor3 end
+            return o.BackgroundColor3
+        end)
+        if not ok then return nil end
+        if c.G > 0.4 and c.G > c.R * 1.25 and c.G > c.B * 1.25 then return "green" end
+        if c.R > 0.7 and c.G > 0.25 and c.G < 0.8 and c.B < c.G * 0.8 then return "orange" end
+        return nil
+    end
+
+    -- Lúc này có nên bấm / nhả không: tâm thanh chạy nằm trong thanh đứng yên (tính bù độ trễ)
+    function S.Aligned(mx, speed, gx, gw, lag)
+        return math.abs(mx + speed * lag - gx) <= gw * 0.26
+    end
+
+    function S.Minigame(before, known)
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local endAt, seenAt = tick() + 14, nil
+        local track, down, hits, nextAt = {}, false, 0, 0
+        local vp = Workspace.CurrentCamera.ViewportSize
+        local cx, cy = vp.X * 0.5, vp.Y * 0.45
+        local cands, scanAt = {}, 0
+        local frame, lastAt = 0.06, tick()
+        while tick() < endAt do
+            local now = tick()
+            if now > lastAt then frame, lastAt = frame * 0.8 + math.min(now - lastAt, 0.2) * 0.2, now end
+            if now - scanAt > 0.4 then
+                scanAt, cands = now, {}
+                for _, o in ipairs(pg:GetDescendants()) do
+                    if o:IsA("GuiObject") and not known[o] and S.Shown(o) and o.AbsoluteSize.X > 1 and o.AbsoluteSize.X < vp.X * 0.6 then
+                        cands[#cands + 1] = { o = o, hue = S.Hue(o) }
+                        if not S.gameLogged and #cands <= 40 then
+                            S.Log(string.format("Tro canh: %s %s mau %s (%d,%d) %dx%d", o.ClassName, o:GetFullName(), tostring(S.Hue(o)),
+                                o.AbsolutePosition.X, o.AbsolutePosition.Y, o.AbsoluteSize.X, o.AbsoluteSize.Y))
+                        end
+                    end
+                end
+                if #cands > 0 then S.gameLogged, seenAt = true, now end
+            end
+            if #cands == 0 and now - (seenAt or before) > 2.5 then break end
+            -- Tìm thanh chạy và thanh đích
+            local mover, target
+            for _, c in ipairs(cands) do
+                local o = c.o
+                if o.Parent then
+                    local pos = o.AbsolutePosition.X + o.AbsoluteSize.X / 2
+                    local t = track[o]
+                    if t and now > t.at then
+                        t.v = (pos - t.x) / (now - t.at)
+                        if math.abs(pos - t.x) > 1 then t.moved = (t.moved or 0) + 1 end
+                        t.x, t.at = pos, now
+                    elseif not t then
+                        track[o] = { x = pos, at = now, v = 0 }
+                    end
+                    t = track[o]
+                    if (t.moved or 0) >= 2 and c.hue ~= "green" and (not mover or c.hue == "orange") then mover = c end
+                    if c.hue == "green" and (t.moved or 0) < 2 and (not target or o.AbsoluteSize.X < target.o.AbsoluteSize.X) then target = c end
+                end
+            end
+            if not down and now >= nextAt and #cands > 0 and hits < 6 then
+                VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+                down = true
+            elseif down and mover and target then
+                local t = track[mover.o]
+                if S.Aligned(t.x, t.v, target.o.AbsolutePosition.X + target.o.AbsoluteSize.X / 2, target.o.AbsoluteSize.X, frame * 0.5) then
+                    VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+                    down, hits, nextAt = false, hits + 1, now + 0.3
+                end
+            end
+            task.wait()
+        end
+        if down then VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end
+        return hits
+    end
+
+    -- Gọi liên tục lúc lái thuyền. Trả về true nếu đã rời lái (để bên lái ngồi lại)
+    function S.OnBoat(boat, seat, stopFn)
+        if getgenv().AutoShipwright == false or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
+        local hp, max, bar = S.ShipBar()
+        if not hp or max <= 0 then return false end
+        local limit = S.grinding and 0.985 or (tonumber(getgenv().DojoRepairAt) or 0.85)
+        if hp / max >= limit then return false end
+        if S.Planks(false) < 1 then
+            S.repairAfter = tick() + 30
+            return false
+        end
+        -- Terrorshark / Sea Beast ở gần thì chạy trước, xa rồi mới sửa
+        if BoatDrive.BigNear(seat.Position) then
+            S.repairAfter = tick() + 4
+            return false
+        end
+        SetDojoStatus(string.format("🔨 Đang sửa thuyền (%d/%d, còn %d ván)...", hp, max, S.plankN or 0))
+        BoatLearn.KeysUp()
+        local left = false
+        local hammer, sure = S.FindHammer(bar)
+        if not hammer and (S.noHammer or 0) < 2 then
+            -- Đang cầm lái mà không thấy nút búa: đứng dậy trên thuyền rồi tìm lại
+            left = true
+            BoatDrive.WatchSink()
+            BoatDrive.Stop()
+            task.wait(0.8)
+            hammer, sure = S.FindHammer(bar)
+        end
+        if not hammer then
+            S.noHammer = (S.noHammer or 0) + 1
+            S.Log("Khong thay nut bua canh thanh mau thuyen")
+            S.repairAfter = tick() + 90
+            return left
+        end
+        S.noHammer = 0
+        if not S.hammerLogged then
+            S.hammerLogged = true
+            S.Log("Nut bua: " .. hammer:GetFullName() .. (sure and "" or " (doan theo vi tri)"))
+        end
+        local known = {}
+        for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+            if o:IsA("GuiObject") and S.Shown(o) then known[o] = true end
+        end
+        ClickGuiButton(hammer)
+        local hits = S.Minigame(tick(), known)
+        S.plankAt = 0
+        local after = S.ShipBar() or hp
+        local gain = after - hp
+        S.Log(string.format("Sua thuyen: %d -> %d/%d, canh %d lan, con %d van", hp, after, max, hits, S.Planks(true)))
+        if gain > 0 then
+            S.repairs, S.badRepair = S.repairs + 1, 0
+            S.repairAfter = tick() + 0.5
+        else
+            S.badRepair = (S.badRepair or 0) + 1
+            S.repairAfter = tick() + (S.badRepair >= 3 and 300 or 25)
+        end
+        return left
+    end
+
+    -- ---------- NHẶT VÁN GỖ: phá cây trên đảo Hydra ----------
+    local HYDRA_ARENA_POS = HYDRA_MOB_POS.Position
+    local GetHydraDestroyableTrees, IsTreeEntryIntact, ComputeClearTreeStandPositions, BrokenTreeCooldown
+    do
+        BrokenTreeCooldown = setmetatable({}, { __mode = "k" })
+        local CachedHydraTrees = { map = nil, at = 0, list = {} }
+
+        local ALLOWED_TREE_CONTAINERS = {
+            ["map"] = true, ["waterfall"] = true, ["trees"] = true, ["tree"] = true,
+            ["forest"] = true, ["foliage"] = true, ["plants"] = true, ["nature"] = true,
+            ["island"] = true, ["hydraisland"] = true, ["hydra"] = true,
+        }
+        local BLOCKED_ARCH_KEYWORDS = {
+            "dojo", "house", "home", "building", "hut", "cabin", "shop", "inn",
+            "temple", "shrine", "pagoda", "palace", "castle", "arena", "town", "village",
+            "gate", "torii", "arch", "pillar", "column", "wall", "fence", "railing",
+            "roof", "floor", "stairs", "bridge", "tower", "watchtower", "lamp", "lantern",
+            "light", "torch", "pole", "post", "sign", "banner", "rope", "statue", "rock", "cliff",
+        }
+        local ALLOWED_TREE_SUBMODELS = {
+            ["leaves"] = true, ["leaf"] = true, ["foliage"] = true,
+            ["trunk"] = true, ["wood"] = true, ["branches"] = true, ["branch"] = true, ["top"] = true,
+        }
+
+        local function IsBlockedHydraArchitecture(obj)
+            local cur = obj
+            local mapRoot = Workspace:FindFirstChild("Map")
+            while cur and cur ~= Workspace and cur ~= mapRoot and cur ~= game do
+                local low = string.lower(cur.Name)
+                if not ALLOWED_TREE_CONTAINERS[low] then
+                    for i = 1, #BLOCKED_ARCH_KEYWORDS do
+                        if low:find(BLOCKED_ARCH_KEYWORDS[i], 1, true) ~= nil then
+                            return true
+                        end
+                    end
+                end
+                cur = cur.Parent
+            end
+            return false
+        end
+
+        local function GetWorldHorizSize(part)
+            local cf, sz = part.CFrame, part.Size
+            local wx = math.abs(cf.RightVector.X) * sz.X + math.abs(cf.UpVector.X) * sz.Y + math.abs(cf.LookVector.X) * sz.Z
+            local wz = math.abs(cf.RightVector.Z) * sz.X + math.abs(cf.UpVector.Z) * sz.Y + math.abs(cf.LookVector.Z) * sz.Z
+            local wy = math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.LookVector.Y) * sz.Z
+            return wx, wy, wz
+        end
+
+        local function IsCrimsonToriiColor(c)
+            return c.R > 0.54 and c.G < 0.27 and c.B < 0.27
+        end
+
+        local function IsLikelyFoliagePart(part)
+            local low = string.lower(part.Name)
+            local pLow = part.Parent and string.lower(part.Parent.Name) or ""
+            if low:find("leaf", 1, true) or low:find("leaves", 1, true) or low:find("foliage", 1, true)
+                or pLow:find("leaf", 1, true) or pLow:find("leaves", 1, true) or pLow:find("foliage", 1, true)
+            then
+                return true
+            end
+            if part.Material == Enum.Material.Grass or part.Material == Enum.Material.LeafyGrass then
+                return true
+            end
+            local c = part.Color
+            -- Tán lá xanh, hồng/trắng hoa anh đào hoặc lá phong đỏ cam trên đảo Hydra
+            local isGreen = (c.G > 0.22 and c.G > c.R * 1.06 and c.G > c.B * 1.10)
+            local isSakura = (c.R > 0.62 and c.B > 0.50 and c.G > 0.35)
+            local isAutumn = (c.R > 0.48 and c.R > c.B * 1.45 and not (c.G < 0.12 and c.B < 0.12))
+            return isGreen or isSakura or isAutumn
+        end
+
+        -- Kiểm tra nghiêm ngặt 1 Model cây đơn lẻ: loại bỏ 100% cổng Torii đỏ, nhà gỗ, tường/mái hiên và các Model gom cả khu phố
+        local function InspectSingleHydraTree(obj)
+            if not obj or not obj:IsA("Model") then return nil end
+            local low = string.lower(obj.Name)
+            if low == "trees" or low == "foliage" or low == "forest" or IsBlockedHydraArchitecture(obj) then
+                return nil
+            end
+
+            for _, ch in ipairs(obj:GetChildren()) do
+                if ch:IsA("Folder") and ch:FindFirstChildWhichIsA("Model", true) then
+                    return nil
+                elseif ch:IsA("Model") then
+                    local chLow = string.lower(ch.Name)
+                    if not ALLOWED_TREE_SUBMODELS[chLow] and ch:FindFirstChildWhichIsA("BasePart", true) then
+                        return nil
+                    end
+                end
+            end
+
+            local parts = {}
+            local minX, maxX = math.huge, -math.huge
+            local minY, maxY = math.huge, -math.huge
+            local minZ, maxZ = math.huge, -math.huge
+
+            for _, d in ipairs(obj:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    parts[#parts + 1] = d
+                    if #parts > 30 then
+                        return nil
+                    end
+                    if d.Transparency < 0.75 then
+                        local wx, wy, wz = GetWorldHorizSize(d)
+                        local p = d.Position
+                        if p.X - wx * 0.5 < minX then minX = p.X - wx * 0.5 end
+                        if p.X + wx * 0.5 > maxX then maxX = p.X + wx * 0.5 end
+                        if p.Y - wy * 0.5 < minY then minY = p.Y - wy * 0.5 end
+                        if p.Y + wy * 0.5 > maxY then maxY = p.Y + wy * 0.5 end
+                        if p.Z - wz * 0.5 < minZ then minZ = p.Z - wz * 0.5 end
+                        if p.Z + wz * 0.5 > maxZ then maxZ = p.Z + wz * 0.5 end
+                    end
+                end
+            end
+
+            if #parts < 2 or minX == math.huge then
+                return nil
+            end
+
+            local spanX, spanY, spanZ = (maxX - minX), (maxY - minY), (maxZ - minZ)
+            if spanX < 6 or spanX > 68 or spanZ < 6 or spanZ > 68 or spanY < 14 or spanY > 120 then
+                return nil
+            end
+
+            local pLow = obj.Parent and string.lower(obj.Parent.Name) or ""
+            local hasTreeNaming = (pLow == "trees" or pLow == "tree" or pLow == "forest")
+                or (low == "tree" or low:match("^tree[%d_%s]*$") ~= nil or low:find("pinetree", 1, true) ~= nil or low:find("palmtree", 1, true) ~= nil or low:match("%f[%a]tree%f[%A]") ~= nil)
+
+            local trunkPart = nil
+            local explicit = obj:FindFirstChild("Trunk", true)
+            if explicit then
+                local p = explicit:IsA("BasePart") and explicit or explicit:FindFirstChildWhichIsA("BasePart", true)
+                if p and p.CanCollide and p.Transparency < 0.45 and p.Anchored then
+                    local wx, _, wz = GetWorldHorizSize(p)
+                    if wx <= 18 and wz <= 18 and not IsCrimsonToriiColor(p.Color) then
+                        trunkPart = p
+                    end
+                end
+            end
+
+            if not trunkPart then
+                local lowestBottomY = math.huge
+                for i = 1, #parts do
+                    local d = parts[i]
+                    if d.CanCollide and d.Transparency < 0.45 and d.Anchored and not IsCrimsonToriiColor(d.Color) then
+                        local wx, wy, wz = GetWorldHorizSize(d)
+                        local aspect = math.max(wx, wz) / math.max(math.min(wx, wz), 0.4)
+                        local bottomY = d.Position.Y - wy * 0.5
+                        if wx <= 18 and wz <= 18 and aspect <= 2.8 and d.Position.Y <= (minY + spanY * 0.52) then
+                            if bottomY < lowestBottomY then
+                                lowestBottomY = bottomY
+                                trunkPart = d
+                            end
+                        end
+                    end
+                end
+            end
+
+            if not trunkPart then
+                return nil
+            end
+
+            local tWx, _, tWz = GetWorldHorizSize(trunkPart)
+            local trunkMaxW = math.max(tWx, tWz)
+            local hasValidCanopy = false
+
+            for i = 1, #parts do
+                local d = parts[i]
+                if d ~= trunkPart and d.Transparency < 0.65 and d.Position.Y >= (trunkPart.Position.Y + 4.5) then
+                    local dWx, _, dWz = GetWorldHorizSize(d)
+                    if math.max(dWx, dWz) >= math.max(8.0, trunkMaxW * 1.40) and math.min(dWx, dWz) >= 5.5 then
+                        if hasTreeNaming or IsLikelyFoliagePart(d) then
+                            hasValidCanopy = true
+                            break
+                        end
+                    end
+                end
+            end
+
+            if not hasValidCanopy then
+                return nil
+            end
+            return trunkPart
+        end
+
+        function IsTreeEntryIntact(entry)
+            if not entry or not entry.model or not entry.model.Parent then return false end
+            local p = entry.part
+            if not p or not p.Parent then return false end
+            if p.Transparency >= 0.45 or not p.CanCollide or not p.Anchored then
+                return false
+            end
+            if entry.origPos and (p.Position - entry.origPos).Magnitude > 1.25 then
+                return false
+            end
+            if p.AssemblyLinearVelocity.Magnitude > 1.5 then
+                return false
+            end
+            return true
+        end
+
+        function ComputeClearTreeStandPositions(tModel, tPart, preferredDir)
+            local aimTarget = tPart.Position + Vector3.new(0, 2.2, 0)
+            local baseDir = Vector3.new(preferredDir.X, 0, preferredDir.Z)
+            baseDir = (baseDir.Magnitude > 0.2) and baseDir.Unit or Vector3.new(0, 0, 1)
+
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.IgnoreWater = true
+            local ignore = { tModel }
+            if LocalPlayer.Character then ignore[#ignore + 1] = LocalPlayer.Character end
+            for _, fName in ipairs({ "Characters", "Enemies", "NPCs" }) do
+                local f = Workspace:FindFirstChild(fName)
+                if f then ignore[#ignore + 1] = f end
+            end
+            rp.FilterDescendantsInstances = ignore
+
+            local angles = { 0, 45, -45, 90, -90, 135, -135, 180 }
+            local bestDir = baseDir
+            local bestScore = -1e9
+
+            for idx = 1, #angles do
+                local rad = math.rad(angles[idx])
+                local cs, sn = math.cos(rad), math.sin(rad)
+                local dir = Vector3.new(baseDir.X * cs - baseDir.Z * sn, 0, baseDir.X * sn + baseDir.Z * cs).Unit
+                local candFar = tPart.Position + dir * 6.5 + Vector3.new(0, 2.6, 0)
+
+                local losVec = candFar - aimTarget
+                local losHit = Workspace:Raycast(aimTarget, losVec, rp)
+                local roofHit = Workspace:Raycast(candFar, Vector3.new(0, 22, 0), rp)
+                local backHit = Workspace:Raycast(candFar, dir * 4.5, rp)
+
+                if not losHit then
+                    local score = (roofHit == nil and 200 or -80)
+                        + (backHit == nil and 40 or 0)
+                        - (math.abs(angles[idx]) * 0.25)
+                    if score > bestScore then
+                        bestScore = score
+                        bestDir = dir
+                    end
+                    if roofHit == nil and backHit == nil and idx <= 3 then
+                        break
+                    end
+                end
+            end
+
+            local farStandPos = tPart.Position + bestDir * 6.5 + Vector3.new(0, 2.6, 0)
+            local closeStandPos = tPart.Position + bestDir * 4.4 + Vector3.new(0, 2.6, 0)
+            return farStandPos, closeStandPos, bestDir, aimTarget
+        end
+
+        function GetHydraDestroyableTrees(forceRebuild)
+            local map = Workspace:FindFirstChild("Map")
+            if not map then return {} end
+
+            local nowClock = os.clock()
+            local age = nowClock - CachedHydraTrees.at
+            if CachedHydraTrees.map ~= map or (forceRebuild and age >= 1.5) or (#CachedHydraTrees.list == 0 and age >= 1.5) or age >= 45.0 then
+                CachedHydraTrees.map = map
+                CachedHydraTrees.at = nowClock
+                table.clear(CachedHydraTrees.list)
+
+                local dojoPos = DRAGON_HUNTER_POS.Position
+                for _, obj in ipairs(map:GetDescendants()) do
+                    if obj:IsA("Model") then
+                        local part = InspectSingleHydraTree(obj)
+                        if part then
+                            local pos = part.Position
+                            local distDojo = (pos - dojoPos).Magnitude
+                            -- Chỉ quét tầng rừng cây thật trên mặt sân Hydra (Y từ 780 đến 1175)
+                            if pos.X > 3800 and pos.X < 7200 and pos.Z > -1450 and pos.Z < 1450
+                                and pos.Y > 780 and pos.Y < 1175 and distDojo >= 135 and distDojo <= 2650
+                            then
+                                CachedHydraTrees.list[#CachedHydraTrees.list + 1] = {
+                                    model = obj,
+                                    part = part,
+                                    origPos = pos,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+
+            local now = tick()
+            local root = HumanoidRootPart()
+            local refPos = (root and root.Position) or HYDRA_ARENA_POS
+            local active = {}
+
+            for i = 1, #CachedHydraTrees.list do
+                local entry = CachedHydraTrees.list[i]
+                if (not BrokenTreeCooldown[entry.model] or now >= BrokenTreeCooldown[entry.model]) then
+                    if not IsTreeEntryIntact(entry) then
+                        local refreshedPart = entry.model and entry.model.Parent and InspectSingleHydraTree(entry.model) or nil
+                        if refreshedPart then
+                            entry.part = refreshedPart
+                            entry.origPos = refreshedPart.Position
+                        end
+                    end
+                    if IsTreeEntryIntact(entry) then
+                        active[#active + 1] = entry
+                    end
+                end
+            end
+
+            -- Chọn cây nằm giữa cụm dày nhất ở gần: 1 chiêu nổ lan phá được nhiều cây
+            for i = 1, #active do
+                local e = active[i]
+                local p = e.part.Position
+                local d = (p - refPos).Magnitude
+                local neighbors = 0
+                if d <= 420 then
+                    for j = 1, #active do
+                        if i ~= j and (active[j].part.Position - p).Magnitude <= 24 then
+                            neighbors = neighbors + 1
+                            if neighbors >= 5 then break end
+                        end
+                    end
+                end
+                e.neighbors = neighbors
+                e.score = d - neighbors * 32
+            end
+
+            table.sort(active, function(a, b) return a.score < b.score end)
+            return active
+        end
+
+    end
+    function S.FarmPlanks(goal, seconds, stopFn)
+        if S.Planks(true) >= goal then return true end
+        local endAt, broken, startN = tick() + seconds, 0, S.Planks(false)
+        local trigger = getgenv().DojoTriggerMobileSkill
+        if type(trigger) ~= "function" then return false end
+        SafeFlyTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 25, 0)), 1250, false, stopFn)
+        while tick() < endAt and S.Planks(false) < goal do
+            if stopFn and stopFn() then break end
+            local hum, root = Humanoid(), HumanoidRootPart()
+            if not hum or not root or hum.Health <= 0 then
+                WaitCharacterReady(15)
+            else
+                EquipDragonTalon()
+                SetDojoStatus(string.format("🪵 Đang phá cây lấy ván gỗ (%d/%d ván, vỡ %d cây)...", S.Planks(false), goal, broken))
+                local entry = GetHydraDestroyableTrees(false)[1]
+                if not entry then
+                    GetHydraDestroyableTrees(true)
+                    task.wait(1.5)
+                else
+                    local stand, _, _, aim = ComputeClearTreeStandPositions(entry.model, entry.part, root.Position - entry.part.Position)
+                    TweenTo(CFrame.new(stand, Vector3.new(aim.X, stand.Y, aim.Z)), 220, false, stopFn)
+                    local tries = 0
+                    while tries < 6 and IsTreeEntryIntact(entry) and tick() < endAt do
+                        tries = tries + 1
+                        local tool = HasDragonTalon()
+                        local shot = false
+                        for _, key in ipairs({ "X", "C", "Z" }) do
+                            if tool and tick() >= (S.tries[key] or 0) then
+                                shot = true
+                                local ok, fired = pcall(trigger, tool, key, 0.03, function()
+                                    local r = HumanoidRootPart()
+                                    if r then r.CFrame = CFrame.new(stand, Vector3.new(aim.X, stand.Y, aim.Z)) end
+                                end, aim)
+                                S.tries[key] = tick() + (ok and fired and (key == "X" and 10 or key == "C" and 16 or 6) or 2)
+                                break
+                            end
+                        end
+                        local w = tick() + (shot and 0.9 or 0.4)
+                        while tick() < w and IsTreeEntryIntact(entry) do task.wait(0.05) end
+                    end
+                    if not IsTreeEntryIntact(entry) then broken = broken + 1 end
+                    BrokenTreeCooldown[entry.model] = tick() + 12
+                end
+            end
+            task.wait(0.05)
+        end
+        K4CancelMoveTween()
+        S.Log(string.format("Nhat van: %d -> %d, vo %d cay", startN, S.Planks(true), broken))
+        return S.Planks(false) >= goal
+    end
+
+    -- Trước mỗi chuyến đi biển: hết ván thì đi nhặt thêm
+    function S.BeforeBoat(stopFn)
+        if getgenv().AutoShipwright == false or not S.st.owned or S.busyPlank or tick() < (S.plankAfter or 0) then return end
+        if S.Planks(true) >= 10 then return end
+        S.busyPlank, S.plankAfter = true, tick() + 1200
+        local ok, err = pcall(S.FarmPlanks, tonumber(getgenv().DojoPlankGoal) or 60, 420, stopFn)
+        S.busyPlank = false
+        if not ok then S.Log("Loi nhat van: " .. tostring(err)) end
+    end
+
+    -- ---------- FRAGMENT ----------
+    function S.CheapFruit()
+        local commf, best = CommF(), nil
+        local ok, inv = pcall(function() return commf:InvokeServer("getInventory") end)
+        for _, it in ipairs(ok and type(inv) == "table" and inv or {}) do
+            if type(it) == "table" and it.Type == "Blox Fruit" and (tonumber(it.Count) or 0) > 0 then
+                local v = tonumber(it.Value) or math.huge
+                if v < (tonumber(getgenv().DojoRaidFruitMax) or 2000000) and (not best or v < best.v) then best = { name = tostring(it.Name), v = v } end
+            end
+        end
+        return best
+    end
+
+    function S.Chip() return FindTool("Special Microchip") end
+
+    -- Mua chip raid băng: thử bằng tiền trước, không được thì đổi trái rẻ nhất dưới 2 triệu
+    function S.GetChip()
+        if S.Chip() then return true end
+        local commf = CommF()
+        local function buy()
+            local ok, r = pcall(function() return commf:InvokeServer("RaidsNpc", "Select", "Ice") end)
+            local by = tick() + 2.5
+            while tick() < by and not S.Chip() do task.wait(0.1) end
+            if not S.Chip() then S.Log("Mua chip bang: " .. tostring(ok and r)) end
+            return S.Chip() ~= nil
+        end
+        if buy() then return true end
+        local fruit = S.CheapFruit()
+        if not fruit then return false, "het_trai" end
+        SetDojoStatus("🍈 Đổi trái " .. fruit.name .. " lấy chip raid băng...")
+        pcall(function() commf:InvokeServer("LoadFruit", fruit.name) end)
+        task.wait(1.5)
+        if buy() then return true end
+        -- Không đổi được: cất trái lại, tránh mất oan
+        for _, box in ipairs({ LocalPlayer.Character, Backpack() }) do
+            for _, t in ipairs(box and box:GetChildren() or {}) do
+                if t:IsA("Tool") and (t:FindFirstChild("EatRemote", true) or t.Name:find("Fruit", 1, true)) then
+                    pcall(function() commf:InvokeServer("StoreFruit", t:GetAttribute("OriginalName") or fruit.name, t) end)
+                end
+            end
+        end
+        return false, "khong_doi_duoc"
+    end
+
+    function S.RaidIslands()
+        local w = Workspace:FindFirstChild("_WorldOrigin")
+        local locs, root, out = w and w:FindFirstChild("Locations"), HumanoidRootPart(), {}
+        for _, l in ipairs(locs and root and locs:GetChildren() or {}) do
+            local n = tonumber(l.Name:match("^Island (%d)$"))
+            if n and l:IsA("BasePart") and (l.Position - root.Position).Magnitude < 4500 then out[#out + 1] = { n = n, at = l.Position } end
+        end
+        table.sort(out, function(a, b) return a.n > b.n end)
+        return out
+    end
+
+    function S.IceRaid()
+        local before = S.Frags()
+        SetDojoStatus("❄️ Đang tới Castle on the Sea mở raid băng...")
+        SafeFlyTo(CFrame.new(-5017, 318, -2826), 450)
+        local det, by = nil, tick() + 8
+        repeat
+            local castle = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Boat Castle")
+            local summon = castle and castle:FindFirstChild("RaidSummon2")
+            det = summon and summon:FindFirstChildWhichIsA("ClickDetector", true)
+            if not det then task.wait(0.4) end
+        until det or tick() > by
+        if not det then S.Log("Khong thay nut mo raid") return false end
+        if det.Parent and det.Parent:IsA("BasePart") then TweenTo(det.Parent.CFrame * CFrame.new(0, 4, 5), 200) end
+        local chip, hum = S.Chip(), Humanoid()
+        if chip and hum then pcall(function() hum:EquipTool(chip) end) end
+        task.wait(0.4)
+        by = tick() + 40
+        while #S.RaidIslands() == 0 and tick() < by do
+            if fireclickdetector then pcall(fireclickdetector, det) end
+            local w = tick() + 8
+            while #S.RaidIslands() == 0 and tick() < w do task.wait(0.3) end
+        end
+        if #S.RaidIslands() == 0 then S.Log("Bam nut ma raid khong bat dau") return false end
+
+        LoadAttack()
+        local endAt, goneAt, top = tick() + 900, nil, 0
+        local function filter(m)
+            local r, h = HumanoidRootPart(), m:FindFirstChild("HumanoidRootPart")
+            return r ~= nil and h ~= nil and (h.Position - r.Position).Magnitude < 1200
+        end
+        CurrentTargetFilter = filter
+        while tick() < endAt do
+            local h = Humanoid()
+            if not h or h.Health <= 0 then break end
+            local isl = S.RaidIslands()
+            if #isl == 0 then
+                goneAt = goneAt or tick()
+                if tick() - goneAt > 6 then break end
+                task.wait(0.4)
+            else
+                goneAt = nil
+                top = math.max(top, isl[1].n)
+                SetDojoStatus(string.format("❄️ Raid băng: đảo %d/5, fragment %d...", isl[1].n, S.Frags()))
+                EquipDragonTalon()
+                local mob = GetNearestMob(filter)
+                if mob then
+                    Farming = true
+                    goo(mob)
+                else
+                    Farming = false
+                    TweenTo(CFrame.new(isl[1].at + Vector3.new(0, 60, 0)), 250, true)
+                    task.wait(0.3)
+                end
+            end
+            task.wait(0.05)
+        end
+        Farming, CurrentTargetFilter = false, nil
+        K4CancelMoveTween()
+        task.wait(3)
+        S.Log(string.format("Raid bang: toi dao %d, fragment %d -> %d", top, before, S.Frags()))
+        if not Humanoid() or Humanoid().Health <= 0 then WaitCharacterReady(20) end
+        return S.Frags() > before
+    end
+
+    S.CAKE = { "cookie crafter", "cake guard", "baking staff", "head baker" }
+    function S.IsCakeBoss(m)
+        local low = string.lower(m.Name)
+        return low:find("cake prince", 1, true) ~= nil or low:find("dough king", 1, true) ~= nil
+    end
+
+    -- Farm quái đảo bánh rồi đánh Katakuri tới khi đủ fragment
+    function S.Katakuri(need)
+        local commf, askAt, left, open = CommF(), 0, "?", false
+        local center = CFrame.new(-2091, 80, -12142)
+        local function ask()
+            if tick() - askAt < 12 then return end
+            askAt = tick()
+            local ok, r = pcall(function() return commf:InvokeServer("CakePrinceSpawner") end)
+            r = ok and tostring(r) or ""
+            left = r:match("(%d+)") or left
+            local cake = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("CakeLoaf")
+            local mirror = cake and cake:FindFirstChild("BigMirror")
+            local other = mirror and mirror:FindFirstChild("Other")
+            open = other ~= nil and other:IsA("BasePart") and other.Transparency < 0.5
+            if not open and ok and r ~= "" and not r:match("%d") then
+                pcall(function() commf:InvokeServer("CakePrinceSpawner", true) end)
+            end
+        end
+        local function done() return S.Frags() >= need end
+        SafeFlyTo(center, 450)
+        while not done() do
+            ask()
+            if open or GetNearestMob(S.IsCakeBoss) then
+                SetDojoStatus(string.format("🍰 Đánh Katakuri (fragment %d/%d)...", S.Frags(), need))
+                if not GetNearestMob(S.IsCakeBoss) then
+                    TweenTo(CFrame.new(-2151.8, 149.3, -12404.9), 200)
+                    task.wait(2.5)
+                end
+                local by = tick() + 12
+                while not GetNearestMob(S.IsCakeBoss) and tick() < by do task.wait(0.4) end
+                if GetNearestMob(S.IsCakeBoss) then
+                    local quit = tick() + 420
+                    FarmUntil(S.IsCakeBoss, function() return done() or tick() > quit or not GetNearestMob(S.IsCakeBoss) end)
+                    S.Log("Xong mot tran Katakuri, fragment " .. S.Frags())
+                    task.wait(3)
+                else
+                    open = false
+                end
+                local r = HumanoidRootPart()
+                if r and (r.Position - center.Position).Magnitude > 3500 then ResetCharacterAndWait() end
+                SafeFlyTo(center, 450)
+            else
+                local untilAt = tick() + 25
+                SetDojoStatus(string.format("🍰 Farm quái gọi Katakuri (còn %s con, fragment %d/%d)...", left, S.Frags(), need))
+                FarmUntil(function(m)
+                    local low = string.lower(m.Name)
+                    for _, n in ipairs(S.CAKE) do if low:find(n, 1, true) then return true end end
+                    return S.IsCakeBoss(m)
+                end, function() return done() or tick() > untilAt end, function()
+                    TweenTo(center, 200)
+                    task.wait(0.5)
+                end)
+            end
+            task.wait(0.1)
+        end
+        return true
+    end
+
+    -- Raid băng trước; hết trái dưới 2 triệu (hoặc raid hỏng 2 lần liền) thì farm Katakuri
+    function S.NeedFrags(need)
+        local bad = 0
+        while S.Frags() < need do
+            SetDojoStatus(string.format("💠 Thiếu fragment (%d/%d)...", S.Frags(), need))
+            local ok, why = false, nil
+            if bad < 2 then ok, why = S.GetChip() end
+            if ok then
+                local fine, won = pcall(S.IceRaid)
+                if not fine then S.Log("Loi raid: " .. tostring(won)) end
+                bad = (fine and won) and 0 or bad + 1
+            else
+                S.Log("Khong raid duoc (" .. tostring(why or "raid loi") .. ") -> farm Katakuri")
+                S.Katakuri(need)
+            end
+            task.wait(0.5)
+        end
+        return true
+    end
+
+    -- ---------- ĐI BIỂN KIẾM VALOR / KINH NGHIỆM / 20 CÁ MẬP ----------
+    function S.Sea(minutes, title, doneFn)
+        local endAt = tick() + minutes * 60
+        local function stop() return tick() > endAt or (doneFn ~= nil and doneFn() == true) end
+        S.grinding = true
+        while not stop() do
+            local ok, err = pcall(SailBoat10000mStep, stop, function(_, _, dist)
+                SetDojoStatus(string.format("🔨 %s | còn %d phút (cá %d, valor %s, sửa %d lần)", title, math.ceil((endAt - tick()) / 60),
+                    CombatState.fishKills or 0, tostring(S.valorNow or "?"), S.repairs))
+                if tick() - (S.valorAt or 0) > 15 then S.valorAt, S.valorNow = tick(), S.Valor() end
+            end)
+            if not ok then S.Log("Loi di bien: " .. tostring(err)) task.wait(3) end
+            task.wait(0.1)
+        end
+        S.grinding = false
+        activeSailBoat = nil
+        ResetCharacterAndWait()
+        WaitCharacterReady(15)
+    end
+
+    function S.Learn()
+        S.NeedFrags(3000)
+        local f0 = S.Frags()
+        local said = S.Talk("learn")
+        local paid = f0 - S.Frags()
+        if paid >= 2500 or said:find("already", 1, true) and said:find("shipwright", 1, true) then
+            S.st.owned, S.st.quest = true, false
+            S.Save()
+            S.Log("DA HOC NGHE SHIPWRIGHT")
+            return true
+        end
+        if said == "no_npc" or said == "no_dialogue" then
+            S.fails = S.fails + 1
+            S.Log("Khong noi chuyen duoc voi thay day: " .. said)
+            return false
+        end
+        if said:find("how did you", 1, true) or said:find("sea event", 1, true) then
+            S.Sea(15, "Chưa đủ 50 sự kiện biển -> đi biển thêm")
+            S.seaRounds = (S.seaRounds or 0) + 1
+            if S.seaRounds > 12 then S.fails = 99 end
+        else
+            -- Đã nhận nhiệm vụ 20 cá mập
+            S.st.quest = true
+            S.Save()
+            local from = CombatState.fishKills or 0
+            S.Sea(20, "Nhiệm vụ 20 cá mập", function() return (CombatState.fishKills or 0) - from >= 20 end)
+            S.learnRounds = (S.learnRounds or 0) + 1
+            if S.learnRounds > 6 then S.fails = 99 end
+        end
+        return false
+    end
+
+    function S.Upgrade()
+        local tier = S.st.bp + 1
+        local cost = S.COST[tier]
+        S.NeedFrags(cost[1])
+        local valor = S.Valor()
+        if valor and valor < cost[2] then
+            if S.Planks(true) < 20 then S.FarmPlanks(60, 420) end
+            S.Sea(20, string.format("Kiếm Valor %d/%d", valor, cost[2]), function() return (S.valorNow or 0) >= cost[2] end)
+            if (S.Valor() or 0) > valor then S.noValor = 0 else S.noValor = (S.noValor or 0) + 1 end
+            if S.noValor >= 3 then
+                S.Log("Ba chuyen lien Valor khong tang -> bo qua, lam nhiem vu chinh")
+                S.fails = 99
+            end
+            return
+        end
+        local f0 = S.Frags()
+        local said = S.Talk("upgrade")
+        local paid = f0 - S.Frags()
+        if paid >= cost[1] * 0.8 and paid <= cost[1] * 1.2 then
+            S.st.bp = tier
+            S.Save()
+            S.upRounds = 0
+            S.Log("DA LEN BLUEPRINT SPECIALIST " .. tier)
+            return
+        end
+        if said == "no_npc" or said == "no_dialogue" then S.fails = S.fails + 1 return end
+        if said:find("max", 1, true) and said:find("blueprint", 1, true) then S.st.bp = 3 S.Save() return end
+        -- Chưa đủ cấp (cần cấp 12): kiếm kinh nghiệm bằng cách sửa thuyền
+        local r0 = S.repairs
+        if S.Planks(true) < 20 then S.FarmPlanks(60, 420) end
+        S.Sea(15, "Sửa thuyền lên cấp nghề (cần cấp 12)")
+        S.upRounds = (S.upRounds or 0) + 1
+        if S.repairs == r0 then S.dry = (S.dry or 0) + 1 else S.dry = 0 end
+        if S.dry >= 2 then
+            S.Log("Hai chuyen lien khong sua duoc lan nao -> bo qua, lam nhiem vu chinh")
+            S.fails = 99
+        end
+    end
+
+    -- Chạy trước đai đen và trước khi đi đảo tiền sử. Không học được thì bỏ qua, không chặn nhiệm vụ chính
+    function S.Run()
+        if getgenv().AutoShipwright == false or S.running or S.skip then return end
+        S.running = true
+        local ok, err = pcall(function()
+            S.DumpRemotes()
+            S.Detect()
+            while S.fails < 3 and S.st.bp < 3 do
+                SetDojoProgress("Nghề sửa thuyền (Blueprint Specialist III)", S.st.owned and 1 + S.st.bp or 0, 4)
+                if S.st.owned then S.Upgrade() else S.Learn() end
+                task.wait(0.3)
+            end
+        end)
+        S.running, S.grinding = false, false
+        if not ok then S.Log("Loi: " .. tostring(err)) end
+        if S.st.bp >= 3 then
+            SetDojoStatus("✅ Đã đạt Blueprint Specialist III")
+        else
+            S.skip = true
+            S.Log("Chua dat Blueprint Specialist III (dang o " .. S.st.bp .. ") -> lam nhiem vu chinh truoc")
+            SetDojoStatus("⚠️ Chưa học xong nghề sửa thuyền -> làm nhiệm vụ chính trước")
+            task.wait(1.5)
+        end
+    end
+end
+
 local function DoDojoTrainer()
     SetDojoStatus("Đang đợi đồng bộ kho đồ & đai Dojo từ Server...")
     WaitInventoryReady(12.0)
@@ -33031,6 +34188,7 @@ local function DoDojoTrainer()
             RefreshAllBeltsUI(false)
         else
             RefreshAllBeltsUI(false)
+            if belt.name == "Black" then getgenv().DojoShip.Run() end
             SetDojoProgress(displayBelt, 0, 0)
             local status = TakeDojoQuest(belt)
             if status == "timeout" then
@@ -33194,6 +34352,7 @@ local function DoDojoTrainer()
             end
 
             if getgenv().AutoFarmDragonEgg ~= false and (effEggs > 0 or effBones > 0) then
+                getgenv().DojoShip.Run()
                 while GetMaterialCount("Dragon Egg", true) < effEggs or GetMaterialCount("Dinosaur Bones", true) < effBones do
                     if getgenv().AutoLearnDragonTether ~= false and getgenv().DragonTetherCompleted ~= true then
                         if not RunAutoDragonTether() then
