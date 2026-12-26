@@ -34180,14 +34180,14 @@ end
     function S.Spy(on)
         S.spying = on
         if on then S.heard, S.spyPicked = {}, false end
-        if not on or S.spyReady ~= nil or S.calls.check or getgenv().DojoSpyDialogue == false then return end
+        if not on or S.spyReady ~= nil or (S.calls.check and S.calls.accept and S.calls.buy and S.calls.up) or getgenv().DojoSpyDialogue == false then return end
         S.spyReady = false
         if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
         S.spyReady = pcall(function()
             local wrap = type(newcclosure) == "function" and newcclosure or function(f) return f end
             local old
             old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-                if S.spying and #S.heard < 150 then
+                if S.spying and #S.heard < 600 then
                     local m = getnamecallmethod()
                     if m == "InvokeServer" or m == "FireServer" then
                         S.heard[#S.heard + 1] = { self, m, { ... }, S.spyPicked }
@@ -34226,7 +34226,7 @@ end
 
     -- Sau khi thầy nói còn thiếu mấy con: dò lại lệnh vừa nghe được, lệnh nào trả về đúng số đó thì nhớ
     function S.Study(left)
-        if S.calls.check or not S.heard then return end
+        if not S.heard then return end
         local tried = {}
         for _, h in ipairs(S.heard) do
             local obj, method, args, picked = h[1], h[2], h[3], h[4]
@@ -34241,6 +34241,7 @@ end
                 if tried[full .. text] then return end
                 tried[full .. text] = true
                 S.Log("Lenh game dung: " .. full .. ":" .. method .. " " .. text .. (picked and " (sau khi chon cau tra loi)" or " (luc mo hoi thoai)"))
+                if picked then S.picked[#S.picked + 1] = { path = names, method = method, args = args } end
                 -- Chỉ gọi lại lệnh game tự gửi lúc vừa mở hội thoại (chỉ hỏi, không mua / không nhận)
                 if picked or method ~= "InvokeServer" or not left or S.calls.check then return end
                 local reply = obj:InvokeServer(unpack(args))
@@ -34257,6 +34258,157 @@ end
     end
 
     -- Hỏi thẳng server còn thiếu mấy con, không mở hội thoại. nil = chưa biết lệnh / không đọc được
+    -- ---------- NHẬN NHIỆM VỤ / MUA NGHỀ / NÂNG CẤP BẰNG LỆNH THẲNG ----------
+    -- Lệnh nào từng có tác dụng (nhận được nhiệm vụ, trừ đúng fragment) thì nhớ vào file, lần sau và acc khác gửi thẳng luôn.
+    -- Tắt: getgenv().DojoDirectSkill = false
+    S.picked, S.guessed, S.upMiss = {}, {}, 0
+
+    function S.Remember(kind, key, tier)
+        local c = S.picked[#S.picked]
+        S.picked = {}
+        if not c then return end
+        c.key, c.tier = key, tier
+        S.calls[kind] = c
+        pcall(function() writefile(CALL_FILE, HttpService:JSONEncode(S.calls)) end)
+        S.Log("DA NHO lenh " .. kind .. ": " .. table.concat(c.path, "/") .. " " .. HttpService:JSONEncode(c.args))
+    end
+
+    -- Gửi lệnh, chờ tối đa 3 giây
+    function S.Send(remote, args)
+        local out, done = nil, false
+        task.spawn(function()
+            local ok, v = pcall(function()
+                if remote:IsA("RemoteEvent") then remote:FireServer(unpack(args)) return true end
+                return remote:InvokeServer(unpack(args))
+            end)
+            out, done = ok and v or nil, true
+        end)
+        local by = tick() + 3
+        while not done and tick() < by do task.wait(0.05) end
+        return out
+    end
+
+    -- Đổi lệnh nâng kỹ năng đã nhớ sang kỹ năng / cấp khác
+    function S.Swap(args, from, to, tier)
+        local names = {}
+        for _, k in ipairs(S.PLAN) do
+            if k.key == from.key then names.old = k.name end
+            if k.key == to.key then names.new = k.name end
+        end
+        if not names.old or not names.new then return nil end
+        local function walk(v)
+            if type(v) == "table" then
+                local t = {}
+                for k, x in pairs(v) do t[k] = walk(x) end
+                return t
+            elseif type(v) == "string" then
+                if v == names.old then return names.new end
+                if v == names.old:gsub("%s", "") then return (names.new:gsub("%s", "")) end
+            elseif type(v) == "number" and (v == from.tier or v == from.tier - 1) then
+                return v + tier - from.tier
+            end
+            return v
+        end
+        return walk(args)
+    end
+
+    -- Chưa biết lệnh: dò trong nhóm SubclassNetwork những lệnh có tên đúng việc. Chỉ công nhận khi fragment bị trừ đúng giá
+    function S.Guess(kind, k, tier, cost)
+        local tag = kind .. (k and k.key .. tier or "")
+        if S.guessed[tag] then return false end
+        S.guessed[tag] = true
+        local net = S.Net()
+        local want = kind == "up" and { "upgrade", "skill", "ability", "levelup", "unlock" } or { "purchase", "buy", "learn", "unlock" }
+        local tried = 0
+        for _, o in ipairs(net and net:GetChildren() or {}) do
+            local low, hit, bad = string.lower(o.Name), false, false
+            for _, w in ipairs(want) do hit = hit or low:find(w, 1, true) ~= nil end
+            for _, w in ipairs({ "reset", "refund", "respec", "robux", "product", "remove", "unequip" }) do bad = bad or low:find(w, 1, true) ~= nil end
+            if hit and not bad and (o:IsA("RemoteFunction") or o:IsA("RemoteEvent")) and tried < 4 then
+                tried = tried + 1
+                local list = { { "Shipwright" }, { { Subclass = "Shipwright" } }, { { Name = "Shipwright" } } }
+                if kind == "up" then
+                    list = {}
+                    for _, n in ipairs({ k.name, (k.name:gsub("%s", "")) }) do
+                        list[#list + 1] = { n }
+                        list[#list + 1] = { "Shipwright", n }
+                        list[#list + 1] = { { Subclass = "Shipwright", Skill = n } }
+                        list[#list + 1] = { n, tier }
+                    end
+                end
+                for _, args in ipairs(list) do
+                    local f0 = S.Frags()
+                    local reply = S.Send(o, args)
+                    task.wait(0.4)
+                    local paid = f0 - S.Frags()
+                    S.Log("Thu lenh " .. o.Name .. " " .. HttpService:JSONEncode(args) .. " -> " .. tostring(reply) .. (paid > 0 and " | tru " .. paid .. " fragment" or ""))
+                    if paid >= cost * 0.8 and paid <= cost * 1.2 then
+                        local names, cur = {}, o
+                        while cur and cur ~= game do table.insert(names, 1, cur.Name) cur = cur.Parent end
+                        S.picked = { { path = names, args = args } }
+                        S.Remember(kind, k and k.key, tier)
+                        return true
+                    elseif paid > 0 then
+                        S.Log("Lenh nay tru sai gia -> dung do")
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    -- Trả về lời đáp giống như vừa nói chuyện xong, nil = phải mở hội thoại
+    function S.Direct(goal)
+        if getgenv().DojoDirectSkill == false then return nil end
+        if goal == "learn" then
+            local left = S.AskQuiet()
+            if not S.st.quest then
+                local c = S.calls.accept
+                local remote = c and S.Remote(c.path)
+                if not remote or not S.calls.check then return nil end
+                SetDojoStatus("📞 Nhận nhiệm vụ Shipwright bằng lệnh thẳng...")
+                S.Send(remote, c.args)
+                task.wait(0.6)
+                -- Chưa gửi mà server đã trả số thì con số không chứng minh được là đã nhận: để thầy xác nhận qua hội thoại từ xa
+                if left then return nil end
+                left = S.AskQuiet()
+                if not left then return nil end
+                S.Log("Nhan nhiem vu bang lenh thang, con thieu " .. left)
+                return "kill " .. left .. " more sharks"
+            end
+            if left and left > 0 then return "kill " .. left .. " more sharks" end
+            if S.Frags() < 3000 then return nil end
+            SetDojoStatus("📞 Mua nghề Shipwright bằng lệnh thẳng...")
+            local f0, c = S.Frags(), S.calls.buy
+            local remote = c and S.Remote(c.path)
+            if remote then
+                S.Send(remote, c.args)
+                task.wait(0.6)
+            elseif left == 0 or (tonumber(S.st.sharks) or 0) >= 20 then
+                S.Guess("buy", nil, nil, 3000)
+            end
+            return f0 - S.Frags() >= 2500 and "bought" or nil
+        end
+        local k = S.goal
+        local tier = (tonumber(S.st[k.key]) or 0) + 1
+        local cost = k.cost[tier][1]
+        SetDojoStatus(string.format("📞 Nâng %s %d bằng lệnh thẳng...", k.name, tier))
+        local f0, c = S.Frags(), S.calls.up
+        local remote = c and S.Remote(c.path)
+        local args = remote and S.Swap(c.args, c, k, tier)
+        if args then
+            S.Send(remote, args)
+            task.wait(0.6)
+            if f0 - S.Frags() >= cost * 0.8 then S.upMiss = 0 return "upgraded" end
+            -- Lệnh đúng mà chưa trừ tiền = chưa đủ cấp nghề. Lần thứ ba mới mở bảng xem lại cho chắc
+            S.upMiss = S.upMiss + 1
+            if S.upMiss % 3 ~= 0 then return "chua du cap nghe" end
+            return nil
+        end
+        return S.Guess("up", k, tier, cost) and "upgraded" or nil
+    end
+
     function S.AskQuiet()
         local c = S.calls.check
         if type(c) ~= "table" then return nil end
@@ -34305,8 +34457,20 @@ end
 
     -- Tới gặp thầy dạy, nói chuyện theo mục tiêu. Trả về: "no_npc" / "no_dialogue" / toàn bộ lời thoại
     function S.Talk(goal)
-        local far = goal ~= "galleon" and S.FarTalk(goal)
+        S.picked = {}
+        local far = goal ~= "galleon" and (S.Direct(goal) or S.FarTalk(goal))
         if far then return far end
+        if goal ~= "galleon" then
+            S.Spy(true)
+            local said = S.WalkTalk(goal)
+            S.Spy(false)
+            S.Study(S.SharksLeft(said))
+            return said
+        end
+        return S.WalkTalk(goal)
+    end
+
+    function S.WalkTalk(goal)
         SetDojoStatus(goal == "galleon" and "⛵ Đang tới gặp Crew Dealer ở Tiki..." or "🔨 Đang tới gặp Shipwright Teacher ở Tiki...")
         local npc = goal == "galleon" and S.crewNpc or S.FindTeacher()
         if not npc then
@@ -34445,23 +34609,29 @@ end
         end
         if not label then return end
         S.Log("Bang ky nang: " .. label:GetFullName())
-        ClickGuiButton(label)
-        task.wait(0.8)
+        local function button(o) return o:IsA("GuiButton") and o or o:FindFirstAncestorWhichIsA("GuiButton") end
         local gui, before = label:FindFirstAncestorOfClass("ScreenGui"), S.Frags()
-        for _ = 1, 2 do
-            local seen
-            for _, o in ipairs(gui and gui:GetDescendants() or {}) do
-                if o:IsA("TextButton") and S.Shown(o) then
-                    local t = S.Text(o)
-                    if t == "buy" or t == "purchase" or t == "upgrade" or t == "unlock" or t == "confirm" or t == "yes" or t == "learn" or t == "craft" or t == "spawn" then seen = o break end
+        local words = { buy = 1, purchase = 1, upgrade = 1, unlock = 1, learn = 1, confirm = 2, yes = 2 }
+        S.Cover(false)
+        for try = 1, 3 do
+            S.Press(button(label) or label, try)
+            task.wait(0.7)
+            -- Bấm nút mua, rồi nút xác nhận nếu có
+            for step = 1, 2 do
+                local seen
+                for _, o in ipairs(gui and gui:GetDescendants() or {}) do
+                    if (o:IsA("TextButton") or o:IsA("TextLabel")) and words[S.Text(o)] == step and S.Shown(o) and button(o) then seen = o break end
+                end
+                if seen then
+                    S.Log("-> bam nut: " .. S.Text(seen))
+                    S.spyPicked = true
+                    S.Press(button(seen), try)
+                    task.wait(1.2)
                 end
             end
-            if not seen then break end
-            S.Log("-> bam nut: " .. S.Text(seen))
-            ClickGuiButton(seen)
-            task.wait(1.2)
             if S.Frags() < before then break end
         end
+        S.Cover(true)
     end
 
     -- In tên các remote liên quan để lần sau gọi thẳng
@@ -36320,6 +36490,7 @@ end
         if paid >= 2500 or S.HasMenu(said) then
             S.st.owned, S.st.quest = true, false
             S.Save()
+            if paid >= 2500 then S.Remember("buy") end
             S.Log("DA HOC NGHE SHIPWRIGHT")
             return true
         end
@@ -36340,6 +36511,8 @@ end
             S.seaRounds = (S.seaRounds or 0) + 1
             if S.seaRounds > 12 then S.fails = 99 end
         elseif left then
+            -- Vừa nhận xong: nhớ lệnh nhận nhiệm vụ
+            if not S.st.quest and #S.picked > 0 then S.Remember("accept") end
             -- Lấy đúng số thầy nói
             S.st.quest, S.st.sharks = true, math.clamp(20 - left, 0, 20)
             S.Log(string.format("Nhiem vu ca map: %d/20, con thieu %d", S.st.sharks, left))
@@ -36388,6 +36561,7 @@ end
         if paid >= cost[1] * 0.8 and paid <= cost[1] * 1.2 then
             S.st[k.key] = tier
             S.Save()
+            S.Remember("up", k.key, tier)
             S.upRounds = 0
             S.Log("DA LEN " .. string.upper(k.name) .. " " .. tier)
             return
