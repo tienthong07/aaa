@@ -4306,10 +4306,83 @@ do
     end
 end
 
+-- Tự đo cách đánh nào hạ quái nhanh nhất rồi giữ cách đó: có / không dùng chiêu, 240 / 360 lệnh mỗi giây
+CombatState.Tune = {
+    arms = {
+        { rate = 240, skill = true }, { rate = 240, skill = false },
+        { rate = 360, skill = true }, { rate = 360, skill = false },
+    },
+    per = 6, i = 1, nextAt = {}, fails = 0,
+}
+function CombatState.Tune.Arm()
+    local T = CombatState.Tune
+    return T.arms[T.best or T.i]
+end
+
+-- Hạ xong 1 con: ghi lại sát thương mỗi giây
+function CombatState.Tune.Done(hp, sec)
+    local T = CombatState.Tune
+    if T.best or hp <= 0 or sec < 0.05 then return end
+    local a = T.arms[T.i]
+    a.hp, a.sec, a.n = (a.hp or 0) + hp, (a.sec or 0) + sec, (a.n or 0) + 1
+    if a.n < T.per then return end
+    print("[DANH]", string.format("Kieu %d (%d lenh/giay, %s): %.1f giay/con", T.i, a.rate, a.skill and "co chieu" or "khong chieu", a.sec / a.n))
+    repeat T.i = T.i + 1 until not T.arms[T.i] or not T.arms[T.i].off
+    if not T.arms[T.i] then
+        for i, b in ipairs(T.arms) do
+            if not b.off and b.sec and (not T.best or b.hp / b.sec > T.arms[T.best].hp / T.arms[T.best].sec) then T.best = i end
+        end
+        T.best = T.best or 1
+        print("[DANH]", string.format("Chon kieu %d: %d lenh/giay, %s", T.best, T.Arm().rate, T.Arm().skill and "co chieu" or "khong chieu"))
+    end
+end
+
+-- Server vừa ngừng trả lời: bỏ hẳn mức 360
+function CombatState.Tune.Stalled()
+    local T = CombatState.Tune
+    if T.Arm().rate <= 240 then return end
+    for _, a in ipairs(T.arms) do if a.rate > 240 then a.off = true end end
+    T.i, T.best = 1, 1
+    if T.arms[1].sec and T.arms[2].sec and T.arms[2].hp / T.arms[2].sec > T.arms[1].hp / T.arms[1].sec then T.best = 2 end
+    print("[DANH]", "Server dung khi danh 360 lenh/giay -> ve 240")
+end
+
+-- Xả chiêu X, Z vào con đang đánh, song song với đánh thường
+function CombatState.Tune.Cast(mob, hrp, hum, tool)
+    local T, now = CombatState.Tune, tick()
+    if getgenv().DojoFarmSkill == false or T.casting or not T.Arm().skill or CombatState.AbortIf or CombatState.NetStalled
+        or CombatState.VolcanoBringOverride == true or now < (T.offUntil or 0) then return end
+    if not tool or tool.Name ~= "Dragon Talon" or hum.Health / math.max(hum.MaxHealth, 1) < 0.3 then return end
+    local low = string.lower(mob.Name)
+    if low:find("golem", 1, true) or low:find("magma", 1, true) then return end
+    local trigger = getgenv().DojoTriggerMobileSkill
+    if type(trigger) ~= "function" then return end
+    local key = now >= (T.nextAt.X or 0) and "X" or now >= (T.nextAt.Z or 0) and "Z" or nil
+    if not key then return end
+    T.casting = true
+    task.spawn(function()
+        local ok, fired = pcall(trigger, tool, key, 0.03, function()
+            local mp = tool:FindFirstChild("MousePos", true)
+            if mp and hrp.Parent then
+                if mp:IsA("Vector3Value") then mp.Value = hrp.Position elseif mp:IsA("CFrameValue") then mp.Value = CFrame.new(hrp.Position) end
+            end
+        end, hrp.Position)
+        fired = ok and fired == true
+        T.nextAt[key] = tick() + (fired and (key == "X" and 10 or 6) or 2)
+        T.fails = fired and 0 or T.fails + 1
+        if T.fails >= 4 then T.fails, T.offUntil = 0, tick() + 60 end
+        task.wait(0.35)
+        -- Chiêu còn giữ người lại xa con quái thì gỡ ra để đánh tiếp
+        local root, me = HumanoidRootPart(), Humanoid()
+        if root and me and hrp.Parent and hum.Health > 0 and (hrp.Position - root.Position).Magnitude > 45 then module.Unstick(root, me) end
+        T.casting = false
+    end)
+end
+
 -- Mỗi nhịp đánh = 3 lệnh. Trả về số nhịp còn được gửi ngay lúc này
 function CombatState.HitBudget(want)
     local now = tick()
-    local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec) or 240, 15) / 3
+    local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec or CombatState.Tune.Arm().rate) or 240, 15) / 3
     local cap = math.max(perSec / 4, 1)
     CombatState.hitTokens = math.min(cap, (CombatState.hitTokens or cap) + (now - (CombatState.hitTokenAt or now)) * perSec)
     CombatState.hitTokenAt = now
@@ -4345,6 +4418,7 @@ function CombatState.NetWatch(ask)
         local waited = now - CombatState.askAt
         if waited > 6 and CombatState.netSeen and not CombatState.NetStalled then
             CombatState.NetStalled = true
+            CombatState.Tune.Stalled()
             print("[MANG]", "Server ngung tra loi -> tam dung danh")
         end
         if waited > 40 and CombatState.netSeen then
@@ -5059,6 +5133,7 @@ local function goo(mob)
     local baseResetSec = math.max(tonumber(getgenv().DojoNoDamageResetSec) or 5.2, 4.2)
     local noDmgLimit = isSeaMob and (baseResetSec + 3.0) or math.max(baseResetSec, 5.2)
     local killed = false
+    local engagedAt, engagedHp = nil, 0
 
     local clusterPos, isClustered = nil, false
     if not isSeaMob then
@@ -5171,6 +5246,8 @@ local function goo(mob)
         local distance = (root.Position - mobHRP.Position).Magnitude
         if distance <= hoverY + 24 then
             stuckTick = now
+            if not engagedAt then engagedAt, engagedHp = now, curHp end
+            if not isSeaMob then CombatState.Tune.Cast(mob, mobHRP, mobHum, tool) end
             if curHp >= lastHp - 0.1 then
                 inRangeNoDmgSec = inRangeNoDmgSec + dt
 
@@ -5254,6 +5331,9 @@ local function goo(mob)
 
     if not mob.Parent or not mobHum.Parent or mobHum.Health <= 0 then
         killed = true
+    end
+    if killed and engagedAt and not isSeaMob and not CombatState.AbortIf and mobHum.MaxHealth < 200000 then
+        CombatState.Tune.Done(engagedHp, tick() - engagedAt)
     end
 
     CombatState.ForceFocusAnchor = false
@@ -33987,8 +34067,15 @@ end
     -- Trả về: số mắt sáng, tổng số mắt thấy được, tâm khu tượng
     function S.Eyes()
         local tiki, lit, all, sum = S.TikiModel(), 0, 0, Vector3.zero
-        for _, o in ipairs(tiki and tiki:GetDescendants() or {}) do
-            if o:IsA("BasePart") and string.lower(o.Name):match("^eye%s*%d?$") then
+        -- Quét cả đảo rất nặng: đã đủ 4 mắt thì dùng lại, chưa đủ thì 60 giây mới quét lại
+        if not S.eyeParts or (#S.eyeParts < 4 and tick() - S.eyeScan > 60) or (S.eyeParts[1] and not S.eyeParts[1].Parent) then
+            S.eyeParts, S.eyeScan = {}, tick()
+            for _, o in ipairs(tiki and tiki:GetDescendants() or {}) do
+                if o:IsA("BasePart") and string.lower(o.Name):match("^eye%s*%d?$") then S.eyeParts[#S.eyeParts + 1] = o end
+            end
+        end
+        for _, o in ipairs(S.eyeParts) do
+            if o.Parent then
                 all, sum = all + 1, sum + o.Position
                 if o.Transparency < 0.5 then lit = lit + 1 end
                 if not S.eyeLogged then S.Log(string.format("Mat tuong: %s trong suot %.2f tai (%d, %d, %d)", o:GetFullName(), o.Transparency, o.Position.X, o.Position.Y, o.Position.Z)) end
@@ -34107,7 +34194,7 @@ end
                     dryJar, S.tyKills = 0, 0
                     if type(getgenv().DojoHopServerSea3) == "function" then getgenv().DojoHopServerSea3("Tyrant of the Skies", 8) end
                 end
-                local untilAt = tick() + 30
+                local untilAt = tick() + 60
                 SetDojoStatus(string.format("🗿 Farm quái Tiki gọi Tyrant (mắt %d/%d, đã giết %d/300, fragment %d/%d)...", lit, math.max(all, 4), S.tyKills, S.Frags(), need))
                 FarmUntil(function(m) return S.IsTikiMob(m) or S.IsTyrant(m) end, function()
                     return done() or tick() > untilAt or GetNearestMob(S.IsTyrant) ~= nil
@@ -34120,7 +34207,10 @@ end
                         TweenTo(home * CFrame.new(0, 60, 0), 200)
                     end
                     task.wait(0.4)
-                end, function() S.tyKills = S.tyKills + 1 end)
+                end, function()
+                    S.tyKills = S.tyKills + 1
+                    SetDojoStatus(string.format("🗿 Farm quái Tiki gọi Tyrant (mắt %d/%d, đã giết %d/300, fragment %d/%d)...", lit, math.max(all, 4), S.tyKills, S.Frags(), need))
+                end)
             end
             task.wait(0.1)
         end
