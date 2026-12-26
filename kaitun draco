@@ -11038,11 +11038,14 @@ function BoatDrive.Fight(boat, seat, stopFn)
                 local h = Humanoid()
                 CombatState.HoverSet = h and h.Health / h.MaxHealth < 0.6 and 36
                     or math.clamp(tonumber(getgenv().DojoBoatFightHeight) or 24, 12, 45)
+                local mobHum = mob:FindFirstChildOfClass("Humanoid")
                 if goo(mob) then
                     kills = kills + 1
                     CombatState.fishKills = (CombatState.fishKills or 0) + 1
                     local low = string.lower(mob.Name)
-                    if low:find("shark", 1, true) and not low:find("ghost", 1, true) then CombatState.sharkKills = (CombatState.sharkKills or 0) + 1 end
+                    -- Chỉ tính con chết thật (biến mất vì đi xa thì không tính), không tính cá mập ma / Terrorshark
+                    if low:find("shark", 1, true) and not low:find("ghost", 1, true) and not low:find("terror", 1, true)
+                        and mobHum and mobHum.Health <= 0 then CombatState.sharkKills = (CombatState.sharkKills or 0) + 1 end
                     misses = 0
                 else
                     misses = misses + 1
@@ -33390,8 +33393,154 @@ end
         return S.Dialogue() ~= nil
     end
 
+    -- ---------- HỎI / NHẬN NHIỆM VỤ KHÔNG CẦN TỚI CHỖ THẦY ----------
+    -- Lệnh game dùng để hỏi tiến độ được ghi lại một lần, các acc khác trên máy dùng chung
+    local CALL_FILE = "kaitun_tho_thuyen_lenh.json"
+    S.calls = {}
+    pcall(function()
+        if isfile and isfile(CALL_FILE) then S.calls = HttpService:JSONDecode(readfile(CALL_FILE)) end
+    end)
+    if type(S.calls) ~= "table" then S.calls = {} end
+
+    function S.Plain(v, depth)
+        local t = type(v)
+        if t == "string" or t == "number" or t == "boolean" then return true end
+        if t ~= "table" or (depth or 0) > 4 then return false end
+        for k, x in pairs(v) do
+            if type(k) ~= "string" and type(k) ~= "number" or not S.Plain(x, (depth or 0) + 1) then return false end
+        end
+        return true
+    end
+
+    -- Nghe xem game gửi lệnh gì khi mở hội thoại. Trong lúc chuyển tiếp không được gọi hàm của Instance
+    function S.Spy(on)
+        S.spying = on
+        if on then S.heard, S.spyPicked = {}, false end
+        if not on or S.spyReady ~= nil or S.calls.check or getgenv().DojoSpyDialogue == false then return end
+        S.spyReady = false
+        if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
+        S.spyReady = pcall(function()
+            local wrap = type(newcclosure) == "function" and newcclosure or function(f) return f end
+            local old
+            old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                if S.spying and #S.heard < 150 then
+                    local m = getnamecallmethod()
+                    if m == "InvokeServer" or m == "FireServer" then
+                        S.heard[#S.heard + 1] = { self, m, { ... }, S.spyPicked }
+                    end
+                end
+                return old(self, ...)
+            end))
+        end)
+    end
+
+    function S.Remote(path)
+        local cur = game
+        for _, name in ipairs(path) do
+            cur = cur and cur:FindFirstChild(name)
+        end
+        return cur ~= game and cur or nil
+    end
+
+    -- Tìm trong câu trả lời của server chỗ nào ghi số cá mập
+    function S.FindCount(reply, left, path, depth)
+        path, depth = path or {}, depth or 0
+        if type(reply) == "string" and S.SharksLeft(string.lower(reply)) == left then return path, "text" end
+        if type(reply) == "number" and (reply == 20 - left or reply == left) then return path, reply == 20 - left and "have" or "left" end
+        if type(reply) == "table" and depth < 6 then
+            for k, v in pairs(reply) do
+                if type(k) == "string" or type(k) == "number" then
+                    local p = table.clone(path)
+                    p[#p + 1] = k
+                    local found, kind = S.FindCount(v, left, p, depth + 1)
+                    if found then return found, kind end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Sau khi thầy nói còn thiếu mấy con: dò lại lệnh vừa nghe được, lệnh nào trả về đúng số đó thì nhớ
+    function S.Study(left)
+        if S.calls.check or not S.heard then return end
+        local tried = {}
+        for _, h in ipairs(S.heard) do
+            local obj, method, args, picked = h[1], h[2], h[3], h[4]
+            pcall(function()
+                local names, cur = {}, obj
+                while cur and cur ~= game do table.insert(names, 1, cur.Name) cur = cur.Parent end
+                local full = table.concat(names, "/")
+                if not S.Plain(args) then return end
+                local text = HttpService:JSONEncode(args)
+                local low = string.lower(full .. text)
+                if not (low:find("subclass", 1, true) or low:find("shipwright", 1, true)) or low:find("requesthammer", 1, true) then return end
+                if tried[full .. text] then return end
+                tried[full .. text] = true
+                S.Log("Lenh game dung: " .. full .. ":" .. method .. " " .. text .. (picked and " (sau khi chon cau tra loi)" or " (luc mo hoi thoai)"))
+                -- Chỉ gọi lại lệnh game tự gửi lúc vừa mở hội thoại (chỉ hỏi, không mua / không nhận)
+                if picked or method ~= "InvokeServer" or not left or S.calls.check then return end
+                local reply = obj:InvokeServer(unpack(args))
+                S.Log("  tra ve: " .. (S.Plain(reply) and HttpService:JSONEncode({ reply }):sub(1, 300) or type(reply)))
+                local where, kind = S.FindCount(reply, left)
+                if where then
+                    S.calls.check = { path = names, args = args, where = where, kind = kind }
+                    writefile(CALL_FILE, HttpService:JSONEncode(S.calls))
+                    S.Log("DA NHO lenh hoi tien do, lan sau khong can mo hoi thoai")
+                end
+            end)
+        end
+        S.heard = {}
+    end
+
+    -- Hỏi thẳng server còn thiếu mấy con, không mở hội thoại. nil = chưa biết lệnh / không đọc được
+    function S.AskQuiet()
+        local c = S.calls.check
+        if type(c) ~= "table" then return nil end
+        local ok, v = pcall(function()
+            local reply = S.Remote(c.path):InvokeServer(unpack(c.args))
+            for _, k in ipairs(c.where) do
+                if type(reply) ~= "table" then return nil end
+                local x = reply[k]
+                if x == nil then x = reply[tostring(k)] end
+                reply = x
+            end
+            if c.kind == "text" then return type(reply) == "string" and S.SharksLeft(string.lower(reply)) or nil end
+            if type(reply) ~= "number" then return nil end
+            return c.kind == "have" and 20 - reply or reply
+        end)
+        return ok and type(v) == "number" and v >= 0 and v <= 20 and v or nil
+    end
+
+    -- Mở hội thoại từ chỗ đang đứng, tự chọn câu trả lời. Trả về lời thoại nếu có kết quả rõ, nil thì phải bay tới
+    function S.FarTalk(goal)
+        if S.noFar or getgenv().DojoFarTalk == false then return nil end
+        SetDojoStatus("📞 Hỏi Shipwright Teacher từ xa...")
+        local f0 = S.Frags()
+        S.Spy(true)
+        local opened = S.StartDialogue({ Name = "Shipwright Teacher" })
+        local said = opened and S.Converse(goal) or ""
+        S.Spy(false)
+        S.Study(S.SharksLeft(said))
+        local clear = S.SharksLeft(said) ~= nil or S.Frags() < f0 or (goal == "learn" and S.HasMenu(said))
+        if opened and not clear and goal == "learn" and S.spyPicked then
+            -- Vừa bấm nhận: hỏi lại, thầy đòi thêm cá mập nghĩa là đã nhận được thật
+            local left = S.PeekSharks()
+            if left then said, clear = said .. " ## kill " .. left .. " more sharks", true end
+        end
+        if clear then
+            S.Log("Noi chuyen tu xa: DUOC")
+            return said
+        end
+        S.farFails = (S.farFails or 0) + 1
+        if S.farFails >= 3 then S.noFar = true end
+        S.Log("Noi chuyen tu xa khong co ket qua -> bay toi cho thay")
+        return nil
+    end
+
     -- Tới gặp thầy dạy, nói chuyện theo mục tiêu. Trả về: "no_npc" / "no_dialogue" / toàn bộ lời thoại
     function S.Talk(goal)
+        local far = S.FarTalk(goal)
+        if far then return far end
         SetDojoStatus("🔨 Đang tới gặp Shipwright Teacher ở Tiki...")
         local npc = S.FindTeacher()
         if not npc then
@@ -33437,7 +33586,11 @@ end
             end
         end
         if not S.Dialogue() then return "no_dialogue" end
+        return S.Converse(goal)
+    end
 
+    -- Nói chuyện tới hết câu, tự chọn câu trả lời. Trả về toàn bộ lời thoại
+    function S.Converse(goal)
         local all, used, quiet, idle, picks = {}, {}, 0, 0, 0
         local talkBy = tick() + 45
         while tick() < talkBy and picks < 16 do
@@ -33483,6 +33636,7 @@ end
                     end
                     used[texts[i]] = (used[texts[i]] or 0) + 1
                     picks = picks + 1
+                    S.spyPicked = true
                     S.Log("-> bam: " .. texts[i])
                     ClickGuiButton(btns[i])
                     task.wait(0.9)
@@ -34894,29 +35048,105 @@ end
         return said:find("already", 1, true) ~= nil and said:find("shipwright", 1, true) ~= nil
     end
 
+    -- "You've got to kill 13 more Sharks, kid." -> 13
+    function S.SharksLeft(said)
+        local n = said:gsub(",", ""):match("(%d+)%s+more%s+shark")
+        if n then return tonumber(n) end
+        local have = said:match("(%d+)%s*/%s*20")
+        return have and math.max(20 - tonumber(have), 0) or nil
+    end
+
+    -- Mở hội thoại từ xa để hỏi thầy còn thiếu mấy con (khỏi phải quay về). Không mở được thì trả về nil
+    function S.PeekSharks()
+        local quiet = S.AskQuiet()
+        if quiet then
+            S.Log("Hoi server: con thieu " .. quiet .. " ca map")
+            return quiet
+        end
+        if S.noPeek then return nil end
+        local left, last = nil, ""
+        S.Spy(true)
+        if S.StartDialogue({ Name = "Shipwright Teacher" }) then
+            local by = tick() + 5
+            while tick() < by do
+                local _, _, says = S.Dialogue()
+                if not says then break end
+                last = says
+                left = S.SharksLeft(says)
+                if left then break end
+                task.wait(0.15)
+            end
+            local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
+            local dlg = main and main:FindFirstChild("Dialogue")
+            if dlg and dlg.Visible then
+                task.wait(0.4)
+                local at = dlg.AbsolutePosition + dlg.AbsoluteSize / 2
+                VirtualInputManager:SendMouseButtonEvent(at.X, at.Y, 0, true, game, 1)
+                task.wait(0.06)
+                VirtualInputManager:SendMouseButtonEvent(at.X, at.Y, 0, false, game, 1)
+            end
+        else
+            S.noPeek = true
+        end
+        S.Spy(false)
+        if left then S.Study(left) end
+        S.Log("Hoi thay tu xa: " .. (left and "con thieu " .. left .. " ca map" or "khong ro (" .. last .. ")"))
+        return left
+    end
+
     -- Săn cho đủ 20 cá mập, nhớ số đã hạ để vào lại game không phải đếm lại
     function S.HuntSharks()
-        local base, from = tonumber(S.st.sharks) or 0, CombatState.sharkKills or 0
+        local base, from, peeks = tonumber(S.st.sharks) or 0, CombatState.sharkKills or 0, 0
         S.Sea(20, "Nhiệm vụ 20 cá mập", function()
             local n = base + (CombatState.sharkKills or 0) - from
+            if S.calls.check and tick() - (S.quietAt or 0) > 40 then
+                S.quietAt = tick()
+                task.spawn(function()
+                    local left = S.AskQuiet()
+                    if left then base, from = 20 - left, CombatState.sharkKills or 0 end
+                end)
+            end
+            if n >= 20 and peeks < 5 then
+                -- Đếm đủ rồi: hỏi thầy cho chắc trước khi bỏ thuyền quay về
+                peeks = peeks + 1
+                local left = S.PeekSharks()
+                if left and left > 0 then
+                    base, from = 20 - left, CombatState.sharkKills or 0
+                    n = base
+                end
+            end
             if n ~= S.st.sharks then
                 S.st.sharks = n
                 S.Save()
                 S.Log(string.format("Ca map nhiem vu: %d/20", n))
+                SetDojoProgress("Nhiệm vụ học nghề: cá mập", math.min(n, 20), 20)
             end
             return n >= 20
         end)
     end
 
     function S.Learn()
-        if S.st.quest and (tonumber(S.st.sharks) or 0) < 20 then
-            S.learnRounds = (S.learnRounds or 0) + 1
-            if S.learnRounds > 8 then S.fails = 99 return false end
+        -- Mới vào game: hỏi thầy một lần cho đúng số cá mập còn thiếu rồi mới đi săn
+        local ask = S.st.quest and not S.synced
+        S.synced = true
+        if ask then
+            local left = S.PeekSharks()
+            if left then
+                S.st.sharks, ask = 20 - left, false
+                S.Save()
+            end
+        end
+        if S.st.quest and not ask and (tonumber(S.st.sharks) or 0) < 20 then
+            local had = tonumber(S.st.sharks) or 0
+            SetDojoProgress("Nhiệm vụ học nghề: cá mập", had, 20)
             S.HuntSharks()
+            -- Chỉ bỏ cuộc khi nhiều chuyến liền không hạ thêm được con nào
+            S.learnRounds = (tonumber(S.st.sharks) or 0) > had and 0 or (S.learnRounds or 0) + 1
+            if S.learnRounds >= 4 then S.fails = 99 end
             return false
         end
         -- Chỉ khi đã làm xong nhiệm vụ mới cần 3.000 fragment để mua nghề
-        if S.st.quest then S.NeedFrags(3000) end
+        if S.st.quest and not ask then S.NeedFrags(3000) end
         local f0 = S.Frags()
         local said = S.Talk("learn")
         local paid = f0 - S.Frags()
@@ -34931,13 +35161,15 @@ end
             S.Log("Khong noi chuyen duoc voi thay day: " .. said)
             return false
         end
-        local seen = said:gsub(",", ""):match("(%d+)%s*/%s*20")
+        local left = S.SharksLeft(said)
         if said:find("how did you", 1, true) or said:find("50 sea event", 1, true) then
             S.Sea(15, "Chưa đủ 50 sự kiện biển -> đi biển thêm", nil, true)
             S.seaRounds = (S.seaRounds or 0) + 1
             if S.seaRounds > 12 then S.fails = 99 end
-        elseif seen then
-            S.st.quest, S.st.sharks = true, tonumber(seen)
+        elseif left then
+            -- Lấy đúng số thầy nói
+            S.st.quest, S.st.sharks = true, math.clamp(20 - left, 0, 20)
+            S.Log(string.format("Nhiem vu ca map: %d/20, con thieu %d", S.st.sharks, left))
         elseif said:gsub(",", ""):find("3000", 1, true) or said:find("fragment", 1, true) then
             -- Thầy đã chào bán nghề: nhiệm vụ xong, chỉ còn thiếu fragment
             S.offers = (S.offers or 0) + 1
