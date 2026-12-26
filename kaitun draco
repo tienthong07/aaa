@@ -9505,6 +9505,9 @@ local function BuyAndSitBoat(stopConditionFn)
                 if pickAt then return "Galleon" end
                 return commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
             end)
+            if ship and ship.Log and not pickAt then
+                ship.Log("Mua " .. tostring(getgenv().DojoBoatName or "Guardian") .. ": " .. tostring(okBuy) .. " " .. tostring(reply))
+            end
             w.reply = okBuy and (tostring(reply) .. " (" .. typeof(reply) .. ")") or ("LOI: " .. tostring(reply))
         end
 
@@ -33798,10 +33801,49 @@ end
     end
     function S.Save() pcall(function() writefile(STATE_FILE, HttpService:JSONEncode(S.st)) end) end
 
+    -- Mấy dòng nhật ký mới nhất ở mép phải màn hình, chạm vào để chép toàn bộ. Tắt: getgenv().DojoShowLog = false
+    S.lines = {}
+    function S.ShowLog(text)
+        S.lines[#S.lines + 1] = os.date("%H:%M:%S ") .. tostring(text)
+        if #S.lines > 400 then table.remove(S.lines, 1) end
+        if getgenv().DojoShowLog == false or not StatusGui then return end
+        local b = S.logBox
+        if not b or not b.Parent then
+            b = Instance.new("TextButton")
+            b.Name = "DojoShipLog"
+            b.AnchorPoint = Vector2.new(1, 0)
+            b.Position = UDim2.new(1, -6, 0, 52)
+            b.Size = UDim2.new(0.42, 0, 0, 150)
+            b.BackgroundColor3 = Color3.new(0, 0, 0)
+            b.BackgroundTransparency = 0.45
+            b.BorderSizePixel = 0
+            b.AutoButtonColor = false
+            b.Font = Enum.Font.Code
+            b.TextSize = 11
+            b.TextColor3 = Color3.new(1, 1, 0.6)
+            b.TextWrapped = true
+            b.TextXAlignment = Enum.TextXAlignment.Left
+            b.TextYAlignment = Enum.TextYAlignment.Bottom
+            b.ClipsDescendants = true
+            b.Parent = StatusGui
+            b.Activated:Connect(function()
+                if type(setclipboard) == "function" then
+                    pcall(setclipboard, table.concat(S.lines, "\n"))
+                    b.Text = "DA CHEP " .. #S.lines .. " DONG -> dan vao khung chat gui cho Claude"
+                end
+            end)
+            S.logBox = b
+        end
+        local out = {}
+        for i = math.max(#S.lines - 7, 1), #S.lines do out[#out + 1] = S.lines[i]:sub(1, 150) end
+        b.Text = "[cham de chep nhat ky]\n" .. table.concat(out, "\n")
+    end
+
     function S.Log(text)
         S.logs = S.logs + 1
         if S.logs > 400 then return end
         print("[THO]", text)
+        pcall(S.ShowLog, text)
         pcall(function()
             if appendfile and isfile and isfile(LOG_FILE) then appendfile(LOG_FILE, text .. "\n") else writefile(LOG_FILE, text .. "\n") end
         end)
@@ -34176,11 +34218,13 @@ end
         return true
     end
 
+    -- MẶC ĐỊNH TẮT: móc vào __namecall trên một số executor làm hỏng mọi lệnh gửi lên server (mua thuyền, craft, hội thoại).
+    -- Bật để dò: getgenv().DojoSpyDialogue = true
     -- Nghe xem game gửi lệnh gì khi mở hội thoại. Trong lúc chuyển tiếp không được gọi hàm của Instance
     function S.Spy(on)
         S.spying = on
         if on then S.heard, S.spyPicked = {}, false end
-        if not on or S.spyReady ~= nil or (S.calls.check and S.calls.accept and S.calls.buy and S.calls.up) or getgenv().DojoSpyDialogue == false then return end
+        if not on or S.spyReady ~= nil or (S.calls.check and S.calls.accept and S.calls.buy and S.calls.up) or getgenv().DojoSpyDialogue ~= true then return end
         S.spyReady = false
         if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
         S.spyReady = pcall(function()
@@ -34481,9 +34525,18 @@ end
         local cf = npc and S.NpcCF(npc)
         if not cf then return "no_npc" end
         SafeFlyTo(cf * CFrame.new(0, 0, -4), 350)
-        task.wait(0.6)
+        -- NPC còn nằm trong ReplicatedStorage là chưa nạp xong, vị trí có thể sai: chờ bản thật rồi bay tới đúng chỗ
+        local loadBy = tick() + 6
+        while tick() < loadBy and not npc:IsDescendantOf(Workspace) do
+            task.spawn(function() pcall(function() LocalPlayer:RequestStreamAroundAsync(cf.Position, 2) end) end)
+            task.wait(0.4)
+            npc = S.FindTeacher() or npc
+        end
+        task.wait(0.4)
         npc = goal == "galleon" and npc or S.FindTeacher() or npc
-        cf = S.NpcCF(npc) or cf
+        local now = S.NpcCF(npc) or cf
+        if (now.Position - cf.Position).Magnitude > 12 then SafeFlyTo(now * CFrame.new(0, 0, -4), 350) end
+        cf = now
         local hum, root = Humanoid(), HumanoidRootPart()
         if not hum or not root then return "no_dialogue" end
         pcall(function() hum:UnequipTools() end)
@@ -37132,12 +37185,36 @@ end
                 local npcAt = S.GoCrewDealer()
                 if not npcAt then return nil end
                 if S.AskGalleon(before, npcAt) then return npcAt end
-                S.Talk("galleon")
-                local by = tick() + 4
+                -- Không gọi lại được chiếc cũ: craft chiếc mới (300 Valor + 15 ván). Hai lần mất nguyên liệu mà không thấy thuyền thì thôi
+                S.Fresh()
+                local v0 = S.Valor()
+                p0 = S.Planks(true)
+                if (tonumber(S.st.galLost) or 0) >= 2 or (v0 and v0 < S.GAL.valor) or p0 < S.GAL.planks then return nil end
+                SetDojoStatus("⛵ Craft thuyền Galleon mới (300 Valor + 15 ván)...")
+                local function paid()
+                    if S.NewGalleon(before, npcAt) then return true end
+                    local v = S.Valor()
+                    return v0 and v and v0 - v >= 250 or p0 - S.Planks(true) >= 12
+                end
+                local ok = S.CraftGalleon(paid)
+                if not ok then
+                    S.Talk("galleon")
+                    ok = paid() or S.PressCraft(paid)
+                end
+                if not ok then return nil end
+                local by = tick() + 8
                 while tick() < by do
-                    if S.NewGalleon(before, npcAt) then return npcAt end
+                    if S.NewGalleon(before, npcAt) then S.st.galLost = 0 return npcAt end
                     task.wait(0.25)
                 end
+                if S.AskGalleon(before, npcAt) then S.st.galLost = 0 return npcAt end
+                S.st.galLost = (tonumber(S.st.galLost) or 0) + 1
+                local names = {}
+                for _, b in ipairs(BoatLearn.List(false)) do
+                    if #names < 8 then names[#names + 1] = b.Name .. "/" .. tostring(BoatLearn.Owner(b)) .. (before[b] and "/cu" or "/moi") end
+                end
+                S.Log("Da craft nhung khong thay thuyen. Thuyen dang co: " .. table.concat(names, ", "))
+                S.Save()
                 return nil
             end)
             if at then S.st.gWay = 2 end
