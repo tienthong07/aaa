@@ -2901,7 +2901,7 @@ do
                     pcall(slimGeometry, inst)
                 end
                 -- Đang lái thuyền thì dọn chậm lại, nhường khung hình
-                if os.clock() - sliceStart >= (tick() - (getgenv().__DojoSailAt or -99) < 3 and 0.0006 or 0.0015) then
+                if os.clock() - sliceStart >= (tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3 and 0.0006 or 0.0015) then
                     task.wait()
                     sliceStart = os.clock()
                 end
@@ -11747,6 +11747,25 @@ function BoatDrive.BigNear(at)
     return false
 end
 
+-- Rời lái để đánh / sửa vẫn là đang ở ngoài biển: giữ chế độ nhẹ (không quét kho, không dọn mạnh) tới khi xong
+function CombatState.AtSea(fn)
+    CombatState.seaBusy = true
+    getgenv().__DojoSeaAt = tick()
+    if not CombatState.seaLoop then
+        CombatState.seaLoop = true
+        task.spawn(function()
+            while true do
+                task.wait(1)
+                if CombatState.seaBusy then getgenv().__DojoSeaAt = tick() end
+            end
+        end)
+    end
+    local ok, out = pcall(fn)
+    CombatState.seaBusy = nil
+    if not ok then error(out, 0) end
+    return out
+end
+
 function BoatDrive.Fight(boat, seat, stopFn)
     if getgenv().DojoBoatFight == false or CombatState.NetStalled then return false end
     local now = tick()
@@ -12000,9 +12019,9 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
         -- Đang tìm đảo núi lửa: chạy liên tục, không dừng đánh cá / né, chỉ dừng khi cần sửa thuyền (tắt: getgenv().DojoCruise = false)
         -- Đang tìm đảo mà còn thiếu Valor: gặp sự kiện biển thì đánh luôn, đảo hiện ra là bỏ đánh đi làm đảo
         local cruise = CombatState.Cruise and getgenv().DojoCruise ~= false and not CombatState.ValorHunt
-        if BoatLearn.Plain(seat) and (not cruise and (BoatDrive.Shark(boat, seat, stopConditionFn) or BoatDrive.Rest(seat, stopConditionFn)
+        if BoatLearn.Plain(seat) and CombatState.AtSea(function() return (not cruise and (BoatDrive.Shark(boat, seat, stopConditionFn) or BoatDrive.Rest(seat, stopConditionFn)
             or (CombatState.ValorHunt and getgenv().DojoShip and getgenv().DojoShip.HuntBig(boat, seat, stopConditionFn)) or BoatDrive.Fight(boat, seat, stopConditionFn))
-            or (getgenv().DojoShip and getgenv().DojoShip.OnBoat(boat, seat, stopConditionFn))) then
+            or (getgenv().DojoShip and getgenv().DojoShip.OnBoat(boat, seat, stopConditionFn))) end) then
             if isStopped() then return finish("stopped") end
             local hBack = Humanoid()
             if not hBack or hBack.Health <= 0 then continue end
@@ -18166,7 +18185,10 @@ do
 
         ReadGcMaterialCount = function(itemName, forceFresh)
             if type(getgc) ~= "function" then return 0, false, false, false end
-            if LastGcMatScanAt == 0 then
+            local atSea = tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3
+            local asked = LastGcMatScanAt == 0
+            -- Ở ngoài biển: có bị yêu cầu đọc mới cũng chỉ quét lại toàn bộ bộ nhớ 90 giây một lần (mỗi lần quét là một cú khựng)
+            if asked and not (atSea and firstDone) then
                 lastScanClock = -999
             end
             local now = os.clock()
@@ -18185,13 +18207,13 @@ do
             else
                 -- Đang lái thuyền: quét toàn bộ bộ nhớ game là chỗ nặng nhất (đo được 6,4 ms mỗi khung hình) mà kho lại không đổi.
                 -- Chỉ đọc lại bảng đã biết, 5 phút mới quét lại một lần
-                local sailing = tick() - (getgenv().__DojoSailAt or -99) < 3
+                local sailing = tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3
                 if not sailing or now - (trackedAt or -99) >= 5 then
                     trackedAt = now
                     pcall(readTrackedMaterialCountsInstant)
                 end
                 local minInterval = activeM1 and (forceFresh and 1.1 or 2.0) or (forceFresh and 0.45 or 1.6)
-                if sailing then minInterval = 300 end
+                if sailing then minInterval = asked and 90 or 300 end
                 if not scanning and (now - lastScanClock >= minInterval) then
                     scanning = true
                     task.spawn(function()
@@ -18489,7 +18511,7 @@ do
         end)
     end
 
-    local function Sailing() return tick() - (getgenv().__DojoSailAt or -99) < 3 end
+    local function Sailing() return tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3 end
     local cardsAt, beltsAt = -99, -99
     RefreshInventoryCardsUI = function(forceFresh)
         if not forceFresh and Sailing() and os.clock() - cardsAt < 45 then return end
@@ -27080,7 +27102,17 @@ local RunBlackBeltVolcano = (function()
                     shipJob.Run()
                     activeSailBoat = nil
                 end
-                if not activeSailBoat and shipJob.ReadyUp() then
+                if shipJob.goUp or (not activeSailBoat and shipJob.ReadyUp()) then
+                    if shipJob.goUp then
+                        shipJob.goUp = nil
+                        BoatDrive.Stop()
+                        local hum = Humanoid()
+                        if hum then hum.Sit = false end
+                        task.wait(0.3)
+                        -- Đang ở xa: hồi sinh về Tiki cho nhanh, khỏi bay cả quãng đường
+                        local me, tiki = HumanoidRootPart(), getgenv().DojoBoatDealerPos
+                        if me and tiki and (me.Position - tiki.Position).Magnitude > 6000 then ResetCharacterAndWait() end
+                    end
                     shipJob.Run()
                     activeSailBoat = nil
                     magnetOkUntil = 0
@@ -27103,7 +27135,8 @@ local RunBlackBeltVolcano = (function()
                         if IsGoalReached(false) then return true end
                         Magnet.Watch()
                         if Magnet.Spent() and not Magnet.searched then magnetOkUntil = 0 return true end
-                        return IsVolcanoTargetNearby(FindPrehistoricIslandModel(), FindPrehistoricMarker())
+                        if IsVolcanoTargetNearby(FindPrehistoricIslandModel(), FindPrehistoricMarker()) then return true end
+                        return shipJob.GoUp()
                     end,
                     function(_, inOrbit, displayDist, wpIdx, liveRaw)
                         local mStr = liveRaw or (tostring(math.floor(displayDist / 4.0)) .. "m")
@@ -27123,6 +27156,16 @@ local RunBlackBeltVolcano = (function()
                     end
                 )
                 CombatState.Cruise, CombatState.ValorHunt = nil, nil
+                -- Thuyền chìm / chết giữa biển: bỏ thuyền cũ để vòng sau kiểm tra Valor, đủ thì cày fragment và nâng rồi mới mua thuyền
+                if okSail and (whySail == "boat_broken" or whySail == "died") then
+                    activeSailBoat = nil
+                    WaitCharacterReady(15)
+                    local k = shipJob.Next()
+                    if k then
+                        shipJob.Log(string.format("Mat thuyen: Valor %d, fragment %d -> %s", shipJob.ValorNow(true), shipJob.Frags(),
+                            shipJob.ReadyUp() and "cay du fragment, nang " .. k.name .. " roi di tiep" or "chua nang duoc, mua thuyen di tiep"))
+                    end
+                end
                 if not okSail then warn("[THUYEN] loi: " .. tostring(whySail)) task.wait(1) end
             else
                 local islandModel = FindPrehistoricIslandModel(true)
@@ -34260,7 +34303,7 @@ local function StartLiveDojoUiSync()
             pcall(RefreshAllBeltsUI, true)
         end
         while task.wait(4.5) do
-            local sailing = tick() - (getgenv().__DojoSailAt or -99) < 3
+            local sailing = tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3
             if getgenv().ManualJoiningJobId ~= true and getgenv().DojoInventoryAuthoritative == true
                 and (not sailing or tick() - (getgenv().__DojoSyncAt or -99) > 45) then
                 getgenv().__DojoSyncAt = tick()
@@ -37416,8 +37459,10 @@ end
         -- Không có số máu ở chỗ quen thuộc: đọc chữ "30,061/35,000" trên đầu tàu
         S.hpText = S.hpText or setmetatable({}, { __mode = "k" })
         local l = S.hpText[m]
-        if not l or not l.Parent then
+        S.hpScan = S.hpScan or setmetatable({}, { __mode = "k" })
+        if (not l or not l.Parent) and tick() - (S.hpScan[m] or -99) > 3 then
             l = nil
+            S.hpScan[m] = tick()
             for _, d in ipairs(m:GetDescendants()) do
                 if d:IsA("TextLabel") and tostring(d.Text):gsub(",", ""):match("%d+%s*/%s*%d+") then
                     -- Bỏ thanh máu của lính đứng trên tàu
@@ -37434,6 +37479,14 @@ end
     end
 
     function S.BigPart(m)
+        S.partOf = S.partOf or setmetatable({}, { __mode = "k" })
+        local c = S.partOf[m]
+        if c and c.Parent and m.Parent then return c end
+        c = S.FindPart(m)
+        S.partOf[m] = c
+        return c
+    end
+    function S.FindPart(m)
         for _, name in ipairs({ "Engine", "HumanoidRootPart", "VehicleSeat" }) do
             local p = m:FindFirstChild(name)
             if p and p:IsA("BasePart") then return p end
@@ -37698,6 +37751,7 @@ end
         local function hp0() return S.BigHp(m) / math.max(max0, 1) end
         local downed, around, aroundAt = 0, {}, 0
         local spots, spotN, spotAt, goodSpot = nil, 1, tick(), false
+        local glide, glideAt = nil, 0
         -- Đang yếu máu (nhiều con đánh cùng lúc): vẫn rời thuyền, bay lên cao hồi máu trước rồi mới lao vào
         if me.Health / math.max(me.MaxHealth, 1) < 0.5 then restFrom = tick() end
         -- Hạ xong một con mà quanh đó còn con khác: đánh tiếp luôn, khỏi quay về thuyền
@@ -37731,6 +37785,11 @@ end
                     if not spots then
                         local got, list = pcall(S.HitSpots, m)
                         spots = got and list or { part }
+                        -- Loại tàu này lần trước đánh vào đâu thì mất máu: vào thẳng chỗ đó
+                        S.spotOf = S.spotOf or {}
+                        for i, p in ipairs(spots) do
+                            if p.Name == S.spotOf[m.Name] then spotN = i break end
+                        end
                     end
                     if not goodSpot and #spots > 1 and now - spotAt > 5 then
                         spotN, spotAt = spotN % #spots + 1, now
@@ -37751,6 +37810,8 @@ end
                 end
                 if now - stopAt > 1 then
                     stopAt = now
+                    -- Vẫn tính là đang đi biển: không phóng to mặt nước mỗi khung hình
+                    getgenv().__DojoSailAt = now
                     if type(stopFn) == "function" and stopFn() == true then why = "du roi" break end
                     -- Đang đánh mà kéo thêm con khác tới: bỏ, trừ khi con này sắp chết
                     if hp0() > 0.25 and S.TooMany(part.Position) then why = "them Sea Beast keo toi" S.manyAt = tick() break end
@@ -37760,6 +37821,7 @@ end
                 local hp, pct = S.BigHp(m), h.Health / math.max(h.MaxHealth, 1)
                 if hp < low - 1 then
                     if not goodSpot and kind ~= "Sea Beast" then S.Log(string.format("Tau mat mau khi danh vao %s (%d -> %d)", part.Name, low, hp)) end
+                    if kind ~= "Sea Beast" and S.spotOf then S.spotOf[m.Name] = part.Name end
                     low, hitAt, turnAt, goodSpot = hp, now, now, true
                 end
                 if CombatState.NetStalled or restFrom then hitAt, turnAt, spotAt = now, now, now end
@@ -37774,6 +37836,12 @@ end
                     if not r2 or not part.Parent then return end
                     local at = part.Position
                     local p = Vector3.new(at.X, math.max(at.Y, 0) + (restFrom and 380 or heights[hi]), at.Z + 6)
+                    -- Tàu lắc theo sóng: lướt theo chứ không nhảy theo từng nhịp. Lệch xa thì mới tới thẳng
+                    local t2 = tick()
+                    if glide and (glide - p).Magnitude < 45 then
+                        p = glide + (p - glide) * math.min(1, (t2 - glideAt) * 4)
+                    end
+                    glide, glideAt = p, t2
                     r2.AssemblyLinearVelocity = Vector3.zero
                     r2.CFrame = CFrame.new(p, Vector3.new(at.X, p.Y - 3, at.Z))
                     if not restFrom then
@@ -38063,7 +38131,13 @@ end
     -- Số Valor đang có; không đọc được thì tính theo thông báo cộng Valor
     function S.ValorNow(fresh)
         if fresh or tick() - (S.valorAt or -99) > 20 then
-            S.valorAt, S.valorNow = tick(), S.Valor()
+            local v, got = S.Valor(), S.valorGot or 0
+            if v then
+                -- Số trong kho có thể đứng yên lúc đang chạy: cộng thêm phần game đã báo từ lần đọc gốc
+                if not S.v0 or got < S.g0 then S.v0, S.g0 = v, got end
+                v = math.min(5000, math.max(v, S.v0 + got - S.g0))
+            end
+            S.valorAt, S.valorNow = tick(), v
         end
         return S.valorNow or S.valorGot or 0
     end
@@ -38077,9 +38151,41 @@ end
 
     -- Không có thuyền (vừa làm xong đảo / thuyền chìm) mà đủ Valor cho cấp kế tiếp: về nâng kỹ năng
     function S.ReadyUp()
-        if not S.Along() or getgenv().AutoShipwright ~= true or S.running or S.skip or not S.st.owned or tick() < (S.upAfter or 0) then return false end
+        if not S.Along() or getgenv().AutoShipwright ~= true or S.running or not S.st.owned or tick() < (S.upAfter or 0) then return false end
+        if S.skip then
+            -- Lần trước hỏng: nghỉ 10 phút rồi thử lại, không bỏ luôn tới lúc chạy lại script
+            S.skipAt = S.skipAt or tick()
+            if tick() - S.skipAt < 600 then return false end
+            S.skip, S.skipAt, S.fails, S.noValor = nil, nil, 0, 0
+        end
         local k = S.Next()
-        return k ~= nil and S.ValorNow(true) >= k.cost[(tonumber(S.st[k.key]) or 0) + 1][2]
+        if not k or S.ValorNow(true) < k.cost[(tonumber(S.st[k.key]) or 0) + 1][2] then return false end
+        -- Chưa đủ cấp nghề thì thầy không cho nâng: khỏi cày fragment vô ích, đi tìm đảo tiếp
+        local level = S.SubLevel()
+        if level and level < k.level then
+            S.upAfter = tick() + 120
+            if S.lowLevel ~= level then
+                S.lowLevel = level
+                S.Log(string.format("Du Valor nhung cap nghe %d, %s can cap %d -> di tim dao tiep", level, k.name, k.level))
+            end
+            return false
+        end
+        return true
+    end
+
+    -- Đang lái thuyền mà đủ cả Valor, fragment lẫn cấp nghề cho cấp kế tiếp: true = quay về nâng luôn
+    function S.GoUp()
+        if S.goUp then return true end
+        if CombatState.seaBusy or tick() - (S.goAt or -99) < 15 then return false end
+        S.goAt = tick()
+        if not S.ReadyUp() then return false end
+        local k = S.Next()
+        local cost = k.cost[(tonumber(S.st[k.key]) or 0) + 1]
+        if S.Frags() < cost[1] then return false end
+        S.goUp = true
+        S.Log(string.format("Du %d Valor + %d fragment cho %s -> quay ve nang", S.ValorNow(), S.Frags(), k.name))
+        SetDojoStatus("🔨 Đủ Valor + fragment -> quay về nâng " .. k.name .. "...")
+        return true
     end
 
     function S.Upgrade()
@@ -38087,7 +38193,7 @@ end
         S.goal = k
         local tier = (tonumber(S.st[k.key]) or 0) + 1
         local cost = k.cost[tier]
-        local valor = S.Valor()
+        local valor = S.Valor() and S.ValorNow(true)
         if S.Along() and (valor or S.valorGot or 0) < cost[2] and (valor or S.asked) then
             S.later = true
             S.Log(string.format("%s %d can %d Valor, dang co %s -> vua tim dao tien su vua cay Valor", k.name, tier, cost[2], tostring(valor)))
@@ -38114,6 +38220,9 @@ end
         if paid >= cost[1] * 0.8 and paid <= cost[1] * 1.2 then
             S.st[k.key] = tier
             S.Save()
+            -- Valor vừa bị trừ: đọc lại từ đầu
+            S.v0, S.valorAt = nil, nil
+            task.wait(2)
             S.Remember("up", k.key, tier)
             S.upRounds = 0
             S.Log("DA LEN " .. string.upper(k.name) .. " " .. tier)
@@ -38129,7 +38238,7 @@ end
         if S.Has(said, "max") and S.Has(said, k.word) then S.st[k.key] = 3 S.Save() return end
         if S.Along() then
             -- Thầy chưa cho nâng (thiếu cấp nghề hoặc Valor): đi tìm đảo tiếp, 15 phút sau mới hỏi lại
-            S.later, S.asked, S.upAfter = true, true, tick() + 900
+            S.later, S.asked, S.upAfter, S.v0 = true, true, tick() + 900, nil
             S.Log("Thay chua cho nang " .. k.name .. " " .. tier .. " -> di tim dao tiep, lat hoi lai")
             return
         end
@@ -40122,7 +40231,7 @@ do
         while true do
             task.wait(30)
             local sec = os.clock() - from
-            if tick() - (CombatState.sailAt or -99) < 3 and #lines < 40 then
+            if (tick() - (CombatState.sailAt or -99) < 3 or CombatState.seaBusy) and #lines < 60 then
                 local parts = {}
                 for name, t in pairs(cost) do parts[#parts + 1] = string.format("%s %.1f", name, t * 1000 / sec) end
                 table.sort(parts)
@@ -40131,7 +40240,7 @@ do
                     local ok, v = pcall(function() return st[k] end)
                     return ok and tonumber(v) and string.format("%.1f", v * 1000) or "?"
                 end
-                local text = string.format("%.1f FPS | script ms/giay: %s | vat moi %.0f/giay | khung hinh ms: vat ly+script %s, ve CPU %s, ve GPU %s | vat the %s",
+                local text = (CombatState.seaBusy and "DANG DANH/SUA " or "") .. string.format("%.1f FPS | script ms/giay: %s | vat moi %.0f/giay | khung hinh ms: vat ly+script %s, ve CPU %s, ve GPU %s | vat the %s",
                     getgenv().DojoFps or 0, table.concat(parts, ", "), (getgenv().__DojoAdded or 0) / sec,
                     stat("HeartbeatTime"), stat("RenderCPUFrameTime"), stat("RenderGPUFrameTime"), tostring(select(2, pcall(function() return st.InstanceCount end))))
                 lines[#lines + 1] = text
