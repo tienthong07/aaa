@@ -35831,70 +35831,96 @@ end
     end
 
     -- ---------- GÕ BÚA ----------
-    -- Không chắc bản game này nhận kiểu gõ nào: thử từng kiểu, đo máu thuyền thật sự tăng rồi dùng kiểu nhanh nhất
-    S.swing = { stat = {}, dry = 0, turn = 0 }
+    -- Update 31: phải GIỮ búa tới khi thanh "Repairing..." đầy (khoảng 7 giây) mới lên máu, nhả sớm là mất công
+    S.swing = { dry = 0, turn = 0 }
     S.WAYS = {
-        -- Kích hoạt búa như bấm đánh thường
-        { "kich hoat", function(h)
-            if not h:IsA("Tool") then return end
-            h:Activate()
-            task.wait(0.1)
-            pcall(function() h:Deactivate() end)
-        end },
-        -- Chạm màn hình rồi nhả
-        { "cham", function() S.Tap(0.1) end },
-        { "giu 0.8s", function() S.Tap(0.8) end },
-        -- Lệnh của bản game cũ
-        { "lenh M1Down", function(h)
-            local up, dn = h:FindFirstChild("M1UP"), h:FindFirstChild("M1Down")
-            if not dn or not dn:IsA("RemoteEvent") then return end
-            dn:FireServer("Default")
-            task.wait(0.15)
-            if up and up:IsA("RemoteEvent") then up:FireServer("Default") end
-        end },
+        -- Giữ chuột / ngón tay trên màn hình
+        { name = "giu man hinh", bar = true,
+            down = function()
+                local vp = Workspace.CurrentCamera.ViewportSize
+                VirtualInputManager:SendMouseButtonEvent(vp.X * 0.62, vp.Y * 0.4, 0, true, game, 1)
+            end,
+            up = function()
+                local vp = Workspace.CurrentCamera.ViewportSize
+                VirtualInputManager:SendMouseButtonEvent(vp.X * 0.62, vp.Y * 0.4, 0, false, game, 1)
+            end },
+        -- Báo thẳng cho server là đang giữ búa
+        { name = "giu bang lenh",
+            down = function(h)
+                local dn = h:FindFirstChild("M1Down")
+                if not dn or not dn:IsA("RemoteEvent") then return false end
+                dn:FireServer("Default")
+            end,
+            up = function(h)
+                local up = h:FindFirstChild("M1UP")
+                if up and up:IsA("RemoteEvent") then up:FireServer("Default") end
+            end },
     }
-    function S.Tap(hold)
-        local vp = Workspace.CurrentCamera.ViewportSize
-        local x, y = vp.X * 0.62, vp.Y * 0.4
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-        task.wait(hold)
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+
+    -- Thanh "Repairing..." có đang hiện không
+    function S.Repairing()
+        local l = S.repairLabel
+        if l and l.Parent then return S.Text(l):find("repairing", 1, true) ~= nil and S.Shown(l) end
+        if tick() - (S.repairScan or -9) < 0.4 then return false end
+        S.repairScan = tick()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        for _, o in ipairs(pg and pg:GetDescendants() or {}) do
+            if o:IsA("TextLabel") and S.Text(o):find("repairing", 1, true) and S.Shown(o) then
+                S.repairLabel = o
+                if not S.repairSaid then S.repairSaid = true S.Log("Thanh sua: " .. o:GetFullName()) end
+                return true
+            end
+        end
+        return false
     end
 
-    -- Gõ một nhát. Trả về 1 nếu máu thuyền tăng
-    function S.Swing(hammer, shipHp)
+    -- Giữ búa một lượt. abort() = true thì nhả ngay. Trả về số lần máu thuyền tăng
+    function S.Swing(hammer, shipHp, abort)
         local W = S.swing
         local pick = W.best
         if not pick then
             W.turn = W.turn % #S.WAYS + 1
             pick = W.turn
         end
-        local st = W.stat[pick] or { n = 0, hit = 0, sec = 0 }
-        W.stat[pick] = st
-        local from, last, up = tick(), shipHp(), 0
-        pcall(S.WAYS[pick][2], hammer)
-        -- Chờ tới khi lên máu, tối đa 1,8 giây (thuyền đang bị bắn thì máu vừa tăng vừa giảm, nên chỉ đếm lúc tăng)
-        repeat
-            task.wait(0.05)
-            local now = shipHp()
-            if now > last then up = up + now - last end
-            last = now
-        until up > 0 or tick() - from > 1.8
-        st.n, st.hit, st.sec = st.n + 1, st.hit + (up > 0 and 1 or 0), st.sec + tick() - from
-        W.dry = up > 0 and 0 or W.dry + 1
-        if W.best then
-            -- Kiểu đang dùng trượt 4 lần liền: thử lại từ đầu
-            if W.dry >= 4 then W.best, W.stat = nil, {} end
-        elseif up > 0 and st.hit >= 1 then
-            local best, rate
-            for i, x in pairs(W.stat) do
-                local v = x.hit / math.max(x.sec, 0.1)
-                if x.hit > 0 and (not rate or v > rate) then best, rate = i, v end
-            end
-            W.best = best
-            S.Log(string.format("Kieu go bua dung duoc: %s (+%d mau, %.1f giay/nhat)", S.WAYS[best][1], up, W.stat[best].sec / W.stat[best].n))
+        local way = S.WAYS[pick]
+        local ok, can = pcall(way.down, hammer)
+        if not ok or can == false then
+            W.dry, W.best = W.dry + 1, nil
+            task.wait(0.2)
+            return 0
         end
-        return up > 0 and 1 or 0
+        local from, last, gains, plus, gainAt, seenAt, cut = tick(), shipHp(), 0, 0, tick(), nil, false
+        while true do
+            task.wait(0.05)
+            local t, now = tick(), shipHp()
+            if now > last then
+                gains, plus, gainAt = gains + 1, plus + now - last, t
+                W.rate = plus / math.max(t - from, 0.1)
+            end
+            last = now
+            if S.Repairing() then seenAt = t end
+            if abort and abort() then cut = true break end
+            if not hammer.Parent then break end
+            -- Lên máu rồi: thanh còn chạy tiếp thì giữ luôn, hết thì nhả ra giữ lại từ đầu
+            if gains > 0 and t - gainAt > 0.7 and (not seenAt or t - seenAt > 0.5) then break end
+            if gains == 0 and way.bar and not seenAt and W.dry < 2 and W.best ~= pick and t - from > 2.5 then break end -- không hiện thanh: kiểu này không ăn
+            if gains == 0 and seenAt and t - seenAt > 1.5 then break end                     -- thanh mất mà không lên máu
+            if t - gainAt > 14 then break end
+        end
+        pcall(way.up, hammer)
+        task.wait(0.15)
+        if gains > 0 then
+            W.dry = 0
+            if W.best ~= pick then
+                W.best = pick
+                S.Log(string.format("Sua duoc bang cach %s: +%d mau trong %.1f giay", way.name, plus, gainAt - from))
+            end
+        elseif not cut then
+            W.dry = W.dry + 1
+            if W.dry <= 4 then S.Log(string.format("%s %.1f giay khong len mau (%s)", way.name, tick() - from, seenAt and "co hien thanh" or "khong hien thanh")) end
+            if W.dry >= 2 then W.best = nil end
+        end
+        return gains
     end
 
     -- Có thứ đang đánh thuyền / đánh mình không: trả về tên, nil = yên
@@ -36024,37 +36050,47 @@ end
         local start, best, gainAt, miss, checkAt = shipHp(), shipHp(), tick(), 0, 0
         local swings = 0
         S.swing.dry = 0
-        while tick() - fromAt < 150 and seat.Parent do
+        -- Trả về true = phải dừng sửa
+        local function check()
+            if tick() - checkAt <= 0.7 then return false end
+            checkAt = tick()
+            local h = Humanoid()
+            if not h or h.Health <= 0 or not seat.Parent then return true end
+            local now = shipHp()
+            if now >= max * 0.995 or tick() - fromAt > 240 then return true end
+            -- Sửa quá chậm (dưới 4 máu mỗi giây): tới 80% là đi tiếp, khỏi đứng nhiều phút
+            if (S.swing.rate or 99) < 4 and now >= max * (tonumber(getgenv().DojoRepairTo) or 0.8) then return true end
+        -- Đang sửa mà bị đánh: dừng ngay, đừng đứng chịu trận
+        local why = S.Threat(seat.Position) or (h.Health / math.max(h.MaxHealth, 1) < 0.45 and "minh yeu mau")
+        if why then S.Log("Dang sua thi " .. why .. " -> dung sua") S.hurry = tick() return true end
+        if BoatDrive.BigNear(seat.Position) or BoatDrive.Lost(boat, fromAt) or (type(stopFn) == "function" and stopFn() == true) then return true end
+        SetDojoStatus(string.format("🔨 Đang gõ búa sửa thuyền (%d/%d, còn %d ván)...", shipHp(), max, S.Planks(false)))
+        if (S.plankN or 0) < 1 + S.Keep() then return true end
+        -- Gõ 4 giây chưa lên máu mà game báo còn ngồi: đứng dậy lại, tối đa 3 lần
+        if best <= start and tick() - liftAt > 4 and saysSeated() then
+            lifts, liftAt = lifts + 1, tick()
+            S.Log("Game bao con dang ngoi -> dung day lai lan " .. lifts)
+            if lifts > 3 then return true end
+            lifting = true
+            getUp()
+            lifting = false
+        end
+            return false
+        end
+        while tick() - fromAt < 240 and seat.Parent do
             local h, now = Humanoid(), shipHp()
             if not h or h.Health <= 0 or now <= 0 or now >= max * 0.995 then break end
             if now > best then best, gainAt = now, tick() end
-            if tick() - gainAt > 30 then break end
-            if tick() - checkAt > 0.7 then
-                checkAt = tick()
-                -- Đang sửa mà bị đánh: dừng ngay, đừng đứng chịu trận
-                local why = S.Threat(seat.Position) or (h.Health / math.max(h.MaxHealth, 1) < 0.45 and "minh yeu mau")
-                if why then S.Log("Dang sua thi " .. why .. " -> dung sua") S.hurry = tick() break end
-                if BoatDrive.BigNear(seat.Position) or BoatDrive.Lost(boat, fromAt) or (type(stopFn) == "function" and stopFn() == true) then break end
-                SetDojoStatus(string.format("🔨 Đang gõ búa sửa thuyền (%d/%d, còn %d ván)...", now, max, S.Planks(false)))
-                if (S.plankN or 0) < 1 + S.Keep() then break end
-                -- Gõ 4 giây chưa lên máu mà game báo còn ngồi: đứng dậy lại, tối đa 3 lần
-                if best <= start and tick() - liftAt > 4 and saysSeated() then
-                    lifts, liftAt = lifts + 1, tick()
-                    S.Log("Game bao con dang ngoi -> dung day lai lan " .. lifts)
-                    if lifts > 3 then break end
-                    lifting = true
-                    getUp()
-                    lifting = false
-                end
-            end
+            if tick() - gainAt > 45 then break end
+            if check() then break end
             local hammer = S.GetHammer(3)
             if not hammer then
                 miss = miss + 1
                 if miss >= 3 then break end
             else
                 miss = 0
-                swings = swings + S.Swing(hammer, shipHp)
-                if S.swing.dry >= 14 then S.Log("Go bua 14 lan khong len mau") break end
+                swings = swings + S.Swing(hammer, shipHp, check)
+                if S.swing.dry >= 6 then S.Log("Giu bua 6 lan khong len mau") break end
             end
             task.wait(0.05)
         end
