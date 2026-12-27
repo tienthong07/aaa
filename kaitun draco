@@ -6101,6 +6101,8 @@ do
     local function inferAsciiBeltTag(questText)
         local low = string.lower(tostring(questText or ""))
         if low:find("- done", 1, true) or low:find("hoàn thành", 1, true) then return "DONE", "" end
+        if low:find("ván gỗ", 1, true) then return "PLANK", "black" end
+        if low:find("sửa thuyền", 1, true) or low:find("học nghề", 1, true) then return "SHIP", "black" end
         if low:find("draco v3", 1, true) or low:find("rồng v3", 1, true) then return "DRACOV3", "black" end
         if low:find("rainbow", 1, true) or low:find("haki 7", 1, true) or low:find("7 màu", 1, true) or low:find("horned", 1, true) then return "RAINBOW", "black" end
         if low:find("draco v2", 1, true) or low:find("rồng v2", 1, true) or low:find("fire flower", 1, true) or low:find("hoa ", 1, true) then return "DRACOV2", "black" end
@@ -36100,6 +36102,43 @@ end
         end
 
     end
+    -- Chỗ đứng cạnh cây, luôn TRÊN mặt đất. Thân cây ở Castle cắm sâu qua nền: lấy theo thân là chui xuống lòng đất, chiêu không trúng
+    -- Trả về chỗ đứng, chỗ ngắm; nil = không thấy mặt đất quanh cây (cây chìm / bị che) -> bỏ cây đó
+    function S.TreeStand(entry, list, from)
+        local ok, cf, size = pcall(function() return entry.model:GetBoundingBox() end)
+        if not ok or not cf then return nil end
+        local trunk = entry.part.Position
+        local top, bottom = cf.Position.Y + size.Y / 2, cf.Position.Y - size.Y / 2
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.IgnoreWater = true
+        local skip = { entry.model, LocalPlayer.Character }
+        for i = 1, math.min(#list, 60) do skip[#skip + 1] = list[i].model end
+        for _, name in ipairs({ "Characters", "Enemies", "NPCs", "Boats", "_WorldOrigin" }) do
+            skip[#skip + 1] = Workspace:FindFirstChild(name)
+        end
+        rp.FilterDescendantsInstances = skip
+        local dir = Vector3.new(from.X - trunk.X, 0, from.Z - trunk.Z)
+        local base = dir.Magnitude > 0.5 and math.atan2(dir.Z, dir.X) or 0
+        local best, bestScore, ground
+        for i = 0, 7 do
+            local a = base + (i % 2 == 0 and 1 or -1) * math.ceil(i / 2) * math.pi / 4
+            local x, z = trunk.X + math.cos(a) * 7, trunk.Z + math.sin(a) * 7
+            local hit = Workspace:Raycast(Vector3.new(x, top + 4, z), Vector3.new(0, -(size.Y + 12), 0), rp)
+            local y = hit and hit.Position.Y
+            -- Mặt đất phải nằm trong khoảng thân cây; cao gần ngọn là mái nhà / tường, không phải nền
+            if y and y > bottom - 3 and y < top - 8 then
+                local aim = Vector3.new(trunk.X, y + 4, trunk.Z)
+                local stand = Vector3.new(x, y + 3.2, z)
+                local wall = Workspace:Raycast(stand, aim - stand, rp)
+                local score = (wall and -50 or 0) - (y - bottom) - i
+                if not bestScore or score > bestScore then best, bestScore, ground = stand, score, y end
+            end
+        end
+        if not best then return nil end
+        return best, Vector3.new(trunk.X, ground + 4, trunk.Z)
+    end
+
     function S.FarmPlanks(goal, seconds, stopFn)
         if S.Planks(true) >= goal then return true end
         local endAt, broken, startN = tick() + seconds, 0, S.Planks(false)
@@ -36126,8 +36165,8 @@ end
         local emptyAt, gainAt, gainN = nil, tick(), S.Planks(true)
         while tick() < endAt and S.Planks(false) < goal do
             if S.Planks(false) > gainN then gainAt, gainN = tick(), S.Planks(false) end
-            if tick() - gainAt > 300 then
-                S.Log("5 phut khong them duoc van nao -> dung pha cay")
+            if tick() - gainAt > (gainN >= goal - 9 and 120 or 300) then
+                S.Log("Lau khong them duoc van nao -> dung pha cay")
                 break
             end
             if stopFn and stopFn() then break end
@@ -36154,7 +36193,23 @@ end
                     end
                 else
                     emptyAt = nil
-                    local stand, _, _, aim = ComputeClearTreeStandPositions(entry.model, entry.part, root.Position - entry.part.Position)
+                    local stand, aim
+                    if S.woods == "castle" then
+                        stand, aim = S.TreeStand(entry, list, root.Position)
+                        -- Phần đất quanh cây chưa nạp xong hoặc cây không đứng cạnh được: đổi cây khác
+                        if not stand then
+                            BrokenTreeCooldown[entry.model] = tick() + 25
+                            S.noGround = (S.noGround or 0) + 1
+                            if S.noGround == 8 then S.Log("Khong tim thay mat dat quanh 8 cay lien tiep o Castle") end
+                            if S.noGround % 8 == 0 then SafeFlyTo(CFrame.new(CASTLE_WOODS + Vector3.new(0, 60, 0)), 300, false, stopFn) end
+                            task.wait(0.1)
+                            continue
+                        end
+                        S.noGround = 0
+                    else
+                        local _
+                        stand, _, _, aim = ComputeClearTreeStandPositions(entry.model, entry.part, root.Position - entry.part.Position)
+                    end
                     TweenTo(CFrame.new(stand, Vector3.new(aim.X, stand.Y, aim.Z)), 220, false, stopFn)
                     local tries = 0
                     while tries < 6 and IsTreeEntryIntact(entry) and tick() < endAt do
@@ -36175,8 +36230,10 @@ end
                         local w = tick() + (shot and 0.9 or 0.4)
                         while tick() < w and IsTreeEntryIntact(entry) do task.wait(0.05) end
                     end
-                    if not IsTreeEntryIntact(entry) then broken = broken + 1 end
-                    BrokenTreeCooldown[entry.model] = tick() + 12
+                    local fell = not IsTreeEntryIntact(entry)
+                    if fell then broken = broken + 1 end
+                    -- Đánh 6 lần không đổ: để lâu hơn, thử cây khác trước
+                    BrokenTreeCooldown[entry.model] = tick() + (fell and 12 or 45)
                 end
             end
             task.wait(0.05)
@@ -37468,7 +37525,7 @@ end
         local ok, err = pcall(S.FillPlanks)
         S.busyPlank, S.fillTried = false, true
         if not ok then S.Log("Loi nhat van: " .. tostring(err)) end
-        if S.Planks(true) >= goal then S.st.full = true S.Save() end
+        if S.Planks(true) >= goal - 9 then S.st.full = true S.Save() end
     end
 
     -- Còn việc phải làm trước nhiệm vụ chính không
