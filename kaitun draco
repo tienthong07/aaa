@@ -9769,7 +9769,16 @@ function SailPath.Straight()
     return getgenv().DojoSailRoute == "straight"
 end
 
+-- Cả tuyến xoay quanh Tiki một góc "turn" do BoatNav.PickRoute chọn (0 = đúng đường mặc định)
 function SailPath.Point(leg)
+    local p, t = SailPath.Base(leg), SailPath.turn or 0
+    if t == 0 then return p end
+    local o = getgenv().DojoBoatDealerPos.Position
+    local dx, dz, c, s = p.X - o.X, p.Z - o.Z, math.cos(t), math.sin(t)
+    return Vector3.new(o.X + dx * c - dz * s, 0, o.Z + dx * s + dz * c)
+end
+
+function SailPath.Base(leg)
     local o = getgenv().DojoBoatDealerPos.Position
     local k = SailPath.studsPerMeter
     local near = math.clamp(tonumber(getgenv().DojoSailStartMeters) or 8000, 1000, 12000) * k
@@ -10588,6 +10597,62 @@ function BoatNav.Far(pos, straight, dist)
     return straight + bestOff
 end
 
+-- Hành lang rộng ~600 studs theo góc a có bao nhiêu vật cản (gần tính nặng hơn xa)
+function BoatNav.Crowd(pos, a, lim)
+    local dx, dz, cs, sum = math.cos(a), math.sin(a), BoatNav.cell, 0
+    for d = 300, lim, 200 do
+        for side = -300, 300, 150 do
+            local ix = math.floor((pos.X + dx * d - dz * side) / cs + 0.5)
+            local iz = math.floor((pos.Z + dz * d + dx * side) / cs + 0.5)
+            if BoatNav.Rock(ix, iz) >= 1.5 or BoatNav.Marked(ix, iz) then
+                sum = sum + (side == 0 and 1 or 0.5) * (1.4 - d / lim)
+            end
+        end
+    end
+    return sum
+end
+
+-- Tự chọn đường ít vật cản nhất: 4 giây so một lần các hướng lệch tối đa 55 độ so với đường mặc định,
+-- chỉ đổi khi hướng khác thoáng hơn rõ rệt (khỏi lắc qua lắc lại). Tắt: getgenv().DojoAutoRoute = false
+function BoatNav.PickRoute(pos)
+    if getgenv().DojoAutoRoute == false then SailPath.turn = nil return end
+    local now = tick()
+    if SailPath.leg ~= 1 or now - (BoatNav.pickAt or -9) < 4 then return end
+    local o = getgenv().DojoBoatDealerPos
+    if not o then return end
+    o = o.Position
+    local px, pz = pos.X - o.X, pos.Z - o.Z
+    local from = math.sqrt(px * px + pz * pz)
+    local base = SailPath.Base(1)
+    local bx, bz = base.X - o.X, base.Z - o.Z
+    local ring = math.sqrt(bx * bx + bz * bz)
+    -- Còn sát Tiki thì theo lối ra đã định; sắp tới nơi thì khỏi chọn nữa
+    if from < 2600 or from > ring - 3000 then return end
+    BoatNav.pickAt = now
+    local function wrap(a) return (a + math.pi) % (math.pi * 2) - math.pi end
+    local home, lim = math.atan2(bz, bx), 8000
+    -- Từ chỗ thuyền tới điểm trên vòng biển cần tới, ứng với góc xoay t
+    local function look(t)
+        local x, z = o.X + math.cos(home + t) * ring, o.Z + math.sin(home + t) * ring
+        return BoatNav.Crowd(pos, math.atan2(z - pos.Z, x - pos.X), math.min(lim, ring - from)) + math.abs(t) * 1.5
+    end
+    local cur = SailPath.turn or 0
+    local curCost = look(cur)
+    if curCost - math.abs(cur) * 1.5 < 1.5 then return end -- đường đang đi vẫn thoáng
+    local best, bestCost = cur, curCost
+    for i = -11, 11 do
+        local t = i * math.rad(5)
+        local cost = look(t) + math.abs(wrap(t - cur)) * 1.5
+        if cost < bestCost then best, bestCost = t, cost end
+    end
+    if best ~= cur and bestCost < curCost - 2 then
+        SailPath.turn = best
+        BoatNav.farOff, BoatNav.farAt = nil, nil
+        print("[THUYEN]", string.format("Doi sang duong it vat can: lech %d do so voi duong mac dinh (vat can %.1f -> %.1f)",
+            math.deg(best), curCost, bestCost))
+    end
+end
+
 function BoatNav.React(pos, ang, straight)
     local now = tick()
     if now - (BoatNav.nearAt or 0) > 1 then
@@ -10771,6 +10836,7 @@ function BoatDrive.StepInput(boat, seat)
     end
     local pos, now = seat.Position, tick()
     if pos.Y > -20 then BoatDrive.lastPos = pos end
+    if not BoatDrive.goHome then pcall(BoatNav.PickRoute, pos) end
     local target = SailPath.Point(SailPath.leg)
     -- Lỡ ra quá xa (né đá, sóng đẩy): quay đầu về phía Tiki cho tới khi an toàn
     local home, lim = getgenv().DojoBoatDealerPos, SailPath.Max()
