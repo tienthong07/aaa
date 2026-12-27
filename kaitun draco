@@ -4766,7 +4766,48 @@ local function LoadAttack()
         return true, encName, xorToken
     end
 
-    local function fireAttackBatch(hitData, burstCount)
+    -- Mỗi đòn có 1 mục tiêu chính + danh sách trúng lan. Giữ mãi 1 con làm mục tiêu chính thì con đó tụt máu trước, mấy con kia chờ.
+    -- Với cụm đã gom: mỗi nhịp đổi mục tiêu chính sang con kế tiếp để cả cụm tụt máu cùng lúc. Tắt: getgenv().DojoMultiTarget = false
+    local spinAt = 0
+    CombatState.PileOf = function(targets)
+        local lead = targets[1]
+        if getgenv().DojoMultiTarget == false or #targets < 2 or not lead or lead[5] or CombatState.NoReset
+            or not CombatState.IsBringableMob(lead[1]) then return nil end
+        local pile, at = {}, lead[2].Position
+        for _, t in ipairs(targets) do
+            if #pile >= 8 then break end
+            if not t[5] and t[4] and t[4] <= 60 and (t[2].Position - at).Magnitude <= 16 and CombatState.IsBringableMob(t[1]) then
+                pile[#pile + 1] = t
+            end
+        end
+        return #pile >= 2 and pile or nil
+    end
+
+    -- Ghi lại thật sự có bao nhiêu con trong cụm cùng mất máu (mỗi 15 giây một dòng, tối đa 12 dòng)
+    local pileLog = { at = 0, sayAt = 0, said = 0, hp = {} }
+    local function watchPile(pile)
+        local now = tick()
+        if pileLog.said >= 12 or now - pileLog.at < 1 then return end
+        local hurt, seen, hp = 0, 0, {}
+        for _, t in ipairs(pile) do
+            local h = t[1]:FindFirstChildOfClass("Humanoid")
+            if h then
+                hp[t[1]] = h.Health
+                local old = pileLog.hp[t[1]]
+                if old then
+                    seen = seen + 1
+                    if h.Health < old - 1 then hurt = hurt + 1 end
+                end
+            end
+        end
+        pileLog.at, pileLog.hp = now, hp
+        if seen >= 2 and now - pileLog.sayAt > 15 then
+            pileLog.sayAt, pileLog.said = now, pileLog.said + 1
+            print("[GOM]", string.format("%d/%d con trong cum cung mat mau", hurt, seen))
+        end
+    end
+
+    local function fireAttackBatch(hitData, burstCount, pile)
         local mainPart = hitData[1]
         local hitList = hitData[2]
         if not mainPart or not hitList then return end
@@ -4780,6 +4821,16 @@ local function LoadAttack()
         local remAtk = remoteAttack
 
         for _ = 1, burstCount do
+            if pile then
+                spinAt = spinAt % #pile + 1
+                mainPart = pile[spinAt][2]
+                -- Con chính luôn đứng đầu danh sách, phòng khi server chỉ tính vài con đầu
+                hitList = { { pile[spinAt][1], mainPart } }
+                for k = 1, #hitData[2] do
+                    local e = hitData[2][(k + spinAt - 1) % #hitData[2] + 1]
+                    if e[1] ~= pile[spinAt][1] then hitList[#hitList + 1] = e end
+                end
+            end
             pcall(RegisterAttack.FireServer, RegisterAttack, 0)
             pcall(RegisterHit.FireServer, RegisterHit, mainPart, hitList)
             if canEnc and remAtk then
@@ -4915,7 +4966,9 @@ local function LoadAttack()
 
         local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 6)
         local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 5, 1, maxCap)
-        fireAttackBatch(hitData, burstCount)
+        local pile = CombatState.PileOf(targets)
+        if pile then watchPile(pile) end
+        fireAttackBatch(hitData, burstCount, pile)
 
         isFiringAttack = false
     end
