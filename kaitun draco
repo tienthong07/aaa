@@ -34662,6 +34662,26 @@ end
         pcall(walk, data, "[" .. name .. "]", 0)
     end
 
+    -- Hội thoại bị kẹt (game tưởng đang mở mà màn hình không có gì): đóng nó đi để nút Interact dùng lại được
+    function S.FreeDialogue()
+        if S.Dialogue() then return end
+        pcall(function()
+            local ctl = require(ReplicatedStorage:FindFirstChild("DialogueController"))
+            local live = ctl.getActiveDialogue and ctl.getActiveDialogue()
+            if not live then return end
+            S.Log("Hoi thoai bi ket -> dong lai")
+            for _, name in ipairs({ "close", "Close", "dismiss", "Destroy" }) do
+                local f = type(live) == "table" and live[name]
+                if type(f) == "function" then pcall(f, live) end
+                if not ctl.getActiveDialogue() then return end
+            end
+            if type(ctl.close) == "function" then
+                pcall(ctl.close)
+                if ctl.getActiveDialogue() then pcall(ctl.close, live) end
+            end
+        end)
+    end
+
     function S.StartDialogue(npc)
         local ok, err = pcall(function()
             local list = require(ReplicatedStorage:FindFirstChild("DialoguesList"))
@@ -34673,21 +34693,18 @@ end
                 end
             end
             if data == nil then error("khong co hoi thoai ten " .. npc.Name) end
+            -- Update 31 không còn hàm Start: tự gọi hàm mới làm game kẹt "already an active dialogue", nên để nút Interact mở
+            local mt = getmetatable(ctl)
+            local box = type(mt) == "table" and type(mt.__index) == "table" and mt.__index or {}
+            if type(rawget(ctl, "Start") or box.Start) ~= "function" then S.noStart = true return end
             S.DumpDialogue(name, data)
             task.spawn(function()
-                -- Update 31 đổi tên hàm "Start" thành "start"
-                local old = rawget(ctl, "Start") or (type(getmetatable(ctl)) == "table" and type(getmetatable(ctl).__index) == "table" and getmetatable(ctl).__index.Start)
-                local ok2, err2 = pcall(function()
-                    if old then ctl:Start(data) else ctl.start(data) end
-                end)
-                if not old and not S.Dialogue() then
-                    task.wait(0.8)
-                    if not S.Dialogue() then ok2, err2 = pcall(function() ctl:start(data) end) end
-                end
+                local ok2, err2 = pcall(function() ctl:Start(data) end)
                 if not ok2 then S.Log("Mo hoi thoai loi: " .. tostring(err2)) end
             end)
         end)
         if not ok then S.Log("Khong mo thang duoc hoi thoai: " .. tostring(err)) return false end
+        if S.noStart then return S.Dialogue() ~= nil end
         local by = tick() + 2.5
         while not S.Dialogue() and tick() < by do task.wait(0.1) end
         return S.Dialogue() ~= nil
@@ -35098,30 +35115,53 @@ end
             end
         end
         S.needNear = nil
-        for n, t in ipairs(tries) do
+        local function spend(t)
             local f0, v0 = S.Frags(), S.Valor() or 0
             local out = S.Sub("SpendPoint", unpack(forms[t[2]](t[1])))
-            local good = out and out[1] == true
-            local by = tick() + ((good or not out) and 2 or 0.15)
+            local by = tick() + (((out and out[1] == true) or not out) and 2 or 0.15)
             repeat task.wait(0.1) until S.Frags() < f0 or tick() >= by
             local paid = f0 - S.Frags()
             if paid > 0 then
                 S.st.spendId[k.key], S.st.spendForm = t[1], t[2]
                 S.Save()
                 S.Log(string.format("Nang bang lenh thang DUOC: %s kieu %d, tru %d fragment (gia %d), valor %d -> %s", t[1], t[2], paid, cost, v0, tostring(S.Valor())))
-                return "upgraded"
+                return true
             end
-            local why = out and string.lower(S.Show(out[2])) or ""
+            return false, out, out and string.lower(S.Show(out[2])) or ""
+        end
+        local function mustVisit(why)
+            for _, w in ipairs({ "talk", "near", "far", "npc", "teacher", "distance", "range", "close" }) do
+                if why:find(w, 1, true) then return true end
+            end
+            return false
+        end
+        for _, t in ipairs(tries) do
+            local done, out, why = spend(t)
+            if done then return "upgraded" end
             local wrong = why == "" or why == "nil" or why:find("unknown", 1, true) or why:find("bad request", 1, true) or why:find("invalid", 1, true)
             if out and not wrong then
                 -- Server nhận ra kỹ năng nhưng chưa cho nâng: nhớ mã đúng, khỏi thử kiểu khác
                 S.st.spendId[k.key], S.st.spendForm = t[1], t[2]
                 S.Save()
-                S.Log("Lenh nang dung ma " .. t[1] .. " nhung server tu choi: " .. why)
-                for _, w in ipairs({ "near", "far", "npc", "teacher", "distance", "range", "close" }) do
-                    if why:find(w, 1, true) then S.needNear = true return nil end
+                if not mustVisit(why) then
+                    S.Log("Lenh nang dung ma " .. t[1] .. " nhung server tu choi: " .. why)
+                    return "chua du cap nghe"
                 end
-                return "chua du cap nghe"
+                -- "Talk to the Shipwright Teacher": báo cho server là đang nói chuyện với thầy (việc nút "Teach me" vẫn làm) rồi gửi lại
+                for _, args in ipairs({ { "Shipwright" }, {}, { "Shipwright Teacher" } }) do
+                    S.Sub("Teacher", "Shipwright")
+                    S.Sub("OpenNpc", unpack(args))
+                    task.wait(0.3)
+                    done, out, why = spend(t)
+                    if done then return "upgraded" end
+                    if out and not mustVisit(why) then
+                        S.Log("Da mo duoc thay nhung chua nang duoc: " .. why)
+                        return "chua du cap nghe"
+                    end
+                end
+                S.Log("Server van doi noi chuyen voi thay: " .. why)
+                S.needNear = true
+                return nil
             end
         end
         return nil
@@ -35132,6 +35172,7 @@ end
         if getgenv().DojoDirectSkill == false then return nil end
         local ok, real = pcall(S.DirectReal, goal)
         if not ok then S.Log("Lenh thang loi: " .. tostring(real)) elseif real then return real end
+        if goal == "upgrade" and S.needNear then return nil end
         if goal == "learn" then
             local left = S.AskQuiet()
             if not S.st.quest then
@@ -35235,7 +35276,8 @@ end
     -- Tới gặp thầy dạy, nói chuyện theo mục tiêu. Trả về: "no_npc" / "no_dialogue" / toàn bộ lời thoại
     function S.Talk(goal)
         S.picked = {}
-        local far = goal ~= "galleon" and (S.Direct(goal) or S.FarTalk(goal))
+        local far = goal ~= "galleon" and S.Direct(goal)
+        if not far and goal ~= "galleon" and not S.noStart and not S.needNear then far = S.FarTalk(goal) end
         if far then return far end
         if goal ~= "galleon" then
             S.Spy(true)
@@ -35289,7 +35331,9 @@ end
         local openBy = tick() + 12
         S.Cover(false)
         if not S.Dialogue() then S.StartDialogue(npc) end
+        local freeAt = tick()
         while not S.Dialogue() and tick() < openBy do
+            if tick() >= freeAt then freeAt = tick() + 4 S.FreeDialogue() end
             for _, d in ipairs(npc:GetDescendants()) do
                 if d:IsA("ProximityPrompt") and fireproximityprompt then pcall(fireproximityprompt, d) end
                 if d:IsA("ClickDetector") and fireclickdetector then pcall(fireclickdetector, d) end
