@@ -35708,6 +35708,117 @@ end
         return hits
     end
 
+    -- ---------- GÕ BÚA ----------
+    -- Không chắc bản game này nhận kiểu gõ nào: thử từng kiểu, đo máu thuyền thật sự tăng rồi dùng kiểu nhanh nhất
+    S.swing = { stat = {}, dry = 0, turn = 0 }
+    S.WAYS = {
+        -- Kích hoạt búa như bấm đánh thường
+        { "kich hoat", function(h)
+            if not h:IsA("Tool") then return end
+            h:Activate()
+            task.wait(0.1)
+            pcall(function() h:Deactivate() end)
+        end },
+        -- Chạm màn hình rồi nhả
+        { "cham", function() S.Tap(0.1) end },
+        { "giu 0.8s", function() S.Tap(0.8) end },
+        -- Lệnh của bản game cũ
+        { "lenh M1Down", function(h)
+            local up, dn = h:FindFirstChild("M1UP"), h:FindFirstChild("M1Down")
+            if not dn or not dn:IsA("RemoteEvent") then return end
+            dn:FireServer("Default")
+            task.wait(0.15)
+            if up and up:IsA("RemoteEvent") then up:FireServer("Default") end
+        end },
+    }
+    function S.Tap(hold)
+        local vp = Workspace.CurrentCamera.ViewportSize
+        local x, y = vp.X * 0.62, vp.Y * 0.4
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(hold)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end
+
+    -- Gõ một nhát. Trả về 1 nếu máu thuyền tăng
+    function S.Swing(hammer, shipHp)
+        local W = S.swing
+        local pick = W.best
+        if not pick then
+            W.turn = W.turn % #S.WAYS + 1
+            pick = W.turn
+        end
+        local st = W.stat[pick] or { n = 0, hit = 0, sec = 0 }
+        W.stat[pick] = st
+        local from, last, up = tick(), shipHp(), 0
+        pcall(S.WAYS[pick][2], hammer)
+        -- Chờ tới khi lên máu, tối đa 1,8 giây (thuyền đang bị bắn thì máu vừa tăng vừa giảm, nên chỉ đếm lúc tăng)
+        repeat
+            task.wait(0.05)
+            local now = shipHp()
+            if now > last then up = up + now - last end
+            last = now
+        until up > 0 or tick() - from > 1.8
+        st.n, st.hit, st.sec = st.n + 1, st.hit + (up > 0 and 1 or 0), st.sec + tick() - from
+        W.dry = up > 0 and 0 or W.dry + 1
+        if W.best then
+            -- Kiểu đang dùng trượt 4 lần liền: thử lại từ đầu
+            if W.dry >= 4 then W.best, W.stat = nil, {} end
+        elseif up > 0 and st.hit >= 1 then
+            local best, rate
+            for i, x in pairs(W.stat) do
+                local v = x.hit / math.max(x.sec, 0.1)
+                if x.hit > 0 and (not rate or v > rate) then best, rate = i, v end
+            end
+            W.best = best
+            S.Log(string.format("Kieu go bua dung duoc: %s (+%d mau, %.1f giay/nhat)", S.WAYS[best][1], up, W.stat[best].sec / W.stat[best].n))
+        end
+        return up > 0 and 1 or 0
+    end
+
+    -- Có thứ đang đánh thuyền / đánh mình không: trả về tên, nil = yên
+    function S.Threat(at)
+        if S.ShipNear(at, 650) then return "co tau dich" end
+        for _, m in ipairs((Workspace:FindFirstChild("Enemies") or Workspace):GetChildren()) do
+            local h, hrp = m:FindFirstChildOfClass("Humanoid"), m:FindFirstChild("HumanoidRootPart")
+            if h and hrp and h.Health > 0 and BoatDrive.SmallSeaMob(m) and (hrp.Position - at).Magnitude < 260 then return "co ca" end
+        end
+        return nil
+    end
+
+    -- Mình yếu máu mà quanh thuyền có địch: rời ghế, bay lên cao chờ hồi máu rồi mới xuống
+    function S.HealUp(boat, seat, stopFn)
+        local fromAt = tick()
+        S.Log("Yeu mau, quanh thuyen co dich -> bay len cao hoi mau")
+        BoatDrive.WatchSink()
+        BoatDrive.Stop()
+        BoatDrive.parkedAt = seat.Position
+        local by = tick() + 1.5
+        repeat
+            local h = Humanoid()
+            if not h or not BoatLearn.Seated(h, seat) then break end
+            h.Sit = false
+            h:ChangeState(Enum.HumanoidStateType.Jumping)
+            task.wait(0.05)
+        until tick() >= by
+        local checkAt = 0
+        while tick() - fromAt < 45 do
+            local h, root = Humanoid(), HumanoidRootPart()
+            if not h or not root or h.Health <= 0 or h.Health / math.max(h.MaxHealth, 1) > 0.8 then break end
+            local at = seat.Parent and seat.Position or BoatDrive.parkedAt
+            BoatDrive.parkedAt = at
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(at.X, math.max(at.Y, 0) + 380, at.Z)
+            if tick() - checkAt > 1 then
+                checkAt = tick()
+                SetDojoStatus(string.format("💤 Bay cao hồi máu (%d%%)...", h.Health / math.max(h.MaxHealth, 1) * 100))
+                if type(stopFn) == "function" and stopFn() == true then break end
+            end
+            task.wait()
+        end
+        if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
+        return true
+    end
+
     -- Sửa bằng búa của game: rời lái, đứng trên thuyền, xin búa rồi gõ tới khi đầy / hết ván
     function S.NetRepair(boat, seat, hp, max, stopFn)
         BoatDrive.WatchSink()
@@ -35789,14 +35900,18 @@ end
         local lifting, lifts, liftAt = false, 0, tick()
         task.spawn(function() while holding do if not lifting then stand() end task.wait() end end)
         local start, best, gainAt, miss, checkAt = shipHp(), shipHp(), tick(), 0, 0
-        local known, hammerAt = nil, nil
-        while tick() - fromAt < 60 and seat.Parent do
+        local swings = 0
+        S.swing.dry = 0
+        while tick() - fromAt < 150 and seat.Parent do
             local h, now = Humanoid(), shipHp()
             if not h or h.Health <= 0 or now <= 0 or now >= max * 0.995 then break end
             if now > best then best, gainAt = now, tick() end
-            if tick() - gainAt > 26 then break end
-            if tick() - checkAt > 1.5 then
+            if tick() - gainAt > 30 then break end
+            if tick() - checkAt > 0.7 then
                 checkAt = tick()
+                -- Đang sửa mà bị đánh: dừng ngay, đừng đứng chịu trận
+                local why = S.Threat(seat.Position) or (h.Health / math.max(h.MaxHealth, 1) < 0.45 and "minh yeu mau")
+                if why then S.Log("Dang sua thi " .. why .. " -> dung sua") S.hurry = tick() break end
                 if BoatDrive.BigNear(seat.Position) or BoatDrive.Lost(boat, fromAt) or (type(stopFn) == "function" and stopFn() == true) then break end
                 SetDojoStatus(string.format("🔨 Đang gõ búa sửa thuyền (%d/%d, còn %d ván)...", now, max, S.Planks(false)))
                 if (S.plankN or 0) < 1 + S.Keep() then break end
@@ -35816,29 +35931,10 @@ end
                 if miss >= 3 then break end
             else
                 miss = 0
-                local up, dn = hammer:FindFirstChild("M1UP"), hammer:FindFirstChild("M1Down")
-                local direct = dn ~= nil and dn:IsA("RemoteEvent")
-                if direct and not (best <= start and tick() - (hammerAt or tick()) > 7) then
-                    hammerAt = hammerAt or tick()
-                    if up then
-                        up:Destroy()
-                    elseif not hammer:GetAttribute("Repairing") then
-                        pcall(function() dn:FireServer("Default") end)
-                    end
-                else
-                    -- Búa kiểu mới (hoặc gõ thẳng không lên máu): gõ như người chơi, giữ rồi nhả đúng lúc thanh chạy vào ô xanh
-                    if not known then
-                        known = {}
-                        for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
-                            if o:IsA("GuiObject") and S.Shown(o) then known[o] = true end
-                        end
-                    end
-                    if hammer:IsA("Tool") then pcall(function() hammer:Activate() end) end
-                    local hits = S.Minigame(tick(), known)
-                    if not S.gameSaid then S.gameSaid = true S.Log("Go bua kieu tro canh: " .. hits .. " lan") end
-                end
+                swings = swings + S.Swing(hammer, shipHp)
+                if S.swing.dry >= 14 then S.Log("Go bua 14 lan khong len mau") break end
             end
-            task.wait(0.4)
+            task.wait(0.05)
         end
         holding = false
         noSeat(false)
@@ -35846,10 +35942,11 @@ end
         if me then pcall(function() me:UnequipTools() end) end
         S.plankAt = 0
         local after = shipHp()
-        S.Log(string.format("Sua thuyen bang bua: %d -> %d/%d trong %d giay, con %d van%s", start, after, max, tick() - fromAt, S.Planks(true),
+        S.Log(string.format("Sua thuyen bang bua: %d -> %d/%d trong %d giay (%d lan len mau), con %d van%s", start, after, max, tick() - fromAt, swings, S.Planks(true),
             miss >= 3 and " (khong xin duoc bua)" or ""))
-        if after > start then
-            S.repairs, S.netBad, S.badRepair = S.repairs + 1, 0, 0
+        if after > start or swings > 0 or tick() - (S.hurry or -99) < 5 then
+            if swings > 0 then S.repairs = S.repairs + 1 end
+            S.netBad, S.badRepair = 0, 0
             S.repairAfter = tick() + 3
         else
             if miss >= 3 then S.netBad = (S.netBad or 0) + 1 end
@@ -35947,11 +36044,23 @@ end
             end
             return false
         end
-        -- Vừa bỏ chạy khỏi tàu địch: ra xa đã, tối đa 40 giây
-        if tick() - (S.fleeAt or -99) < 40 and S.ShipNear(seat.Position, 700) then
-            S.repairAfter = tick() + 2
+        -- Quanh thuyền còn tàu địch / cá: chưa sửa. Đủ máu thì đánh cá hoặc chạy tiếp, yếu máu thì bay lên hồi trước
+        local threat, me = S.Threat(seat.Position), Humanoid()
+        local weak = me and me.Health / math.max(me.MaxHealth, 1) < 0.5
+        if threat then
+            if weak and threat == "co ca" then return S.HealUp(boat, seat, stopFn) end
+            if threat == "co ca" then
+                local fought = BoatDrive.Fight(boat, seat, stopFn)
+                if fought then return true end
+            elseif S.HuntBig(boat, seat, stopFn) then
+                -- Tàu địch bám theo thì phải đánh chìm nó mới sửa được, kể cả khi đã đủ Valor
+                return true
+            end
+            if tick() - (S.threatSaid or -99) > 20 then S.threatSaid = tick() S.Log("Chua sua: " .. threat .. " o gan") end
+            S.repairAfter = tick() + 1.5
             return false
         end
+        if weak and me.Health / math.max(me.MaxHealth, 1) < 0.3 then return S.HealUp(boat, seat, stopFn) end
         -- Terrorshark / Sea Beast ở gần thì chạy trước, xa rồi mới sửa
         if BoatDrive.BigNear(seat.Position) then
             S.repairAfter = tick() + 4
@@ -37284,13 +37393,24 @@ end
 
     -- ---------- ĐI BIỂN KIẾM VALOR / KINH NGHIỆM / 20 CÁ MẬP ----------
     -- Máu của tàu địch / Sea Beast. Update 31: tàu ghi máu ở số tên "Humanoid" (giống thuyền mình), bản cũ là "Health"
+    S.hadHp = setmetatable({}, { __mode = "k" })
     function S.BigHp(m)
+        local n = S.RawHp(m)
+        if n > 1 then S.hadHp[m] = true end
+        return n
+    end
+    function S.RawHp(m)
+        local zero = false
         for _, name in ipairs({ "Health", "Humanoid", "HP" }) do
             local v = m:FindFirstChild(name)
-            if v and v:IsA("ValueBase") and tonumber(v.Value) then return tonumber(v.Value) end
+            local n = v and v:IsA("ValueBase") and tonumber(v.Value)
+            if n and n > 0 then return n end
+            zero = zero or n == 0
         end
         local h = m:FindFirstChildOfClass("Humanoid")
         if h then return h.Health end
+        -- Đã từng thấy số máu thật mà giờ về 0: chìm rồi
+        if zero and S.hadHp[m] then return 0 end
         local a = tonumber(m:GetAttribute("Health") or m:GetAttribute("HP") or m:GetAttribute("ShipHealth"))
         if a then return a end
         -- Không có số máu ở chỗ quen thuộc: đọc chữ "30,061/35,000" trên đầu tàu
@@ -37338,6 +37458,9 @@ end
                 if low:find(w, 1, true) then yes = true break end
             end
             yes = yes or m:FindFirstChild("VehicleSeat", true) ~= nil or m:FindFirstChild("Engine", true) ~= nil
+            -- Tàu của Update 31 ghi máu bằng số tên "Humanoid"
+            local v = not yes and m.Parent and m.Parent.Name ~= "SeaBeasts" and m:FindFirstChild("Humanoid")
+            yes = yes or (v and v:IsA("ValueBase")) or false
         end
         S.shipSeen[m] = { yes, tick() }
         return yes
@@ -37359,6 +37482,45 @@ end
         S.boxes = list
         return list
     end
+    -- Tàu của máy (không phải thuyền người chơi). Thư mục lạ: phải vô chủ và có lính hoặc mang tên tàu cướp
+    function S.EnemyShip(m, box)
+        if m == BoatDrive.boat or not S.IsShip(m) then return false end
+        if box == "Enemies" or box == "SeaBeasts" then return true end
+        if BoatLearn.Owner(m) ~= nil then return false end
+        local low = string.lower(m.Name)
+        return low:find("brigade", 1, true) ~= nil or low:find("ghost", 1, true) ~= nil or low:find("fishboat", 1, true) ~= nil
+            or m:FindFirstChildWhichIsA("Humanoid", true) ~= nil
+    end
+
+    -- Ghi cấu tạo mỗi loại tàu một lần để biết đánh vào đâu
+    function S.DumpShip(m)
+        S.shipDump = S.shipDump or {}
+        if S.shipDump[m.Name] then return end
+        S.shipDump[m.Name] = true
+        local out = {}
+        for _, c in ipairs(m:GetChildren()) do
+            if #out < 22 then out[#out + 1] = c.Name .. ":" .. c.ClassName .. (c:IsA("ValueBase") and "=" .. tostring(c.Value) or "") end
+        end
+        S.Log("Cau tao tau " .. m:GetFullName() .. ": " .. table.concat(out, ", "))
+    end
+
+    -- Các chỗ trên tàu có thể nhận đòn: đánh một chỗ không mất máu thì đổi chỗ khác
+    function S.HitSpots(m)
+        local list, seen = {}, {}
+        local function add(p)
+            if p and p:IsA("BasePart") and not seen[p] then seen[p] = true list[#list + 1] = p end
+        end
+        add(S.BigPart(m))
+        for _, name in ipairs({ "Engine", "VehicleSeat", "HumanoidRootPart", "Hitbox", "Hull" }) do add(m:FindFirstChild(name)) end
+        add(m.PrimaryPart)
+        local big
+        for _, p in ipairs(m:GetDescendants()) do
+            if p:IsA("BasePart") and (not big or p.Size.Magnitude > big.Size.Magnitude) then big = p end
+        end
+        add(big)
+        return list
+    end
+
     -- Tàu cướp / tàu ma / Sea Beast gần nhất còn đánh được
     function S.BigTarget(at)
         local best, bestD, kind
@@ -37367,11 +37529,7 @@ end
             for _, m in ipairs(folder:GetChildren()) do
                 if m:IsA("Model") and tick() >= (S.bigSkip[m] or 0) then
                     local low = string.lower(m.Name)
-                    local ship = getgenv().DojoValorShip ~= false and m ~= BoatDrive.boat and S.IsShip(m)
-                    -- Thư mục Boats có cả thuyền người chơi: chỉ đánh tàu không có chủ mà có lính trên tàu
-                    if ship and name ~= "Enemies" and name ~= "SeaBeasts" then
-                        ship = BoatLearn.Owner(m) == nil and m:FindFirstChildWhichIsA("Humanoid", true) ~= nil
-                    end
+                    local ship = getgenv().DojoValorShip ~= false and S.EnemyShip(m, name)
                     local beast = not ship and name == "SeaBeasts" and not low:find("leviathan", 1, true) and not low:find("terror", 1, true)
                         and getgenv().DojoValorBeast ~= false
                     if (beast or ship) and S.BigHp(m) > 0 then
@@ -37388,12 +37546,10 @@ end
 
     function S.ShipNear(at, range)
         for _, folder in ipairs(S.Boxes()) do
-            if folder.Name ~= "Boats" then
-                for _, m in ipairs(folder:GetChildren()) do
-                    if m:IsA("Model") and m ~= BoatDrive.boat and S.IsShip(m) and S.BigHp(m) > 0 then
-                        local p = S.BigPart(m)
-                        if p and (p.Position - at).Magnitude < range then return true end
-                    end
+            for _, m in ipairs(folder:GetChildren()) do
+                if m:IsA("Model") and S.EnemyShip(m, folder.Name) and S.BigHp(m) > 0 then
+                    local p = S.BigPart(m)
+                    if p and (p.Position - at).Magnitude < range then return true end
                 end
             end
         end
@@ -37509,11 +37665,14 @@ end
         local m, kind = S.BigTarget(seat.Position)
         if not m then return false end
         S.Log(string.format("Gap %s (%s), mau %d -> danh lay Valor", m.Name, kind, S.BigHp(m)))
+        if kind ~= "Sea Beast" then pcall(S.DumpShip, m) end
         local _, boatMax = S.ShipBar()
+        -- Tàu địch đuổi theo bắn tới chìm nên bỏ chạy không ăn thua: thuyền yếu máu vẫn đánh. Muốn chạy thì đặt getgenv().DojoFleeAt = 0.4
         local function boatLow()
+            if not tonumber(getgenv().DojoFleeAt) then return false end
             local v = boat:FindFirstChild("Humanoid")
             local hp = v and v:IsA("ValueBase") and tonumber(v.Value)
-            return hp ~= nil and boatMax ~= nil and hp > 0 and hp / boatMax < (tonumber(getgenv().DojoFleeAt) or 0.4)
+            return hp ~= nil and boatMax ~= nil and hp > 0 and hp / boatMax < tonumber(getgenv().DojoFleeAt)
         end
         -- Thuyền mình còn quá ít máu: đừng gây sự với tàu, sửa đã. Sea Beast thì phải hạ, chạy nó vẫn theo đánh thuyền
         if kind ~= "Sea Beast" and boatLow() then S.bigAfter = tick() + 5 return false end
@@ -37538,6 +37697,7 @@ end
         local fromAt2 = fromAt -- lúc bắt đầu đánh con hiện tại
         local function hp0() return S.BigHp(m) / math.max(max0, 1) end
         local downed, around, aroundAt = 0, {}, 0
+        local spots, spotN, spotAt, goodSpot = nil, 1, tick(), false
         -- Đang yếu máu (nhiều con đánh cùng lúc): vẫn rời thuyền, bay lên cao hồi máu trước rồi mới lao vào
         if me.Health / math.max(me.MaxHealth, 1) < 0.5 then restFrom = tick() end
         -- Hạ xong một con mà quanh đó còn con khác: đánh tiếp luôn, khỏi quay về thuyền
@@ -37554,6 +37714,8 @@ end
             m, kind = n, k
             heights, hi = k == "Sea Beast" and { 60, 85, 40 } or { 28, 45, 14 }, 1
             fromAt2, max0, low, hitAt, turnAt = tick(), S.BigHp(m), S.BigHp(m), tick(), tick()
+            spots, spotN, spotAt, goodSpot = nil, 1, tick(), false
+            if k ~= "Sea Beast" then pcall(S.DumpShip, m) end
             S.Log(string.format("Danh tiep %s (%s), mau %d", m.Name, kind, max0))
             return true
         end
@@ -37564,6 +37726,18 @@ end
             while (m.Parent and S.BigHp(m) > 0) or nextOne() do
                 local now, h, root, part = tick(), Humanoid(), HumanoidRootPart(), S.BigPart(m)
                 if not h or not root or h.Health <= 0 then why = "minh chet" break end
+                if kind ~= "Sea Beast" then
+                    -- Đánh 5 giây tàu không mất máu: đổi chỗ đánh
+                    if not spots then
+                        local got, list = pcall(S.HitSpots, m)
+                        spots = got and list or { part }
+                    end
+                    if not goodSpot and #spots > 1 and now - spotAt > 5 then
+                        spotN, spotAt = spotN % #spots + 1, now
+                        S.Log("Tau chua mat mau -> danh vao " .. spots[spotN].Name)
+                    end
+                    if spots[spotN] and spots[spotN].Parent then part = spots[spotN] end
+                end
                 if not part then break end
                 if now - fromAt2 > 200 then why = "qua 200 giay" break end
                 -- Mấy con đứng sát nhau thì đòn đánh trúng cả cụm
@@ -37584,8 +37758,11 @@ end
                     if kind ~= "Sea Beast" and boatLow() and hp0() > 0.25 then why = "thuyen minh sap chim" S.fleeAt = tick() break end
                 end
                 local hp, pct = S.BigHp(m), h.Health / math.max(h.MaxHealth, 1)
-                if hp < low - 1 then low, hitAt, turnAt = hp, now, now end
-                if CombatState.NetStalled or restFrom then hitAt, turnAt = now, now end
+                if hp < low - 1 then
+                    if not goodSpot and kind ~= "Sea Beast" then S.Log(string.format("Tau mat mau khi danh vao %s (%d -> %d)", part.Name, low, hp)) end
+                    low, hitAt, turnAt, goodSpot = hp, now, now, true
+                end
+                if CombatState.NetStalled or restFrom then hitAt, turnAt, spotAt = now, now, now end
                 if now - hitAt > 35 then why = "35 giay khong mat mau" break end
                 -- Đánh 9 giây không ăn thì đổi độ cao
                 if now - turnAt > 9 then hi, turnAt = hi % #heights + 1, now end
