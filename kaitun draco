@@ -35741,20 +35741,61 @@ end
         return getgenv().DojoRepairBoat == true or S.Next() ~= nil
     end
 
-    -- Vùng biển có sét (cấp 6): không sửa ở đó. Đổi cấp cao nhất được sửa: getgenv().DojoRepairMaxSea
+    -- Tên vùng game vừa hiện giữa màn hình: "<Sea>", "<Rough Sea>"... Vùng có sét là "<Rough Sea>", không phải cả biển cấp 6
+    function S.WatchPlace()
+        if S.placeLabel and S.placeLabel.Parent then return end
+        if tick() - (S.placeScanAt or -9) < 3 then return end
+        S.placeScanAt = tick()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        for _, l in ipairs(pg and pg:GetDescendants() or {}) do
+            if l:IsA("TextLabel") then
+                local name = tostring(l.Text):match("^%s*<([%a%s'%-]+)>%s*$")
+                if name and S.Shown(l) then
+                    S.placeLabel = l
+                    local function read()
+                        local now = tostring(l.Text):match("^%s*<([%a%s'%-]+)>%s*$")
+                        if now then S.place, S.placeAt = string.lower(now), tick() end
+                    end
+                    read()
+                    l:GetPropertyChangedSignal("Text"):Connect(read)
+                    return
+                end
+            end
+        end
+    end
+
+    -- Đang ở vùng có sét (Rough Sea) không
+    function S.Rough(at)
+        local wo = Workspace:FindFirstChild("_WorldOrigin")
+        local locs = wo and wo:FindFirstChild("Locations")
+        for _, p in ipairs(locs and locs:GetChildren() or {}) do
+            if string.lower(p.Name):find("rough", 1, true) and p:IsA("BasePart") then
+                local mesh = p:FindFirstChildWhichIsA("SpecialMesh")
+                local wide = math.max(p.Size.X, p.Size.Z) * (mesh and math.max(mesh.Scale.X, mesh.Scale.Z, 1) or 1) / 2
+                if wide < 60 then wide = 1200 end
+                if Vector3.new(p.Position.X - at.X, 0, p.Position.Z - at.Z).Magnitude < wide + 100 then return true end
+            end
+        end
+        -- Vào vùng nào game báo tên vùng đó; quá 3 phút không báo lại thì coi như đã qua
+        return S.place ~= nil and S.place:find("rough", 1, true) ~= nil and tick() - (S.placeAt or -999) < 180
+    end
+
+    -- Có phải chỗ không được sửa không. Muốn cấm sửa từ cấp biển nào trở lên: getgenv().DojoRepairMaxSea = 5
     function S.Storm(at)
-        local top = tonumber(getgenv().DojoRepairMaxSea) or 5
+        if S.Rough(at) then return true, true end
+        local top = tonumber(getgenv().DojoRepairMaxSea) or 6
+        if top >= 6 then return false end
         local sea = SailPath.Sea()
         if sea then return sea > top end
-        -- Không đọc được cấp biển: đoán theo khoảng cách tới Tiki
         local home = getgenv().DojoBoatDealerPos
-        return home ~= nil and top < 6 and Vector3.new(at.X - home.Position.X, 0, at.Z - home.Position.Z).Magnitude > (SailPath.seaDist[top] or 23000)
+        return home ~= nil and Vector3.new(at.X - home.Position.X, 0, at.Z - home.Position.Z).Magnitude > (SailPath.seaDist[top] or 23000)
     end
 
     function S.OnBoat(boat, seat, stopFn)
         local running = CombatState.FixRun
         CombatState.FixRun = nil
         if not S.WantRepair() then return false end
+        pcall(S.WatchPlace)
         if getgenv().AutoShipwright ~= true or not S.st.owned or tick() < (S.repairAfter or 0) then return false end
         local hp, max, bar = S.ShipBar()
         if not hp or max <= 0 then return false end
@@ -35764,7 +35805,16 @@ end
             S.repairAfter = tick() + 30
             return false
         end
-        if S.Storm(seat.Position) then
+        local storm, rough = S.Storm(seat.Position)
+        if rough then
+            -- Vùng có sét chỉ là một khoảng: cứ chạy tiếp, ra khỏi đó là sửa
+            if tick() - (S.roughSaid or -99) > 20 then
+                S.roughSaid = tick()
+                S.Log(string.format("Thuyen con %d/%d, dang o Rough Sea (co set) -> ra khoi roi sua", hp, max))
+            end
+            return false
+        end
+        if storm then
             -- Đang ở vùng có sét: chạy tiếp. Còn 50% máu thì quay về biển 5 sửa cho đầy rồi mới ra lại (tắt: getgenv().DojoRepairReturn = false)
             if getgenv().DojoRepairReturn ~= false and (running or hp / max <= 0.5) then
                 CombatState.FixRun = true
@@ -37111,7 +37161,26 @@ end
         end
         local h = m:FindFirstChildOfClass("Humanoid")
         if h then return h.Health end
-        return tonumber(m:GetAttribute("Health") or m:GetAttribute("HP")) or 0
+        local a = tonumber(m:GetAttribute("Health") or m:GetAttribute("HP") or m:GetAttribute("ShipHealth"))
+        if a then return a end
+        -- Không có số máu ở chỗ quen thuộc: đọc chữ "30,061/35,000" trên đầu tàu
+        S.hpText = S.hpText or setmetatable({}, { __mode = "k" })
+        local l = S.hpText[m]
+        if not l or not l.Parent then
+            l = nil
+            for _, d in ipairs(m:GetDescendants()) do
+                if d:IsA("TextLabel") and tostring(d.Text):gsub(",", ""):match("%d+%s*/%s*%d+") then
+                    -- Bỏ thanh máu của lính đứng trên tàu
+                    local own = d:FindFirstAncestorWhichIsA("Model")
+                    if own == m or not (own and own:FindFirstChildOfClass("Humanoid")) then l = d break end
+                end
+            end
+            S.hpText[m] = l
+        end
+        local n = l and tostring(l.Text):gsub(",", ""):match("(%d+)%s*/%s*%d+")
+        if n then return tonumber(n) end
+        -- Tàu chắc chắn là tàu mà không thấy máu ở đâu: vẫn đánh, 35 giây không ăn thua thì bỏ
+        return S.shipSeen[m] and S.shipSeen[m][1] and 1 or 0
     end
 
     function S.BigPart(m)
@@ -37133,7 +37202,7 @@ end
         local c = S.shipSeen[m]
         if c and (c[1] or tick() - c[2] < 3) then return c[1] end
         local yes = false
-        if m:IsA("Model") and not m:FindFirstChildOfClass("Humanoid") then
+        if m:IsA("Model") then
             local low = string.lower(m.Name)
             for _, w in ipairs({ "brigade", "fishboat", "fish boat", "ghost ship", "ghostship", "haunted ship", "pirateship", "pirate ship", "sloop" }) do
                 if low:find(w, 1, true) then yes = true break end
@@ -37144,18 +37213,33 @@ end
         return yes
     end
 
-    S.BIG_BOX = { "Enemies", "SeaBeasts", "SeaEvents", "Boats" }
+    -- Mọi chỗ game có thể để tàu địch (Update 31 đổi chỗ thì vẫn tìm ra), 2 giây lập danh sách một lần
+    S.SKIP_BOX = { Map = true, Characters = true, NPCs = true, _WorldOrigin = true, Terrain = true, Camera = true }
+    function S.Boxes()
+        if S.boxes and tick() - S.boxAt < 2 then return S.boxes end
+        S.boxAt = tick()
+        local list = {}
+        for _, name in ipairs({ "Enemies", "SeaBeasts" }) do
+            list[#list + 1] = Workspace:FindFirstChild(name)
+        end
+        for _, o in ipairs(Workspace:GetChildren()) do
+            if o:IsA("Folder") and o.Name ~= "Enemies" and o.Name ~= "SeaBeasts" and not S.SKIP_BOX[o.Name] then list[#list + 1] = o end
+        end
+        list[#list + 1] = Workspace
+        S.boxes = list
+        return list
+    end
     -- Tàu cướp / tàu ma / Sea Beast gần nhất còn đánh được
     function S.BigTarget(at)
         local best, bestD, kind
-        for _, name in ipairs(S.BIG_BOX) do
-            local folder = Workspace:FindFirstChild(name)
-            for _, m in ipairs(folder and folder:GetChildren() or {}) do
-                if tick() >= (S.bigSkip[m] or 0) then
+        for _, folder in ipairs(S.Boxes()) do
+            local name = folder == Workspace and "Workspace" or folder.Name
+            for _, m in ipairs(folder:GetChildren()) do
+                if m:IsA("Model") and tick() >= (S.bigSkip[m] or 0) then
                     local low = string.lower(m.Name)
                     local ship = getgenv().DojoValorShip ~= false and m ~= BoatDrive.boat and S.IsShip(m)
                     -- Thư mục Boats có cả thuyền người chơi: chỉ đánh tàu không có chủ mà có lính trên tàu
-                    if ship and name == "Boats" then
+                    if ship and name ~= "Enemies" and name ~= "SeaBeasts" then
                         ship = BoatLearn.Owner(m) == nil and m:FindFirstChildWhichIsA("Humanoid", true) ~= nil
                     end
                     local beast = not ship and name == "SeaBeasts" and not low:find("leviathan", 1, true) and not low:find("terror", 1, true)
@@ -37179,11 +37263,11 @@ end
         local out = {}
         local function look(box, where)
             for _, m in ipairs(box:GetChildren()) do
-                if #out < 14 and m:IsA("Model") and m ~= BoatDrive.boat and m ~= LocalPlayer.Character and not m:FindFirstChildOfClass("Humanoid") then
+                if #out < 14 and m:IsA("Model") and m ~= BoatDrive.boat and m ~= LocalPlayer.Character then
                     local p = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
                     local d = p and (p.Position - at).Magnitude
-                    if d and d < 700 and m:FindFirstChildWhichIsA("Humanoid", true) then
-                        out[#out + 1] = string.format("%s/%s cach %d mau %s", where, m.Name, d, tostring(S.BigHp(m)))
+                    if d and d < 700 and (m:FindFirstChildWhichIsA("Humanoid", true) or S.IsShip(m)) then
+                        out[#out + 1] = string.format("%s/%s cach %d mau %s%s", where, m.Name, d, tostring(S.BigHp(m)), S.IsShip(m) and " TAU" or "")
                     end
                 end
             end
