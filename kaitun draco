@@ -2009,7 +2009,49 @@ do
         end)
     end)
 
+    -- Chuyến sang biển 1 hạ Saber Expert (tắt: getgenv().DojoAutoSaber = false). Lưu ra file để qua server mới vẫn nhớ.
+    do
+        local Trip = { file = "kaitun_saber_" .. tostring(LocalPlayer.Name) .. ".txt", state = "", tries = 0, at = 0 }
+        getgenv().DojoSaberTrip = Trip
+        pcall(function()
+            if isfile(Trip.file) then
+                local st, n, at = string.match(readfile(Trip.file), "^(%a+)|(%d+)|(%d+)")
+                if st then Trip.state, Trip.tries, Trip.at = st, tonumber(n), tonumber(at) end
+            end
+        end)
+        function Trip.Save(state, tries)
+            Trip.state, Trip.tries, Trip.at = state, tries or Trip.tries, os.time()
+            pcall(function() writefile(Trip.file, string.format("%s|%d|%d", Trip.state, Trip.tries, Trip.at)) end)
+        end
+        -- Quá 50 phút thì coi như hỏng chuyến, script lại tự về biển 3 như thường
+        function Trip.Active()
+            return Trip.state == "go" and os.time() - Trip.at < 3000
+        end
+        function Trip.Sea()
+            local map = tostring(Workspace:GetAttribute("MAP") or "")
+            local n = string.match(map, "^Sea(%d)")
+            if n then return tonumber(n) end
+            if game.PlaceId == SEA1_PLACE_ID then return 1 elseif game.PlaceId == SEA2_PLACE_ID then return 2 elseif game.PlaceId == SEA3_MAIN_PLACE_ID then return 3 end
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            for _, d in ipairs(pg and pg:GetDescendants() or {}) do
+                if d:IsA("TextLabel") then
+                    n = string.match(tostring(d.Text or ""), "^v%d+%.%d+[%w%.]*%-Sea(%d)")
+                    if n then return tonumber(n) end
+                end
+            end
+            local folder = Workspace:FindFirstChild("Map")
+            if folder and folder:FindFirstChild("Jungle") and folder:FindFirstChild("Desert") then return 1 end
+            return nil
+        end
+        if Trip.Active() then
+            local by = os.clock() + 20
+            while Trip.Sea() == nil and os.clock() < by do task.wait(0.3) end
+        end
+    end
+
     local function DetectNotInMainSea3()
+        local trip = getgenv().DojoSaberTrip
+        if trip.Active() and trip.Sea() == 1 then return false, "Sea1-Saber" end
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
         if pg then
             for _, obj in ipairs(pg:GetDescendants()) do
@@ -38455,7 +38497,14 @@ CombatState.Perk = { belt = "Dojo Belt (Black)", kenTry = 0 }
 function CombatState.Perk.Log(text)
     local P = CombatState.Perk
     print("[DAI-HAKI]", text)
-    P.lines = P.lines or {}
+    if not P.lines then
+        P.lines = {}
+        pcall(function()
+            local old = readfile("kaitun_dai_haki.txt")
+            if #old > 9000 then old = string.sub(old, -9000) end
+            P.lines[1] = old .. "\n----- chay lai -----"
+        end)
+    end
     if #P.lines < 400 then P.lines[#P.lines + 1] = text end
     pcall(function() writefile("kaitun_dai_haki.txt", table.concat(P.lines, "\n")) end)
 end
@@ -38567,6 +38616,27 @@ function CombatState.Perk.Probe()
     end
     if P.entry then P.Log("O kho cua dai: " .. P.Show(P.entry)) end
     pcall(function()
+        local consts, shown = getconstants or debug.getconstants, 0
+        for n, f in ipairs(getgc(false)) do
+            if n % 1500 == 0 then task.wait() end
+            if shown >= 12 then break end
+            if type(f) == "function" and (not islclosure or islclosure(f)) and not (isexecutorclosure and isexecutorclosure(f)) then
+                local ok, cs = pcall(consts, f)
+                local words, hit = {}, false
+                for _, c in pairs(ok and type(cs) == "table" and cs or {}) do
+                    if type(c) == "string" then
+                        if #words < 40 then words[#words + 1] = c end
+                        if c == "LoadItem" or c:find("EquipAccessory", 1, true) or c:find("EquipItem", 1, true) or c:find("LoadAccessory", 1, true) then hit = true end
+                    end
+                end
+                if hit then
+                    shown = shown + 1
+                    P.Log("HAM DEO DO: " .. tostring(debug.info(f, "s")) .. " / " .. tostring(debug.info(f, "n")) .. ": " .. table.concat(words, "|"):sub(1, 500))
+                end
+            end
+        end
+    end)
+    pcall(function()
         for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
             if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) and hot(d.Name) then P.Log("Lenh: " .. d.ClassName .. " " .. d:GetFullName()) end
         end
@@ -38609,23 +38679,43 @@ function CombatState.Perk.Belt()
         P.beltAt = tick() + 180
         return
     end
-    -- Không đọc được "đang đeo" thì chỉ gửi lệnh một lần, gửi lại có thể thành tháo ra
-    if (worn == nil and P.beltSent) or (P.beltTry or 0) >= 6 then P.beltAt = tick() + 180 return end
-    P.beltSent, P.beltTry = true, (P.beltTry or 0) + 1
+    -- Game không nói rõ "từ chối" thì chỉ gửi một lần, gửi lại có thể thành tháo ra
+    if P.beltSent or (P.beltTry or 0) >= 6 then P.beltAt = tick() + 180 return end
+    P.beltTry = (P.beltTry or 0) + 1
+    -- Bản mới có thể gọi đồ bằng mã số thay cho tên: bị từ chối (false) thì thử mã kế tiếp
+    local ways, used = {}, {}
+    local function add(v)
+        if (type(v) == "string" or type(v) == "number") and v ~= "" and not used[v] then
+            used[v] = true
+            ways[#ways + 1] = v
+        end
+    end
+    add(P.belt)
+    pcall(function() add((select(3, ScanControllerItem(P.belt, false)))) end)
+    if type(P.entry) == "table" then
+        for _, f in ipairs({ "ItemId", "Id", "ID", "StorageKey", "UID", "UUID", "Guid" }) do add(P.entry[f]) end
+    end
     local before = P.BodyNames()
-    local ok, res = P.Ask("LoadItem", P.belt)
-    task.wait(2)
-    local _, now = P.BeltState()
-    local fresh = {}
-    for n in pairs(P.BodyNames()) do if not before[n] then fresh[#fresh + 1] = n end end
-    P.Log(string.format("Deo dai den lan %d: %s %s | dang deo: %s | mon moi tren nguoi: %s", P.beltTry, tostring(ok), P.Show(res), tostring(now), table.concat(fresh, ", ")))
-    if now == true or #fresh > 0 then return end
-    pcall(P.Probe)
-    if pcall(P.ViaGui) then
+    for _, way in ipairs(ways) do
+        local ok, res = P.Ask("LoadItem", way)
+        task.wait(1.5)
+        local _, now = P.BeltState()
+        local fresh = {}
+        for n in pairs(P.BodyNames()) do
+            if not before[n] and not n:find("Weapon", 1, true) then fresh[#fresh + 1] = n end
+        end
+        P.Log(string.format("Deo dai den lan %d bang [%s]: %s %s | dang deo: %s | mon moi tren nguoi: %s", P.beltTry, tostring(way), tostring(ok), P.Show(res), tostring(now), table.concat(fresh, ", ")))
+        if now == true then return end
+        if ok and res ~= false then P.beltSent = true break end
+    end
+    if not P.beltSent then
+        P.ViaGui()
         task.wait(1.5)
         local _, after = P.BeltState()
         P.Log("Sau khi bam trong kho: dang deo = " .. tostring(after))
+        if after == true then return end
     end
+    P.Probe()
 end
 
 -- true = đã có haki quan sát
@@ -38640,8 +38730,21 @@ function CombatState.Perk.BuyKen()
     local P = CombatState.Perk
     if P.kenDone or P.kenTry >= 3 or tick() < (P.kenBuyAt or 0) then return end
     if P.HasKen() then P.kenDone = true P.Log("Da co haki quan sat") return end
+    if P.buying and tick() - P.buying < 40 then return end
     local before = BoatLearn.Money()
     if not before or before < 750000 then P.kenBuyAt = tick() + 30 return end
+    P.buying = tick()
+    local okS, saber = P.Ask("ProQuestProgress")
+    if okS and type(saber) == "table" and saber.KilledShanks == false then
+        P.kenBuyAt, P.buying = tick() + 600, nil
+        if not P.saberTold then
+            P.saberTold = true
+            P.buying = nil
+            P.Log("Chua ha Saber Expert nen game chua ban haki quan sat: " .. P.Show(saber))
+        end
+        return
+    end
+    P.saberTold = nil
     P.kenTry, P.kenBuyAt = P.kenTry + 1, tick() + 20
     -- Phải "nói chuyện" với thầy trước rồi mới mua
     local _, r1 = P.Ask("KenTalk", "Start")
@@ -38650,11 +38753,11 @@ function CombatState.Perk.BuyKen()
     task.wait(1.5)
     local after = BoatLearn.Money()
     if P.HasKen() or (after and before - after >= 700000) then P.kenDone = true end
+    P.buying = nil
     P.Log(string.format("Mua haki quan sat lan %d: Start=%s | Buy=%s | tien %s -> %s | da co: %s", P.kenTry, P.Show(r1), P.Show(r2),
         tostring(before), tostring(after), tostring(P.HasKen())))
     if P.kenDone then P.Tell("Haki quan sát", "Đã mua xong") return end
     if P.kenTry >= 3 then
-        local _, saber = P.Ask("ProQuestProgress")
         local tags = {}
         pcall(function() tags = game:GetService("CollectionService"):GetTags(LocalPlayer.Character) end)
         P.Log("Tien do Saber: " .. P.Show(saber) .. " | the tren nguoi: " .. table.concat(tags, ", "))
@@ -38665,7 +38768,7 @@ end
 -- Đang lái thuyền thì giữ haki quan sát luôn bật (hết lượt né game tự tắt, 5 giây sau bật lại)
 function CombatState.Perk.Ken()
     local P = CombatState.Perk
-    if tick() - (CombatState.sailAt or -99) > 1.5 or tick() < (P.kenOnAt or 0) then return end
+    if P.saberTold or tick() - (CombatState.sailAt or -99) > 1.5 or tick() < (P.kenOnAt or 0) then return end
     if LocalPlayer:GetAttribute("KenActive") == true then return end
     P.kenOnAt = tick() + 5
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
@@ -38692,6 +38795,317 @@ for _, name in ipairs({ "Belt", "BuyKen", "Ken" }) do
     end)
 end
 
+-- ====== BIỂN 1: LÀM CÂU ĐỐ SABER -> HẠ SABER EXPERT -> MUA HAKI QUAN SÁT -> VỀ BIỂN 3 ======
+do
+    local Q, P, Trip = {}, CombatState.Perk, getgenv().DojoSaberTrip
+    CombatState.Saber = Q
+    Q.minutes = tonumber(getgenv().DojoSaberMinutes) or 40
+
+    function Q.Say(text)
+        SetDojoStatus("🗡️ " .. text)
+        if Q.said ~= text then Q.said = text P.Log("[SABER] " .. text) end
+    end
+
+    function Q.Progress()
+        local ok, p = P.Ask("ProQuestProgress")
+        return ok and type(p) == "table" and p or nil
+    end
+
+    function Q.Tool(name)
+        local bag, ch = Backpack(), LocalPlayer.Character
+        return (ch and ch:FindFirstChild(name)) or (bag and bag:FindFirstChild(name))
+    end
+
+    function Q.Hold(name)
+        local tool, hum = Q.Tool(name), Humanoid()
+        if not tool or not hum then return nil end
+        if tool.Parent ~= LocalPlayer.Character then
+            hum:UnequipTools()
+            task.wait(0.1)
+            hum:EquipTool(tool)
+            task.wait(0.4)
+        end
+        return Q.Tool(name)
+    end
+
+    function Q.Fly(x, y, z)
+        WaitCharacterReady(20)
+        local root = HumanoidRootPart()
+        local to = Vector3.new(x, y, z)
+        if root and (root.Position - to).Magnitude > 6 then SafeFlyTo(CFrame.new(to), 350, true) end
+    end
+
+    function Q.Touch(part)
+        local root = HumanoidRootPart()
+        if not root or not part or not part:IsA("BasePart") then return end
+        pcall(EnsureCharacterCanTouch)
+        K4CancelMoveTween()
+        root.CFrame = CFrame.new(part.Position + Vector3.new(0, 2.5, 0))
+        task.wait(0.25)
+        if type(firetouchinterest) == "function" then
+            pcall(firetouchinterest, root, part, 0)
+            task.wait(0.05)
+            pcall(firetouchinterest, root, part, 1)
+        end
+        root = HumanoidRootPart()
+        if root then root.CFrame = CFrame.new(part.Position) end
+        task.wait(0.35)
+    end
+
+    function Q.Map(...)
+        local at = Workspace:FindFirstChild("Map")
+        for _, n in ipairs({ ... }) do at = at and at:FindFirstChild(n) end
+        return at
+    end
+
+    function Q.TouchAll(at)
+        if not at then return end
+        if at:IsA("BasePart") then Q.Touch(at) end
+        for n, d in ipairs(at:GetDescendants()) do
+            if n > 25 then break end
+            if d:IsA("BasePart") then Q.Touch(d) end
+        end
+    end
+
+    -- 1. Năm nút bấm ở đảo Rừng
+    function Q.Plates(p)
+        Q.Say("Bấm 5 nút ở đảo Rừng")
+        Q.Fly(-1612.6, 45, 148.7)
+        task.wait(1)
+        for i = 1, 5 do
+            if not (p.Plates[i] or p.Plates[tostring(i)]) then
+                local plate = Q.Map("Jungle", "QuestPlates", "Plate" .. i)
+                local btn = plate and (plate:FindFirstChild("Button") or plate:FindFirstChildWhichIsA("BasePart", true))
+                if btn then
+                    Q.Fly(btn.Position.X, btn.Position.Y + 6, btn.Position.Z)
+                    Q.Touch(btn)
+                else
+                    P.Log("[SABER] khong thay nut " .. i)
+                    P.Ask("ProQuestProgress", "Plate", i)
+                end
+            end
+        end
+    end
+
+    -- 2. Lấy đuốc, đốt cửa ở Sa mạc
+    function Q.Torch()
+        Q.Say("Lấy đuốc, đốt cửa ở Sa mạc")
+        if not Q.Tool("Torch") then
+            P.Ask("ProQuestProgress", "GetTorch")
+            task.wait(0.6)
+        end
+        if not Q.Tool("Torch") then
+            Q.Fly(-1610, 11.5, 164)
+            local t = Q.Map("Jungle", "Torch")
+            if t then Q.TouchAll(t) end
+            P.Ask("ProQuestProgress", "GetTorch")
+            task.wait(0.8)
+        end
+        if not Q.Tool("Torch") then P.Log("[SABER] chua lay duoc duoc") return end
+        Q.Fly(1114.6, 5, 4350.2)
+        Q.Hold("Torch")
+        task.wait(1)
+        Q.TouchAll(Q.Map("Desert", "Burn"))
+        P.Ask("ProQuestProgress", "DestroyTorch")
+        task.wait(0.5)
+    end
+
+    -- 3. Lấy cốc, múc nước, đưa người bệnh
+    function Q.Cup()
+        Q.Say("Lấy cốc nước cho người bệnh")
+        if not Q.Tool("Cup") then
+            P.Ask("ProQuestProgress", "GetCup")
+            task.wait(0.6)
+        end
+        if not Q.Tool("Cup") then
+            Q.Fly(1113.7, 7.5, 4365.3)
+            P.Ask("ProQuestProgress", "GetCup")
+            task.wait(0.8)
+        end
+        local cup = Q.Hold("Cup")
+        if not cup then P.Log("[SABER] chua lay duoc coc") return end
+        P.Ask("ProQuestProgress", "FillCup", cup)
+        task.wait(0.5)
+        P.Ask("ProQuestProgress", "SickMan")
+        task.wait(0.5)
+        local now = Q.Progress()
+        if now and not now.UsedCup then
+            -- Làm từ xa không ăn: tới tận nơi
+            Q.Fly(1397.2, 37.3, -1320.9)
+            cup = Q.Hold("Cup")
+            if cup then P.Ask("ProQuestProgress", "FillCup", cup) end
+            task.wait(0.5)
+            Q.Fly(1457.8, 88.4, -1390.3)
+            Q.Hold("Cup")
+            P.Ask("ProQuestProgress", "SickMan")
+        end
+    end
+
+    function Q.Kill(name, x, y, z, done)
+        local waitFrom = tick()
+        CombatState.NoReset = true
+        local ok, err = pcall(FarmUntil, function(m) return string.find(m.Name, name, 1, true) ~= nil end, function()
+            if not Q.InTime() or tick() - waitFrom > 900 then return true end
+            local p = Q.Progress()
+            return p ~= nil and p[done] == true
+        end, function()
+            Q.Say("Chờ " .. name .. " xuất hiện")
+            Q.Fly(x, y + 14, z)
+            task.wait(1)
+        end, function() waitFrom = tick() Q.Say("Đã hạ " .. name) end)
+        CombatState.NoReset = nil
+        if not ok then P.Log("[SABER] loi danh " .. name .. ": " .. tostring(err)) end
+    end
+
+    -- 4. Nói chuyện với con trai nhà giàu -> hạ Mob Leader
+    function Q.Leader()
+        Q.Say("Nói chuyện với Rich Man, rồi hạ Mob Leader")
+        P.Ask("ProQuestProgress", "RichSon")
+        task.wait(0.5)
+        local p = Q.Progress()
+        if p and not p.TalkedSon then
+            Q.Fly(-910, 13.8, 4078)
+            P.Ask("ProQuestProgress", "RichSon")
+            task.wait(0.5)
+        end
+        Q.Kill("Mob Leader", -2967.6, 6, 5328.7, "KilledMob")
+    end
+
+    -- 5. Lấy Relic, mở phòng Saber Expert
+    function Q.Relic()
+        Q.Say("Lấy Relic, mở phòng Saber Expert")
+        if not Q.Tool("Relic") then
+            P.Ask("ProQuestProgress", "RichSon")
+            task.wait(0.8)
+        end
+        if not Q.Tool("Relic") then
+            Q.Fly(-910, 13.8, 4078)
+            P.Ask("ProQuestProgress", "RichSon")
+            task.wait(0.8)
+        end
+        if not Q.Tool("Relic") then P.Log("[SABER] chua lay duoc Relic") return end
+        Q.Fly(-1404.9, 30, 3.8)
+        Q.Hold("Relic")
+        task.wait(1)
+        P.Ask("ProQuestProgress", "PlaceRelic")
+        Q.TouchAll(Q.Map("Jungle", "Final"))
+    end
+
+    function Q.InTime() return tick() - (Q.began or tick()) < Q.minutes * 60 end
+
+    -- 6. Mua haki: hỏi mua ngay, không được thì bay tới tận thầy
+    function Q.Buy()
+        for round = 1, 3 do
+            P.kenTry, P.kenBuyAt, P.saberTold, P.buying = 0, 0, nil, nil
+            P.BuyKen()
+            if P.kenDone then return true end
+            Q.Say("Bay tới thầy dạy haki ở Upper Skylands (lần " .. round .. ")")
+            P.Ask("requestEntrance", Vector3.new(-7894.6, 5547.1, -380.3))
+            task.wait(1.5)
+            Q.Fly(-7894.6, 5560, -380.3)
+            task.wait(1.5)
+            for _, folder in ipairs({ Workspace:FindFirstChild("NPCs") or Workspace, ReplicatedStorage:FindFirstChild("NPCs") }) do
+                for _, n in ipairs(folder and folder:GetChildren() or {}) do
+                    local low = string.lower(n.Name)
+                    if low:find("instinct teacher", 1, true) or low:find("lord of destruction", 1, true) then
+                        local ok, at = pcall(function() return n:GetPivot().Position end)
+                        if ok then
+                            P.Log("[SABER] thay thay day haki: " .. tostring(at))
+                            Q.Fly(at.X, at.Y + 3, at.Z + 4)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        P.kenTry, P.kenBuyAt, P.buying = 0, 0, nil
+        P.BuyKen()
+        return P.kenDone == true
+    end
+
+    function Q.Run()
+        Q.began = tick()
+        LoadAttack()
+        local same, lastKey, misses = 0, nil, 0
+        while Q.InTime() do
+            WaitCharacterReady(20)
+            local p = Q.Progress()
+            if not p then
+                misses = misses + 1
+                if misses > 10 then P.Log("[SABER] game khong tra loi tien do") return false end
+                task.wait(3)
+            else
+                misses = 0
+                if p.KilledShanks then return Q.Buy() end
+                local plates = type(p.Plates) == "table" and p.Plates or {}
+                p.Plates = plates
+                local open = true
+                for i = 1, 5 do open = open and (plates[i] or plates[tostring(i)]) == true end
+                local key = p.UsedRelic and "Boss" or p.KilledMob and "Relic" or p.UsedCup and "Leader" or p.UsedTorch and "Cup" or open and "Torch" or "Plates"
+                same = key == lastKey and same + 1 or 0
+                lastKey = key
+                -- Một bước hỏng 8 lần liền thì thôi, về lại biển 3
+                if same >= 8 then
+                    P.Log("[SABER] ket o buoc " .. key .. ": " .. P.Show(p))
+                    P.Tell("Chưa hạ được Saber Expert", "Kẹt ở bước " .. key .. ". Script quay về biển 3.")
+                    return false
+                end
+                local ok, err = pcall(function()
+                    if key == "Boss" then
+                        Q.Say("Đánh Saber Expert")
+                        Q.Kill("Saber Expert", -1401.9, 30, 8.8, "KilledShanks")
+                    else
+                        Q[key](p)
+                    end
+                end)
+                if not ok then P.Log("[SABER] loi buoc " .. key .. ": " .. tostring(err)) end
+                task.wait(0.5)
+            end
+        end
+        P.Log("[SABER] het " .. Q.minutes .. " phut")
+        return false
+    end
+
+    -- Gọi lúc bắt đầu chạy. Trả về true nếu đang rời server (không làm gì thêm)
+    function Q.Start()
+        if getgenv().DojoAutoKen == false or getgenv().DojoAutoSaber == false or type(writefile) ~= "function" then
+            if Trip.Active() then Trip.Save("wait") end
+            return false
+        end
+        local sea = Trip.Sea()
+        if sea == 1 and Trip.Active() then
+            local ok, done = pcall(Q.Run)
+            if not ok then P.Log("[SABER] loi: " .. tostring(done)) end
+            P.Log("[SABER] ket thuc: " .. tostring(ok and done))
+            Trip.Save(ok and done and "done" or "wait")
+            K4CancelMoveTween()
+            Q.Say("Quay về biển 3")
+            getgenv().DojoReturnToMainSea3("Xong chuyến biển 1 -> quay về Sea 3...", true)
+            return true
+        end
+        if sea ~= 3 or Trip.state == "done" or P.HasKen() then return false end
+        -- Hỏng 3 chuyến thì nghỉ 6 tiếng mới thử lại
+        if Trip.tries >= 3 and os.time() - Trip.at < 21600 then return false end
+        local money, p = BoatLearn.Money(), Q.Progress()
+        if not money or money < 750000 or not p then return false end
+        if p.KilledShanks then
+            P.BuyKen()
+            if P.kenDone then Trip.Save("done") return false end
+        end
+        Trip.Save("go", (Trip.tries >= 3 and 0 or Trip.tries) + 1)
+        P.Log("[SABER] sang bien 1, chuyen " .. Trip.tries .. " | tu chay lai sau doi server: " .. tostring(getgenv().__KaitunQueued))
+        for n = 1, 3 do
+            Q.Say("Sang biển 1 hạ Saber Expert để mua haki quan sát (lần " .. n .. ")")
+            local _, res = P.Ask("TravelMain")
+            local by = tick() + 25
+            while tick() < by do task.wait(0.5) end
+            P.Log("[SABER] TravelMain lan " .. n .. ": " .. P.Show(res))
+        end
+        Trip.Save("wait")
+        return false
+    end
+end
+
 local function proo()
     -- Cờ "đang vào server khác" có thể còn sót từ lần JOIN hỏng trước đó: chỉ chờ tối đa 20 giây
     local joinWait = tick()
@@ -38715,6 +39129,9 @@ local function proo()
         warn("[TALON] Khong cam duoc Dragon Talon")
         return false, "No Dragon Talon"
     end
+    local okSaber, leaving = pcall(CombatState.Saber.Start)
+    if not okSaber then CombatState.Perk.Log("[SABER] loi: " .. tostring(leaving)) end
+    if okSaber and leaving then return true, "Saber" end
     if mas(tool) < 500 then
         FarmBones()
     end
