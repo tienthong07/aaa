@@ -34675,7 +34675,15 @@ end
             if data == nil then error("khong co hoi thoai ten " .. npc.Name) end
             S.DumpDialogue(name, data)
             task.spawn(function()
-                local ok2, err2 = pcall(function() ctl:Start(data) end)
+                -- Update 31 đổi tên hàm "Start" thành "start"
+                local old = rawget(ctl, "Start") or (type(getmetatable(ctl)) == "table" and type(getmetatable(ctl).__index) == "table" and getmetatable(ctl).__index.Start)
+                local ok2, err2 = pcall(function()
+                    if old then ctl:Start(data) else ctl.start(data) end
+                end)
+                if not old and not S.Dialogue() then
+                    task.wait(0.8)
+                    if not S.Dialogue() then ok2, err2 = pcall(function() ctl:start(data) end) end
+                end
                 if not ok2 then S.Log("Mo hoi thoai loi: " .. tostring(err2)) end
             end)
         end)
@@ -34965,34 +34973,65 @@ end
     end
 
     -- Tên kỹ năng dùng trong lệnh: lấy theo dữ liệu game, không có thì bỏ dấu cách
+    -- Trả về danh sách mã có thể đúng, mã chắc nhất đứng đầu
     function S.SkillId(k)
         S.ids = S.ids or {}
         if S.ids[k.key] then return S.ids[k.key] end
-        local plain = k.name:gsub("%s", "")
-        local id = plain
+        local function norm(v) return (string.lower(tostring(v)):gsub("[^%w]", "")) end
+        local plain, list, has = k.name:gsub("%s", ""), {}, {}
+        local want = norm(k.name)
+        local function add(id)
+            if type(id) == "string" and id ~= "" and #id < 80 and not has[id] then has[id] = true list[#list + 1] = id end
+        end
+        -- 1. Đúng tên mà server đang ghi trong dữ liệu nghề của mình
+        pcall(function()
+            local out, seen = S.Sub("Data"), {}
+            local function walk(v, depth)
+                if type(v) ~= "table" or depth > 8 or seen[v] then return end
+                seen[v] = true
+                for key, x in pairs(v) do
+                    if type(key) == "string" and norm(key):sub(-#want) == want then add(key) end
+                    if type(x) == "string" and norm(x):sub(-#want) == want then add(x) end
+                    walk(x, depth + 1)
+                end
+            end
+            for n = 1, out and out.n or 0 do walk(out[n], 0) end
+            if not S.dataDumped and out then
+                S.dataDumped = true
+                local ok, text = pcall(function() return HttpService:JSONEncode(out[1]) end)
+                if ok then S.Log("Du lieu nghe: " .. text:sub(1, 1500)) end
+            end
+        end)
+        -- 2. Khối dữ liệu kỹ năng của game: phải trùng tên khối hoặc tên hiển thị của chính nó.
+        --    (bản trước dò cả bên trong nên lấy nhầm ExpertRepair, khối chỉ nhắc tới Plank Scavenger)
         pcall(function()
             local lib = ReplicatedStorage.Definitions.Subclass.DEFINITIONS.LIBRARY.Shipwright
             local names = {}
             for _, m in ipairs(lib:GetDescendants()) do
                 if m:IsA("ModuleScript") then
                     names[#names + 1] = m.Name
-                    if m.Name == plain then id = m.Name return end
                     local ok, data = pcall(require, m)
-                    local function has(v, depth)
-                        if v == k.name or v == plain then return true end
-                        if type(v) == "table" and depth < 3 then
-                            for _, x in pairs(v) do if has(x, depth + 1) then return true end end
-                        end
-                        return false
+                    local mine = norm(m.Name) == want
+                    if not mine and ok and type(data) == "table" then
+                        for _, x in pairs(data) do if type(x) == "string" and norm(x) == want then mine = true break end end
                     end
-                    if ok and has(data, 0) then id = m.Name return end
+                    if mine then
+                        for _, f in ipairs({ "Id", "ID", "id", "Key", "Identifier" }) do
+                            if ok and type(data) == "table" then add(data[f]) end
+                        end
+                        add(m.Name)
+                        add("Shipwright/" .. m.Parent.Name .. "/" .. m.Name)
+                    end
                 end
             end
             S.Log("Ky nang trong du lieu game: " .. table.concat(names, ", "))
         end)
-        S.ids[k.key] = id
-        S.Log("Ma ky nang " .. k.name .. " = " .. id)
-        return id
+        add(plain)
+        add("Shipwright/Base/" .. plain)
+        add(k.name)
+        S.ids[k.key] = list
+        S.Log("Ma ky nang " .. k.name .. " = " .. table.concat(list, " | "))
+        return list
     end
 
     -- nil = lệnh thật không dùng được, để cách cũ lo
@@ -35042,23 +35081,48 @@ end
             S.Log(string.format("Cap nghe %d, %s can cap %d -> di sua thuyen them", level, k.name, k.level))
             return "chua du cap nghe"
         end
-        local id = S.SkillId(k)
         SetDojoStatus(string.format("📞 Nâng %s %d bằng lệnh thẳng...", k.name, tier))
-        local ways = { { "Shipwright", id }, { id }, { "Shipwright", id, tier }, { { Subclass = "Shipwright", Skill = id } } }
-        local order = { S.st.spendWay }
-        for i = 1, #ways do if i ~= S.st.spendWay then order[#order + 1] = i end end
-        for _, i in ipairs(order) do
-            local f0 = S.Frags()
-            S.Sub("SpendPoint", unpack(ways[i]))
-            task.wait(0.7)
+        local forms = {
+            function(id) return { id } end,
+            function(id) return { "Shipwright", id } end,
+            function(id) return { "Shipwright", "Shipwright/Base", id } end,
+            function(id) return { "Shipwright", id, tier } end,
+        }
+        S.st.spendId = type(S.st.spendId) == "table" and S.st.spendId or {}
+        -- Kiểu gọi đã từng đúng thì dùng ngay
+        local tries, known = {}, S.st.spendId[k.key]
+        if known and forms[S.st.spendForm or 0] then tries[1] = { known, S.st.spendForm } end
+        for f = 1, #forms do
+            for _, id in ipairs(S.SkillId(k)) do
+                if #tries < 24 and not (id == known and f == S.st.spendForm) then tries[#tries + 1] = { id, f } end
+            end
+        end
+        S.needNear = nil
+        for n, t in ipairs(tries) do
+            local f0, v0 = S.Frags(), S.Valor() or 0
+            local out = S.Sub("SpendPoint", unpack(forms[t[2]](t[1])))
+            local good = out and out[1] == true
+            local by = tick() + ((good or not out) and 2 or 0.15)
+            repeat task.wait(0.1) until S.Frags() < f0 or tick() >= by
             local paid = f0 - S.Frags()
             if paid > 0 then
-                S.st.spendWay = i
-                S.Log(string.format("SubclassSpendPoint kieu %d: tru %d fragment (gia %d)", i, paid, cost))
+                S.st.spendId[k.key], S.st.spendForm = t[1], t[2]
+                S.Save()
+                S.Log(string.format("Nang bang lenh thang DUOC: %s kieu %d, tru %d fragment (gia %d), valor %d -> %s", t[1], t[2], paid, cost, v0, tostring(S.Valor())))
                 return "upgraded"
             end
-            -- Kiểu này đã từng đúng mà giờ không trừ tiền: chưa đủ điều kiện, khỏi thử kiểu khác
-            if i == S.st.spendWay then return "chua du cap nghe" end
+            local why = out and string.lower(S.Show(out[2])) or ""
+            local wrong = why == "" or why == "nil" or why:find("unknown", 1, true) or why:find("bad request", 1, true) or why:find("invalid", 1, true)
+            if out and not wrong then
+                -- Server nhận ra kỹ năng nhưng chưa cho nâng: nhớ mã đúng, khỏi thử kiểu khác
+                S.st.spendId[k.key], S.st.spendForm = t[1], t[2]
+                S.Save()
+                S.Log("Lenh nang dung ma " .. t[1] .. " nhung server tu choi: " .. why)
+                for _, w in ipairs({ "near", "far", "npc", "teacher", "distance", "range", "close" }) do
+                    if why:find(w, 1, true) then S.needNear = true return nil end
+                end
+                return "chua du cap nghe"
+            end
         end
         return nil
     end
@@ -35215,6 +35279,12 @@ end
         local cam = Workspace.CurrentCamera
         if cam then pcall(function() cam.CFrame = CFrame.new((cf * CFrame.new(0, 3, -12)).Position, cf.Position) end) end
         task.wait(0.5)
+
+        -- Đứng cạnh thầy rồi: thử lại lệnh thẳng (game có thể bắt ở gần), được thì khỏi mở hội thoại
+        if goal == "upgrade" and getgenv().DojoDirectSkill ~= false then
+            local okNear, saidNear = pcall(S.DirectReal, goal)
+            if okNear and saidNear == "upgraded" then return saidNear end
+        end
 
         local openBy = tick() + 12
         S.Cover(false)
