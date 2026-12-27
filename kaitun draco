@@ -2031,7 +2031,9 @@ do
             local map = tostring(Workspace:GetAttribute("MAP") or "")
             local n = string.match(map, "^Sea(%d)")
             if n then return tonumber(n) end
-            if game.PlaceId == SEA1_PLACE_ID then return 1 elseif game.PlaceId == SEA2_PLACE_ID then return 2 elseif game.PlaceId == SEA3_MAIN_PLACE_ID then return 3 end
+            local known = { [SEA1_PLACE_ID] = 1, [SEA2_PLACE_ID] = 2, [SEA3_MAIN_PLACE_ID] = 3,
+                [85211729168715] = 1, [79091703265657] = 2, [100117331123089] = 3 }
+            if known[game.PlaceId] then return known[game.PlaceId] end
             local pg = LocalPlayer:FindFirstChild("PlayerGui")
             for _, d in ipairs(pg and pg:GetDescendants() or {}) do
                 if d:IsA("TextLabel") then
@@ -38548,6 +38550,9 @@ function CombatState.Perk.BeltState()
     for _, c in ipairs(LocalPlayer.Character and LocalPlayer.Character:GetChildren() or {}) do
         if P.Same(c.Name) then return true, true end
     end
+    for _, v in pairs(P.Worn()) do
+        if P.Same(v) then return true, true end
+    end
     local ok, inv = P.Ask("getInventory")
     if ok and type(inv) == "table" then
         for k, it in pairs(inv) do
@@ -38565,8 +38570,27 @@ function CombatState.Perk.BeltState()
     return okHas and has == true, nil
 end
 
+-- Các ô dữ liệu nói về phụ kiện đang đeo (giá trị trong Data, thuộc tính của người chơi / nhân vật)
+function CombatState.Perk.Worn()
+    local out = {}
+    local function hot(n)
+        n = string.lower(tostring(n))
+        return n:find("accessor", 1, true) or n:find("equip", 1, true) or n:find("belt", 1, true)
+    end
+    for _, o in ipairs({ LocalPlayer, LocalPlayer.Character or LocalPlayer }) do
+        pcall(function() for k, v in pairs(o:GetAttributes()) do if hot(k) then out["@" .. k .. "=" .. tostring(v)] = tostring(v) end end end)
+    end
+    pcall(function()
+        for _, d in ipairs(LocalPlayer.Data:GetDescendants()) do
+            if d:IsA("ValueBase") and hot(d.Name) then out[d.Name .. "=" .. tostring(d.Value)] = tostring(d.Value) end
+        end
+    end)
+    return out
+end
+
 function CombatState.Perk.BodyNames()
     local set = {}
+    for k in pairs(CombatState.Perk.Worn()) do set[k] = true end
     for _, c in ipairs(LocalPlayer.Character and LocalPlayer.Character:GetChildren() or {}) do
         if not c:IsA("BasePart") and not c:IsA("Tool") then set[c.Name] = true end
     end
@@ -38617,6 +38641,7 @@ function CombatState.Perk.Probe()
     if P.entry then P.Log("O kho cua dai: " .. P.Show(P.entry)) end
     pcall(function()
         local consts, shown = getconstants or debug.getconstants, 0
+        P.Log("Executor co: getgc=" .. type(getgc) .. " getconstants=" .. type(consts) .. " decompile=" .. type(decompile))
         for n, f in ipairs(getgc(false)) do
             if n % 1500 == 0 then task.wait() end
             if shown >= 12 then break end
@@ -38626,7 +38651,7 @@ function CombatState.Perk.Probe()
                 for _, c in pairs(ok and type(cs) == "table" and cs or {}) do
                     if type(c) == "string" then
                         if #words < 40 then words[#words + 1] = c end
-                        if c == "LoadItem" or c:find("EquipAccessory", 1, true) or c:find("EquipItem", 1, true) or c:find("LoadAccessory", 1, true) then hit = true end
+                        if c == "LoadItem" or c:find("AccessoryInter", 1, true) or c:find("EquipAccessory", 1, true) or c:find("EquipItem", 1, true) or c:find("LoadAccessory", 1, true) then hit = true end
                     end
                 end
                 if hit then
@@ -38638,11 +38663,30 @@ function CombatState.Perk.Probe()
     end)
     pcall(function()
         for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) and hot(d.Name) then P.Log("Lenh: " .. d.ClassName .. " " .. d:GetFullName()) end
+            if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) and hot(d.Name) then P.Log("Lenh: " .. d.Name .. " (" .. d.ClassName .. ") " .. d.Parent:GetFullName()) end
         end
     end)
+    if type(decompile) == "function" then
+        pcall(function()
+            local read = 0
+            for _, m in ipairs(ReplicatedStorage:GetDescendants()) do
+                if read >= 25 then break end
+                if m:IsA("ModuleScript") and hot(m.Name) then
+                    read = read + 1
+                    local ok, src = pcall(decompile, m)
+                    local lines = ok and type(src) == "string" and string.split(src, "\n") or {}
+                    for n, line in ipairs(lines) do
+                        if line:find("AccessoryInter", 1, true) then
+                            P.Log("MA " .. m.Name .. ":" .. n .. " " .. table.concat(lines, " / ", math.max(1, n - 3), math.min(#lines, n + 5)):sub(1, 600))
+                        end
+                    end
+                    task.wait()
+                end
+            end
+        end)
+    end
     pcall(function()
-        local ctrl = require(ReplicatedStorage.Controllers.UI.Inventory)
+        local ctrl = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
         local seen = {}
         local function scan(tbl, tag)
             for k, f in pairs(tbl) do
@@ -38668,9 +38712,58 @@ function CombatState.Perk.Probe()
     end)
 end
 
+-- Lệnh phụ kiện của bản mới: Remotes.AccessoryInter... Thử từng cách gọi, dừng ngay khi game nhận
+function CombatState.Perk.ViaRemote(id)
+    local P, rf = CombatState.Perk, nil
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    for _, d in ipairs(remotes and remotes:GetChildren() or {}) do
+        if d:IsA("RemoteFunction") and string.find(d.Name, "^AccessoryInter") then rf = d break end
+    end
+    if not rf then P.Log("Khong thay lenh AccessoryInter...") return false end
+    P.accRemote = rf.Name
+    local name = P.belt
+    local ways = {
+        { "Equip", name }, { "Equip", id }, { "EquipAccessory", name }, { "EquipAccessory", id },
+        { name, "Equip" }, { id, "Equip" }, { name, true }, { id, true }, { name }, { id },
+    }
+    local before = P.BodyNames()
+    for _, w in ipairs(ways) do
+        if w[1] ~= nil and (w[2] ~= nil or #w == 1) then
+            local done, ok, res = false, false, "khong tra loi"
+            task.spawn(function()
+                local o, x = pcall(function() return rf:InvokeServer(table.unpack(w)) end)
+                ok, res, done = o, x, true
+            end)
+            local by = tick() + 8
+            while not done and tick() < by do task.wait(0.1) end
+            task.wait(1)
+            local fresh = {}
+            for n in pairs(P.BodyNames()) do
+                if not before[n] and not n:find("Weapon", 1, true) then fresh[#fresh + 1] = n end
+            end
+            local _, now = P.BeltState()
+            P.Log(string.format("%s(%s): %s %s | dang deo: %s | moi: %s", rf.Name, P.Show(w), tostring(ok), P.Show(res), tostring(now), table.concat(fresh, ", ")))
+            if now == true or #fresh > 0 or (ok and res ~= nil and res ~= false) then return true end
+        end
+    end
+    return false
+end
+
 function CombatState.Perk.Belt()
     local P = CombatState.Perk
-    if getgenv().DojoAutoBelt == false or tick() < (P.beltAt or 0) then return end
+    if getgenv().DojoAutoBelt == false then return end
+    -- Kho đang mở sẵn ô đai: bấm đeo luôn
+    if P.beltAt and not P.beltOk and not P.beltSent and (P.guiTry or 0) < 4 and tick() > (P.guiAt or 0) then
+        P.guiAt = tick() + 4
+        if P.ViaGui() then
+            P.guiTry, P.guiAt = (P.guiTry or 0) + 1, tick() + 15
+            task.wait(1.5)
+            local _, on = P.BeltState()
+            P.Log("Sau khi bam trong kho: dang deo = " .. tostring(on))
+            if on == true then P.beltAt = 0 end
+        end
+    end
+    if tick() < (P.beltAt or 0) then return end
     P.beltAt = tick() + 30
     local owned, worn = P.BeltState()
     if not owned then return end
@@ -38680,7 +38773,7 @@ function CombatState.Perk.Belt()
         return
     end
     -- Game không nói rõ "từ chối" thì chỉ gửi một lần, gửi lại có thể thành tháo ra
-    if P.beltSent or (P.beltTry or 0) >= 6 then P.beltAt = tick() + 180 return end
+    if P.beltSent or (P.beltTry or 0) >= 3 then P.beltAt = tick() + 180 return end
     P.beltTry = (P.beltTry or 0) + 1
     -- Bản mới có thể gọi đồ bằng mã số thay cho tên: bị từ chối (false) thì thử mã kế tiếp
     local ways, used = {}, {}
@@ -38691,9 +38784,8 @@ function CombatState.Perk.Belt()
         end
     end
     add(P.belt)
-    pcall(function() add((select(3, ScanControllerItem(P.belt, false)))) end)
     if type(P.entry) == "table" then
-        for _, f in ipairs({ "ItemId", "Id", "ID", "StorageKey", "UID", "UUID", "Guid" }) do add(P.entry[f]) end
+        for _, f in ipairs({ "StorageKey", "UID", "UUID", "Guid" }) do if type(P.entry[f]) == "string" then add(P.entry[f]) end end
     end
     local before = P.BodyNames()
     for _, way in ipairs(ways) do
@@ -38709,6 +38801,9 @@ function CombatState.Perk.Belt()
         if ok and res ~= false then P.beltSent = true break end
     end
     if not P.beltSent then
+        local id
+        pcall(function() id = select(3, ScanControllerItem(P.belt, false)) end)
+        if P.ViaRemote(id) then P.beltSent = true return end
         P.ViaGui()
         task.wait(1.5)
         local _, after = P.BeltState()
@@ -39083,11 +39178,21 @@ do
             getgenv().DojoReturnToMainSea3("Xong chuyến biển 1 -> quay về Sea 3...", true)
             return true
         end
-        if sea ~= 3 or Trip.state == "done" or P.HasKen() then return false end
+        local function skip(why) P.Log("[SABER] khong di bien 1: " .. why) return false end
+        if sea ~= 3 then return skip("dang o bien " .. tostring(sea) .. ", place " .. tostring(game.PlaceId)) end
+        if Trip.state == "done" or P.HasKen() then return skip("da co haki") end
         -- Hỏng 3 chuyến thì nghỉ 6 tiếng mới thử lại
-        if Trip.tries >= 3 and os.time() - Trip.at < 21600 then return false end
-        local money, p = BoatLearn.Money(), Q.Progress()
-        if not money or money < 750000 or not p then return false end
+        if Trip.tries >= 3 and os.time() - Trip.at < 21600 then return skip("da hong 3 chuyen, nghi 6 tieng") end
+        -- Server mới vào hay lag: hỏi lại tới khi trả lời (tối đa ~90 giây)
+        local money, p
+        local by = tick() + 90
+        repeat
+            Q.Say("Kiểm tra đã hạ Saber Expert chưa...")
+            money, p = BoatLearn.Money(), Q.Progress()
+            if not (money and p) then task.wait(2) end
+        until (money and p) or tick() > by
+        if not p then return skip("game khong tra loi tien do Saber") end
+        if not money or money < 750000 then return skip("chua du 750.000 Beli: " .. tostring(money)) end
         if p.KilledShanks then
             P.BuyKen()
             if P.kenDone then Trip.Save("done") return false end
