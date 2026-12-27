@@ -37033,36 +37033,141 @@ end
     end
 
     -- ---------- ĐI BIỂN KIẾM VALOR / KINH NGHIỆM / 20 CÁ MẬP ----------
-    -- Máu của tàu địch / Sea Beast (game để trong ValueBase "Health")
+    -- Máu của tàu địch / Sea Beast. Update 31: tàu ghi máu ở số tên "Humanoid" (giống thuyền mình), bản cũ là "Health"
     function S.BigHp(m)
-        local v = m:FindFirstChild("Health")
-        if v and v:IsA("ValueBase") then return tonumber(v.Value) or 0 end
+        for _, name in ipairs({ "Health", "Humanoid", "HP" }) do
+            local v = m:FindFirstChild(name)
+            if v and v:IsA("ValueBase") and tonumber(v.Value) then return tonumber(v.Value) end
+        end
         local h = m:FindFirstChildOfClass("Humanoid")
-        return h and h.Health or 0
+        if h then return h.Health end
+        return tonumber(m:GetAttribute("Health") or m:GetAttribute("HP")) or 0
     end
 
     function S.BigPart(m)
-        return m:FindFirstChild("Engine") or m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("VehicleSeat")
-            or m:FindFirstChildWhichIsA("BasePart", true)
+        for _, name in ipairs({ "Engine", "HumanoidRootPart", "VehicleSeat" }) do
+            local p = m:FindFirstChild(name)
+            if p and p:IsA("BasePart") then return p end
+        end
+        -- Tìm sâu thì không lấy HumanoidRootPart: đó là của lính đứng trên tàu
+        for _, name in ipairs({ "Engine", "VehicleSeat" }) do
+            local p = m:FindFirstChild(name, true)
+            if p and p:IsA("BasePart") then return p end
+        end
+        return m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
     end
 
+    -- Có phải tàu địch không. Update 31: "VehicleSeat" chỉ còn là Part thường nên phải nhận theo tên, không theo loại
+    S.shipSeen = setmetatable({}, { __mode = "k" })
+    function S.IsShip(m)
+        local c = S.shipSeen[m]
+        if c and (c[1] or tick() - c[2] < 3) then return c[1] end
+        local yes = false
+        if m:IsA("Model") and not m:FindFirstChildOfClass("Humanoid") then
+            local low = string.lower(m.Name)
+            for _, w in ipairs({ "brigade", "fishboat", "fish boat", "ghost ship", "ghostship", "haunted ship", "pirateship", "pirate ship", "sloop" }) do
+                if low:find(w, 1, true) then yes = true break end
+            end
+            yes = yes or m:FindFirstChild("VehicleSeat", true) ~= nil or m:FindFirstChild("Engine", true) ~= nil
+        end
+        S.shipSeen[m] = { yes, tick() }
+        return yes
+    end
+
+    S.BIG_BOX = { "Enemies", "SeaBeasts", "SeaEvents", "Boats" }
     -- Tàu cướp / tàu ma / Sea Beast gần nhất còn đánh được
     function S.BigTarget(at)
         local best, bestD, kind
-        for _, name in ipairs({ "Enemies", "SeaBeasts" }) do
+        for _, name in ipairs(S.BIG_BOX) do
             local folder = Workspace:FindFirstChild(name)
             for _, m in ipairs(folder and folder:GetChildren() or {}) do
-                local low = string.lower(m.Name)
-                local beast = name == "SeaBeasts" and not low:find("leviathan", 1, true) and not low:find("terror", 1, true) and getgenv().DojoValorBeast ~= false
-                local ship = name == "Enemies" and m:FindFirstChildWhichIsA("VehicleSeat", true) ~= nil and getgenv().DojoValorShip ~= false
-                if (beast or ship) and tick() >= (S.bigSkip[m] or 0) and S.BigHp(m) > 0 then
-                    local p = S.BigPart(m)
-                    local d = p and Vector3.new(p.Position.X - at.X, 0, p.Position.Z - at.Z).Magnitude
-                    if d and d < 900 and (not bestD or d < bestD) then best, bestD, kind = m, d, beast and "Sea Beast" or "tàu địch" end
+                if tick() >= (S.bigSkip[m] or 0) then
+                    local low = string.lower(m.Name)
+                    local ship = getgenv().DojoValorShip ~= false and m ~= BoatDrive.boat and S.IsShip(m)
+                    -- Thư mục Boats có cả thuyền người chơi: chỉ đánh tàu không có chủ mà có lính trên tàu
+                    if ship and name == "Boats" then
+                        ship = BoatLearn.Owner(m) == nil and m:FindFirstChildWhichIsA("Humanoid", true) ~= nil
+                    end
+                    local beast = not ship and name == "SeaBeasts" and not low:find("leviathan", 1, true) and not low:find("terror", 1, true)
+                        and getgenv().DojoValorBeast ~= false
+                    if (beast or ship) and S.BigHp(m) > 0 then
+                        local p = S.BigPart(m)
+                        local d = p and Vector3.new(p.Position.X - at.X, 0, p.Position.Z - at.Z).Magnitude
+                        if d and d < 900 and (not bestD or d < bestD) then best, bestD, kind = m, d, beast and "Sea Beast" or "tàu địch" end
+                    end
                 end
             end
         end
+        if not best then pcall(S.DumpNear, at) end
         return best, kind
+    end
+
+    -- Ghi lại những gì đang ở gần mà script không coi là mục tiêu (tối đa 10 lần), để biết game đặt tàu địch ở đâu
+    function S.DumpNear(at)
+        if (S.nearDumps or 0) >= 10 or tick() - (S.nearAt or -99) < 20 then return end
+        S.nearAt = tick()
+        local out = {}
+        local function look(box, where)
+            for _, m in ipairs(box:GetChildren()) do
+                if #out < 14 and m:IsA("Model") and m ~= BoatDrive.boat and m ~= LocalPlayer.Character and not m:FindFirstChildOfClass("Humanoid") then
+                    local p = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+                    local d = p and (p.Position - at).Magnitude
+                    if d and d < 700 and m:FindFirstChildWhichIsA("Humanoid", true) then
+                        out[#out + 1] = string.format("%s/%s cach %d mau %s", where, m.Name, d, tostring(S.BigHp(m)))
+                    end
+                end
+            end
+        end
+        for _, box in ipairs(Workspace:GetChildren()) do
+            if (box:IsA("Folder") or box:IsA("Model")) and box.Name ~= "Map" and box.Name ~= "Characters" and box.Name ~= "NPCs" then look(box, box.Name) end
+        end
+        look(Workspace, "Workspace")
+        if #out > 0 then
+            S.nearDumps = (S.nearDumps or 0) + 1
+            S.Log("O gan ma khong nhan ra: " .. table.concat(out, " | "))
+        end
+    end
+
+    -- Đánh tàu / Sea Beast: ngắt hiệu ứng, xoá cụm hiệu ứng sau nửa giây để đỡ tụt FPS
+    function S.LightFx(on)
+        local L = S.light
+        if L then
+            S.light = nil
+            if L.conn then L.conn:Disconnect() end
+            for _, c in ipairs(L.muted) do pcall(function() c:Enable() end) end
+            getgenv().DojoBossFx = nil
+        end
+        if not on or getgenv().DojoBossFx then return end
+        L = { muted = {} }
+        S.light = L
+        getgenv().DojoBossFx = true
+        if type(getconnections) == "function" and getgenv().DojoBossMuteFx ~= false then
+            if not S.fxRemotes then
+                S.fxRemotes = {}
+                for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+                    if o:IsA("RemoteEvent") or o.ClassName == "UnreliableRemoteEvent" then
+                        local low = string.lower(o.Name)
+                        if low:find("effect", 1, true) or low:find("vfx", 1, true) or low == "fx" or low:find("particle", 1, true) or low:find("shake", 1, true) then
+                            S.fxRemotes[#S.fxRemotes + 1] = o
+                        end
+                    end
+                end
+            end
+            for _, o in ipairs(S.fxRemotes) do
+                local ok, list = pcall(getconnections, o.OnClientEvent)
+                for _, c in ipairs(ok and type(list) == "table" and list or {}) do
+                    if pcall(function() c:Disable() end) then L.muted[#L.muted + 1] = c end
+                end
+            end
+        end
+        local wo = Workspace:FindFirstChild("_WorldOrigin")
+        if wo then
+            local keep = { Locations = true, EnemySpawns = true, EnemyRegions = true, PlayerSpawns = true }
+            L.conn = wo.ChildAdded:Connect(function(o)
+                if keep[o.Name] or o:IsA("Folder") then return end
+                task.delay(0.5, function() pcall(function() o:Destroy() end) end)
+            end)
+        end
     end
     S.bigSkip = setmetatable({}, { __mode = "k" })
 
@@ -37094,6 +37199,7 @@ end
         local stopAt, spokeAt = 0, 0
         LoadAttack()
         CombatState.HitPerSec = tonumber(getgenv().DojoSharkRemotePerSec) or 90
+        pcall(S.LightFx, true)
         local ok, err = pcall(function()
             while m.Parent and S.BigHp(m) > 0 do
                 local now, h, root, part = tick(), Humanoid(), HumanoidRootPart(), S.BigPart(m)
@@ -37151,6 +37257,7 @@ end
             end
         end)
         CombatState.HitPerSec = nil
+        pcall(S.LightFx, false)
         K4CancelMoveTween()
         if not ok then S.Log("Loi danh " .. kind .. ": " .. tostring(err)) end
         local dead = ok and why == "xong" and low < max0 * 0.4
