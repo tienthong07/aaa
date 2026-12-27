@@ -3431,6 +3431,47 @@ RunService.Heartbeat:Connect(task.hook(true, function(deltaTime)
     end
 end))
 
+-- Đang bay đường dài mà bị thứ gì đó xoay ngược người: quay lại đúng hướng ngay trong khung hình đó (chạy trước camera nên màn hình không giật),
+-- và ghi lại dấu vết để biết thứ gì xoay
+do
+    local hold = { at = -99, n = 0, dir = nil, pos = nil, clock = 0 }
+    function hold.step()
+        local _, humanoid, root = K4GetCharacterParts()
+        local o = activeMoveOptions
+        local v = Vector3.new(activeMoveVelocity.X, 0, activeMoveVelocity.Z)
+        if not activeMoveEnabled or not root or not humanoid or humanoid.Health <= 0 or typeof(activeMoveTarget) ~= "CFrame"
+            or not o or o.FollowPart or o.AimPosition or getgenv().VolcanoAimLockCF or getgenv().DojoBossFx or v.Magnitude < 120 then
+            hold.dir = nil
+            return
+        end
+        local to = activeMoveTarget.Position - root.Position
+        to = Vector3.new(to.X, 0, to.Z)
+        if to.Magnitude < 60 then hold.dir = nil return end
+        local want, look = to.Unit, root.CFrame.LookVector
+        local now, dt = os.clock(), os.clock() - hold.clock
+        local off = look.X * want.X + look.Z * want.Z
+        -- Khung trước đang đúng hướng mà khung này lệch quá 45 độ: có thứ vừa xoay (không tính lúc đổi đích)
+        if hold.dir and hold.dir:Dot(want) > 0.9 and off < 0.7 then
+            hold.n = hold.n + 1
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + want)
+            root.AssemblyAngularVelocity = Vector3.zero
+            if now - hold.at > 5 then
+                hold.at = now
+                local kids = {}
+                for _, c in ipairs(root:GetChildren()) do
+                    if not c:IsA("Attachment") and not c:IsA("Sound") then kids[#kids + 1] = c.Name end
+                end
+                print("[BAY]", string.format("Bi xoay nguoi khi dang bay (lan %d): nhay %.0f stud trong %.2f giay, bay %.0f/s, trang thai %s, tren nguoi: %s", hold.n,
+                    (root.Position - hold.pos).Magnitude, dt, v.Magnitude, humanoid:GetState().Name, table.concat(kids, ", "):sub(1, 200)))
+            end
+        end
+        if off >= 0.7 or hold.dir then hold.dir = want end
+        hold.pos, hold.clock = root.Position, now
+    end
+    pcall(function() RunService:UnbindFromRenderStep("DojoHoldFace") end)
+    RunService:BindToRenderStep("DojoHoldFace", Enum.RenderPriority.Camera.Value - 1, task.hook(true, hold.step))
+end
+
 if getgenv().DojoSpeedConfigVer ~= 2 then
     getgenv().DojoSpeedConfigVer = 2
     getgenv().DojoMoveSpeed = 315
@@ -29758,6 +29799,32 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         end
     end
 
+    -- Nhịp bắn M1 Dragonstorm: thử lần lượt từng nhịp, đo máu quái tụt thật mỗi giây rồi giữ nhịp mạnh nhất
+    local StormM1 = { modes = { { on = 1.25, off = 0.06 }, { on = 2.8, off = 0.15 }, { on = 0.12, off = 0.05 } }, dmg = { 0, 0, 0 }, sec = { 0, 0, 0 }, i = 1, quiet = 0, at = 0 }
+    function StormM1.note(hum)
+        local now, hp = tick(), hum.Health
+        -- Bỏ qua lúc mới tung chiêu Z/X và lúc đổi quái, chỉ tính sát thương của M1
+        if StormM1.hum == hum and now > StormM1.quiet and now - StormM1.at < 0.5 then
+            StormM1.dmg[StormM1.i] = StormM1.dmg[StormM1.i] + math.max(StormM1.hp - hp, 0)
+            StormM1.sec[StormM1.i] = StormM1.sec[StormM1.i] + now - StormM1.at
+        end
+        StormM1.hum, StormM1.hp, StormM1.at = hum, hp, now
+        if not StormM1.best and StormM1.sec[StormM1.i] >= 5 then
+            if StormM1.i < #StormM1.modes then
+                StormM1.i = StormM1.i + 1
+            else
+                local best, top, text = 1, -1, {}
+                for k = 1, #StormM1.modes do
+                    local v = StormM1.dmg[k] / math.max(StormM1.sec[k], 0.1)
+                    text[k] = string.format("giu %.1fs = %d/giay", StormM1.modes[k].on, v)
+                    if v > top then best, top = k, v end
+                end
+                StormM1.best, StormM1.i = best, best
+                print("[STORM]", "Nhip ban manh nhat: giu " .. StormM1.modes[best].on .. " giay | " .. table.concat(text, ", "))
+            end
+        end
+    end
+
     local function FindDragonheartTool()
         return FindTool("Dragonheart") or FindTool("Dragon Heart")
     end
@@ -29985,7 +30052,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             or anyPart
     end
 
-    local function FindAllFireFlowerPickups()
+    local function FindAllFireFlowerPickups(quick)
         local root = HumanoidRootPart()
         if not root then return {} end
         local now = tick()
@@ -30037,7 +30104,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         end
 
         -- Ưu tiên 2: Quét con trực tiếp của Workspace hoặc thư mục Map
-        for _, container in ipairs({ Workspace, Workspace:FindFirstChild("Map") }) do
+        for _, container in ipairs(quick and {} or { Workspace, Workspace:FindFirstChild("Map") }) do
             if container then
                 for _, ch in ipairs(container:GetChildren()) do
                     if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
@@ -30051,7 +30118,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         end
 
         -- Ưu tiên 3: Quét không gian hộp 3D ngay quanh khu vực làng Forest Pirate (bắt mọi Fire Flower mọc dưới đất / bụi cây trong khu vực)
-        if #list == 0 and (os.clock() - LastSpatialFlowerScanAt >= 0.65) then
+        if not quick and #list == 0 and (os.clock() - LastSpatialFlowerScanAt >= 5) then
             LastSpatialFlowerScanAt = os.clock()
             local okBox, boxParts = pcall(function()
                 return Workspace:GetPartBoundsInBox(
@@ -30087,12 +30154,23 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return list
     end
 
+    -- Hỏi liên tục mỗi nhịp đánh nên phải nhẹ: thư mục hoa 5 lần/giây, cả bản đồ 1,5 giây một lần
+    local FlowerLook = { full = -9, quick = -9, hit = false }
     local function HasCollectibleFireFlower()
-        return #FindAllFireFlowerPickups() > 0
+        local now = os.clock()
+        if now - FlowerLook.full >= 1.5 then
+            FlowerLook.full, FlowerLook.quick = now, now
+            FlowerLook.hit = #FindAllFireFlowerPickups() > 0
+        elseif now - FlowerLook.quick >= 0.2 then
+            FlowerLook.quick = now
+            FlowerLook.hit = #FindAllFireFlowerPickups(true) > 0
+        end
+        return FlowerLook.hit
     end
 
     local function CollectNearbyFireFlowers()
         local candidates = FindAllFireFlowerPickups()
+        FlowerLook.hit = false
         if #candidates == 0 then return false end
 
         ReleaseStormMouseHold()
@@ -30104,100 +30182,94 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         local beforeCount = GetMaterialCount("Fire Flower", false)
         local pickedAny = false
 
-        for _, item in ipairs(candidates) do
+        while #candidates > 0 do
+            -- Luôn lấy bông gần chỗ đang đứng nhất
+            local root = HumanoidRootPart()
+            if not root then break end
+            local at, near = 1, math.huge
+            for i, c in ipairs(candidates) do
+                local d = c.part.Parent and (c.part.Position - root.Position).Magnitude or 1e6
+                if d < near then at, near = i, d end
+            end
+            local item = table.remove(candidates, at)
             local obj, part = item.obj, item.part
             if obj and obj.Parent and part and part.Parent then
-                SetDojoStatus(string.format("🌺 Rơi ra Fire Flower quanh khu vực Forest Pirate (cách %dm) -> Bay tới nhặt!", math.floor(item.dist)))
-                local root = HumanoidRootPart()
-                if root then
-                    local dNow = (root.Position - part.Position).Magnitude
-                    if dNow > 520 then
-                        SafeFlyTo(CFrame.new(part.Position + Vector3.new(0, 2.0, 0)), math.max(part.Position.Y + 90, 440))
-                        K4CancelMoveTween()
-                    elseif dNow > 10 then
-                        TweenTo(CFrame.new(part.Position + Vector3.new(0, 1.5, 0)), 250)
-                        K4CancelMoveTween()
-                    end
+                local from = tick()
+                SetDojoStatus(string.format("🌺 Có Fire Flower cách %dm -> bay tới nhặt (còn %d bông)!", math.floor(near), #candidates + 1))
+                local function gone() return not obj.Parent or not part.Parent end
+                if near > 520 then
+                    SafeFlyTo(CFrame.new(part.Position + Vector3.new(0, 2.0, 0)), math.max(part.Position.Y + 90, 440), false, gone)
+                    K4CancelMoveTween()
+                elseif near > 10 then
+                    TweenTo(CFrame.new(part.Position + Vector3.new(0, 1.5, 0)), 350, false, gone)
+                    K4CancelMoveTween()
                 end
+                local flew = tick() - from
 
                 EnsureCharacterCanTouch()
-                local step = 0
-                local deadline = tick() + 2.8
-                while obj.Parent and part.Parent and tick() < deadline do
-                    if not InspectActiveFireFlower(obj) then
-                        break
+                local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true) or part:FindFirstChildWhichIsA("ProximityPrompt", true)
+                local clickDet = obj:FindFirstChildWhichIsA("ClickDetector", true) or part:FindFirstChildWhichIsA("ClickDetector", true)
+                local hold = prompt and prompt.HoldDuration or 0
+                local touch = { part }
+                if obj:IsA("Model") or obj:IsA("Folder") then
+                    for _, d in ipairs(obj:GetDescendants()) do
+                        if d:IsA("BasePart") and d ~= part and #touch < 8 then touch[#touch + 1] = d end
                     end
+                end
+                local step, began = 0, tick()
+                local limit = 2.4 + math.min(hold, 3)
+                while not gone() and tick() - began < limit do
+                    if not InspectActiveFireFlower(obj) then break end
                     root = HumanoidRootPart()
                     if not root then break end
                     step = step + 1
-                    pcall(function()
-                        root.CanTouch = true
-                        part.CanTouch = true
-                    end)
-
-                    local dy = (step % 3 == 0 and 1.0) or (step % 2 == 0 and 0.25) or -0.15
+                    root.CanTouch = true
                     root.AssemblyLinearVelocity = Vector3.zero
-                    root.CFrame = CFrame.new(part.Position + Vector3.new(0, dy, 0))
-
+                    root.CFrame = CFrame.new(part.Position + Vector3.new(0, step % 3 == 0 and 1.0 or step % 2 == 0 and 0.25 or -0.15, 0))
                     if type(firetouchinterest) == "function" then
-                        pcall(function()
-                            firetouchinterest(root, part, 0)
-                            firetouchinterest(root, part, 1)
-                            if obj:IsA("Model") or obj:IsA("Folder") then
-                                for _, d in ipairs(obj:GetDescendants()) do
-                                    if d:IsA("BasePart") then
-                                        d.CanTouch = true
-                                        firetouchinterest(root, d, 0)
-                                        firetouchinterest(root, d, 1)
-                                    end
-                                end
-                            end
-                        end)
+                        for _, d in ipairs(touch) do
+                            pcall(function()
+                                d.CanTouch = true
+                                firetouchinterest(root, d, 0)
+                                firetouchinterest(root, d, 1)
+                            end)
+                        end
                     end
+                    if clickDet and type(fireclickdetector) == "function" then pcall(fireclickdetector, clickDet) end
 
-                    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true) or part:FindFirstChildWhichIsA("ProximityPrompt", true)
-                    if prompt and prompt.Enabled then
+                    if prompt and prompt.Parent and prompt.Enabled and tick() - began > 0.7 then
+                        -- Bấm nhanh không ăn: giữ E đúng thời gian game đòi
+                        pcall(function() prompt.HoldDuration = hold end)
+                        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                        local by = tick() + math.min(hold, 5) + 0.2
+                        while tick() < by and not gone() do
+                            root = HumanoidRootPart()
+                            if not root then break end
+                            root.AssemblyLinearVelocity = Vector3.zero
+                            root.CFrame = CFrame.new(part.Position + Vector3.new(0, 1.0, 0))
+                            task.wait(0.05)
+                        end
+                        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+                    elseif prompt and prompt.Parent and prompt.Enabled then
                         pcall(function()
                             prompt.HoldDuration = 0
                             prompt.RequiresLineOfSight = false
-                            if prompt.MaxActivationDistance < 45 then prompt.MaxActivationDistance = 45 end
-                            if type(fireproximityprompt) == "function" then
-                                fireproximityprompt(prompt)
-                            end
-                            prompt:InputHoldBegin()
+                            prompt.MaxActivationDistance = math.max(prompt.MaxActivationDistance, 45)
+                            if type(fireproximityprompt) == "function" then fireproximityprompt(prompt) end
                         end)
-                    end
-
-                    local clickDet = obj:FindFirstChildWhichIsA("ClickDetector", true) or part:FindFirstChildWhichIsA("ClickDetector", true)
-                    if clickDet and type(fireclickdetector) == "function" then
-                        pcall(function()
-                            if clickDet.MaxActivationDistance < 45 then clickDet.MaxActivationDistance = 45 end
-                            fireclickdetector(clickDet)
-                        end)
-                    end
-
-                    if step % 4 == 1 then
+                    elseif step % 4 == 1 then
                         VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-                        task.wait(0.06)
-                        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-                        if prompt and prompt.Parent then pcall(function() prompt:InputHoldEnd() end) end
-                    else
                         task.wait(0.05)
+                        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
                     end
-
-                    if step % 8 == 0 then
-                        InvalidateInventoryCache()
-                        if GetMaterialCount("Fire Flower", true) > beforeCount then
-                            break
-                        end
-                    end
+                    task.wait(0.05)
                 end
 
-                if obj.Parent then
-                    IgnoreFlowerUntil[obj] = tick() + 4.5
-                end
+                local got = gone() or not InspectActiveFireFlower(obj)
+                print("[HOA]", string.format("%s: bay %.1f giay, nhat %.1f giay (%s, giu %.1f giay)", got and "Da nhat" or "KHONG nhat duoc", flew, tick() - began,
+                    prompt and "co nut E" or clickDet and "co nut bam" or "cham vao", hold))
+                if not got then IgnoreFlowerUntil[obj] = tick() + 4.5 end
                 pickedAny = true
-                task.wait(0.25)
             end
         end
 
@@ -31138,6 +31210,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         local cachedHitParts = { mobHRP }
         local lastUiStatusAt = 0
         local holdBurstStartedAt = 0
+ StormM1.quiet = tick() + 0.6
         local lastShootRemoteAt = 0
         local lastPlayerCheckAt = 0
         local lastHp = mobHum.Health
@@ -31372,12 +31445,15 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 end)
                             end
                             holdBurstStartedAt = 0
+                            StormM1.quiet = tick() + 0.6
                         end
                     end
 
                     if eqStorm and mob.Parent and mobHum.Health > 0 and mobHRP.Parent then
+                        StormM1.note(mobHum)
                         aimPos = mobHRP.Position + Vector3.new(0, 1.0, 0)
-                        vpX, vpY = AimCharacterAndCameraAt(aimPos)
+                        -- Đầu nhịp đã ngắm rồi, chỉ ngắm lại khi vừa tung chiêu xong
+                        if StormM1.quiet > tick() then vpX, vpY = AimCharacterAndCameraAt(aimPos) end
                         SyncToolMousePos(eqStorm, aimPos)
                         if not stormMouseHeld then
                             stormMouseHeld = true
@@ -31389,9 +31465,10 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             pcall(function() eqStorm:Activate() end)
                         else
                             stormHoldX, stormHoldY = vpX, vpY
-                            if tick() - holdBurstStartedAt >= 1.25 then
+                            local mode = StormM1.modes[StormM1.i]
+                            if tick() - holdBurstStartedAt >= mode.on then
                                 ReleaseStormMouseHold(eqStorm)
-                                task.wait(0.06)
+                                task.wait(mode.off)
                             else
                                 pcall(function() eqStorm:Activate() end)
                             end
@@ -33817,6 +33894,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             local lastSkillAt = 0
             local skillToggle = 1
             local holdBurstStartedAt = 0
+ StormM1.quiet = tick() + 0.6
             local lastShootRemoteAt = 0
             local lastHp = mobHum.Health
             local noDmgSec = 0
@@ -34050,11 +34128,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     end)
                                 end
                                 holdBurstStartedAt = 0
+                                StormM1.quiet = tick() + 0.6
                             end
 
                             if eqStorm and mob.Parent and mobHum.Health > 0 and mobHRP.Parent then
+                                StormM1.note(mobHum)
                                 aimPos = mobHRP.Position + Vector3.new(0, 1.0, 0)
-                                vpX, vpY = AimCharacterAndCameraAt(aimPos)
+                                -- Đầu nhịp đã ngắm rồi, chỉ ngắm lại khi vừa tung chiêu xong
+                                if StormM1.quiet > tick() then vpX, vpY = AimCharacterAndCameraAt(aimPos) end
                                 if not stormMouseHeld then
                                     stormMouseHeld = true
                                     stormHoldX, stormHoldY = vpX, vpY
@@ -34065,9 +34146,10 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     pcall(function() eqStorm:Activate() end)
                                 else
                                     stormHoldX, stormHoldY = vpX, vpY
-                                    if tick() - holdBurstStartedAt >= 1.25 then
+                                    local mode = StormM1.modes[StormM1.i]
+                                    if tick() - holdBurstStartedAt >= mode.on then
                                         ReleaseStormMouseHold(eqStorm)
-                                        task.wait(0.06)
+                                        task.wait(mode.off)
                                     else
                                         pcall(function() eqStorm:Activate() end)
                                     end
