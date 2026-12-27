@@ -38624,6 +38624,42 @@ function CombatState.Perk.Gui.Tile()
     return G.Find(G.Root(), P.Same, false, G.Card())
 end
 
+-- Bấm lần lượt từng kiểu tín hiệu tới khi có kết quả
+function CombatState.Perk.Gui.Press(find, done, sec)
+    local G = CombatState.Perk.Gui
+    for _, sig in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+        local b = find()
+        if not b then return done() end
+        pcall(function() SafeFireSignal(b[sig]) end)
+        if sig == "MouseButton1Down" then pcall(function() SafeFireSignal(b.MouseButton1Up) end) end
+        local r = G.WaitFor(sec, done)
+        if r then return r end
+    end
+    return nil
+end
+
+function CombatState.Perk.Gui.Any(word)
+    local G, pg = CombatState.Perk.Gui, LocalPlayer:FindFirstChild("PlayerGui")
+    return G.Find(pg, G.Word(word), true, G.Root()) 
+end
+
+-- Mở kho: nút Items nằm sau nút Menu màu vàng
+function CombatState.Perk.Gui.OpenItems(isOpen)
+    local P, G = CombatState.Perk, CombatState.Perk.Gui
+    if not G.Any("items") then
+        G.menuByMe = G.Press(function() return G.Any("menu") end, function() return G.Any("items") end, 1.5) ~= nil
+    end
+    if G.Any("items") and G.Press(function() return G.Any("items") end, isOpen, 2.5) then return true end
+    local texts, pg = {}, LocalPlayer:FindFirstChild("PlayerGui")
+    for _, d in ipairs(pg and pg:GetDescendants() or {}) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and #texts < 40 and #tostring(d.Text) > 2 and #tostring(d.Text) < 20 and G.Shown(d) then
+            texts[#texts + 1] = tostring(d.Text)
+        end
+    end
+    P.Log("Mo kho khong duoc. Chu dang hien: " .. table.concat(texts, " | "))
+    return false
+end
+
 -- Trả về "deo" (đã đeo), "chua" (chưa đeo được), "khongthay" (không thấy ô đai)
 function CombatState.Perk.ViaGui()
     local P, G = CombatState.Perk, CombatState.Perk.Gui
@@ -38636,12 +38672,8 @@ function CombatState.Perk.ViaGui()
     end
     if not (isOpen() and G.Tile()) then
         if not isOpen() then
-            local items = G.Find(pg:FindFirstChild("Main"), G.Word("items"), false)
-            if not items then P.Log("Khong thay nut Items") return "khongthay" end
-            for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
-                pcall(function() SafeFireSignal(items[sig]) end)
-                if G.WaitFor(2.5, isOpen) then opened = true break end
-            end
+            opened = G.OpenItems(isOpen)
+            if not opened then return "khongthay" end
         end
         for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
             local tab = isOpen()
@@ -38693,17 +38725,21 @@ function CombatState.Perk.ViaGui()
     -- Mình mở thì mình đóng
     if opened then
         task.wait(0.4)
-        local items = G.Find(pg:FindFirstChild("Main"), G.Word("items"), false)
         for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
             if not isOpen() then break end
-            local x
+            local b
             for _, d in ipairs(G.Root():GetDescendants()) do
-                if d:IsA("GuiButton") and string.lower(d.Name):find("close", 1, true) then x = d break end
+                if d:IsA("GuiButton") and string.lower(d.Name):find("close", 1, true) then b = d break end
             end
-            local b = x or items
-            pcall(function() SafeFireSignal(b[sig]) end)
+            b = b or G.Any("items")
+            if b then pcall(function() SafeFireSignal(b[sig]) end) end
             task.wait(0.8)
         end
+        -- Thu lại bảng Menu nếu script đã bật nó ra
+        if G.menuByMe and not isOpen() then
+            G.Press(function() return G.Any("close") end, function() return not G.Any("items") end, 1)
+        end
+        G.menuByMe = nil
     end
     return out
 end
@@ -38870,15 +38906,95 @@ function CombatState.Perk.BuyKen()
     end
 end
 
--- Đang lái thuyền thì giữ haki quan sát luôn bật (hết lượt né game tự tắt, 5 giây sau bật lại)
+-- Haki quan sát đang bật thì ô [E] trên thanh kỹ năng hiện số lượt né, ví dụ 2/2
+function CombatState.Perk.KenSlot()
+    local G, pg = CombatState.Perk.Gui, LocalPlayer:FindFirstChild("PlayerGui")
+    local slot = CombatState.Perk.slot
+    if not (slot and slot.Parent and slot:IsDescendantOf(pg)) then
+        slot = nil
+        for _, d in ipairs(pg and pg:GetDescendants() or {}) do
+            if d:IsA("TextLabel") and tostring(d.Text) == "E" and G.Shown(d) then
+                -- Đi lên tới khung chứa cả hàng [J] [E] [R], ô của E là con trực tiếp của khung đó
+                local at = d
+                for _ = 1, 5 do
+                    local up = at.Parent
+                    if not up or not up:IsA("GuiObject") then break end
+                    local row = false
+                    for _, x in ipairs(up:GetDescendants()) do
+                        if x:IsA("TextLabel") and (x.Text == "J" or x.Text == "R") then row = true break end
+                    end
+                    if row then slot = at break end
+                    at = up
+                end
+                if slot then break end
+            end
+        end
+        CombatState.Perk.slot = slot
+    end
+    return slot
+end
+
+function CombatState.Perk.KenOn()
+    local G, slot = CombatState.Perk.Gui, CombatState.Perk.KenSlot()
+    if not slot then return nil end
+    for _, d in ipairs(slot:GetDescendants()) do
+        if d:IsA("TextLabel") and string.match(tostring(d.Text), "^%s*%d+%s*/%s*%d+%s*$") and G.Shown(d) then return true end
+    end
+    return false
+end
+
+CombatState.Perk.KenWays = {
+    phim = function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        local by, n = tick() + 0.12, 0
+        repeat task.wait() n = n + 1 until tick() >= by and n >= 3
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    end,
+    nut = function()
+        local slot = CombatState.Perk.KenSlot()
+        local b = slot and (slot:IsA("GuiButton") and slot or slot:FindFirstChildWhichIsA("GuiButton", true))
+        if b then SafeFireSignal(b.Activated) end
+    end,
+    lenh = function()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        local commE = remotes and remotes:FindFirstChild("CommE")
+        if commE then commE:FireServer("Ken", true) end
+    end,
+}
+
+-- Đang lái thuyền thì giữ haki quan sát luôn bật
 function CombatState.Perk.Ken()
-    local P = CombatState.Perk
+    local P, G = CombatState.Perk, CombatState.Perk.Gui
     if P.saberTold or tick() - (CombatState.sailAt or -99) > 1.5 or tick() < (P.kenOnAt or 0) then return end
-    if LocalPlayer:GetAttribute("KenActive") == true then return end
-    P.kenOnAt = tick() + 5
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    local commE = remotes and remotes:FindFirstChild("CommE")
-    if commE then commE:FireServer("Ken", true) end
+    local on = P.KenOn()
+    if on then
+        P.kenMiss = 0
+        return
+    end
+    if on == nil then
+        -- Không đọc được ô [E]: chỉ gửi lệnh, không bấm phím kẻo thành tắt
+        P.kenOnAt = tick() + 8
+        if not P.kenBlind then P.kenBlind = true P.Log("Khong thay o [E] haki quan sat, chi gui lenh") end
+        P.KenWays.lenh()
+        return
+    end
+    -- Hết lượt né phải chờ hồi: trượt nhiều lần thì giãn ra
+    P.kenOnAt = tick() + math.min(3 + (P.kenMiss or 0) * 3, 20)
+    for _, way in ipairs(P.kenWay and (P.kenMiss or 0) < 3 and { P.kenWay } or { "phim", "nut", "lenh" }) do
+        if P.KenOn() then break end
+        pcall(P.KenWays[way])
+        if G.WaitFor(1.2, P.KenOn) then
+            if P.kenWay ~= way then P.Log("Bat haki quan sat bang cach: " .. way) end
+            P.kenWay, P.kenMiss = way, 0
+            return
+        end
+    end
+    P.kenMiss = (P.kenMiss or 0) + 1
+    if P.kenMiss == 3 then
+        local at = {}
+        pcall(function() for k, v in pairs(LocalPlayer:GetAttributes()) do if string.find(k, "Ken") then at[#at + 1] = k .. "=" .. tostring(v) end end end)
+        P.Log("Chua bat duoc haki quan sat: " .. table.concat(at, ", "))
+    end
 end
 
 -- Mỗi việc một luồng riêng: việc này kẹt không chặn việc kia
