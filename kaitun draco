@@ -34334,7 +34334,8 @@ end
         { key = "bp", word = "blueprint", name = "Blueprint Specialist", level = 12, cost = { { 1500, 1000 }, { 1000, 1300 }, { 500, 1800 } } },
     }
     function S.Next()
-        if getgenv().DojoUpgradeSkills ~= true then return nil end
+        -- Đã nâng xong hết bằng tay mà script không biết: đặt getgenv().DojoSkillsDone = true
+        if getgenv().DojoUpgradeSkills ~= true or getgenv().DojoSkillsDone == true then return nil end
         for _, k in ipairs(S.PLAN) do
             if (tonumber(S.st[k.key]) or 0) < 3 then return k end
         end
@@ -35096,6 +35097,73 @@ end
         return best
     end
 
+    -- Cấp thật của từng kỹ năng theo dữ liệu nghề server gửi về (nâng bằng tay / bằng hội thoại thì file của script không biết)
+    function S.ReadTiers(data)
+        local function norm(v) return (string.lower(tostring(v)):gsub("[^%w]", "")) end
+        local found = {}
+        for _, k in ipairs(S.PLAN) do
+            local want, best, seen = norm(k.name), 0, {}
+            local function put(n)
+                n = tonumber(n)
+                if n and n >= 1 and n <= 3 and n % 1 == 0 then best = math.max(best, n) end
+            end
+            local function walk(v, depth)
+                if type(v) ~= "table" or depth > 8 or seen[v] then return end
+                seen[v] = true
+                local same = 0
+                for key, x in pairs(v) do
+                    local name = type(key) == "string" and norm(key) or ""
+                    if name:sub(-#want) == want then
+                        if x == true then put(1) else put(x) end
+                        if type(x) == "table" then
+                            for f, y in pairs(x) do
+                                local low = norm(f)
+                                if low == "level" or low == "tier" or low == "rank" or low == "points" or low == "point" or low == "value" or low == "count" then put(y) end
+                            end
+                        end
+                    elseif name:sub(1, -2):sub(-#want) == want and x and x ~= 0 then
+                        put(name:sub(-1)) -- dạng PlankScavenger3 = true
+                    end
+                    if type(x) == "string" then
+                        local low = norm(x)
+                        if low:sub(-#want) == want then same = same + 1
+                        elseif type(key) == "number" and low:sub(1, -2):sub(-#want) == want then put(low:sub(-1)) end
+                    end
+                    walk(x, depth + 1)
+                end
+                -- Danh sách ghi lặp lại tên kỹ năng mỗi lần nâng
+                put(math.min(same, 3))
+            end
+            walk(data, 0)
+            found[k.key] = best
+        end
+        return found
+    end
+
+    function S.SyncTiers()
+        if S.syncing or not S.st.owned or not S.Next() then return end
+        S.syncing, S.syncAt = true, tick()
+        pcall(function()
+            local out = S.Sub("Data")
+            if not out then return end
+            local found = S.ReadTiers({ unpack(out, 1, out.n) })
+            for _, k in ipairs(S.PLAN) do
+                local mine = tonumber(S.st[k.key]) or 0
+                if found[k.key] > mine then
+                    S.Log(string.format("Server ghi %s da cap %d (script tuong %d)", k.name, found[k.key], mine))
+                    S.st[k.key] = found[k.key]
+                    S.Save()
+                end
+            end
+            if not S.tierDumped then
+                S.tierDumped = true
+                local ok, text = pcall(function() return HttpService:JSONEncode(out[1]) end)
+                S.Log(string.format("Ky nang: Plank %s, Blueprint %s | du lieu: %s", tostring(S.st.ps), tostring(S.st.bp), ok and text:sub(1, 900) or "?"))
+            end
+        end)
+        S.syncing = false
+    end
+
     -- Tên kỹ năng dùng trong lệnh: lấy theo dữ liệu game, không có thì bỏ dấu cách
     -- Trả về danh sách mã có thể đúng, mã chắc nhất đứng đầu
     function S.SkillId(k)
@@ -35159,6 +35227,15 @@ end
     end
 
     -- nil = lệnh thật không dùng được, để cách cũ lo
+    -- Server trả lời kỹ năng đã tối đa
+    function S.Maxed(why, k)
+        if not (why:find("max", 1, true) or why:find("fully upgraded", 1, true)) then return false end
+        S.Log(k.name .. " da toi da (server: " .. why .. ")")
+        S.st[k.key] = 3
+        S.Save()
+        return true
+    end
+
     function S.DirectReal(goal)
         if goal == "learn" then
             SetDojoStatus("📞 Hỏi thầy bằng lệnh thẳng...")
@@ -35250,6 +35327,7 @@ end
                 -- Server nhận ra kỹ năng nhưng chưa cho nâng: nhớ mã đúng, khỏi thử kiểu khác
                 S.st.spendId[k.key], S.st.spendForm = t[1], t[2]
                 S.Save()
+                if S.Maxed(why, k) then return "upgraded_max" end
                 if not mustVisit(why) then
                     S.Log("Lenh nang dung ma " .. t[1] .. " nhung server tu choi: " .. why)
                     return "chua du cap nghe"
@@ -35261,6 +35339,7 @@ end
                     task.wait(0.3)
                     done, out, why = spend(t)
                     if done then return "upgraded" end
+                    if out and S.Maxed(why, k) then return "upgraded_max" end
                     if out and not mustVisit(why) then
                         S.Log("Da mo duoc thay nhung chua nang duoc: " .. why)
                         return "chua du cap nghe"
@@ -35432,7 +35511,7 @@ end
         -- Đứng cạnh thầy rồi: thử lại lệnh thẳng (game có thể bắt ở gần), được thì khỏi mở hội thoại
         if goal == "upgrade" and getgenv().DojoDirectSkill ~= false then
             local okNear, saidNear = pcall(S.DirectReal, goal)
-            if okNear and saidNear == "upgraded" then return saidNear end
+            if okNear and (saidNear == "upgraded" or saidNear == "upgraded_max") then return saidNear end
         end
 
         local openBy = tick() + 12
@@ -36090,6 +36169,12 @@ end
         -- Quanh thuyền còn tàu địch / cá: chưa sửa. Đủ máu thì đánh cá hoặc chạy tiếp, yếu máu thì bay lên hồi trước
         local threat, me = S.Threat(seat.Position), Humanoid()
         local weak = me and me.Health / math.max(me.MaxHealth, 1) < 0.5
+        if threat and CombatState.Cruise and getgenv().DojoCruise ~= false and not CombatState.ValorHunt then
+            -- Không cần Valor nữa: bỏ qua mọi sự kiện biển, cứ lái đi tìm đảo, chỗ nào vắng mới dừng sửa
+            if tick() - (S.threatSaid or -99) > 20 then S.threatSaid = tick() S.Log("Khong can Valor: " .. threat .. " -> bo qua, lai tiep, vang moi sua") end
+            S.repairAfter = tick() + 1.5
+            return false
+        end
         if threat then
             if weak and threat == "co ca" then return S.HealUp(boat, seat, stopFn) end
             if threat == "co ca" then
@@ -38145,6 +38230,10 @@ end
     -- Gọi trước và trong lúc tìm đảo: true = nên đánh sự kiện biển lấy Valor
     function S.HuntAlong()
         if not S.Along() or getgenv().AutoShipwright ~= true or getgenv().DojoValorHunt == false or not S.st.owned or not S.Next() then return false end
+        if tick() - (S.syncAt or -999) > 120 then
+            S.syncAt = tick()
+            task.spawn(S.SyncTiers)
+        end
         if not S.alongConn then S.alongConn = S.WatchValor() end
         return S.ValorNow() < S.ValorGoal()
     end
@@ -38217,6 +38306,7 @@ end
         local f0 = S.Frags()
         local said = S.Talk("upgrade")
         local paid = f0 - S.Frags()
+        if said == "upgraded_max" then return end
         if paid >= cost[1] * 0.8 and paid <= cost[1] * 1.2 then
             S.st[k.key] = tier
             S.Save()
@@ -38894,6 +38984,7 @@ end
                 S.Tyrant(st.need)
             end
             S.Detect()
+            S.SyncTiers()
             while S.fails < 3 and S.Todo() do
                 SetDojoProgress("Nghề sửa thuyền (học, 99 ván, kỹ năng III)", (S.st.owned and 1 or 0) + (S.st.full and 1 or 0)
                     + math.min(tonumber(S.st.ps) or 0, 3) + math.min(tonumber(S.st.bp) or 0, 3), 8)
