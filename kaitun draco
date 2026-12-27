@@ -10836,6 +10836,7 @@ function BoatDrive.StepInput(boat, seat)
     end
     local pos, now = seat.Position, tick()
     if pos.Y > -20 then BoatDrive.lastPos = pos end
+    CombatState.sailAt = tick()
     if not BoatDrive.goHome then pcall(BoatNav.PickRoute, pos) end
     local target = SailPath.Point(SailPath.leg)
     -- Lỡ ra quá xa (né đá, sóng đẩy): quay đầu về phía Tiki cho tới khi an toàn
@@ -38446,6 +38447,103 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 150
 end)()
 
 getgenv().DojoSay = function(text) pcall(SetDojoStatus, text) end
+
+-- ====== ĐAI ĐEN + HAKI QUAN SÁT (chạy nền) ======
+-- Tắt: getgenv().DojoAutoBelt = false (tự đeo đai đen) | getgenv().DojoAutoKen = false (tự mua + tự bật haki quan sát khi lái thuyền)
+CombatState.Perk = { belt = "Dojo Belt (Black)", kenTry = 0 }
+function CombatState.Perk.Log(text)
+    local ship = getgenv().DojoShip
+    if type(ship) == "table" and type(ship.Log) == "function" then ship.Log(text) else print("[THO]", text) end
+end
+
+-- Trả về: có đai hay không, đang đeo hay không (nil = game không cho biết)
+function CombatState.Perk.BeltState()
+    local P = CombatState.Perk
+    local want = string.lower(P.belt):gsub("[^%w]", "")
+    for _, c in ipairs(LocalPlayer.Character and LocalPlayer.Character:GetChildren() or {}) do
+        if string.lower(c.Name):gsub("[^%w]", "") == want then return true, true end
+    end
+    local commf = CommF()
+    local ok, inv = pcall(function() return commf:InvokeServer("getInventory") end)
+    if ok and type(inv) == "table" and next(inv) ~= nil then
+        for _, it in pairs(inv) do
+            if type(it) == "table" and string.lower(tostring(it.Name or "")):gsub("[^%w]", "") == want then
+                if type(it.Equipped) == "boolean" then return true, it.Equipped end
+                return true, nil
+            end
+        end
+        return false, nil
+    end
+    local okHas, has = pcall(HasDojoItem, P.belt)
+    return okHas and has == true, nil
+end
+
+function CombatState.Perk.Belt()
+    local P = CombatState.Perk
+    if getgenv().DojoAutoBelt == false or tick() < (P.beltAt or 0) then return end
+    local owned, worn = P.BeltState()
+    if not owned or worn == true then
+        P.beltAt = tick() + (owned and 180 or 60)
+        return
+    end
+    -- Không đọc được "đang đeo" thì chỉ gửi lệnh một lần, gửi lại có thể thành tháo ra
+    if worn == nil and P.beltSent then P.beltAt = tick() + 180 return end
+    P.beltSent, P.beltAt = true, tick() + 30
+    local commf = CommF()
+    local ok, res = pcall(function() return commf:InvokeServer("LoadItem", P.belt) end)
+    P.Log("Deo dai den: " .. tostring(ok) .. " " .. tostring(res))
+end
+
+-- true = đã có haki quan sát
+function CombatState.Perk.HasKen()
+    local ch = LocalPlayer.Character
+    if not ch then return false end
+    local ok, tagged = pcall(function() return game:GetService("CollectionService"):HasTag(ch, "Ken") end)
+    return ok and tagged == true
+end
+
+function CombatState.Perk.BuyKen()
+    local P = CombatState.Perk
+    if P.kenDone or P.kenTry >= 3 or tick() < (P.kenBuyAt or 0) then return end
+    if P.HasKen() then P.kenDone = true return end
+    local before = BoatLearn.Money()
+    if not before or before < 750000 then P.kenBuyAt = tick() + 30 return end
+    P.kenTry, P.kenBuyAt = P.kenTry + 1, tick() + 20
+    local commf = CommF()
+    local ok, res = pcall(function() return commf:InvokeServer("KenTalk", "Buy") end)
+    task.wait(1.5)
+    local after = BoatLearn.Money()
+    if P.HasKen() or (after and before - after >= 700000) then P.kenDone = true end
+    P.Log(string.format("Mua haki quan sat lan %d: %s %s, tien %s -> %s, da co: %s", P.kenTry, tostring(ok), tostring(res),
+        tostring(before), tostring(after), tostring(P.HasKen())))
+end
+
+-- Đang lái thuyền thì giữ haki quan sát luôn bật (hết lượt né game tự tắt, 5 giây sau bật lại)
+function CombatState.Perk.Ken()
+    local P = CombatState.Perk
+    if tick() - (CombatState.sailAt or -99) > 1.5 or tick() < (P.kenOnAt or 0) then return end
+    if LocalPlayer:GetAttribute("KenActive") == true then return end
+    P.kenOnAt = tick() + 5
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local commE = remotes and remotes:FindFirstChild("CommE")
+    if commE then commE:FireServer("Ken", true) end
+end
+
+task.spawn(function()
+    while not LocalPlayer:FindFirstChild("DataLoaded") and not LocalPlayer:FindFirstChild("Data") do task.wait(1) end
+    task.wait(5)
+    while true do
+        local P, hum = CombatState.Perk, Humanoid()
+        if hum and hum.Health > 0 then
+            pcall(P.Belt)
+            if getgenv().DojoAutoKen ~= false then
+                pcall(P.BuyKen)
+                pcall(P.Ken)
+            end
+        end
+        task.wait(1)
+    end
+end)
 
 local function proo()
     -- Cờ "đang vào server khác" có thể còn sót từ lần JOIN hỏng trước đó: chỉ chờ tối đa 20 giây
