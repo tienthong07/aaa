@@ -2834,6 +2834,7 @@ do
 
             local pendingGeoQueue = {}
             Workspace.DescendantAdded:Connect(function(desc)
+                getgenv().__DojoAdded = (getgenv().__DojoAdded or 0) + 1
                 enemiesFolder = enemiesFolder or Workspace:FindFirstChild("Enemies")
                 if slimFastFX(desc) then
                     return
@@ -3156,7 +3157,21 @@ do
         return -1.2
     end
 
+    local parked = false
     local function updateWalkOnWaterStep()
+        -- Đang lái thuyền: trả mặt nước về như cũ một lần rồi thôi. Phóng to + bật va chạm mặt nước mỗi khung hình là chỗ gây tụt FPS nặng
+        if tick() - (getgenv().__DojoSailAt or -99) < 2 then
+            if not parked then
+                parked = true
+                syncGameWaterPlane(false)
+                pcall(function()
+                    if cachedWaterPlane and cachedWaterPlane.CanCollide then cachedWaterPlane.CanCollide = false end
+                end)
+                if waterPad and waterPad.Parent then waterPad.CanCollide = false end
+            end
+            return
+        end
+        parked = false
         if getgenv().AutoWalkOnWater == false then
             syncGameWaterPlane(false)
             if waterPad and waterPad.Parent and waterPad.CanCollide then
@@ -8548,6 +8563,11 @@ function BoatLearn.Reason(boat, seat)
     if BlacklistedBoats[boat] then
         return "blacklist"
     end
+    -- Update 31: máu thuyền là số máy chủ ghi, còn máu và chưa chìm thì khỏi soi tiếp cả con thuyền
+    if BoatLearn.Plain(seat) and seat.Position.Y > -15 and boat:GetAttribute("Broken") ~= true and boat:GetAttribute("Destroyed") ~= true then
+        local hp = boat:FindFirstChild("Humanoid")
+        if hp and hp:IsA("ValueBase") and (tonumber(hp.Value) or 0) > 0 then return nil end
+    end
     if seat:IsA("VehicleSeat") and seat.Disabled then
         if not BoatLearn.off["disabled"] then return "disabled" end
     end
@@ -8754,7 +8774,7 @@ function BoatLearn.Seated(hum, seat)
     local dist = (root.Position - seat.Position).Magnitude
     if dist > 25 then return false end
     if hum.Sit or (BoatLearn.nearOk and dist <= 18) then return true end
-    if tick() - (BoatLearn.jointAt or 0) > 0.3 then
+    if tick() - (BoatLearn.jointAt or 0) > 1 then
         BoatLearn.jointAt, BoatLearn.jointed = tick(), false
         pcall(function()
             for _, p in ipairs(root:GetConnectedParts(true)) do
@@ -10117,7 +10137,7 @@ end
 
 function BoatNav.Ray(from, a, len)
     local rp, now = BoatNav.rayParams, tick()
-    if not rp or now - (BoatNav.rayAt or -99) > 5 then
+    if not rp or now - (BoatNav.rayAt or -99) > 20 then
         rp = RaycastParams.new()
         rp.FilterType = Enum.RaycastFilterType.Exclude
         rp.IgnoreWater = true
@@ -10139,7 +10159,7 @@ function BoatNav.Ray(from, a, len)
         or math.max(p.Size.X, p.Size.Y, p.Size.Z) < 12) then
         BoatNav.raySkip = BoatNav.raySkip or setmetatable({}, { __mode = "k" })
         BoatNav.raySkip[p] = true
-        BoatNav.rayAt = -99
+        if not pcall(function() rp:AddToFilter(p) end) then BoatNav.rayAt = -99 end
         return nil
     end
     return hit.Position
@@ -10148,6 +10168,9 @@ end
 function BoatNav.Eyes(pos, ang)
     local now = tick()
     if getgenv().DojoBoatEyes == false or now - (BoatNav.eyesAt or -9) < 0.25 then return end
+    -- Máy yếu: nhìn thưa hơn (0,7 giây một lần, nửa số tia); tầm nhìn 1600 studs vẫn thừa để né
+    local thin = (getgenv().DojoFps or 30) < 25
+    if thin and now - (BoatNav.eyesAt or -9) < 0.7 then return end
     BoatNav.eyesAt = now
     local front, n = nil, 0
     local low = Vector3.new(pos.X, math.clamp(pos.Y, 0, 30) + 12, pos.Z)
@@ -10165,12 +10188,13 @@ function BoatNav.Eyes(pos, ang)
     -- Trước mũi quét dày, hai bên quét thưa; mỗi nhịp lệch đi một chút để không sót khe
     BoatNav.eyeShift = ((BoatNav.eyeShift or 0) + 1) % 3
     local shift = (BoatNav.eyeShift - 1) * math.rad(1.2)
-    for i = -10, 10 do look(low, i * math.rad(3.5) + shift, 1600) end
-    for i = 1, 9 do
+    local step = thin and 2 or 1
+    for i = -10, 10, step do look(low, i * math.rad(3.5) + shift, 1600) end
+    for i = 1, 9, step do
         look(low, math.rad(35 + i * 8) + shift, 900)
         look(low, -math.rad(35 + i * 8) + shift, 900)
     end
-    for i = -3, 3 do look(high, i * math.rad(6) + shift, 1200) end
+    for i = -3, 3, step do look(high, i * math.rad(6) + shift, 1200) end
     BoatNav.eyeFront = front
     if n > 0 and not BoatNav.eyeSaid then
         BoatNav.eyeSaid = true
@@ -11000,7 +11024,7 @@ function BoatDrive.StepInput(boat, seat)
     else
         BoatNav.eyeFront = nil
     end
-    local eye = now - (BoatNav.eyesAt or -9) < 1 and BoatNav.eyeFront or nil
+    local eye = now - (BoatNav.eyesAt or -9) < 1.5 and BoatNav.eyeFront or nil
     local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, BoatNav.Far(pos, math.atan2(flat.Z, flat.X), flat.Magnitude))
     local exitAng = BoatNav.Exit(boat, pos)
     local mode = exitAng and "exit" or BoatNav.Mode(pos, flat.Magnitude, reactLen)
@@ -11228,6 +11252,11 @@ function BoatDrive.Start(boat, seat)
     if activeMoveEnabled then K4CancelMoveTween() end
     BoatDrive.boat, BoatDrive.seat, BoatDrive.hum = boat, seat, Humanoid()
     BoatDrive.pos, BoatDrive.driftAt = nil, nil
+    -- Bán kính vật lý mở rộng lúc gom quái: thu lại, khỏi bắt máy tính giúp quái / sóng quanh thuyền
+    if type(sethiddenproperty) == "function" then
+        pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 145)
+        pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", 145)
+    end
     BoatDrive.mode = BoatLearn.modeOf[boat] or "cframe"
     if BoatDrive.mode == "cframe" then pcall(BoatDrive.TakeOver, boat, seat) end
     pcall(function() seat.Throttle, seat.ThrottleFloat = 0, 0 end)
@@ -39020,6 +39049,50 @@ do
         if want ~= off then
             off = want
             pcall(function() RunService:Set3dRenderingEnabled(not want) end)
+        end
+    end)
+end
+
+-- Bộ đo: mỗi 30 giây lái thuyền ghi một dòng, script tốn bao nhiêu ms mỗi giây ở từng phần (console [FPS] + workspace/kaitun_fps.txt)
+do
+    local cost, lines, from = {}, {}, os.clock()
+    local function wrap(tbl, key, name)
+        local fn = tbl[key]
+        if type(fn) ~= "function" then return end
+        tbl[key] = function(...)
+            local t0 = os.clock()
+            local out = table.pack(fn(...))
+            cost[name] = (cost[name] or 0) + os.clock() - t0
+            return table.unpack(out, 1, out.n)
+        end
+    end
+    wrap(BoatDrive, "StepInput", "lai")
+    wrap(BoatNav, "Eyes", "mat")
+    wrap(BoatNav, "React", "ne")
+    wrap(BoatNav, "PickRoute", "chon")
+    wrap(BoatNav, "Compass", "laban")
+    task.spawn(function()
+        while true do
+            task.wait(30)
+            local sec = os.clock() - from
+            if tick() - (CombatState.sailAt or -99) < 3 and #lines < 40 then
+                local parts = {}
+                for name, t in pairs(cost) do parts[#parts + 1] = string.format("%s %.1f", name, t * 1000 / sec) end
+                table.sort(parts)
+                local st = game:GetService("Stats")
+                local function stat(k)
+                    local ok, v = pcall(function() return st[k] end)
+                    return ok and tonumber(v) and string.format("%.1f", v * 1000) or "?"
+                end
+                local text = string.format("%.1f FPS | script ms/giay: %s | vat moi %.0f/giay | khung hinh ms: vat ly+script %s, ve CPU %s, ve GPU %s | vat the %s",
+                    getgenv().DojoFps or 0, table.concat(parts, ", "), (getgenv().__DojoAdded or 0) / sec,
+                    stat("HeartbeatTime"), stat("RenderCPUFrameTime"), stat("RenderGPUFrameTime"), tostring(select(2, pcall(function() return st.InstanceCount end))))
+                lines[#lines + 1] = text
+                print("[FPS]", text)
+                pcall(function() writefile("kaitun_fps.txt", table.concat(lines, "\n")) end)
+            end
+            cost, from = {}, os.clock()
+            getgenv().__DojoAdded = 0
         end
     end)
 end
