@@ -1006,6 +1006,12 @@ do
 
     local function Suppress3DDamagePopup(inst)
         if not inst or not inst.Parent then return end
+        local kind = inst.ClassName
+        if kind ~= "BillboardGui" and kind ~= "SurfaceGui" then
+            -- Đá, sóng, mưa... được game tạo liên tục ở biển cấp cao: không phải số sát thương thì bỏ qua ngay
+            local low = string.lower(inst.Name)
+            if low ~= "damagecounter" and low ~= "dmgcounter" then return end
+        end
         local wo = Workspace:FindFirstChild("_WorldOrigin")
         if wo and inst:IsDescendantOf(wo) then
             local locs = wo:FindFirstChild("Locations")
@@ -2687,20 +2693,22 @@ do
                 end)
             end)
 
+            local questName, questNames = {}, 0 -- tên nào soi rồi thì nhớ: 2 = vật nhiệm vụ, 1 = chỉ tính khi ở sát, 0 = không
             local function isQuestIndicatorObject(obj)
                 local cur = obj
                 local depth = 0
                 while cur and cur ~= Workspace and cur ~= game and depth < 6 do
-                    local low = string.lower(cur.Name)
-                    if low:find("ember", 1, true) ~= nil
-                        or low:find("fireflower", 1, true) ~= nil
-                        or (depth <= 1 and (
-                            low:find("eye", 1, true) ~= nil
-                            or low:find("pot", 1, true) ~= nil
-                            or low:find("vessel", 1, true) ~= nil
-                            or low:find("vase", 1, true) ~= nil
-                        ))
-                    then
+                    local name = cur.Name
+                    local kind = questName[name]
+                    if not kind then
+                        local low = string.lower(name)
+                        kind = (low:find("ember", 1, true) or low:find("fireflower", 1, true)) and 2
+                            or (low:find("eye", 1, true) or low:find("pot", 1, true) or low:find("vessel", 1, true) or low:find("vase", 1, true)) and 1 or 0
+                        questNames = questNames + 1
+                        if questNames > 5000 then questName, questNames = {}, 0 end
+                        questName[name] = kind
+                    end
+                    if kind == 2 or (kind == 1 and depth <= 1) then
                         return true
                     end
                     cur = cur.Parent
@@ -10145,7 +10153,8 @@ function BoatNav.Stamp(p)
                 local key = ix * 100003 + iz
                 local v = d <= 60 and 2 or d <= 110 and 1.5 or 1
                 local c = BoatNav.rock[key]
-                if not c or c[1] <= v or now > c[2] then BoatNav.rock[key] = { v, now + 1500 } end
+                if not c then BoatNav.rock[key] = { v, now + 1500 }
+                elseif c[1] <= v or now > c[2] then c[1], c[2] = v, now + 1500 end
             end
         end
     end
@@ -10285,7 +10294,7 @@ function BoatNav.Scan()
     BoatNav.scanning = true
     task.spawn(function()
         local ok, err = pcall(function()
-            local rest = BoatNav.Breather(3)
+            local rest = BoatNav.Breather((getgenv().DojoFps or 30) < 25 and 1.5 or 3)
             local list = BoatNav.queue
             BoatNav.queue = {}
             if full then
@@ -10554,7 +10563,7 @@ function BoatNav.Plan(x, z, tx, tz)
     local cs, range = BoatNav.cell, 4500
     local sx, sz = math.floor(x / cs + 0.5), math.floor(z / cs + 0.5)
     local function h(ix, iz) return math.sqrt((ix * cs - tx) ^ 2 + (iz * cs - tz) ^ 2) end
-    local rest = BoatNav.Breather(5)
+    local rest = BoatNav.Breather((getgenv().DojoFps or 30) < 25 and 2.5 or 5)
     local probeTo = 1200
     local heap, n = {}, 0
     local function push(f, node)
@@ -10712,9 +10721,28 @@ end
 
 -- Lái bằng phím như người chơi (thuyền do máy chủ mô phỏng): không bay, không xuyên tường
 -- Khoảng cách từ một điểm trên mặt nước tới khối đá gần nhất (chỉ xét các khối quanh thuyền)
+function BoatNav.Buckets(list)
+    local grid = {}
+    for _, b in ipairs(list) do
+        local lim = b[3] + 90
+        for ix = math.floor((b[1] - lim) / 150), math.floor((b[1] + lim) / 150) do
+            for iz = math.floor((b[2] - lim) / 150), math.floor((b[2] + lim) / 150) do
+                local k = ix * 100003 + iz
+                local cell = grid[k]
+                if cell then cell[#cell + 1] = b else grid[k] = { b } end
+            end
+        end
+    end
+    BoatNav.grid, BoatNav.gridOf, BoatNav.gridN = grid, list, #list
+end
+
 function BoatNav.Gap(x, z)
     local best = 999
-    for _, b in ipairs(BoatNav.near) do
+    -- Biển cấp 6 có hàng trăm khối đá quanh thuyền: chia ô, chỉ xét đá nằm sát điểm cần hỏi
+    if BoatNav.gridOf ~= BoatNav.near or BoatNav.gridN ~= #BoatNav.near then BoatNav.Buckets(BoatNav.near) end
+    local cell = BoatNav.grid[math.floor(x / 150) * 100003 + math.floor(z / 150)]
+    if not cell then return best end
+    for _, b in ipairs(cell) do
         local dx, dz = x - b[1], z - b[2]
         if dx * dx + dz * dz < (b[3] + 90) ^ 2 then
             local dy = b[16]
@@ -10812,7 +10840,7 @@ end
 function BoatNav.PickRoute(pos)
     if getgenv().DojoAutoRoute == false then SailPath.turn = nil return end
     local now = tick()
-    if SailPath.leg ~= 1 or now - (BoatNav.pickAt or -9) < 4 then return end
+    if SailPath.leg ~= 1 or now - (BoatNav.pickAt or -9) < ((getgenv().DojoFps or 30) < 25 and 10 or 4) then return end
     local o = getgenv().DojoBoatDealerPos
     if not o then return end
     o = o.Position
@@ -39124,12 +39152,13 @@ end
 -- Thử một lần sau 40 giây lái: đo 15 giây xem dòng nào tốn nhất, rồi cho script đứng im vài giây (thuyền vẫn chạy thẳng) để so FPS
 CombatState.CostTest = function()
     local prof, wait = getgenv().__DojoProf, task.real.wait
-    if not prof or getgenv().DojoCostTest ~= true then return nil end -- bật lại bảng đo: getgenv().DojoCostTest = true
+    if not prof or getgenv().DojoCostTest == false then return nil end -- tắt: getgenv().DojoCostTest = false
     local function sailing() return tick() - (CombatState.sailAt or -99) < 3 end
     local since = tick()
-    while tick() - since < 40 do
+    -- Chỉ đo một lần, sau 15 giây ở biển cấp 6
+    while tick() - since < 15 do
         wait(1)
-        if not sailing() then since = tick() end
+        if not sailing() or (SailPath.Sea() or 0) < 6 then since = tick() end
     end
     local frames = 0
     local conn = RunService.Heartbeat:Connect(function() frames = frames + 1 end)
@@ -39158,12 +39187,15 @@ CombatState.CostTest = function()
     end
     table.sort(list, function(x, y) return x[2] > y[2] end)
     local run, stop, n = 0, 0, 0
-    for _ = 1, (getgenv().DojoPauseTest == true and 2 or 0) do
+    -- Cho script đứng im một nhịp ngắn, chỉ khi phía trước trống 900 studs
+    local clearBy = tick() + 40
+    while tick() < clearBy and not (BoatNav.reactLen == 900 and (BoatNav.frontLen or 0) >= 480 and not BoatNav.eyeFront) do wait(0.3) end
+    for _ = 1, (tick() < clearBy and getgenv().DojoPauseTest ~= false and 1 or 0) do
         if not sailing() then break end
-        run = run + fps(3)
+        run = run + base
         if not sailing() then break end
         prof.pause = true
-        local ok, v = pcall(fps, 3.5, true)
+        local ok, v = pcall(fps, 2, true)
         prof.pause = false
         if not ok then break end
         stop, n = stop + v, n + 1
