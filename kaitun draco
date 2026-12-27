@@ -38544,32 +38544,6 @@ function CombatState.Perk.Same(name)
     return (string.lower(tostring(name or "")):gsub("[^%w]", "")) == (string.lower(CombatState.Perk.belt):gsub("[^%w]", ""))
 end
 
--- Trả về: có đai hay không, đang đeo hay không (nil = game không cho biết)
-function CombatState.Perk.BeltState()
-    local P = CombatState.Perk
-    for _, c in ipairs(LocalPlayer.Character and LocalPlayer.Character:GetChildren() or {}) do
-        if P.Same(c.Name) then return true, true end
-    end
-    for _, v in pairs(P.Worn()) do
-        if P.Same(v) then return true, true end
-    end
-    local ok, inv = P.Ask("getInventory")
-    if ok and type(inv) == "table" then
-        for k, it in pairs(inv) do
-            if type(it) == "table" and (P.Same(it.Name) or P.Same(it.DisplayName) or P.Same(it.StorageKey) or P.Same(k)) then
-                P.entry = it
-                for _, f in ipairs({ "Equipped", "equipped", "IsEquipped" }) do
-                    if type(it[f]) == "boolean" then return true, it[f] end
-                end
-                return true, nil
-            end
-        end
-    end
-    -- Kho kiểu mới không trả về phụ kiện: hỏi bộ đọc kho mà bảng đai đang dùng
-    local okHas, has = pcall(HasDojoItem, P.belt)
-    return okHas and has == true, nil
-end
-
 -- Các ô dữ liệu nói về phụ kiện đang đeo (giá trị trong Data, thuộc tính của người chơi / nhân vật)
 function CombatState.Perk.Worn()
     local out = {}
@@ -38597,33 +38571,141 @@ function CombatState.Perk.BodyNames()
     return set
 end
 
--- Bấm hộ trong giao diện kho nếu ô đai đang có sẵn (không cần mở lên màn hình)
-function CombatState.Perk.ViaGui()
-    local P, pg = CombatState.Perk, LocalPlayer:FindFirstChild("PlayerGui")
-    local tile
-    for _, d in ipairs(pg and pg:GetDescendants() or {}) do
-        if d:IsA("TextLabel") and P.Same(d.Text) then
-            local b = d:FindFirstAncestorWhichIsA("GuiButton")
-            if not b and d.Parent then b = d.Parent:FindFirstChildWhichIsA("GuiButton", true) end
-            if b then tile = b break end
-        end
-    end
-    if not tile then return false end
-    local function press(b)
-        for _, n in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
-            pcall(function() SafeFireSignal(b[n]) end)
-        end
-    end
-    P.Log("Bam o dai trong kho: " .. tile:GetFullName())
-    press(tile)
-    task.wait(0.6)
-    for _, d in ipairs(pg:GetDescendants()) do
-        if (d:IsA("TextButton") or d:IsA("TextLabel")) and string.lower(tostring(d.Text)):gsub("%s", "") == "equip" then
-            local b = d:IsA("TextButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
-            if b and b.Visible then P.Log("Bam nut Equip: " .. b:GetFullName()) press(b) break end
-        end
+-- Đeo qua giao diện kho: mở Items -> Wardrobe -> ô đai -> nút Equip trên thẻ bên phải (bấm bằng tín hiệu, không động chuột)
+CombatState.Perk.Gui = {}
+function CombatState.Perk.Gui.Shown(node)
+    while node and node ~= game do
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        if node:IsA("ScreenGui") then return node.Enabled end
+        node = node.Parent
     end
     return true
+end
+
+-- Tìm nút theo chữ (chữ nằm trên nút hoặc trong nhãn con của nút)
+function CombatState.Perk.Gui.Find(root, test, needShown, skip)
+    local G = CombatState.Perk.Gui
+    for _, d in ipairs(root and root:GetDescendants() or {}) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and test(tostring(d.Text or "")) and not (skip and d:IsDescendantOf(skip)) then
+            local b = d:IsA("TextButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
+            if not b and d.Parent then b = d.Parent:FindFirstChildWhichIsA("GuiButton", true) end
+            if b and (not needShown or (G.Shown(d) and G.Shown(b))) then return b end
+        end
+    end
+    return nil
+end
+
+function CombatState.Perk.Gui.Word(want)
+    return function(t) return string.lower(t):gsub("[^%a]", "") == want end
+end
+
+function CombatState.Perk.Gui.Root()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    return pg and pg:FindFirstChild("Inventory")
+end
+
+function CombatState.Perk.Gui.WaitFor(sec, fn)
+    local by = tick() + sec
+    repeat
+        local r = fn()
+        if r then return r end
+        task.wait(0.15)
+    until tick() > by
+    return nil
+end
+
+function CombatState.Perk.Gui.Card()
+    local root = CombatState.Perk.Gui.Root()
+    return root and root:FindFirstChild("RightCard", true)
+end
+
+function CombatState.Perk.Gui.Tile()
+    local P, G = CombatState.Perk, CombatState.Perk.Gui
+    return G.Find(G.Root(), P.Same, false, G.Card())
+end
+
+-- Trả về "deo" (đã đeo), "chua" (chưa đeo được), "khongthay" (không thấy ô đai)
+function CombatState.Perk.ViaGui()
+    local P, G = CombatState.Perk, CombatState.Perk.Gui
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return "khongthay" end
+    local opened = false
+    local function isOpen()
+        local r = G.Root()
+        return r and G.Find(r, G.Word("wardrobe"), true)
+    end
+    if not (isOpen() and G.Tile()) then
+        if not isOpen() then
+            local items = G.Find(pg:FindFirstChild("Main"), G.Word("items"), false)
+            if not items then P.Log("Khong thay nut Items") return "khongthay" end
+            for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
+                pcall(function() SafeFireSignal(items[sig]) end)
+                if G.WaitFor(2.5, isOpen) then opened = true break end
+            end
+        end
+        for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
+            local tab = isOpen()
+            if not tab then P.Log("Mo kho khong duoc") break end
+            pcall(function() SafeFireSignal(tab[sig]) end)
+            if G.WaitFor(3, G.Tile) then break end
+        end
+    end
+    local out = "khongthay"
+    local isEquip, isOff = G.Word("equip"), G.Word("unequip")
+    local function state()
+        local card = G.Card()
+        if G.Find(card, isOff, true) then return "off" end
+        local b = G.Find(card, isEquip, true)
+        return b and "on" or nil, b
+    end
+    if G.Tile() then
+        out = "chua"
+        for _, sig in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+            local tile = G.Tile()
+            if not tile then break end
+            pcall(function() SafeFireSignal(tile[sig]) end)
+            if sig == "MouseButton1Down" then pcall(function() SafeFireSignal(tile.MouseButton1Up) end) end
+            if G.WaitFor(1.5, function() return (state()) end) then break end
+        end
+        local st, btn = state()
+        if st == "off" then
+            out = "deo"
+        elseif btn then
+            P.Log("Bam nut Equip: " .. btn:GetFullName())
+            for _, sig in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+                local _, b = state()
+                if not b then break end
+                pcall(function() SafeFireSignal(b[sig]) end)
+                if sig == "MouseButton1Down" then pcall(function() SafeFireSignal(b.MouseButton1Up) end) end
+                if G.WaitFor(2.5, function() return state() == "off" end) then out = "deo" break end
+            end
+        end
+        if out ~= "deo" then
+            local texts, card = {}, G.Card()
+            for _, d in ipairs(card and card:GetDescendants() or {}) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and tostring(d.Text) ~= "" and #texts < 25 then
+                    texts[#texts + 1] = d.Name .. "=" .. tostring(d.Text):sub(1, 24) .. (G.Shown(d) and "" or "(an)")
+                end
+            end
+            P.Log("The ben phai: " .. table.concat(texts, " | "))
+        end
+    end
+    -- Mình mở thì mình đóng
+    if opened then
+        task.wait(0.4)
+        local items = G.Find(pg:FindFirstChild("Main"), G.Word("items"), false)
+        for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
+            if not isOpen() then break end
+            local x
+            for _, d in ipairs(G.Root():GetDescendants()) do
+                if d:IsA("GuiButton") and string.lower(d.Name):find("close", 1, true) then x = d break end
+            end
+            local b = x or items
+            pcall(function() SafeFireSignal(b[sig]) end)
+            task.wait(0.8)
+        end
+    end
+    return out
 end
 
 -- Ghi lại bộ lệnh kho đồ của bản game mới để biết lệnh đeo phụ kiện thật
@@ -38712,105 +38794,33 @@ function CombatState.Perk.Probe()
     end)
 end
 
--- Lệnh phụ kiện của bản mới: Remotes.AccessoryInter... Thử từng cách gọi, dừng ngay khi game nhận
-function CombatState.Perk.ViaRemote(id)
-    local P, rf = CombatState.Perk, nil
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    for _, d in ipairs(remotes and remotes:GetChildren() or {}) do
-        if d:IsA("RemoteFunction") and string.find(d.Name, "^AccessoryInter") then rf = d break end
-    end
-    if not rf then P.Log("Khong thay lenh AccessoryInter...") return false end
-    P.accRemote = rf.Name
-    local name = P.belt
-    local ways = {
-        { "Equip", name }, { "Equip", id }, { "EquipAccessory", name }, { "EquipAccessory", id },
-        { name, "Equip" }, { id, "Equip" }, { name, true }, { id, true }, { name }, { id },
-    }
-    local before = P.BodyNames()
-    for _, w in ipairs(ways) do
-        if w[1] ~= nil and (w[2] ~= nil or #w == 1) then
-            local done, ok, res = false, false, "khong tra loi"
-            task.spawn(function()
-                local o, x = pcall(function() return rf:InvokeServer(table.unpack(w)) end)
-                ok, res, done = o, x, true
-            end)
-            local by = tick() + 8
-            while not done and tick() < by do task.wait(0.1) end
-            task.wait(1)
-            local fresh = {}
-            for n in pairs(P.BodyNames()) do
-                if not before[n] and not n:find("Weapon", 1, true) then fresh[#fresh + 1] = n end
-            end
-            local _, now = P.BeltState()
-            P.Log(string.format("%s(%s): %s %s | dang deo: %s | moi: %s", rf.Name, P.Show(w), tostring(ok), P.Show(res), tostring(now), table.concat(fresh, ", ")))
-            if now == true or #fresh > 0 or (ok and res ~= nil and res ~= false) then return true end
-        end
-    end
-    return false
-end
-
 function CombatState.Perk.Belt()
     local P = CombatState.Perk
-    if getgenv().DojoAutoBelt == false then return end
-    -- Kho đang mở sẵn ô đai: bấm đeo luôn
-    if P.beltAt and not P.beltOk and not P.beltSent and (P.guiTry or 0) < 4 and tick() > (P.guiAt or 0) then
-        P.guiAt = tick() + 4
-        if P.ViaGui() then
-            P.guiTry, P.guiAt = (P.guiTry or 0) + 1, tick() + 15
-            task.wait(1.5)
-            local _, on = P.BeltState()
-            P.Log("Sau khi bam trong kho: dang deo = " .. tostring(on))
-            if on == true then P.beltAt = 0 end
-        end
-    end
-    if tick() < (P.beltAt or 0) then return end
+    if getgenv().DojoAutoBelt == false or P.beltOk or tick() < (P.beltAt or 0) then return end
     P.beltAt = tick() + 30
-    local owned, worn = P.BeltState()
-    if not owned then return end
-    if worn == true then
-        if not P.beltOk then P.beltOk = true P.Log("Dang deo dai den roi") end
-        P.beltAt = tick() + 180
-        return
-    end
-    -- Game không nói rõ "từ chối" thì chỉ gửi một lần, gửi lại có thể thành tháo ra
-    if P.beltSent or (P.beltTry or 0) >= 3 then P.beltAt = tick() + 180 return end
+    local file = "kaitun_dai_" .. tostring(LocalPlayer.Name) .. ".txt"
+    -- Đã đeo thành công trong 24 giờ qua thì không mở kho kiểm tra lại
+    local okF, at = pcall(function() return isfile(file) and tonumber(readfile(file)) end)
+    if okF and at and os.time() - at < 86400 then P.beltOk = true return end
+    local okHas, has = pcall(HasDojoItem, P.belt)
+    if not (okHas and has == true) then P.beltAt = tick() + 60 return end
+    if (P.beltTry or 0) >= 5 then P.beltAt = tick() + 600 P.beltTry = 0 return end
     P.beltTry = (P.beltTry or 0) + 1
-    -- Bản mới có thể gọi đồ bằng mã số thay cho tên: bị từ chối (false) thì thử mã kế tiếp
-    local ways, used = {}, {}
-    local function add(v)
-        if (type(v) == "string" or type(v) == "number") and v ~= "" and not used[v] then
-            used[v] = true
-            ways[#ways + 1] = v
-        end
-    end
-    add(P.belt)
-    if type(P.entry) == "table" then
-        for _, f in ipairs({ "StorageKey", "UID", "UUID", "Guid" }) do if type(P.entry[f]) == "string" then add(P.entry[f]) end end
-    end
     local before = P.BodyNames()
-    for _, way in ipairs(ways) do
-        local ok, res = P.Ask("LoadItem", way)
-        task.wait(1.5)
-        local _, now = P.BeltState()
-        local fresh = {}
-        for n in pairs(P.BodyNames()) do
-            if not before[n] and not n:find("Weapon", 1, true) then fresh[#fresh + 1] = n end
-        end
-        P.Log(string.format("Deo dai den lan %d bang [%s]: %s %s | dang deo: %s | mon moi tren nguoi: %s", P.beltTry, tostring(way), tostring(ok), P.Show(res), tostring(now), table.concat(fresh, ", ")))
-        if now == true then return end
-        if ok and res ~= false then P.beltSent = true break end
+    local res = P.ViaGui()
+    task.wait(1)
+    local fresh = {}
+    for n in pairs(P.BodyNames()) do
+        if not before[n] and not n:find("Weapon", 1, true) then fresh[#fresh + 1] = n end
     end
-    if not P.beltSent then
-        local id
-        pcall(function() id = select(3, ScanControllerItem(P.belt, false)) end)
-        if P.ViaRemote(id) then P.beltSent = true return end
-        P.ViaGui()
-        task.wait(1.5)
-        local _, after = P.BeltState()
-        P.Log("Sau khi bam trong kho: dang deo = " .. tostring(after))
-        if after == true then return end
+    P.Log(string.format("Deo dai den lan %d: %s | moi: %s", P.beltTry, res, table.concat(fresh, ", ")))
+    if res == "deo" then
+        P.beltOk = true
+        pcall(function() writefile(file, tostring(os.time())) end)
+        P.Tell("Đai đen", "Đã đeo Dojo Belt (Black)")
+    elseif P.beltTry >= 3 then
+        P.Probe()
     end
-    P.Probe()
 end
 
 -- true = đã có haki quan sát
