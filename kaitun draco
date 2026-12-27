@@ -2598,11 +2598,14 @@ do
                     if lighting.FogEnd < 1e8 then
                         lighting.FogEnd = 9e9
                     end
-                    -- Đang lái thuyền có haki quan sát: chừa lại màu màn hình của haki
-                    local keepKen = getgenv().DojoAutoKen ~= false and tick() - (getgenv().__DojoSailAt or -99) < 4
+                    -- Màu màn hình của haki quan sát: chỉ giữ khi máy đủ khỏe (từ 20 FPS); máy yếu thì ẩn màu, haki vẫn bật.
+                    -- Luôn giữ: getgenv().DojoKenTint = true | luôn ẩn: false. Hiệu ứng làm mờ (blur) rất nặng nên luôn tắt.
+                    local tint = getgenv().DojoKenTint
+                    if tint == nil then tint = (getgenv().DojoFps or 0) >= 20 end
+                    local keepKen = tint and getgenv().DojoAutoKen ~= false and tick() - (getgenv().__DojoSailAt or -99) < 4
                     for _, eff in ipairs(lighting:GetDescendants()) do
                         if eff:IsA("PostEffect") and eff.Enabled then
-                            if not (keepKen and (eff:IsA("ColorCorrectionEffect") or eff:IsA("BlurEffect"))) then
+                            if not (keepKen and eff:IsA("ColorCorrectionEffect")) then
                                 eff.Enabled = false
                             end
                         elseif eff:IsA("Atmosphere") then
@@ -2619,6 +2622,7 @@ do
                 fixingLighting = false
             end
 
+            getgenv().DojoSkyFix = enforceClearBossSky
             lighting.DescendantAdded:Connect(function()
                 task.defer(enforceClearBossSky)
             end)
@@ -38678,7 +38682,13 @@ function CombatState.Perk.ViaGui()
     if not (isOpen() and G.Tile()) then
         if not isOpen() then
             opened = G.OpenItems(isOpen)
-            if not opened then return "khongthay" end
+            if not opened then
+                if G.menuByMe then
+                    G.Press(function() return G.Any("close") end, function() return not G.Any("items") end, 1)
+                    G.menuByMe = nil
+                end
+                return "khongthay"
+            end
         end
         for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
             local tab = isOpen()
@@ -38749,92 +38759,6 @@ function CombatState.Perk.ViaGui()
     return out
 end
 
--- Ghi lại bộ lệnh kho đồ của bản game mới để biết lệnh đeo phụ kiện thật
-function CombatState.Perk.Probe()
-    local P = CombatState.Perk
-    if P.probed then return end
-    P.probed = true
-    local function hot(t)
-        t = string.lower(tostring(t))
-        for _, w in ipairs({ "equip", "accessor", "loaditem", "wardrobe", "inventory", "loadout", "build" }) do
-            if t:find(w, 1, true) then return true end
-        end
-        return false
-    end
-    if P.entry then P.Log("O kho cua dai: " .. P.Show(P.entry)) end
-    pcall(function()
-        local consts, shown = getconstants or debug.getconstants, 0
-        P.Log("Executor co: getgc=" .. type(getgc) .. " getconstants=" .. type(consts) .. " decompile=" .. type(decompile))
-        for n, f in ipairs(getgc(false)) do
-            if n % 1500 == 0 then task.wait() end
-            if shown >= 12 then break end
-            if type(f) == "function" and (not islclosure or islclosure(f)) and not (isexecutorclosure and isexecutorclosure(f)) then
-                local ok, cs = pcall(consts, f)
-                local words, hit = {}, false
-                for _, c in pairs(ok and type(cs) == "table" and cs or {}) do
-                    if type(c) == "string" then
-                        if #words < 40 then words[#words + 1] = c end
-                        if c == "LoadItem" or c:find("AccessoryInter", 1, true) or c:find("EquipAccessory", 1, true) or c:find("EquipItem", 1, true) or c:find("LoadAccessory", 1, true) then hit = true end
-                    end
-                end
-                if hit then
-                    shown = shown + 1
-                    P.Log("HAM DEO DO: " .. tostring(debug.info(f, "s")) .. " / " .. tostring(debug.info(f, "n")) .. ": " .. table.concat(words, "|"):sub(1, 500))
-                end
-            end
-        end
-    end)
-    pcall(function()
-        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) and hot(d.Name) then P.Log("Lenh: " .. d.Name .. " (" .. d.ClassName .. ") " .. d.Parent:GetFullName()) end
-        end
-    end)
-    if type(decompile) == "function" then
-        pcall(function()
-            local read = 0
-            for _, m in ipairs(ReplicatedStorage:GetDescendants()) do
-                if read >= 25 then break end
-                if m:IsA("ModuleScript") and hot(m.Name) then
-                    read = read + 1
-                    local ok, src = pcall(decompile, m)
-                    local lines = ok and type(src) == "string" and string.split(src, "\n") or {}
-                    for n, line in ipairs(lines) do
-                        if line:find("AccessoryInter", 1, true) then
-                            P.Log("MA " .. m.Name .. ":" .. n .. " " .. table.concat(lines, " / ", math.max(1, n - 3), math.min(#lines, n + 5)):sub(1, 600))
-                        end
-                    end
-                    task.wait()
-                end
-            end
-        end)
-    end
-    pcall(function()
-        local ctrl = InventoryController or require(ReplicatedStorage.Controllers.UI.Inventory)
-        local seen = {}
-        local function scan(tbl, tag)
-            for k, f in pairs(tbl) do
-                if type(f) == "function" and not seen[f] then
-                    seen[f] = true
-                    local words = {}
-                    pcall(function()
-                        for _, c in pairs((getconstants or debug.getconstants)(f)) do
-                            if type(c) == "string" and #words < 45 then words[#words + 1] = c end
-                        end
-                    end)
-                    local all = table.concat(words, "|")
-                    P.Log(tag .. tostring(k) .. ((hot(k) or hot(all)) and (": " .. all:sub(1, 600)) or ""))
-                end
-            end
-        end
-        scan(ctrl, "Inventory.")
-        local mt = getmetatable(ctrl)
-        if type(mt) == "table" and type(mt.__index) == "table" then scan(mt.__index, "Inventory:") end
-        for _, t in pairs(ctrl:GetTiles() or {}) do
-            if type(t) == "table" and P.Show(t, 0):find("Dojo Belt (Black)", 1, true) then P.Log("O giao dien cua dai: " .. P.Show(t)) break end
-        end
-    end)
-end
-
 function CombatState.Perk.Belt()
     local P = CombatState.Perk
     if getgenv().DojoAutoBelt == false or P.beltOk or tick() < (P.beltAt or 0) then return end
@@ -38845,7 +38769,9 @@ function CombatState.Perk.Belt()
     if okF and at and os.time() - at < 86400 then P.beltOk = true return end
     local okHas, has = pcall(HasDojoItem, P.belt)
     if not (okHas and has == true) then P.beltAt = tick() + 60 return end
-    if (P.beltTry or 0) >= 5 then P.beltAt = tick() + 600 P.beltTry = 0 return end
+    -- Mỗi lần mở kho làm khựng máy: thử 3 lần rồi thôi, không mở kho lúc đang lái thuyền trừ lần đầu
+    if (P.beltTry or 0) >= 3 then P.beltOk = true return end
+    if (P.beltTry or 0) >= 1 and tick() - (CombatState.sailAt or -99) < 5 then P.beltAt = tick() + 5 return end
     P.beltTry = (P.beltTry or 0) + 1
     local before = P.BodyNames()
     local res = P.ViaGui()
@@ -38859,8 +38785,6 @@ function CombatState.Perk.Belt()
         P.beltOk = true
         pcall(function() writefile(file, tostring(os.time())) end)
         P.Tell("Đai đen", "Đã đeo Dojo Belt (Black)")
-    elseif P.beltTry >= 3 then
-        P.Probe()
     end
 end
 
@@ -38991,6 +38915,7 @@ function CombatState.Perk.Ken()
         if G.WaitFor(1.2, P.KenOn) then
             if P.kenWay ~= way then P.Log("Bat haki quan sat bang cach: " .. way) end
             P.kenWay, P.kenMiss = way, 0
+            if type(getgenv().DojoSkyFix) == "function" then task.delay(0.3, function() pcall(getgenv().DojoSkyFix) end) end
             return
         end
     end
@@ -39000,6 +38925,23 @@ function CombatState.Perk.Ken()
         pcall(function() for k, v in pairs(LocalPlayer:GetAttributes()) do if string.find(k, "Ken") then at[#at + 1] = k .. "=" .. tostring(v) end end end)
         P.Log("Chua bat duoc haki quan sat: " .. table.concat(at, ", "))
     end
+end
+
+-- Đo FPS thật + chế độ tắt hình 3D khi lái thuyền (treo nhiều tab): getgenv().DojoNoRender = true
+do
+    local frames, from, off = 0, os.clock(), false
+    RunService.Heartbeat:Connect(function()
+        frames = frames + 1
+        local now = os.clock()
+        if now - from < 2 then return end
+        getgenv().DojoFps = frames / (now - from)
+        frames, from = 0, now
+        local want = getgenv().DojoNoRender == true and tick() - (CombatState.sailAt or -99) < 3
+        if want ~= off then
+            off = want
+            pcall(function() RunService:Set3dRenderingEnabled(not want) end)
+        end
+    end)
 end
 
 -- Mỗi việc một luồng riêng: việc này kẹt không chặn việc kia
