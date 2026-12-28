@@ -1,0 +1,485 @@
+-- Bật / tắt script bằng biến toàn cục
+_G.AutoLeviathan = true
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ==========================================
+-- CẤU HÌNH THÔNG SỐ (Chỉnh sửa theo bản cập nhật)
+-- ==========================================
+local CONFIG = {
+    BoatName = "Beast Hunter",
+    IslandName = "Frozen Dimension",
+    HeartName = "Leviathan Heart",
+
+    -- Số lượng người chơi cần có mặt quanh đảo băng (bao gồm cả bạn)
+    -- Lưu ý: 12 là full server chuẩn của Blox Fruits
+    RequiredPlayers = 12,
+    PlayerCheckRadius = 850,        -- Bán kính kiểm tra người chơi quanh đảo (studs)
+
+    -- Tọa độ & hướng di chuyển (Sea 3 - Tiki Outpost ra vùng biển cấp 6)
+    TikiOutpostPos = Vector3.new(-16218, 9, 445),
+    Sea6Direction = Vector3.new(0, 0, 1), -- Hướng tiến thẳng ra vùng biển xa (chỉnh trục theo hướng bến thuyền)
+    BoatWaterlineY = 9,                   -- Độ cao mặt nước chuẩn của thuyền
+
+    -- Tốc độ di chuyển (studs/giây)
+    SearchBoatSpeed = 160,          -- Tốc độ lái thuyền khi đi tìm đảo băng
+    PositionBoatSpeed = 90,         -- Tốc độ căn chỉnh vị trí thuyền trước khi bắn móc
+    TowBoatSpeed = 75,              -- Tốc độ kéo tim về Tiki (giữ vừa phải để tránh tuột dây móc)
+    PlayerMoveSpeed = 250,          -- Tốc độ di chuyển nhân vật
+
+    -- Chiến đấu & Bắn móc
+    AttackHeightOffset = 35,        -- Độ cao đứng đánh phía trên mục tiêu để tránh rơi xuống nước
+    MinSafeWaterY = 18,             -- Ngưỡng Y tối thiểu tránh sát thương nước biển
+    WeaponCategory = "Melee",       -- Nhóm vũ khí sử dụng ("Melee", "Sword", "Blox Fruit")
+    HarpoonDistance = 70,           -- Khoảng cách từ thuyền đến tim khi bắn móc (studs)
+    HarpoonRetryCount = 5           -- Số lần thử bắn móc tối đa
+}
+
+-- ==========================================
+-- HÀM TIỆN ÍCH CƠ BẢN
+-- ==========================================
+local function getCharacter()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil, nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then
+        return nil, nil, nil
+    end
+    return char, hrp, hum
+end
+
+-- Di chuyển mượt một BasePart đến CFrame đích theo vận tốc cố định
+local function movePartSmoothly(part, targetCFrame, speed, stopCondition)
+    while _G.AutoLeviathan and part and part.Parent do
+        if stopCondition and stopCondition() then
+            break
+        end
+
+        local currentPos = part.Position
+        local targetPos = targetCFrame.Position
+        local delta = targetPos - currentPos
+        local dist = delta.Magnitude
+
+        if dist <= 4 then
+            part.CFrame = targetCFrame
+            part.AssemblyLinearVelocity = Vector3.zero
+            break
+        end
+
+        local dt = RunService.Heartbeat:Wait()
+        local step = math.min(speed * dt, dist)
+        local nextPos = currentPos + delta.Unit * step
+
+        part.CFrame = CFrame.new(nextPos) * targetCFrame.Rotation
+        part.AssemblyLinearVelocity = Vector3.zero
+        part.AssemblyAngularVelocity = Vector3.zero
+    end
+end
+
+-- Tìm thuyền Beast Hunter trong Workspace
+local function findBeastHunterBoat()
+    local boatsFolder = Workspace:FindFirstChild("Boats")
+    if not boatsFolder then return nil, nil end
+
+    for _, boat in ipairs(boatsFolder:GetChildren()) do
+        if boat.Name == CONFIG.BoatName then
+            local seat = boat:FindFirstChildOfClass("VehicleSeat") or boat:FindFirstChild("VehicleSeat", true)
+            if seat then
+                return boat, seat
+            end
+        end
+    end
+    return nil, nil
+end
+
+-- Đưa nhân vật ngồi vào ghế lái thuyền Beast Hunter
+local function sitInBoatSeat(seat)
+    local _, hrp, hum = getCharacter()
+    if not hrp or not hum or not seat then return false end
+
+    if hum.SeatPart == seat then
+        return true
+    end
+
+    if hum.Sit then
+        hum.Sit = false
+        task.wait(0.2)
+    end
+
+    movePartSmoothly(hrp, seat.CFrame * CFrame.new(0, 3, 0), CONFIG.PlayerMoveSpeed)
+    seat:Sit(hum)
+    task.wait(0.4)
+    return hum.SeatPart == seat
+end
+
+-- Kiểm tra đảo băng (Frozen Dimension) đã xuất hiện chưa
+local function findFrozenDimension()
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    if worldOrigin and worldOrigin:FindFirstChild("Locations") then
+        local loc = worldOrigin.Locations:FindFirstChild(CONFIG.IslandName)
+        if loc then return loc end
+    end
+
+    local mapFolder = Workspace:FindFirstChild("Map")
+    if mapFolder then
+        local mapIsland = mapFolder:FindFirstChild(CONFIG.IslandName)
+        if mapIsland then return mapIsland end
+    end
+    return nil
+end
+
+local function getObjectPosition(obj)
+    if obj:IsA("BasePart") then
+        return obj.Position
+    elseif obj:IsA("Model") then
+        return obj:GetPivot().Position
+    end
+    return nil
+end
+
+-- Đếm số người chơi còn sống quanh khu vực đảo băng (tính cả bản thân)
+local function countPlayersAtIsland(islandPos)
+    local count = 0
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local char = plr.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hrp and hum and hum.Health > 0 then
+            if (hrp.Position - islandPos).Magnitude <= CONFIG.PlayerCheckRadius then
+                count += 1
+            end
+        end
+    end
+    return count
+end
+
+-- Tìm quả tim Leviathan sau khi hạ boss
+local function findLeviathanHeart()
+    local heart = Workspace:FindFirstChild(CONFIG.HeartName)
+    if heart then return heart end
+
+    for _, child in ipairs(Workspace:GetChildren()) do
+        if string.find(string.lower(child.Name), "leviathan heart") then
+            return child
+        end
+    end
+    return nil
+end
+
+-- ==========================================
+-- TƯƠNG TÁC TRIỆU HỒI, CHIẾN ĐẤU & BẮN MÓC
+-- ==========================================
+
+-- Gọi cổng Frozen Watcher triệu hồi Leviathan
+local function summonLeviathan(islandPos)
+    local _, hrp, hum = getCharacter()
+    if not hrp or not hum then return false end
+
+    if hum.Sit then
+        hum.Sit = false
+        task.wait(0.3)
+    end
+
+    -- Di chuyển lên khu vực trung tâm đảo băng
+    movePartSmoothly(hrp, CFrame.new(islandPos + Vector3.new(0, 25, 0)), CONFIG.PlayerMoveSpeed)
+
+    -- Gọi Remote mở cổng (cập nhật tên argument nếu phiên bản game thay đổi)
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local commF = remotes and remotes:FindFirstChild("CommF_")
+    if commF then
+        pcall(function()
+            commF:InvokeServer("OpenLeviathanGate")
+        end)
+    end
+    task.wait(2)
+    return true
+end
+
+-- Tìm mục tiêu: Ưu tiên phá "Leviathan Segment" trước rồi mới đánh "Leviathan"
+local function findLeviathanTarget()
+    local folders = {
+        Workspace:FindFirstChild("SeaBeasts"),
+        Workspace:FindFirstChild("Enemies")
+    }
+
+    local mainBoss = nil
+
+    for _, folder in ipairs(folders) do
+        if folder then
+            for _, enemy in ipairs(folder:GetChildren()) do
+                local hum = enemy:FindFirstChildOfClass("Humanoid")
+                local root = enemy:FindFirstChild("HumanoidRootPart") or enemy.PrimaryPart
+                if root and (not hum or hum.Health > 0) then
+                    if string.find(enemy.Name, "Segment") then
+                        return root -- Ưu tiên đốt thân số 1
+                    elseif string.find(enemy.Name, "Leviathan") then
+                        mainBoss = root
+                    end
+                end
+            end
+        end
+    end
+
+    return mainBoss
+end
+
+-- Trang bị vũ khí và tung đòn đánh
+local function equipAndAttack()
+    local char, _, hum = getCharacter()
+    if not char or not hum then return end
+
+    -- Tự cầm Tool khớp với nhóm vũ khí hoặc Tool đầu tiên trong Backpack
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if not equipped then
+        for _, item in ipairs(LocalPlayer.Backpack:GetChildren()) do
+            if item:IsA("Tool") then
+                if item:GetAttribute("WeaponType") == CONFIG.WeaponCategory or item.ToolTip == CONFIG.WeaponCategory then
+                    hum:EquipTool(item)
+                    equipped = item
+                    break
+                end
+            end
+        end
+        if not equipped then
+            local fallback = LocalPlayer.Backpack:FindFirstChildOfClass("Tool")
+            if fallback then
+                hum:EquipTool(fallback)
+                equipped = fallback
+            end
+        end
+    end
+
+    if equipped then
+        pcall(function()
+            equipped:Activate()
+        end)
+    end
+end
+
+-- Bắn móc từ thuyền Beast Hunter vào Leviathan Heart
+local function fireHarpoonAtHeart(boat, heart)
+    local heartPos = getObjectPosition(heart)
+    if not boat or not heartPos then return false end
+
+    -- Kiểm tra dây móc đã nối vào tim chưa (thông qua RopeConstraint / Weld / Beam)
+    local function isHeartHooked()
+        for _, desc in ipairs(boat:GetDescendants()) do
+            if desc:IsA("RopeConstraint") or desc:IsA("SpringConstraint") or desc:IsA("Beam") then
+                if desc.Attachment1 and desc.Attachment1:IsDescendantOf(heart) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- Tìm nòng súng/móc Harpoon trên mô hình thuyền Beast Hunter
+    local harpoonObj = boat:FindFirstChild("Harpoon", true) or boat:FindFirstChild("Gun", true)
+
+    for attempt = 1, CONFIG.HarpoonRetryCount do
+        if not _G.AutoLeviathan then return false end
+        if isHeartHooked() then return true end
+
+        -- Gửi sự kiện bắn móc về phía tọa độ của quả tim
+        if harpoonObj then
+            for _, rem in ipairs(harpoonObj:GetDescendants()) do
+                if rem:IsA("RemoteEvent") then
+                    pcall(function()
+                        rem:FireServer(heartPos)
+                    end)
+                elseif rem:IsA("RemoteFunction") then
+                    pcall(function()
+                        rem:InvokeServer(heartPos)
+                    end)
+                end
+            end
+        end
+
+        -- Dự phòng trường hợp Remote đặt trực tiếp dưới model thuyền
+        for _, child in ipairs(boat:GetChildren()) do
+            if child:IsA("RemoteEvent") and string.find(string.lower(child.Name), "harpoon") then
+                pcall(function()
+                    child:FireServer(heartPos)
+                end)
+            end
+        end
+
+        task.wait(1)
+        if isHeartHooked() then
+            return true
+        end
+    end
+
+    return true -- Tiếp tục chuyển sang kéo về sau khi hoàn tất loạt bắn
+end
+
+-- ==========================================
+-- VÒNG LẶP MÁY TRẠNG THÁI CHÍNH (STATE MACHINE)
+-- ==========================================
+local STATE = "FIND_ISLAND"
+
+task.spawn(function()
+    print("[AutoLeviathan] Khởi động chu trình săn Leviathan...")
+
+    while _G.AutoLeviathan do
+        local boat, seat = findBeastHunterBoat()
+
+        -- ---------------------------------------------------
+        -- GIAI ĐOẠN 1: LÁI THUYỀN TÌM ĐẢO BĂNG
+        -- ---------------------------------------------------
+        if STATE == "FIND_ISLAND" then
+            local island = findFrozenDimension()
+            if island then
+                print("[AutoLeviathan] Đã phát hiện Frozen Dimension!")
+                if seat then
+                    seat.AssemblyLinearVelocity = Vector3.zero
+                end
+                STATE = "WAIT_PLAYERS"
+            elseif boat and seat then
+                if sitInBoatSeat(seat) then
+                    local forward = CONFIG.Sea6Direction.Unit
+                    local nextPos = Vector3.new(
+                        seat.Position.X + forward.X * 120,
+                        CONFIG.BoatWaterlineY,
+                        seat.Position.Z + forward.Z * 120
+                    )
+                    local targetCF = CFrame.lookAt(nextPos, nextPos + forward)
+
+                    movePartSmoothly(seat, targetCF, CONFIG.SearchBoatSpeed, function()
+                        return findFrozenDimension() ~= nil or not _G.AutoLeviathan
+                    end)
+                end
+            else
+                warn("[AutoLeviathan] Chưa tìm thấy thuyền Beast Hunter trong Workspace.Boats!")
+                task.wait(2)
+            end
+
+        -- ---------------------------------------------------
+        -- GIAI ĐOẠN 2: ĐỢI ĐỦ 12 NGƯỜI (BAO GỒM CHÍNH MÌNH)
+        -- ---------------------------------------------------
+        elseif STATE == "WAIT_PLAYERS" then
+            local island = findFrozenDimension()
+            if not island then
+                warn("[AutoLeviathan] Đảo băng đã biến mất, quay lại tìm đảo...")
+                STATE = "FIND_ISLAND"
+            else
+                local islandPos = getObjectPosition(island)
+                local currentPlayers = countPlayersAtIsland(islandPos)
+                print(string.format("[AutoLeviathan] Đang đợi người chơi: %d/%d", currentPlayers, CONFIG.RequiredPlayers))
+
+                if currentPlayers >= CONFIG.RequiredPlayers then
+                    print("[AutoLeviathan] Đã đủ 12 người! Tiến hành triệu hồi Leviathan...")
+                    summonLeviathan(islandPos)
+                    STATE = "FIGHT_LEVIATHAN"
+                else
+                    task.wait(1.5)
+                end
+            end
+
+        -- ---------------------------------------------------
+        -- GIAI ĐOẠN 3: ĐÁNH LEVIATHAN (ƯU TIÊN PHÁ SEGMENT)
+        -- ---------------------------------------------------
+        elseif STATE == "FIGHT_LEVIATHAN" then
+            local heart = findLeviathanHeart()
+            if heart then
+                print("[AutoLeviathan] Leviathan đã bị hạ, phát hiện Leviathan Heart!")
+                STATE = "HARPOON_HEART"
+            else
+                local targetPart = findLeviathanTarget()
+                local _, hrp, hum = getCharacter()
+
+                if targetPart and hrp and hum then
+                    if hum.Sit then hum.Sit = false end
+
+                    local safeY = math.max(targetPart.Position.Y + CONFIG.AttackHeightOffset, CONFIG.MinSafeWaterY)
+                    local attackPos = Vector3.new(targetPart.Position.X, safeY, targetPart.Position.Z)
+                    hrp.CFrame = CFrame.lookAt(attackPos, targetPart.Position)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+
+                    equipAndAttack()
+                    RunService.Heartbeat:Wait()
+                else
+                    -- Chờ boss spawn hoàn tất hoặc kiểm tra lại tim rơi ra
+                    task.wait(0.5)
+                end
+            end
+
+        -- ---------------------------------------------------
+        -- GIAI ĐOẠN 4: LÙI THUYỀN GIỮ KHOẢNG CÁCH & BẮN MÓC
+        -- ---------------------------------------------------
+        elseif STATE == "HARPOON_HEART" then
+            local heart = findLeviathanHeart()
+            if not heart then
+                warn("[AutoLeviathan] Không còn thấy Leviathan Heart!")
+                _G.AutoLeviathan = false
+                break
+            end
+
+            if not boat or not seat then
+                warn("[AutoLeviathan] Thuyền Beast Hunter đã bị phá hủy hoặc thất lạc!")
+                _G.AutoLeviathan = false
+                break
+            end
+
+            if sitInBoatSeat(seat) then
+                local heartPos = getObjectPosition(heart)
+                local flatBoatPos = Vector3.new(seat.Position.X, CONFIG.BoatWaterlineY, seat.Position.Z)
+                local flatHeartPos = Vector3.new(heartPos.X, CONFIG.BoatWaterlineY, heartPos.Z)
+
+                -- Tính hướng lùi thuyền ra cách tim đúng khoảng cách HarpoonDistance
+                local awayDir = (flatBoatPos - flatHeartPos)
+                if awayDir.Magnitude < 1 then
+                    awayDir = Vector3.new(0, 0, 1)
+                else
+                    awayDir = awayDir.Unit
+                end
+
+                local standoffPos = flatHeartPos + awayDir * CONFIG.HarpoonDistance
+                -- Xoay mũi/hướng thuyền nhìn thẳng về phía tim để đường ngắm móc không bị khuất
+                local standoffCF = CFrame.lookAt(standoffPos, flatHeartPos)
+
+                print("[AutoLeviathan] Đang căn khoảng cách thuyền cách tim " .. CONFIG.HarpoonDistance .. " studs...")
+                movePartSmoothly(seat, standoffCF, CONFIG.PositionBoatSpeed)
+                task.wait(0.5)
+
+                print("[AutoLeviathan] Đang bắn móc vào Leviathan Heart...")
+                local hooked = fireHarpoonAtHeart(boat, heart)
+                if hooked then
+                    STATE = "TOW_TO_TIKI"
+                end
+            end
+
+        -- ---------------------------------------------------
+        -- GIAI ĐOẠN 5: KÉO TIM VỀ ĐẢO TIKI OUTPOST
+        -- ---------------------------------------------------
+        elseif STATE == "TOW_TO_TIKI" then
+            if boat and seat and sitInBoatSeat(seat) then
+                local destPos = Vector3.new(
+                    CONFIG.TikiOutpostPos.X,
+                    CONFIG.BoatWaterlineY,
+                    CONFIG.TikiOutpostPos.Z
+                )
+                local currentPos = Vector3.new(seat.Position.X, CONFIG.BoatWaterlineY, seat.Position.Z)
+                local towDir = (destPos - currentPos).Unit
+                local destCF = CFrame.lookAt(destPos, destPos + towDir)
+
+                print("[AutoLeviathan] Đang kéo Leviathan Heart về Tiki Outpost...")
+                movePartSmoothly(seat, destCF, CONFIG.TowBoatSpeed)
+
+                print("[AutoLeviathan] Đã đưa tim về tới Tiki Outpost! Hoàn tất chu trình.")
+                _G.AutoLeviathan = false
+                break
+            else
+                task.wait(1)
+            end
+        end
+
+        task.wait(0.1)
+    end
+end)
