@@ -5922,7 +5922,7 @@ end
 local RunTyrant
 do
     -- Xả chiêu trên giao diện mobile: thử phím, chạm nút Use, rồi tín hiệu nút; cách nào ra chiêu thật thì nhớ lại
-    local TriggerSkill = (function()
+    local TriggerSkill, SkillNote = (function()
         local Workspace = workspace
         local StatusGui = nil
         local CombatState = {}
@@ -5945,7 +5945,14 @@ do
                     end
                 end
             end
-            return loose or first
+            if loose then return loose end
+            -- Tên vũ khí khác tên khung (vd Electro / Electric): lấy khung chiêu đang hiện trên màn hình
+            for _, f in ipairs(skillsRoot:GetChildren()) do
+                if f:IsA("GuiObject") and f.Visible and f:FindFirstChild("X") and f:FindFirstChild("Z") and f.AbsoluteSize.X > 12 then
+                    return f
+                end
+            end
+            return first
         end
 
         local function GetVolcanoLiveUiCooldownState(tool, keyStr)
@@ -6634,9 +6641,76 @@ do
             return true
         end
 
+        -- Chạm nút Use theo nhiều kiểu (cảm ứng / chuột, có / không cộng phần thanh trên cùng), kiểu nào ăn thì nhớ
+        CombatState.TapUse = function(tool, keyStr, _, onStep, aim)
+            local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
+            local btn = useBtn or slotBtn
+            if not btn then return false end
+            local ch = LocalPlayer.Character
+            local en = ch and ch:FindFirstChild("Energy")
+            local before = en and tonumber(en.Value) or nil
+            local inset = GuiService:GetGuiInset().Y
+            local function Tap(kind, x, y)
+                if kind == "touch" then
+                    VirtualInputManager:SendTouchEvent(9, 0, x, y)
+                    task.wait(0.06)
+                    VirtualInputManager:SendTouchEvent(9, 2, x, y)
+                else
+                    VirtualInputManager:SendMouseMoveEvent(x, y, game)
+                    VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+                    task.wait(0.06)
+                    VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+                end
+            end
+            local function WaitFor(sec, check)
+                local by = os.clock() + sec
+                repeat
+                    if type(onStep) == "function" then pcall(onStep) end
+                    if check() then return true end
+                    task.wait(0.03)
+                until os.clock() >= by
+                return false
+            end
+            local function Fired() return HasMobileSkillConsumedOrStarted(tool, keyStr, before) end
+            local styles = CombatState.tapStyle and { CombatState.tapStyle }
+                or { { "touch", 1 }, { "touch", 0 }, { "mouse", 1 }, { "mouse", 0 } }
+            for _, st in ipairs(styles) do
+                local x = math.floor(btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2)
+                local y = math.floor(btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 + inset * st[2])
+                pcall(Tap, st[1], x, y)
+                WaitFor(0.25, function() return Fired() or IsMobileUseButtonArmed(btn) end)
+                if not Fired() and IsMobileUseButtonArmed(btn) then
+                    -- Nút đã sáng vàng: chạm vào mục tiêu để bắn
+                    local ax, ay = Compute3DAimViewportXY(tool, aim)
+                    pcall(Tap, st[1], ax, ay)
+                    WaitFor(0.3, Fired)
+                end
+                if Fired() then
+                    CombatState.tapStyle = st
+                    CombatState.tapMiss = 0
+                    return true
+                end
+            end
+            CombatState.tapMiss = (CombatState.tapMiss or 0) + 1
+            if CombatState.tapMiss >= 2 then CombatState.tapStyle, CombatState.tapMiss = nil, 0 end
+            return false
+        end
+
+        -- Tình trạng xả chiêu, hiện trên màn hình để biết hỏng ở đâu
+        CombatState.Note = function(tool, keyStr)
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local main = pg and pg:FindFirstChild("Main")
+            local root = main and main:FindFirstChild("Skills")
+            local frame = CombatState.SkillFrame(root, tool.Name)
+            local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
+            return string.format("%s [%s] | khung %s | Use %s | cách %s%s", tool.Name, keyStr,
+                frame and frame.Name or "KHÔNG", useBtn and useBtn.ClassName or slotBtn and "chỉ có ô" or "KHÔNG",
+                CombatState.skillWay or "chưa có", CombatState.tapStyle and ("/" .. CombatState.tapStyle[1] .. CombatState.tapStyle[2]) or "")
+        end
+
         -- Ra chiêu: thử phím -> chạm nút -> tín hiệu nút, cách nào ra chiêu thật (tốn năng lượng / vào hồi chiêu) thì nhớ để dùng tiếp
         local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onStep, aim)
-            local ways = { "KeySkill", "TapSkill", "SignalSkill" }
+            local ways = { "KeySkill", "TapUse", "TapSkill", "SignalSkill" }
             local ch = LocalPlayer.Character
             local en = ch and ch:FindFirstChild("Energy")
             local before = en and tonumber(en.Value) or nil
@@ -6669,7 +6743,7 @@ do
             return false
         end
 
-        return TriggerMobileUseSkillButton
+        return TriggerMobileUseSkillButton, CombatState.Note
     end)()
 
     local T = {
@@ -6919,8 +6993,14 @@ do
                     if not ok then T.Log("Loi xa chieu: " .. tostring(fired)) end
                     fired = ok and fired == true
                     T.miss[id] = fired and 0 or (T.miss[id] or 0) + 1
-                    -- Không ra chiêu 3 lần liền (chưa đủ mastery...) thì nghỉ chiêu đó 1 phút
-                    local rest = T.miss[id] >= 3 and 60 or 1.5
+                    T.casts, T.fails = (T.casts or 0) + (fired and 1 or 0), (T.fails or 0) + (fired and 0 or 1)
+                    local noteOk, note = pcall(SkillNote, tool, key)
+                    T.note = string.format("Chiêu ra %d, hỏng %d | %s", T.casts, T.fails, noteOk and note or tostring(note))
+                    -- Hỏng 3 lần liền: cất vũ khí rồi cầm lại, nghỉ chiêu đó 10 giây
+                    if not fired and T.miss[id] % 3 == 0 then
+                        pcall(function() hum:UnequipTools() end)
+                    end
+                    local rest = T.miss[id] >= 3 and 10 or 0.5
                     if fired then rest = (not fist or key == "X") and 10 or key == "C" and 16 or 6 end
                     T.tries[id] = os.clock() + rest
                     return fired
@@ -6960,7 +7040,9 @@ do
                     if (root.Position - best.at).Magnitude > 14 then T.FlyTo(best.at + Vector3.new(0, 5, 0)) end
                     local by, shots = os.clock() + 14, 0
                     while os.clock() < by and shots < 4 and T.Intact(best.obj) and not T.Boss() and not T.Stop() do
-                        if T.HitSpot(best.at) then
+                        local hit = T.HitSpot(best.at)
+                        T.Say(string.format("Đập chum gọi boss (còn %d, đã vỡ %d)...\n%s", #jars, broke, T.note or ""))
+                        if hit then
                             shots = shots + 1
                             local w = os.clock() + 0.8
                             while os.clock() < w and T.Intact(best.obj) do task.wait(0.05) end
