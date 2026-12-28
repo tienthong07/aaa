@@ -1881,6 +1881,168 @@ local function takeHelm(boat)
     return seat
 end
 
+-- Gọi CommF_ có giới hạn thời gian: server không trả lời thì cũng không treo cả script.
+-- Trả về trạng thái ("ok" | "loi" | "treo" | "khong co remote") và kết quả
+local function callServer(seconds, ...)
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local commF = remotes and remotes:FindFirstChild("CommF_")
+    if not commF then return "khong co remote" end
+    local args, status, result = table.pack(...), nil, nil
+    task.spawn(function()
+        local ok, reply = pcall(function() return commF:InvokeServer(table.unpack(args, 1, args.n)) end)
+        status, result = ok and "ok" or "loi", reply
+    end)
+    local endAt = tick() + seconds
+    while not status and tick() < endAt and isRunning() do task.wait(0.1) end
+    return status or "treo", result
+end
+
+-- ---------- MUA QUA MENU BOAT DEALER (như người chơi bấm) ----------
+local Shop = {}
+
+function Shop.Clean(obj)
+    local ok, text = pcall(function() return obj.Text end)
+    return ok and tostring(text):gsub("<[^>]->", "") or ""
+end
+
+function Shop.Shown(obj)
+    if obj.AbsoluteSize.X < 4 or obj.AbsoluteSize.Y < 4 then return false end
+    local cur = obj
+    while cur and cur ~= LocalPlayer.PlayerGui do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+        cur = cur.Parent
+    end
+    return cur ~= nil
+end
+
+-- Tìm chữ đang hiện trên màn hình thỏa điều kiện
+function Shop.Find(match)
+    for _, d in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and Shop.Shown(d) and match(string.lower(Shop.Clean(d))) then
+            return d
+        end
+    end
+    return nil
+end
+
+function Shop.ClickAt(x, y)
+    pcall(function()
+        VirtualInputManager:SendMouseMoveEvent(x, y, game)
+        task.wait(0.1)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.08)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+
+function Shop.ClickGui(obj)
+    -- Nằm khuất trong danh sách cuộn: cuộn tới trước
+    local scroll = obj:FindFirstAncestorWhichIsA("ScrollingFrame")
+    if scroll then
+        pcall(function()
+            local off = (obj.AbsolutePosition.Y + obj.AbsoluteSize.Y / 2) - (scroll.AbsolutePosition.Y + scroll.AbsoluteSize.Y / 2)
+            if math.abs(off) > scroll.AbsoluteSize.Y * 0.3 then
+                scroll.CanvasPosition = Vector2.new(scroll.CanvasPosition.X, math.max(scroll.CanvasPosition.Y + off, 0))
+                task.wait(0.3)
+            end
+        end)
+    end
+    local inset = game:GetService("GuiService"):GetGuiInset()
+    local at, size = obj.AbsolutePosition, obj.AbsoluteSize
+    Shop.ClickAt(at.X + size.X / 2 + inset.X, at.Y + size.Y / 2 + inset.Y)
+end
+
+function Shop.Dealer()
+    local best, bestDist = nil, 80
+    local npcs = Workspace:FindFirstChild("NPCs")
+    for _, box in ipairs({ npcs or Workspace, Workspace }) do
+        for _, m in ipairs(box:GetChildren()) do
+            if m:IsA("Model") and string.find(string.lower(m.Name), "boat dealer", 1, true) then
+                local dist = (m:GetPivot().Position - DEALER.Position).Magnitude
+                if dist < bestDist then best, bestDist = m, dist end
+            end
+        end
+    end
+    return best
+end
+
+-- Mở menu rồi bấm vào tên thuyền. Trả về true nếu đã bấm được
+function Shop.Buy(boatName)
+    local wanted = string.lower(boatName)
+    local function option()
+        return Shop.Find(function(text) return string.sub(text, 1, #wanted) == wanted end)
+    end
+    local function waitOption(seconds)
+        local endAt = tick() + seconds
+        repeat
+            local found = option()
+            if found then return found end
+            task.wait(0.15)
+        until tick() > endAt
+        return nil
+    end
+
+    local npc = Shop.Dealer()
+    local ways = {
+        { "ClickDetector", function()
+            local d = npc and npc:FindFirstChildWhichIsA("ClickDetector", true)
+            if not d or type(fireclickdetector) ~= "function" then return false end
+            return (pcall(fireclickdetector, d))
+        end },
+        { "ProximityPrompt", function()
+            local d = npc and npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if not d or type(fireproximityprompt) ~= "function" then return false end
+            return (pcall(fireproximityprompt, d))
+        end },
+        { "chữ Interact", function()
+            local d = Shop.Find(function(text) return text == "interact" end)
+            if not d then return false end
+            Shop.ClickGui(d)
+            return true
+        end },
+        { "bấm vào NPC", function()
+            if not npc then return false end
+            local camera, at = Workspace.CurrentCamera, npc:GetPivot().Position
+            camera.CFrame = CFrame.lookAt(at + Vector3.new(10, 7, 10), at)
+            task.wait(0.3)
+            local p, seen = camera:WorldToViewportPoint(at)
+            if not seen then return false end
+            Shop.ClickAt(p.X, p.Y)
+            return true
+        end },
+    }
+
+    local button = option()
+    for _, way in ipairs(ways) do
+        if button or not isRunning() then break end
+        local ok, used = pcall(way[2])
+        if ok and used then
+            log("Mở menu Boat Dealer bằng: " .. way[1])
+            button = waitOption(2)
+        end
+    end
+    if button then
+        log("Bấm mua: " .. Shop.Clean(button))
+        Shop.ClickGui(button)
+        return true
+    end
+
+    -- Không mở được menu: ghi lại những gì đang có để sửa tiếp
+    local seen = {}
+    for _, d in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+        if #seen < 12 and (d:IsA("TextLabel") or d:IsA("TextButton")) and Shop.Shown(d) then
+            local text = Shop.Clean(d)
+            local low = string.lower(text)
+            if low:find("interact", 1, true) or low:find("locked", 1, true) or low:find("guardian", 1, true) or low:find("select", 1, true) then
+                seen[#seen + 1] = d:GetFullName() .. "=" .. text
+            end
+        end
+    end
+    logWarn("Không mở được menu mua. NPC: " .. (npc and npc:GetFullName() or "không thấy") .. " | " .. table.concat(seen, " ; "))
+    return false
+end
+
 local function sayNoBoat(msg)
     if tick() - (BoatLearn.sayAt or -99) > 10 then
         BoatLearn.sayAt = tick()
@@ -1916,58 +2078,68 @@ local function getOrBuyBoat()
         sayNoBoat("Chưa có thuyền và đang ở quá xa Tiki, bạn hãy về Tiki rồi script sẽ tự mua.")
         return nil
     end
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    local commF = remotes and remotes:FindFirstChild("CommF_")
-    if not commF then
-        sayNoBoat("Không tìm thấy Remotes.CommF_ để mua thuyền!")
-        return nil
-    end
-
     log("Chưa có thuyền -> tới Boat Dealer mua " .. CONFIG.BoatName .. "...")
     if (hrp.Position - dealer).Magnitude > 12 then
         -- Bay vòng trên cao để khỏi kẹt nhà cửa
         local high = math.max(hrp.Position.Y, dealer.Y) + 60
-        if not moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z))
-            or not moveCharacter(hrp, CFrame.new(dealer.X, high, dealer.Z))
-            or not moveCharacter(hrp, CFrame.new(dealer + Vector3.new(0, 3, 0))) then
+        local moveEnd = tick() + 40
+        local function late() return tick() > moveEnd end
+        if not moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z), late)
+            or not moveCharacter(hrp, CFrame.new(dealer.X, high, dealer.Z), late)
+            or not moveCharacter(hrp, CFrame.new(dealer + Vector3.new(0, 3, 0)), late) then
+            logWarn("Chưa bay tới được Boat Dealer, thử lại...")
             return nil
         end
         task.wait(0.5)
     end
+    log("Đã tới Boat Dealer.")
 
     local boats = Workspace:FindFirstChild("Boats")
     local before = {}
     for _, b in ipairs(boats and boats:GetChildren() or {}) do before[b] = true end
     BoatLearn.buys += 1
-    pcall(function() commF:InvokeServer("SetSpawnPoint") end) -- hồi sinh ngay tại Tiki
-    local ok, reply = pcall(function() return commF:InvokeServer("BuyBoat", CONFIG.BoatName) end)
-    log("Server trả về khi mua thuyền: " .. tostring(ok) .. " " .. tostring(reply))
-
     local wanted = string.gsub(string.lower(CONFIG.BoatName), "%s", "")
-    local endAt = tick() + 9
-    while isRunning() and tick() < endAt do
-        task.wait(0.25)
-        boat = findBeastHunterBoat()
-        if not boat then
-            boats = Workspace:FindFirstChild("Boats")
-            for _, b in ipairs(boats and boats:GetChildren() or {}) do
-                if not before[b] and string.gsub(string.lower(b.Name), "%s", "") == wanted
-                    and BoatLearn.Owner(b) ~= false
-                    and flatDistance(b:GetPivot().Position, dealer) < 650 then
-                    boat = b
+    local function waitBoat(seconds)
+        local endAt = tick() + seconds
+        while isRunning() and tick() < endAt do
+            local found = findBeastHunterBoat()
+            if not found then
+                boats = Workspace:FindFirstChild("Boats")
+                for _, b in ipairs(boats and boats:GetChildren() or {}) do
+                    if not before[b] and string.gsub(string.lower(b.Name), "%s", "") == wanted
+                        and BoatLearn.Owner(b) ~= false
+                        and flatDistance(b:GetPivot().Position, dealer) < 650 then
+                        found = b
+                    end
                 end
             end
+            if found then
+                BoatLearn.mine[found] = true
+                BoatLearn.misses = 0
+                log("Đã có thuyền " .. found.Name .. "!")
+                task.wait(1.5) -- chờ thuyền tải đủ bộ phận
+                return found
+            end
+            task.wait(0.25)
         end
-        if boat then
-            BoatLearn.mine[boat] = true
-            BoatLearn.misses = 0
-            log("Đã có thuyền " .. boat.Name .. "!")
-            task.wait(1.5) -- chờ thuyền tải đủ bộ phận
-            return boat
-        end
+        return nil
+    end
+
+    log("Đặt điểm hồi sinh ở Tiki: " .. callServer(4, "SetSpawnPoint"))
+    local status, reply = callServer(6, "BuyBoat", CONFIG.BoatName)
+    log("Server trả về khi mua thuyền: " .. status .. " " .. tostring(reply))
+    boat = waitBoat(status == "ok" and 4 or 2)
+    if boat then return boat end
+
+    log("Lệnh mua không ăn -> mua qua menu Boat Dealer...")
+    local ok, clicked = pcall(Shop.Buy, CONFIG.BoatName)
+    if not ok then logWarn("Lỗi khi mở menu: " .. tostring(clicked)) end
+    if ok and clicked then
+        boat = waitBoat(8)
+        if boat then return boat end
     end
     BoatLearn.misses = (BoatLearn.misses or 0) + 1
-    logWarn("Đã gọi mua nhưng không thấy thuyền xuất hiện (thiếu tiền, hoặc game đổi lệnh mua).")
+    logWarn("Chưa mua được thuyền.")
     task.wait(5)
     return nil
 end
@@ -2037,21 +2209,12 @@ local function summonLeviathan(islandPos)
         return false
     end
 
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    local commF = remotes and remotes:FindFirstChild("CommF_")
-    if not commF then
-        logWarn("Không tìm thấy Remotes.CommF_!")
+    local status, result = callServer(8, "OpenLeviathanGate")
+    log("Server trả về khi triệu hồi: " .. status .. " " .. tostring(result))
+    if status == "loi" or status == "khong co remote" then
+        logWarn("Gọi triệu hồi bị lỗi.")
         return false
     end
-
-    local ok, result = pcall(function()
-        return commF:InvokeServer("OpenLeviathanGate")
-    end)
-    if not ok then
-        logWarn("Gọi triệu hồi bị lỗi: " .. tostring(result))
-        return false
-    end
-    log("Server trả về khi triệu hồi: " .. tostring(result))
     task.wait(2)
     return true
 end
