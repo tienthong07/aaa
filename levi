@@ -104,6 +104,8 @@ local CONFIG = {
         ["Gun"] = { "Z", "X" },
         ["Blox Fruit"] = { "Z", "X", "C", "V" },
     },
+    UseSkills = false,              -- Đánh cá: false = chỉ đánh thường (M1), true = dùng cả chiêu
+    LeviathanSkills = true,         -- Đánh Leviathan: true = dùng hết chiêu, false = chỉ M1
     WeaponCategory = "Melee",       -- Vũ khí đánh thường khi mọi chiêu đang hồi: "Melee" hoặc "Sword"
     NoTargetTimeout = 60,           -- Không thấy boss sau ngần này giây thì triệu hồi lại
 
@@ -2553,7 +2555,6 @@ end
 -- ---------- BỘ CHIẾN ĐẤU: đánh bằng click và phím như người chơi, xoay vòng mọi vũ khí và chiêu đang có ----------
 local Combat = { cd = {}, miss = {}, turn = 0, said = {} }
 Combat.need = {}
-Combat.seenNotice = setmetatable({}, { __mode = "k" })
 Combat.Types = { "Melee", "Sword", "Gun", "Blox Fruit" }
 
 Combat.Melees = { "karate", "kungfu", "godhuman", "superhuman", "electric", "electro", "blackleg", "darkstep", "deathstep",
@@ -2604,6 +2605,22 @@ function Combat.SkillFrame(tool)
     return nil
 end
 
+-- Thông thạo của vũ khí: lấy số lớn nhất đọc được. Không đọc được thì trả về nil, khi đó không khóa chiêu nào
+function Combat.Mastery(tool, frame)
+    local best = 0
+    for _, name in ipairs({ "Level", "Mastery" }) do
+        local v = tool:FindFirstChild(name)
+        best = math.max(best, v and v:IsA("ValueBase") and tonumber(v.Value) or 0, tonumber(tool:GetAttribute(name)) or 0)
+    end
+    -- Dòng "Mastery 463" trên đầu bảng chiêu
+    for _, d in ipairs(frame:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            best = math.max(best, tonumber(string.match(string.lower(Shop.Clean(d)), "mastery%s*:?%s*(%d+)")) or 0)
+        end
+    end
+    return best > 1 and best or nil
+end
+
 -- "co" = dùng được | "hoi" = đang hồi chiêu | "khong" = không có / chưa mở | "?" = không đọc được bảng chiêu
 function Combat.SkillState(tool, key)
     local frame = Combat.SkillFrame(tool)
@@ -2622,9 +2639,8 @@ function Combat.SkillState(tool, key)
         end
         Combat.need[tool.Name .. key] = need
     end
-    local level = tool:FindFirstChild("Level")
-    level = level and level:IsA("ValueBase") and tonumber(level.Value) or tonumber(tool:GetAttribute("Level"))
-    if need and level and level < need then return "khong", slot end
+    local level = need and Combat.Mastery(tool, frame)
+    if level and level < need then return "khong", slot, need, level end
     if not slot:IsA("GuiObject") or not slot.Visible then return "?", nil end -- bảng chưa hiện kịp: cứ bấm thử
     for _, d in ipairs(slot:GetDescendants()) do
         if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
@@ -2728,19 +2744,6 @@ function Combat.Cast(tool, key, slot, targetPos)
     return ok
 end
 
--- Game vừa hiện thêm dòng "Skill locked! Mastery Lv. ... required" hay không
-function Combat.LockedNotice()
-    local box = LocalPlayer.PlayerGui:FindFirstChild("Notifications")
-    local fresh = false
-    for _, d in ipairs(box and box:GetDescendants() or {}) do
-        if d:IsA("TextLabel") and not Combat.seenNotice[d] and string.find(string.lower(Shop.Clean(d)), "skill locked", 1, true) then
-            Combat.seenNotice[d] = true
-            fresh = true
-        end
-    end
-    return fresh
-end
-
 -- Một nhịp đánh: vũ khí kế tiếp còn chiêu thì tung hết chiêu, xen đòn thường. Hết chiêu thì đánh thường
 function Combat.Act(getPos, alive)
     local now = tick()
@@ -2765,7 +2768,7 @@ function Combat.Act(getPos, alive)
         end
     end
 
-    for step = 1, #Combat.Types do
+    for step = 1, Combat.useSkills and #Combat.Types or 0 do
         local kind = Combat.Types[(Combat.turn + step - 1) % #Combat.Types + 1]
         local keys, tool = CONFIG.SkillKeys[kind] or {}, Combat.Tool(kind)
         local any = false
@@ -2779,15 +2782,16 @@ function Combat.Act(getPos, alive)
                 local id = tool.Name .. key
                 if not alive() then return end
                 if tick() >= (Combat.cd[id] or 0) then
-                    local state, slot = Combat.SkillState(tool, key)
+                    local state, slot, need, level = Combat.SkillState(tool, key)
                     local pos = getPos()
                     if not pos then return end
                     if state == "khong" then
                         if not Combat.said[id] then
                             Combat.said[id] = true
-                            log("Bỏ qua chiêu chưa mở: " .. tool.Name .. " [" .. key .. "]")
+                            log("Bỏ qua chiêu chưa mở: " .. tool.Name .. " [" .. key .. "]"
+                                .. (need and string.format(" (cần thông thạo %d, đang có %d)", need, level) or ""))
                         end
-                        Combat.cd[id] = tick() + 90 -- không có chiêu này: bỏ qua
+                        Combat.cd[id] = tick() + 30 -- không có chiêu này: bỏ qua
                     elseif state == "hoi" then
                         Combat.cd[id] = tick() + 1.5
                     elseif Combat.Cast(tool, key, slot, pos) then
@@ -2798,9 +2802,6 @@ function Combat.Act(getPos, alive)
                             Combat.said[id] = true
                             log("Ra chiêu: " .. tool.Name .. " [" .. key .. "]")
                         end
-                    elseif Combat.LockedNotice() then
-                        Combat.cd[id] = tick() + 90
-                        log("Bỏ qua chiêu chưa đủ thông thạo: " .. tool.Name .. " [" .. key .. "]")
                     else
                         Combat.miss[id] = (Combat.miss[id] or 0) + 1
                         -- Không thấy dấu hiệu ra chiêu chưa chắc là trượt: vẫn bấm lại đều đều, không khóa chiêu
@@ -2974,6 +2975,7 @@ function Combat.Run(pick, opts)
         end
     end
     Combat.seatsOff = seats
+    if opts.retreat then Combat.useSkills = CONFIG.LeviathanSkills else Combat.useSkills = CONFIG.UseSkills end
     Combat.Unseat()
     local cur, retreat, quietAt, result = nil, false, nil, nil
     local hp, hitAt, level, levelAt = nil, tick(), 1, tick()
