@@ -42,6 +42,8 @@ local DefaultSettings = {
     ["Raid Timeout"] = 900,
     ["Fragment Method"] = "Tyrant", -- "Tyrant" hoặc "Raid"
     ["Tyrant Hop"] = true,
+    ["Tyrant Team"] = true, -- gọi các acc thiếu Fragment vào server đủ 4 mắt
+    ["Tyrant Gather Timeout"] = 120,
     ["Tyrant Min Eyes"] = 2,
     ["Tyrant Reduce Lag"] = true,
     ["Tyrant No Render"] = false,
@@ -5919,7 +5921,7 @@ end
 
 
 -- ===== TYRANT OF THE SKIES (chuyển từ kaitun draco): kiếm Fragment thay cho raid =====
-local RunTyrant
+local RunTyrant, TyrantState
 do
     -- Xả chiêu trên giao diện mobile: thử phím, chạm nút Use, rồi tín hiệu nút; cách nào ra chiêu thật thì nhớ lại
     local TriggerSkill, SkillNote, Skill = (function()
@@ -6855,8 +6857,9 @@ do
         return not IsCurrentRun() or getgenv().SanguineEnabled == false
             or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin
     end
+    -- T.join: server đủ mắt của acc khác trong nhóm mà acc này được gọi vào
     function T.Stop()
-        return T.Paused() or IsDied(LocalPlayer.Character) or T.Frags() >= SANGUINE_FRAGMENT_COST
+        return T.Paused() or T.join ~= nil or IsDied(LocalPlayer.Character) or T.Frags() >= SANGUINE_FRAGMENT_COST
     end
     function T.Say(msg)
         SetText(string.format("FARM FRAGMENT - TYRANT\n%s\nFragment: %d/%d | Ready Lock: %s",
@@ -6892,7 +6895,7 @@ do
         local by = os.clock() + (root.Position - pos).Magnitude / 190 + 15
         while os.clock() < by do
             root = HumanoidRootPart
-            if T.Paused() or IsDied(LocalPlayer.Character) or not root then break end
+            if T.Paused() or T.join or IsDied(LocalPlayer.Character) or not root then break end
             if stopWhen and stopWhen() then break end
             if (root.Position - pos).Magnitude <= (reach or 12) then
                 Tween(false)
@@ -6981,12 +6984,12 @@ do
 
     -- Trả về true nếu đã thử đổi server
     function T.SeekEyes()
-        if not T.CanHop() or T.Boss() then return false end
+        if T.host or not T.CanHop() or T.Boss() then return false end
         if not T.won and (os.clock() < T.hopAfter or T.kills >= 60) then return false end
         local hops, lit, all = T.Hops(), 0, 4
         -- Vừa hạ boss thì mắt về 0, đổi luôn khỏi đếm
         if not T.won then lit, all = T.CountEyes() end
-        if T.Boss() or T.Stop() then return false end
+        if T.Boss() or T.Stop() or T.host then return false end
         if all < 4 then
             T.hopAfter = os.clock() + 300
             return false
@@ -7425,6 +7428,70 @@ do
         end
     end
 
+    -- ---------- ĐÁNH CHUNG CẢ NHÓM ----------
+    -- Tình trạng gửi cho các acc khác (Team.Tick gọi)
+    function T.Status()
+        -- Đang chuyển server (ManualJobJoin) vẫn tính là cần, để nhóm biết mà chờ
+        local need = ReadyForSanguineLocked and IsCurrentRun() and getgenv().SanguineEnabled ~= false
+            and not getgenv().__SanguineManualDarkArena and T.Frags() < SANGUINE_FRAGMENT_COST
+            and getgenv().Settings["Fragment Method"] ~= "Raid" and getgenv().Settings["Tyrant Team"] ~= false
+        if not need then
+            T.since = nil
+            return nil
+        end
+        local boss, bh = T.Boss()
+        local hp = boss and bh.Health / math.max(bh.MaxHealth, 1) or nil
+        local eyesOk = false
+        if not boss and T.eyeParts and T.dryJar < 3 and os.clock() >= (T.eyesTrustAt or 0) then
+            local lit, all = T.Eyes()
+            eyesOk = all >= 4 and lit >= all
+        end
+        if boss or eyesOk then
+            T.readySeen = os.clock()
+            T.since = T.since or T.TeamNow()
+            T.readyAt = T.readyAt or os.clock()
+        elseif T.since and (os.clock() - T.readySeen > 6 or os.clock() < (T.eyesTrustAt or 0)) then
+            T.since, T.readyAt, T.go = nil, nil, nil
+        end
+        local root = HumanoidRootPart
+        return {
+            need = true,
+            since = T.since,
+            -- Boss đã mất nhiều máu thì gọi thêm acc cũng không kịp
+            open = T.since ~= nil and (hp == nil or hp >= 0.6),
+            boss = boss ~= nil,
+            go = T.go == true,
+            canHop = T.CanHop(),
+            arena = root ~= nil and (root.Position - T.ARENA_AT).Magnitude <= 90,
+            joining = T.joining, joiningAt = T.joiningAt,
+            blocked = os.clock() < (T.joinBlocked or 0),
+        }
+    end
+
+    -- true = đang lo việc vào server của nhóm
+    function T.JoinTeam()
+        if not T.join then return false end
+        Tween(false)
+        if os.clock() < (T.joinNext or 0) or getgenv().__SanguineHopTeleporting then
+            T.Say("Đang vào server đủ 4 mắt của nhóm...")
+            return true
+        end
+        T.joinTries = (T.joinTries or 0) + 1
+        if T.joinTries > 3 then
+            T.joinTries, T.joinBlocked = 0, os.clock() + 90
+            T.join, T.joining, T.joiningAt = nil, nil, nil
+            return false
+        end
+        T.joinNext = os.clock() + 8
+        T.joining, T.joiningAt = T.join, T.TeamNow()
+        T.Say("Có server đủ 4 mắt, đang vào đánh chung...")
+        T.TeamPublish()
+        if type(getgenv().JoinJobId) == "function" then
+            getgenv().JoinJobId(T.join)
+        end
+        return true
+    end
+
     RunTyrant = function(mats)
         ResourceMoveTarget = nil
         if not CheckSea(3) then
@@ -7433,6 +7500,7 @@ do
             task.wait(5)
             return
         end
+        if T.JoinTeam() then return end
         local root = HumanoidRootPart
         if not root then return end
         if (root.Position - T.ARENA_AT).Magnitude > 2500 then
@@ -7453,9 +7521,25 @@ do
                 T.Log(string.format("Xong mot tran, fragment %d -> %d", before, T.Frags()))
                 T.kills, T.dryJar, T.hopAfter = 0, 0, 0
                 T.won = T.Frags() > before
+                -- Mắt còn sáng thêm một lúc sau khi boss chết, chưa tính là đủ mắt
+                T.eyesTrustAt = os.clock() + 60
             end
             return
         end
+        -- Server này đã đủ mắt: chờ các acc được gọi vào rồi cùng đập chum
+        if T.host and os.clock() >= (T.eyesTrustAt or 0) and T.dryJar < 3 then
+            if T.wait then
+                local angle = math.rad((tonumber(LocalPlayer.UserId) or 0) % 12 * 30)
+                local spot = T.ARENA_AT + Vector3.new(math.cos(angle) * 20, 40, math.sin(angle) * 20)
+                getgenv().__SanguineCombatHoverUntil = os.clock() + 1
+                Tween(CFrame.new(spot))
+                T.Say(string.format("Đủ 4 mắt, chờ các acc vào đánh chung | Server: %d người | Đang chờ: %d acc", #Players:GetPlayers(), T.pending or 0))
+                return
+            end
+            if not T.BreakJars(240) and not T.Stop() then T.dryJar = T.dryJar + 1 end
+            return
+        end
+
         -- Vừa thắng mà không được đổi server: mắt tượng còn sáng thêm một lúc nên farm trước đã
         if T.won and not T.CanHop() then
             T.won = false
@@ -7465,7 +7549,7 @@ do
         if T.SeekEyes() then return end
 
         local lit, all = T.Eyes()
-        local ready = (all >= 4 and lit >= all) or (all < 4 and T.kills >= 300)
+        local ready = os.clock() >= (T.eyesTrustAt or 0) and ((all >= 4 and lit >= all) or (all < 4 and T.kills >= 300))
         if ready and T.dryJar < 3 then
             if not T.BreakJars(240) and not T.Stop() then T.dryJar = T.dryJar + 1 end
             return
@@ -7473,10 +7557,12 @@ do
         if ready then
             -- Đập chum 3 lượt không ra boss: đổi server, không đổi được thì farm tiếp rồi thử lại
             T.dryJar, T.kills, T.hopAfter = 0, 0, 0
+            T.eyesTrustAt = os.clock() + 60
             if T.CanHop() then HopServer(11, nil, "Tyrant", 6) end
         end
         T.FarmMobs(60, lit, all)
     end
+    TyrantState = T
 end
 -- ===== HẾT TYRANT =====
 
@@ -8392,6 +8478,7 @@ do
             hold = Team.Hold, holdSince = Team.HoldSince, phase = Team.Phase,
             ids = ids, cap = Team.Cap(), arena = Team.AtArena,
             dmg = Team.Dmg, done = Team.Done,
+            ty = Team.Ty,
             joining = Team.Joining, joiningAt = Team.JoiningAt,
             blocked = os.clock() < Team.BlockedUntil,
         }
@@ -8471,6 +8558,92 @@ do
         return true
     end
 
+    -- ---------- TYRANT: gọi các acc thiếu Fragment vào server đủ 4 mắt ----------
+    function Team.TyCandidates(event, maxAge)
+        local inside, list, now = {}, {}, Team.Now()
+        for _, id in ipairs(event.ids or {}) do inside[tostring(id)] = true end
+        for id, rec in pairs(Team.Records) do
+            local ty = rec.ty
+            if type(ty) == "table" and ty.need and not inside[id] and rec.job ~= event.job
+                and ty.canHop and not ty.blocked and not ty.since then
+                local joining = ty.joining == event.job and now - (ty.joiningAt or 0) <= Team.JOIN_WINDOW
+                if joining or now - rec.t <= maxAge then
+                    table.insert(list, { id = id, joining = joining })
+                end
+            end
+        end
+        table.sort(list, function(a, b)
+            if a.joining ~= b.joining then return a.joining end
+            return a.id < b.id
+        end)
+        return list
+    end
+
+    -- Số acc còn phải chờ: đang vào / đang load / chưa bay tới sân
+    function Team.TyPending(event)
+        local n, present, now = 0, {}, Team.Now()
+        for _, p in ipairs(Players:GetPlayers()) do present[tostring(p.UserId)] = true end
+        for id, rec in pairs(Team.Records) do
+            local ty = rec.ty
+            if id ~= Team.Me and present[id] and type(ty) == "table" and ty.need then
+                if rec.job ~= Team.Job then
+                    if ty.joining == Team.Job and now - (ty.joiningAt or 0) <= Team.JOIN_WINDOW then n = n + 1 end
+                elseif now - rec.t <= Team.FRESH and not (rec.alive and ty.arena) then
+                    n = n + 1
+                end
+            end
+        end
+        local free = math.max(event.cap - #event.ids, 0)
+        return n + math.min(free, #Team.TyCandidates(event, Team.MISSING))
+    end
+
+    function Team.TyDecide()
+        local T, me = TyrantState, Team.Records[Team.Me]
+        local join, host = nil, nil
+        if me and me.ty then
+            local other = nil
+            local function Older(rec, best)
+                return not best or rec.ty.since < best.ty.since or (rec.ty.since == best.ty.since and rec.id < best.id)
+            end
+            for _, rec in pairs(Team.Records) do
+                if type(rec.ty) == "table" and rec.ty.since and Team.Now() - rec.t <= Team.FRESH then
+                    if rec.job == Team.Job then
+                        if Older(rec, host) then host = rec end
+                    elseif rec.ty.open and Older(rec, other) then
+                        other = rec
+                    end
+                end
+            end
+            if host then
+                T.pending = Team.TyPending(host)
+                if host.id == Team.Me and not T.go then
+                    local waited = os.clock() - (T.readyAt or os.clock())
+                    local limit = tonumber(getgenv().Settings["Tyrant Gather Timeout"]) or 120
+                    if me.ty.boss or Team.OnlineCount() == 0 or waited >= limit
+                        or (waited >= 8 and me.ty.arena and T.pending == 0) then
+                        T.go = true
+                        me.ty.go = true
+                        Team.Publish()
+                    end
+                end
+                T.wait = not (host.ty.go or host.ty.boss or (host.id == Team.Me and T.go))
+            elseif other and me.ty.canHop and not me.ty.blocked then
+                local free = other.cap - #other.ids
+                for rank, c in ipairs(Team.TyCandidates(other, Team.FRESH)) do
+                    if rank > free then break end
+                    if c.id == Team.Me then join = other.job break end
+                end
+            end
+        end
+        if not join then T.joining, T.joiningAt = nil, nil end
+        T.host, T.join = host, join
+    end
+    TyrantState.TeamNow = Team.Now
+    TyrantState.TeamPublish = function()
+        Team.Ty = TyrantState.Status()
+        Team.Publish()
+    end
+
     function Team.Tick()
         local busy = CachedSanguineOwned or ReadyForSanguineLocked
             or IsRaidTimerVisible() or RaidState.Starting or RaidState.Active
@@ -8497,8 +8670,10 @@ do
         end
 
         if Team.Joining and Team.Joining == Team.Job then Team.Joining = nil end
+        Team.Ty = TyrantState.Status()
         Team.ReadAll()
         Team.Publish()
+        Team.TyDecide()
 
         local event = Team.PickEvent()
         Team.Event = event
