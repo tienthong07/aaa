@@ -16294,13 +16294,15 @@ local RunPurpleBeltElite = nil
         return done and ok, res
     end
 
-    -- Danh sách server trong game: hỏi 6 trang một lượt, tối đa ~9 giây
-    function Hop.List(cap, region)
+    -- Danh sách server trong game: hỏi 6 trang một lượt, tối đa ~9 giây. need = đủ chừng này server vắng là trả về ngay
+    function Hop.List(cap, region, need)
+        need = need or 12
+        local fresh = {}
         local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
         local good, backup, seen = {}, {}, {}
         if not browser or CombatState.NetStalled then return good, backup end
         local endAt, page = tick() + 9, 1
-        while page <= 60 and #good < 12 and tick() < endAt do
+        while page <= 60 and #good < need and tick() < endAt do
             local left, answered = 6, 0
             for p = page, page + 5 do
                 task.spawn(function()
@@ -16311,7 +16313,11 @@ local RunPurpleBeltElite = nil
                             if type(id) == "string" and type(info) == "table" and not seen[id] and Hop.Usable(id) then
                                 seen[id] = true
                                 local n = tonumber(info.Count) or 99
-                                local e = { JobId = id, Players = n }
+                                local e = { JobId = id, Players = n, Region = tostring(info.Region or ""), at = tick() }
+                                if n >= 1 and n <= 10 then
+                                    fresh[#fresh + 1] = e
+                                    Hop.known = fresh
+                                end
                                 if n >= 1 and n <= cap and (not region or region == "" or tostring(info.Region or "") == region) then
                                     good[#good + 1] = e
                                 elseif n >= 1 and n <= 10 then
@@ -16323,11 +16329,33 @@ local RunPurpleBeltElite = nil
                     left = left - 1
                 end)
             end
-            while left > 0 and tick() < endAt do task.wait(0.05) end
-            if answered == 0 then break end
+            while left > 0 and #good < need and tick() < endAt do task.wait(0.05) end
+            if answered == 0 and #good == 0 then break end
             page = page + 6
         end
         return good, backup
+    end
+
+    -- Server đã biết sẵn (tối đa 100 giây trước)
+    function Hop.Ready(cap, region)
+        local good, backup = {}, {}
+        for _, e in ipairs(Hop.known or {}) do
+            if tick() - e.at < 100 and Hop.Usable(e.JobId) then
+                local fit = e.Players <= cap and (not region or region == "" or e.Region == region)
+                table.insert(fit and good or backup, e)
+            end
+        end
+        return good, backup
+    end
+
+    -- Gọi liên tục lúc farm chỗ hay phải né người: tìm sẵn server vắng ở phía sau, có người tới là đi ngay
+    function Hop.Warm()
+        if getgenv().DojoHopWarm == false or Hop.warming or Hop.busyAt or tick() - (Hop.warmAt or -99) < 60 then return end
+        Hop.warming, Hop.warmAt = true, tick()
+        task.spawn(function()
+            pcall(Hop.List, math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2), nil, 8)
+            Hop.warming = nil
+        end)
     end
 
     pcall(function()
@@ -16335,7 +16363,8 @@ local RunPurpleBeltElite = nil
             if state == Enum.TeleportState.Failed then
                 Hop.failed = Hop.failed or "Failed"
             else
-                Hop.started = tick()
+                if not Hop.started and Hop.busyAt then print("[HOP]", string.format("Bat dau chuyen server sau %.1f giay", tick() - Hop.busyAt)) end
+                Hop.started = Hop.started or tick()
             end
         end)
     end)
@@ -16362,13 +16391,19 @@ local RunPurpleBeltElite = nil
         dismissTeleportErrorPopup()
         local browser = not direct and ReplicatedStorage:FindFirstChild("__ServerBrowser") or nil
         if browser and not CombatState.NetStalled then
-            local ok, res = Hop.Call(browser, 6, "teleport", id)
-            if not Hop.started and not Hop.failed and (not ok or res == false) then return "bi tu choi" end
+            local answered, ok, res = false, false, nil
+            task.spawn(function()
+                ok, res = pcall(function() return browser:InvokeServer("teleport", id) end)
+                answered = true
+            end)
+            local by = tick() + 5
+            while not answered and not Hop.started and not Hop.failed and tick() < by do task.wait(0.05) end
+            if not Hop.started and not Hop.failed and (not answered or not ok or res == false) then return "bi tu choi" end
         else
             local ok, err = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, id, LocalPlayer) end)
             if not ok then return tostring(err) end
         end
-        return Hop.Wait(8)
+        return Hop.Wait(6)
     end
 
     function Hop.Try(pool, label, most, direct)
@@ -16393,10 +16428,10 @@ local RunPurpleBeltElite = nil
                 -- 3 server liền không phản ứng gì: cách này đang không dùng được
                 silent = silent + 1
                 if silent >= 3 then return end
-                task.wait(0.5)
+                task.wait(0.15)
             else
                 silent = 0
-                task.wait(1)
+                task.wait(0.3)
             end
         end
     end
@@ -16424,7 +16459,14 @@ local RunPurpleBeltElite = nil
 
             -- Cách 1: danh sách server của game
             SetDojoStatus("🔎 " .. label .. ": đang tìm server vắng...")
-            local good, backup = Hop.List(cap, forcedRegion)
+            -- Có sẵn server vắng tìm từ trước thì vào luôn, khỏi mất vài giây tìm
+            local good, backup = Hop.Ready(cap, forcedRegion)
+            if #good > 0 then
+                print("[HOP]", string.format("Co san %d server vang", #good))
+                Hop.Try(good, label, 4)
+                if getgenv().ManualJoiningJobId then return end
+            end
+            good, backup = Hop.List(cap, forcedRegion, 5)
             print("[HOP]", string.format("Danh sach trong game: %d vang, %d du phong", #good, #backup))
             Hop.Try(#good > 0 and good or backup, label, 6)
 
@@ -16434,8 +16476,8 @@ local RunPurpleBeltElite = nil
             if type(api) == "table" and #api > 0 then
                 Hop.Try(api, label, 5, true)
             end
-            SetDojoStatus("⏳ Chưa vào được server nào -> 5 giây nữa tìm lại...")
-            task.wait(5)
+            SetDojoStatus("⏳ Chưa vào được server nào -> 2 giây nữa tìm lại...")
+            task.wait(2)
         end)
         if not ok then
             warn("[HOP] loi: " .. tostring(err))
@@ -19398,6 +19440,7 @@ local EnsureVolcanicMagnet
     end
 
     local function FindNearbyPlayerAtCraftZone(focusPart, zoneKind, spawnList)
+        if getgenv().DojoHopState then getgenv().DojoHopState.Warm() end
         if getgenv().CraftMatAutoHopNearPlayers == false or getgenv().AutoHopNearPlayers == false then
             return nil, nil
         end
@@ -30651,132 +30694,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return false
     end
 
-    local CachedClientAscensionActions = nil
-
-    local function DiscoverClientAscensionActions()
-        if CachedClientAscensionActions then
-            return CachedClientAscensionActions
-        end
-        local discovered = {}
-        local seen = {}
-        local isExecClosureFn = (type(isexecutorclosure) == "function" and isexecutorclosure)
-            or (type(checkclosure) == "function" and checkclosure)
-            or (type(isourclosure) == "function" and isourclosure)
-            or nil
-
-        -- Chỉ lấy hằng số từ LocalScript gốc của game (loại bỏ 100% hàm của Executor gây kẹt 99 lệnh rác như function, warn, task, wait, Position)
-        if isExecClosureFn and type(getgc) == "function" then
-            local ignore = {
-                ["npc"] = true, ["dragon wizard"] = true, ["dojo trainer"] = true,
-                ["command"] = true, ["ascension"] = true, ["action"] = true, ["speak"] = true,
-                ["learntether"] = true, ["dragonrace"] = true, ["begin"] = true, ["nevermind"] = true,
-                ["cancel"] = true, ["goodbye"] = true, ["requestquest"] = true, ["claimquest"] = true,
-                ["rf/interactdragonquest"] = true, ["interactdragonquest"] = true,
-                ["draco"] = true, ["evolved"] = true, ["complete"] = true,
-            }
-            local getConstsFn = (type(getconstants) == "function" and getconstants)
-                or (type(debug) == "table" and type(debug.getconstants) == "function" and debug.getconstants)
-                or nil
-            local isLClosureFn = (type(islclosure) == "function") and islclosure or nil
-
-            if getConstsFn then
-                pcall(function()
-                    for _, fn in ipairs(getgc(false)) do
-                        if type(fn) == "function"
-                            and (not isLClosureFn or isLClosureFn(fn))
-                            and not isExecClosureFn(fn)
-                        then
-                            local srcName = (type(debug) == "table" and type(debug.info) == "function") and tostring(debug.info(fn, "s") or "") or ""
-                            if srcName:find("Players.", 1, true) or srcName:find("ReplicatedStorage.", 1, true) then
-                                local okC, consts = pcall(getConstsFn, fn)
-                                if okC and type(consts) == "table" then
-                                    local hasAsc = false
-                                    for _, c in pairs(consts) do
-                                        if c == "Ascension" or c == "RF/InteractDragonQuest" then
-                                            hasAsc = true
-                                            break
-                                        end
-                                    end
-                                    if hasAsc then
-                                        for _, c in pairs(consts) do
-                                            if type(c) == "string" and #c >= 3 and #c <= 18 and c:match("^%u[%a]+$") then
-                                                local low = string.lower(c)
-                                                if not ignore[low] and not seen[low] then
-                                                    seen[low] = true
-                                                    table.insert(discovered, c)
-                                                    if #discovered >= 3 then break end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                        if #discovered >= 3 then break end
-                    end
-                end)
-            end
-        end
-
-        CachedClientAscensionActions = discovered
-        return discovered
-    end
-
-    local function BuildAscensionTurnInPayloads(speakResult)
-        local list = {}
-        local seenKey = {}
-
-        local function pushPayload(cmd, act)
-            local key = tostring(cmd) .. "::" .. tostring(act or "")
-            if seenKey[key] then return end
-            seenKey[key] = true
-            if act ~= nil and act ~= "" then
-                table.insert(list, { NPC = "Dragon Wizard", Command = cmd, Action = act })
-            else
-                table.insert(list, { NPC = "Dragon Wizard", Command = cmd })
-            end
-        end
-
-        -- Ưu tiên số 1 [1/7]: Đúng nút "Complete" của Dragon Wizard (chuẩn cho cả Draco V2 1M$ và Draco V3 3M$)
-        pushPayload("Ascension", "Complete")
-
-        local function scanSpeakTable(t, depth)
-            if depth > 3 or type(t) ~= "table" then return end
-            for k, v in pairs(t) do
-                local kl = string.lower(tostring(k))
-                if type(v) == "string" and #v >= 2 and #v <= 24 then
-                    local vl = string.lower(v)
-                    if (kl:find("action", 1, true) or kl == "ascension" or kl == "next" or kl == "option")
-                        and vl ~= "begin" and vl ~= "nevermind" and vl ~= "speak"
-                    then
-                        pushPayload("Ascension", v)
-                    end
-                elseif type(v) == "table" then
-                    scanSpeakTable(v, depth + 1)
-                end
-            end
-        end
-
-        scanSpeakTable(speakResult, 0)
-
-        for _, clientAct in ipairs(DiscoverClientAscensionActions()) do
-            pushPayload("Ascension", clientAct)
-        end
-
-        for _, stdAct in ipairs({
-            "Confirm",
-            "Upgrade",
-            "Pay",
-            "Claim",
-            "Finish",
-            "Ascend",
-        }) do
-            pushPayload("Ascension", stdAct)
-        end
-
-        return list
-    end
-
     local function SetOverlayUiHiddenForWizardClick(hidden)
         pcall(function()
             if StatusGui then
@@ -30893,6 +30810,61 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         return res
     end
 
+    -- Nhận / trả NV Draco bằng lệnh thẳng tới server, không mở hội thoại.
+    -- want = "V2" / "V3"; finish = true là trả NV; far = đang đứng xa Wizard (chỉ tin khi server cho thấy đã đổi trạng thái)
+    -- Trả về: "completed", "begun" (đã nhận NV), "need_rainbow", "not_ready" (đã nhận nhưng chưa đủ điều kiện) hoặc nil
+    local function DirectAscension(o)
+        local function speak()
+            local ok, res = o.send({ NPC = "Dragon Wizard", Command = "Speak" })
+            return ok and res or nil, ok and type(res) == "table" and tostring(res.AvailableVQuest or "") or ""
+        end
+        local function act(name)
+            task.wait(0.6)
+            return o.send({ NPC = "Dragon Wizard", Command = "Ascension", Action = name })
+        end
+        local function done(sec)
+            local by = tick() + sec
+            repeat
+                if o.upgraded() then return true end
+                task.wait(0.25)
+            until tick() >= by
+            return false
+        end
+        local res, avail = speak()
+        if res == nil then return nil end
+        local cls = o.classify and o.classify(res)
+        -- Server mời nhận NV của cấp cao hơn nghĩa là cấp này xong rồi
+        if avail == "V4" or (o.want == "V2" and avail == "V3") or cls == "already_v3" or o.upgraded() then return "completed" end
+        if cls == "need_rainbow" then return "need_rainbow" end
+
+        local okC, resC
+        if o.finish then
+            okC, resC = act("Complete")
+            if done(okC and resC ~= false and 2.5 or 0.5) then return "completed" end
+            cls = o.classify and o.classify(resC)
+            if cls == "need_rainbow" then return "need_rainbow" elseif cls == "already_v3" then return "completed" end
+        end
+        -- Đứng xa mà server chỉ từ chối (không báo lỗi thiếu NV): có thể do xa quá, đừng nhận lại kẻo mất tiến độ
+        if o.finish and o.far and okC then return nil end
+        -- Chưa nhận NV trên server (lệnh Complete báo lỗi / server còn đang mời nhận): nhận luôn
+        local okB, resB = act("Begin")
+        if o.upgraded() then return "completed" end
+        if o.classify and o.classify(resB) == "need_rainbow" then return "need_rainbow" end
+        local begun = okB and resB ~= false and resB ~= nil
+        task.wait(0.4)
+        local _, after = speak()
+        print("[Draco " .. o.want .. "]", string.format("%s: moi nhan '%s' -> '%s', Begin %s %s", o.far and "Goi tu xa" or "Goi canh Wizard", avail, after, tostring(okB), tostring(resB)))
+        local changed = avail ~= "" and after ~= avail
+        if o.far and not changed then return nil end
+        if o.finish and (begun or changed) then
+            local ok2, res2 = act("Complete")
+            if done(ok2 and res2 ~= false and 2.5 or 0.5) then return "completed" end
+        end
+        if changed or (begun and not o.far) then return "begun" end
+        if o.finish and okC and resC == false and not o.far then return "not_ready" end
+        return okB and resB ~= false and not o.far and "begun" or nil
+    end
+
     local function InteractDracoV2AtWizard(tryFinishUpgrade)
         if HasDracoV2Local() then
             SetWizardUiCompactMode(false)
@@ -30958,6 +30930,24 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             return false
         end
 
+        local function direct(far)
+            local out = DirectAscension({ want = "V2", finish = tryFinishUpgrade, far = far, send = send, upgraded = checkV2UpgradedNow })
+            if out == "completed" then
+                getgenv().DracoV2Completed = true
+                InvalidateInventoryCache()
+                CachedServiceTables = nil
+                LastGcMatScanAt = 0
+                return "completed"
+            elseif out == "begun" and not tryFinishUpgrade then
+                SetDojoStatus("✅ Đã nhận NV Draco V2 trực tiếp -> Đi farm Fire Flower!")
+                return "quest_confirmed"
+            end
+            return nil
+        end
+        SetDojoStatus(tryFinishUpgrade and "🐉 Trả NV Draco V2 trực tiếp..." or "🐉 Nhận NV Draco V2 trực tiếp...")
+        local quickV2 = direct(true)
+        if quickV2 then return quickV2 end
+
         for attempt = 1, 3 do
             if checkV2UpgradedNow() then
                 SetOverlayUiHiddenForWizardClick(false)
@@ -31001,55 +30991,11 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
                 task.wait(1.0)
 
-                if not tryFinishUpgrade then
-                    local okSpeak, resSpeak = send({ NPC = "Dragon Wizard", Command = "Speak" })
-                    task.wait(1.0)
-                    local okBegin, resBegin = send({ NPC = "Dragon Wizard", Command = "Ascension", Action = "Begin" })
+                local nearV2 = direct(false)
+                if nearV2 then return nearV2 end
 
-                    if HasDracoV2Local() then
-                        getgenv().DracoV2Completed = true
-                        return "completed"
-                    end
-                    if okSpeak and okBegin and resSpeak ~= false and resBegin ~= false then
-                        SetDojoStatus("✅ Đã nhận NV Draco V2 (Speak -> Ascension: Begin) -> Đi farm Fire Flower!")
-                        task.wait(0.4)
-                        return "quest_confirmed"
-                    end
-                else
-                    -- CÁCH 1: Gửi Remote trả nhiệm vụ chuẩn Speak -> đợi 1.0s -> Ascension (Action = "Complete" ở [1/7])
-                    local _, firstSpeakRes = send({ NPC = "Dragon Wizard", Command = "Speak" })
-                    local turnInPayloads = BuildAscensionTurnInPayloads(firstSpeakRes)
-
-                    for idx, payload in ipairs(turnInPayloads) do
-                        local hrpCheck = HumanoidRootPart()
-                        if hrpCheck and (hrpCheck.Position - targetCF.Position).Magnitude > 5.0 then
-                            FlyToDragonWizardFront(targetCF)
-                            task.wait(0.4)
-                        end
-
-                        if idx > 1 then
-                            send({ NPC = "Dragon Wizard", Command = "Speak" })
-                        end
-                        task.wait(1.0)
-
-                        SetDojoStatus(string.format("🐉 Trả NV Draco V2 qua Remote (%s %s) [%d/%d]...",
-                            tostring(payload.Command), tostring(payload.Action or ""), idx, #turnInPayloads))
-                        local okUp, resUp = send(payload)
-                        if okUp and type(resUp) == "table" and (resUp.Upgraded == true or resUp.Completed == true or resUp.Success == true or (tonumber(resUp.Stage or resUp.Level) or 0) >= 2) then
-                            getgenv().DracoV2Completed = true
-                        end
-
-                        task.wait(0.8)
-                        if checkV2UpgradedNow() then
-                            getgenv().DracoV2Completed = true
-                            InvalidateInventoryCache()
-                            CachedServiceTables = nil
-                            LastGcMatScanAt = 0
-                            return "completed"
-                        end
-                        task.wait(0.35)
-                    end
-
+                -- Dự phòng cuối: lệnh thẳng hỏng 2 lần thì mới bấm hội thoại
+                if tryFinishUpgrade and attempt >= 2 then
                     -- CÁCH 2 (Dự phòng UI): Ẩn bảng đè giao diện rồi click trực tiếp Ascension -> Complete
                     SetOverlayUiHiddenForWizardClick(true)
                     OpenDragonWizardDialogue(FindDragonWizardNPC())
@@ -31133,6 +31079,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
     -- Kiểm tra có người chơi khác ở gần bãi Forest Pirate không (loại trừ người đứng bên trong Mansion X > -12740)
     local MANSION_SAFEZONE_CENTER = Vector3.new(-12546.0, 337.2, -7546.0)
     local function FindNearbyPlayerAtForestPirateZone()
+        if getgenv().DojoHopState then getgenv().DojoHopState.Warm() end
         if getgenv().DojoDracoV2HopOnNearbyPlayer == false then
             return nil, nil
         end
@@ -31889,7 +31836,6 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if nearPlr then
                 CollectNearbyFireFlowers()
                 SetDojoStatus(string.format("⚠️ Có người ở gần (%s - %dm) -> Đang Hop Server tránh KS/PvP...", tostring(nearPlr.Name), nearDist or 0))
-                task.wait(0.2)
                 TryHopServerForFireFlower(string.format("Né người ở gần (%s)", tostring(nearPlr.Name)), true)
                 task.wait(0.5)
                 continue
@@ -33105,6 +33051,21 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
             local sawNeedSharkUi = false
 
+            local function direct(far)
+                local out = DirectAscension({ want = "V3", finish = tryFinishUpgrade, far = far, send = send, upgraded = checkV3UpgradedNow, classify = ClassifyDracoV3Response })
+                if out == "completed" then
+                    MarkDracoV3Completed()
+                elseif out == "begun" or out == "not_ready" then
+                    MarkDracoV3QuestAccepted()
+                    SetDojoStatus("✅ Đã nhận NV Draco V3 trực tiếp -> Ra biển săn Terrorshark!")
+                    return tryFinishUpgrade and "need_terrorshark" or "quest_confirmed"
+                end
+                return out
+            end
+            SetDojoStatus(tryFinishUpgrade and "🐉 Trả NV Draco V3 trực tiếp..." or "🐉 Nhận NV Draco V3 trực tiếp...")
+            local quickV3 = direct(true)
+            if quickV3 then return quickV3 end
+
             for attempt = 1, 3 do
                 if checkV3UpgradedNow() then
                     SetOverlayUiHiddenForWizardClick(false)
@@ -33149,87 +33110,11 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
                     task.wait(1.0)
 
-                    if not tryFinishUpgrade then
-                        local okSpeak, resSpeak = send({ NPC = "Dragon Wizard", Command = "Speak" })
-                        local cls1 = ClassifyDracoV3Response(resSpeak)
-                        if cls1 == "already_v3" or checkV3UpgradedNow() then
-                            MarkDracoV3Completed()
-                            return "completed"
-                        elseif cls1 == "need_rainbow" then
-                            return "need_rainbow"
-                        elseif cls1 == "ready_to_complete" then
-                            task.wait(1.0)
-                            send({ NPC = "Dragon Wizard", Command = "Ascension", Action = "Complete" })
-                            task.wait(0.8)
-                            if checkV3UpgradedNow() then
-                                MarkDracoV3Completed()
-                                return "completed"
-                            end
-                        end
+                    local nearV3 = direct(false)
+                    if nearV3 then return nearV3 end
 
-                        task.wait(1.0)
-                        local okBegin, resBegin = send({ NPC = "Dragon Wizard", Command = "Ascension", Action = "Begin" })
-                        local cls2 = ClassifyDracoV3Response(resBegin)
-                        if cls2 == "already_v3" or checkV3UpgradedNow() then
-                            MarkDracoV3Completed()
-                            return "completed"
-                        elseif cls2 == "need_rainbow" then
-                            return "need_rainbow"
-                        end
-
-                        if okSpeak and okBegin and resSpeak ~= false and resBegin ~= false then
-                            MarkDracoV3QuestAccepted()
-                            SetDojoStatus("✅ Đã nhận NV Draco V3 (Speak -> Ascension: Begin) -> Ra biển săn Terrorshark!")
-                            task.wait(0.4)
-                            return "quest_confirmed"
-                        end
-                    else
-                        -- CÁCH 1: Gửi Remote trả nhiệm vụ chuẩn thứ tự Speak -> đợi 1.0s -> Ascension (Action = "Complete" ở [1/7]) giống hệt V2
-                        local _, firstSpeakRes = send({ NPC = "Dragon Wizard", Command = "Speak" })
-                        local clsSp = ClassifyDracoV3Response(firstSpeakRes)
-                        if clsSp == "already_v3" or checkV3UpgradedNow() then
-                            MarkDracoV3Completed()
-                            return "completed"
-                        elseif clsSp == "need_rainbow" then
-                            return "need_rainbow"
-                        end
-
-                        local turnInPayloads = BuildAscensionTurnInPayloads(firstSpeakRes)
-
-                        for idx, payload in ipairs(turnInPayloads) do
-                            local hrpCheck = HumanoidRootPart()
-                            if hrpCheck and (hrpCheck.Position - targetCF.Position).Magnitude > 5.0 then
-                                FlyToDragonWizardFront(targetCF)
-                                task.wait(0.4)
-                            end
-
-                            if idx > 1 then
-                                local _, resSp = send({ NPC = "Dragon Wizard", Command = "Speak" })
-                                if checkV3UpgradedNow() or ClassifyDracoV3Response(resSp) == "already_v3" then
-                                    MarkDracoV3Completed()
-                                    return "completed"
-                                end
-                            end
-                            task.wait(1.0)
-
-                            SetDojoStatus(string.format("🐉 Trả NV Draco V3 qua Remote (%s %s) [%d/%d]...",
-                                tostring(payload.Command), tostring(payload.Action or ""), idx, #turnInPayloads))
-                            local okUp, resUp = send(payload)
-                            if okUp and type(resUp) == "table" and (resUp.Upgraded == true or resUp.Completed == true or (tonumber(resUp.Stage or resUp.Level or resUp.Tier) or 0) >= 3) then
-                                getgenv().DracoV3Completed = true
-                            end
-
-                            task.wait(0.8)
-                            local clsUp = ClassifyDracoV3Response(resUp)
-                            if clsUp == "need_rainbow" then
-                                return "need_rainbow"
-                            elseif clsUp == "already_v3" or checkV3UpgradedNow() then
-                                MarkDracoV3Completed()
-                                return "completed"
-                            end
-                            task.wait(0.35)
-                        end
-
+                    -- Dự phòng cuối: lệnh thẳng hỏng 2 lần thì mới bấm hội thoại
+                    if tryFinishUpgrade and attempt >= 2 then
                         -- CÁCH 2 (Dự phòng UI giống V2): Tạm ẩn bảng Status & Skill rồi bấm trực tiếp Interact -> Ascension -> Complete ($3,000,000)
                         SetOverlayUiHiddenForWizardClick(true)
                         OpenDragonWizardDialogue(FindDragonWizardNPC())
@@ -33480,6 +33365,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     elseif upRes == "need_rainbow" and type(getgenv().RunAutoRainbowHaki) == "function" then
                         getgenv().RainbowHakiCompleted = false
                         getgenv().RunAutoRainbowHaki()
+                    elseif upRes == "need_terrorshark" then
+                        -- Server vừa nhận NV / chưa tính Terrorshark: giữ NV, ra biển hạ thêm con nữa
+                        MarkDracoV3QuestAccepted()
                     else
                         ClearDracoV3QuestAccepted()
                         local reAccept = InteractDracoV3AtWizard(false)
@@ -33617,6 +33505,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         end
 
         local function FindNearbyPlayerAtHauntedCastle(focusMobHRP)
+            if getgenv().DojoHopState then getgenv().DojoHopState.Warm() end
             if getgenv().AutoHopNearPlayers == false then
                 return nil, nil
             end
@@ -39755,6 +39644,7 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 150
     end
 
     local function FindNearbyPlayerAtTalonZone(focusMobHRP)
+        if getgenv().DojoHopState then getgenv().DojoHopState.Warm() end
         if getgenv().TalonAutoHopNearPlayers == false or getgenv().AutoHopNearPlayers == false then
             return nil, nil
         end
