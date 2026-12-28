@@ -32,6 +32,10 @@ local CONFIG = {
     SpyCost = 1500,                 -- Fragments mỗi lần
     SpyMaxBuys = 6,                 -- Mỗi acc mua tối đa chừng này lần
 
+    AutoSea3 = true,                -- Không ở Sea 3 thì tự chuyển sang
+    Team = "Pirates",               -- Phe tự chọn khi vào server mới: "Pirates" hoặc "Marines"
+    AutoFightingStyle = true,       -- Tự lấy Sharkman Karate, không được thì Water Kung Fu (tốn tiền nếu chưa từng mua)
+
     BoatName = "Beast Hunter",
     AutoBuyBoat = true,             -- Chưa có thuyền thì tự mua ở bến đông Tiki (tốn $5,000 trong game mỗi lần)
     BoatRecallDistance = 8000,      -- Thuyền cũ xa hơn mức này (vd. vừa hồi sinh) thì bỏ, mua chiếc mới ở Tiki
@@ -4072,10 +4076,204 @@ function States.TOW_TO_TIKI()
 end
 
 -- ==========================================
+-- CHUẨN BỊ: chọn phe, sang Sea 3, học võ
+-- ==========================================
+local Startup = {
+    url = "https://raw.githubusercontent.com/tienthong07/aaa/refs/heads/main/levi",
+    places = {
+        [2753915549] = 1, [85211729168715] = 1,
+        [4442272183] = 2, [79091703265657] = 2,
+        [7449423635] = 3, [100117331123089] = 3,
+    },
+}
+
+function Startup.Stat(name)
+    local data = LocalPlayer:FindFirstChild("Data")
+    local v = data and data:FindFirstChild(name)
+    return v and tonumber(v.Value)
+end
+
+-- Chờ tới khi điều kiện đúng, tối đa chừng này giây
+function Startup.Wait(seconds, check)
+    local endAt = tick() + seconds
+    while isRunning() do
+        local got = check()
+        if got then return got end
+        if tick() >= endAt then return nil end
+        task.wait(0.2)
+    end
+    return nil
+end
+
+-- Đang ở biển mấy: 1, 2, 3 hoặc nil nếu không nhận ra
+function Startup.Sea()
+    local n = string.match(tostring(Workspace:GetAttribute("MAP") or ""), "^Sea(%d)")
+    return tonumber(n) or Startup.places[game.PlaceId]
+end
+
+-- Màn hình chọn phe: chỉ chọn khi chưa có phe, đang ở phe nào thì giữ nguyên
+function Startup.Team()
+    if LocalPlayer.Team ~= nil then return end
+    Startup.Wait(20, function()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        return remotes and remotes:FindFirstChild("CommF_")
+    end)
+    log("Đang chọn phe " .. tostring(CONFIG.Team) .. "...")
+    for _ = 1, 10 do
+        if not isRunning() or LocalPlayer.Team ~= nil then break end
+        callServer(3, "SetTeam", CONFIG.Team)
+        Startup.Wait(2, function() return LocalPlayer.Team ~= nil end)
+    end
+    if LocalPlayer.Team == nil then logWarn("Chưa chọn được phe, hãy tự bấm chọn trên màn hình.") end
+end
+
+-- Viết lại bảng cấu hình thành code Lua để mang sang server mới
+function Startup.Dump(value)
+    local kind = type(value)
+    if kind == "string" then return string.format("%q", value) end
+    if kind == "number" or kind == "boolean" then return tostring(value) end
+    if kind ~= "table" then return "nil" end
+    local out = {}
+    for k, v in pairs(value) do
+        if type(k) == "string" or type(k) == "number" then
+            table.insert(out, "[" .. Startup.Dump(k) .. "]=" .. Startup.Dump(v))
+        end
+    end
+    return "{" .. table.concat(out, ",") .. "}"
+end
+
+-- Đổi sea là đổi server, script đang chạy bị ngắt: nhờ executor chạy lại ở server mới
+function Startup.Queue()
+    if Startup.queued then return end
+    Startup.queued = true
+    local queue = (type(queue_on_teleport) == "function" and queue_on_teleport)
+        or (type(queueonteleport) == "function" and queueonteleport)
+    if not queue then
+        logWarn("Executor không hỗ trợ tự chạy lại sau khi đổi sea. Sang Sea 3 hãy chạy lại aaa.txt.")
+        return
+    end
+    -- Nếu aaa.txt nằm trong autoexec và đã chạy trước ở server mới thì bản này tự bỏ qua
+    local code = table.concat({
+        "repeat task.wait() until game:IsLoaded() and game:GetService('Players').LocalPlayer",
+        "task.wait(6)",
+        "local E = (type(getgenv) == 'function' and getgenv()) or _G",
+        "if E.AutoLeviathanJob == game.JobId then return end",
+        "E.AutoLeviathan = true",
+        "E.LeviConfig = " .. Startup.Dump(type(Env.LeviConfig) == "table" and Env.LeviConfig or {}),
+        "loadstring(game:HttpGet(" .. string.format("%q", Startup.url) .. "))()",
+    }, "\n")
+    local ok, err = pcall(queue, code)
+    if ok then
+        log("Đã hẹn tự chạy lại sau khi đổi sea.")
+    else
+        logWarn("Không hẹn chạy lại được (" .. tostring(err) .. "). Sang Sea 3 hãy chạy lại aaa.txt.")
+    end
+end
+
+-- Trả về true nếu được phép chạy tiếp ở server này
+function Startup.GoSea3()
+    if not CONFIG.AutoSea3 then return true end
+    local sea = Startup.Wait(10, Startup.Sea)
+    if sea == 3 then return true end
+    if not sea then
+        logWarn("Không nhận ra đang ở biển nào (PlaceId " .. tostring(game.PlaceId) .. "), cứ chạy tiếp.")
+        return true
+    end
+    local level = Startup.Wait(20, function() return Startup.Stat("Level") end)
+    if level and level < 1500 then
+        stopScript("đang ở Sea " .. sea .. ", acc mới level " .. level .. " (Sea 3 cần 1500).")
+        return false
+    end
+    Startup.Queue()
+    task.wait((LocalPlayer.UserId % 11) * 0.5) -- nhiều acc cùng máy thì đi lệch nhau
+    for try = 1, 10 do
+        if not isRunning() then return false end
+        -- Ở Sea 1 mà không đi thẳng được thì ghé Sea 2 trước
+        local viaSea2 = sea == 1 and try > 3 and try % 2 == 0
+        log(string.format("Đang ở Sea %d, chuyển sang Sea %d (lần %d)...", sea, viaSea2 and 2 or 3, try))
+        local status, reply = callServer(8, viaSea2 and "TravelDressrosa" or "TravelZou")
+        if status ~= "ok" or reply ~= nil then log("Server trả lời: " .. status .. " / " .. tostring(reply)) end
+        -- Chuyển được thì script này bị ngắt ngay trong lúc chờ
+        Startup.Wait(12 + try, function() return false end)
+    end
+    stopScript("không sang được Sea 3. Acc phải mở khóa Sea 3 trước (level 1500 và xong nhiệm vụ).")
+    return false
+end
+
+-- ---------- HỌC VÕ ----------
+function Startup.Style(...)
+    for _, box in ipairs({ LocalPlayer.Character or false, LocalPlayer:FindFirstChild("Backpack") or false }) do
+        for _, item in ipairs(box and box:GetChildren() or {}) do
+            if item:IsA("Tool") and table.find({ ... }, item.Name) then return item end
+        end
+    end
+    return nil
+end
+
+function Startup.Sharkman() return Startup.Style("Sharkman Karate") end
+function Startup.WaterKungFu() return Startup.Style("Water Kung Fu", "Fishman Karate") end
+
+-- Gọi lệnh học rồi xem trong túi có võ đó chưa. Đã từng mua thì game chỉ đổi lại, không tốn tiền
+function Startup.Learn(command, label, have)
+    local beli, frag = Startup.Stat("Beli") or 0, Startup.Stat("Fragments") or 0
+    local status, reply = callServer(8, command)
+    if not Startup.Wait(4, have) then
+        log(string.format("Chưa lấy được %s (server trả lời: %s / %s).", label, status, tostring(reply)))
+        return false
+    end
+    task.wait(0.5)
+    log(string.format("Đã có %s, tốn $%d và %d Fragments.", label,
+        math.max(beli - (Startup.Stat("Beli") or beli), 0), math.max(frag - (Startup.Stat("Fragments") or frag), 0)))
+    return true
+end
+
+function Startup.Mastery(tool)
+    local level = tool and tool:FindFirstChild("Level")
+    return level and tonumber(level.Value) or 0
+end
+
+function Startup.Melee()
+    if not CONFIG.AutoFightingStyle then return end
+    -- Chờ nhân vật và túi đồ tải xong
+    Startup.Wait(30, function() return getCharacter() and LocalPlayer:FindFirstChild("Backpack") end)
+    Startup.Wait(10, function() return Combat.Tool("Melee") end)
+    if not isRunning() then return end
+    if Startup.Sharkman() then
+        log("Đang dùng sẵn Sharkman Karate.")
+        return
+    end
+    if Startup.Learn("BuySharkmanKarate", "Sharkman Karate", Startup.Sharkman) then return end
+    if not Startup.WaterKungFu() and not Startup.Learn("BuyFishmanKarate", "Water Kung Fu", Startup.WaterKungFu) then
+        logWarn("Không mua được Water Kung Fu (cần $750000), dùng võ đang có.")
+        return
+    end
+    local mastery = Startup.Mastery(Startup.WaterKungFu())
+    -- Đủ thông thạo thì thử lại một lần, lúc này đang cầm Water Kung Fu
+    if mastery >= 400 and Startup.Learn("BuySharkmanKarate", "Sharkman Karate", Startup.Sharkman) then return end
+    log(string.format("Dùng Water Kung Fu (thông thạo %d). Sharkman Karate cần thông thạo 400, Water Key, $2500000 và 5000 Fragments.", mastery))
+end
+
+-- Trả về true nếu sẵn sàng đi săn
+function Startup.Run()
+    Env.AutoLeviathanJob = game.JobId
+    Startup.Team()
+    if not isRunning() or not Startup.GoSea3() then return false end
+    Startup.Melee()
+    return isRunning()
+end
+
+-- ==========================================
 -- VÒNG LẶP CHÍNH
 -- ==========================================
 task.spawn(function()
     log("Khởi động chu trình săn Leviathan...")
+    local ready, result = pcall(Startup.Run)
+    if not ready then
+        logWarn("Lỗi khi chuẩn bị: " .. tostring(result))
+    elseif not result then
+        log("Đã dừng.")
+        return
+    end
     local state = "FIND_ISLAND"
     if not Crew.IsCaptain() then
         state = "MEMBER"
