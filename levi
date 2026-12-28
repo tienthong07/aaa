@@ -47,6 +47,8 @@ local CONFIG = {
     SpyCost = 1500,                 -- Fragments mỗi lần
     SpyMaxBuys = 6,                 -- Mỗi acc mua tối đa chừng này lần
 
+    LowGraphics = true,             -- Giảm lag: tắt hiệu ứng chiêu, bóng đổ, số sát thương trên máy mình
+    MemberDisable3D = false,        -- true: acc thành viên tắt hẳn hình 3D (màn hình đứng yên, script vẫn chạy), nhẹ máy nhất
     AutoSea3 = true,                -- Không ở Sea 3 thì tự chuyển sang
     Team = "Marines",               -- Phe tự chọn khi vào server: "Marines" (Hải Quân) hoặc "Pirates" (Hải Tặc)
     AutoFightingStyle = true,       -- Tự lấy Sharkman Karate, không được thì Water Kung Fu (tốn tiền nếu chưa từng mua)
@@ -82,7 +84,7 @@ local CONFIG = {
     MinSafeWaterY = 18,
     RetreatHealth = 0.5,            -- Máu dưới mức này thì bay lên cao, lượn vòng tròn né chiêu
     RetreatMobs = { "Terrorshark", "Leviathan" }, -- Chỉ bay lên hồi máu khi có những con này ở gần, con khác thì đánh tới cùng
-    ResumeHealth = 0.95,            -- Hồi tới mức này thì xuống đánh tiếp
+    ResumeHealth = 0.8,            -- Hồi tới mức này thì xuống đánh tiếp
     RetreatHeight = 300,            -- Độ cao khi né (studs)
     RetreatRadius = 130,            -- Bán kính vòng lượn
     RetreatSpeed = 240,             -- Tốc độ lượn (studs/giây)
@@ -92,6 +94,7 @@ local CONFIG = {
 
     FightSeaMobs = true,            -- Gặp quái biển thì đánh hết rồi mới lái tiếp
     SeaMobs = { "Shark", "Piranha", "Terrorshark" }, -- Quái cần đánh (thêm "Fish Crew" nếu muốn)
+    SaveShipHealth = 0.5,           -- Đang hồi máu mà thuyền còn dưới mức này thì đạt 60% máu là xuống cứu thuyền luôn
     SeaMobRange = 400,              -- Quái cách thuyền chừng này thì dừng lại đánh
 
     -- Chiêu sẽ dùng cho từng loại vũ khí. Chiêu nào không có / chưa mở thì tự bỏ qua
@@ -2499,13 +2502,17 @@ local function playersNeeded()
 end
 
 local HEART_KEY = string.gsub(string.lower(CONFIG.HeartName), "%s", "")
+local HEART_SCAN = {}
 local function findLeviathanHeart()
     local heart = Workspace:FindFirstChild(CONFIG.HeartName)
     if heart then return heart end
+    if tick() < (HEART_SCAN.at or 0) then return nil end -- lúc đánh hàm này bị gọi liên tục: quét 2 lần mỗi giây là đủ
+    HEART_SCAN.at = tick() + 0.5
 
     for _, child in ipairs(Workspace:GetChildren()) do
         local name = string.gsub(string.lower(child.Name), "%s", "")
         if string.find(name, HEART_KEY, 1, true) then
+            HEART_SCAN.at = 0
             return child
         end
     end
@@ -2545,6 +2552,8 @@ end
 
 -- ---------- BỘ CHIẾN ĐẤU: đánh bằng click và phím như người chơi, xoay vòng mọi vũ khí và chiêu đang có ----------
 local Combat = { cd = {}, miss = {}, turn = 0, said = {} }
+Combat.need = {}
+Combat.seenNotice = setmetatable({}, { __mode = "k" })
 Combat.Types = { "Melee", "Sword", "Gun", "Blox Fruit" }
 
 Combat.Melees = { "karate", "kungfu", "godhuman", "superhuman", "electric", "electro", "blackleg", "darkstep", "deathstep",
@@ -2604,6 +2613,18 @@ function Combat.SkillState(tool, key)
         -- Bảng đã tải (có ô Z) mà thiếu ô này mới chắc là không có chiêu
         return frame:FindFirstChild("Z") and "khong" or "?"
     end
+    -- Ô chiêu ghi "Mas. 100": thông thạo vũ khí chưa tới thì khỏi bấm
+    local need = Combat.need[tool.Name .. key]
+    if not need then
+        for _, d in ipairs(slot:GetDescendants()) do
+            local n = d:IsA("TextLabel") and string.match(string.lower(Shop.Clean(d)), "mas%a*%.?%s*(%d+)")
+            if n then need = tonumber(n) end
+        end
+        Combat.need[tool.Name .. key] = need
+    end
+    local level = tool:FindFirstChild("Level")
+    level = level and level:IsA("ValueBase") and tonumber(level.Value) or tonumber(tool:GetAttribute("Level"))
+    if need and level and level < need then return "khong", slot end
     if not slot:IsA("GuiObject") or not slot.Visible then return "?", nil end -- bảng chưa hiện kịp: cứ bấm thử
     for _, d in ipairs(slot:GetDescendants()) do
         if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
@@ -2707,6 +2728,19 @@ function Combat.Cast(tool, key, slot, targetPos)
     return ok
 end
 
+-- Game vừa hiện thêm dòng "Skill locked! Mastery Lv. ... required" hay không
+function Combat.LockedNotice()
+    local box = LocalPlayer.PlayerGui:FindFirstChild("Notifications")
+    local fresh = false
+    for _, d in ipairs(box and box:GetDescendants() or {}) do
+        if d:IsA("TextLabel") and not Combat.seenNotice[d] and string.find(string.lower(Shop.Clean(d)), "skill locked", 1, true) then
+            Combat.seenNotice[d] = true
+            fresh = true
+        end
+    end
+    return fresh
+end
+
 -- Một nhịp đánh: vũ khí kế tiếp còn chiêu thì tung hết chiêu, xen đòn thường. Hết chiêu thì đánh thường
 function Combat.Act(getPos, alive)
     local now = tick()
@@ -2764,6 +2798,9 @@ function Combat.Act(getPos, alive)
                             Combat.said[id] = true
                             log("Ra chiêu: " .. tool.Name .. " [" .. key .. "]")
                         end
+                    elseif Combat.LockedNotice() then
+                        Combat.cd[id] = tick() + 90
+                        log("Bỏ qua chiêu chưa đủ thông thạo: " .. tool.Name .. " [" .. key .. "]")
                     else
                         Combat.miss[id] = (Combat.miss[id] or 0) + 1
                         -- Không thấy dấu hiệu ra chiêu chưa chắc là trượt: vẫn bấm lại đều đều, không khóa chiêu
@@ -2850,6 +2887,22 @@ function Combat.Danger()
 end
 
 -- Máu thấp VÀ đang gặp con nguy hiểm thì mới cần bay lên hồi máu
+Combat.shipMax = setmetatable({}, { __mode = "k" })
+-- Phần máu còn lại của thuyền gần nhất (0..1), nil nếu không đọc được
+function Combat.ShipHealth()
+    local _, hrp = getCharacter()
+    local boats, best, bestDist = Workspace:FindFirstChild("Boats"), nil, 700
+    for _, b in ipairs(hrp and boats and boats:GetChildren() or {}) do
+        local hp = b:IsA("Model") and b:FindFirstChild("Humanoid")
+        if hp and hp:IsA("ValueBase") and tonumber(hp.Value) then
+            Combat.shipMax[b] = math.max(Combat.shipMax[b] or (b.Name == "Beast Hunter" and 2500 or 0), hp.Value)
+            local dist = flatDistance(b:GetPivot().Position, hrp.Position)
+            if dist < bestDist then best, bestDist = b, dist end
+        end
+    end
+    return best and best:FindFirstChild("Humanoid").Value / math.max(Combat.shipMax[best], 1) or nil
+end
+
 function Combat.NeedRetreat()
     return Combat.LowHealth() and Combat.Danger()
 end
@@ -2927,6 +2980,11 @@ function Combat.Run(pick, opts)
     local circle, center, retreatAt = {}, nil, 0
     local function mayRetreat() return opts.retreat or Combat.Danger() end
 
+    -- Mỗi acc đứng một góc quanh mục tiêu, khỏi chồng lên nhau rồi đánh trúng nhau
+    local spread = #CONFIG.Captains > 0 and math.max(CONFIG.AttackSideOffset, 8) or CONFIG.AttackSideOffset
+    local turn = (LocalPlayer.UserId * 2.39996) % (math.pi * 2)
+    local ring = Vector3.new(math.cos(turn) * spread, 0, math.sin(turn) * spread)
+
     -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
     local conn = RunService.Heartbeat:Connect(function(dt)
         local _, hrp, hum = getCharacter()
@@ -2948,7 +3006,7 @@ function Combat.Run(pick, opts)
         local y = math.max(at.Y + opts.heights[level], opts.minY)
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
-        local want = Vector3.new(at.X, y, at.Z + CONFIG.AttackSideOffset)
+        local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
         local near = (want - hrp.Position).Magnitude <= 25
         Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at)
     end)
@@ -2969,6 +3027,10 @@ function Combat.Run(pick, opts)
                     if health >= CONFIG.ResumeHealth or (tick() - retreatAt > 120 and health > CONFIG.RetreatHealth + 0.1) then
                         retreat, hitAt, levelAt = false, tick(), tick()
                         log("Hồi máu xong -> xuống đánh tiếp.")
+                    elseif not opts.retreat and health >= math.max(0.6, CONFIG.RetreatHealth + 0.1)
+                        and (Combat.ShipHealth() or 1) < CONFIG.SaveShipHealth then
+                        retreat, hitAt, levelAt = false, tick(), tick()
+                        log("Thuyền sắp chìm -> xuống đánh cứu thuyền.")
                     elseif not mayRetreat() then
                         retreat, hitAt, levelAt = false, tick(), tick()
                         log("Hết Terrorshark / Leviathan -> xuống đánh tiếp.")
@@ -3041,12 +3103,17 @@ end
 -- ---------- QUÁI BIỂN: gặp thì dừng thuyền đánh hết rồi mới lái tiếp ----------
 local SeaMobs = { skip = setmetatable({}, { __mode = "k" }) }
 
+SeaMobs.names = {}
 function SeaMobs.Match(model)
+    local known = SeaMobs.names[model.Name]
+    if known ~= nil then return known end
     local name = string.gsub(string.lower(model.Name), "%s", "")
+    known = false
     for _, key in ipairs(CONFIG.SeaMobs) do
-        if string.find(name, string.gsub(string.lower(key), "%s", ""), 1, true) then return true end
+        if string.find(name, string.gsub(string.lower(key), "%s", ""), 1, true) then known = true end
     end
-    return false
+    SeaMobs.names[model.Name] = known
+    return known
 end
 
 -- Con gần nhất quanh điểm at, giữ nguyên con đang đánh cho tới khi nó chết
@@ -3057,12 +3124,14 @@ function SeaMobs.Nearest(at, range, current)
         return dist and dist <= range and dist or nil
     end
     if current and current.Parent and valid(current) then return current end
-    local best, bestDist = nil, math.huge
+    -- Con ít máu trước (cả đội cùng dồn một con, hạ nhanh cho thuyền đỡ bị cắn), bằng máu thì con gần hơn
+    local best, bestScore = nil, math.huge
     for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
         local folder = Workspace:FindFirstChild(folderName)
         for _, m in ipairs(folder and folder:GetChildren() or {}) do
             local dist = valid(m)
-            if dist and dist < bestDist then best, bestDist = m, dist end
+            local score = dist and (Combat.Health(m) or 0) * 10 + dist
+            if score and score < bestScore then best, bestScore = m, score end
         end
     end
     return best
@@ -3111,7 +3180,10 @@ function SeaMobs.Clear(center)
 end
 
 -- Đánh từng đoạn thân: khóa một đoạn tới khi vỡ hẳn rồi sang đoạn gần nhất, hết đoạn thân mới đánh đầu
+local LEVI_SCAN = {}
 local function findLeviathanTarget(fromPos, current)
+    -- Đang đánh dở một đoạn thân còn sống: khỏi quét lại cả con
+    if current and LEVI_SCAN.last == current and tick() < LEVI_SCAN.at and Combat.Alive(current) then return current end
     local part, partDist, head = nil, math.huge, nil
     local function consider(m)
         if not Combat.Alive(m) then return end
@@ -3141,6 +3213,7 @@ local function findLeviathanTarget(fromPos, current)
             end
         end
     end
+    LEVI_SCAN.last, LEVI_SCAN.at = part or head, tick() + 0.5
     return part or head
 end
 
@@ -4226,6 +4299,127 @@ function States.TOW_TO_TIKI()
 end
 
 -- ==========================================
+-- GIẢM LAG: tắt hiệu ứng chiêu, bóng đổ, sóng nước, số sát thương (chỉ trên máy mình)
+-- ==========================================
+local Light = { conns = {}, loose = setmetatable({}, { __mode = "k" }) }
+-- Loại hiệu ứng tắt được ngay bằng Enabled
+Light.FX = { Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true, Highlight = true,
+    PointLight = true, SpotLight = true, SurfaceLight = true }
+-- Loại có hình khối: chỉ ẩn khi thuộc hiệu ứng chiêu hoặc phụ kiện của người khác
+Light.SHAPE = { Part = true, MeshPart = true, UnionOperation = true, WedgePart = true, Decal = true, Texture = true,
+    BillboardGui = true, SurfaceGui = true }
+Light.KEEP = { enemies = true, characters = true, npcs = true, map = true, boats = true, seabeasts = true, terrain = true }
+
+-- "fx" = hiệu ứng tạm thời | "nguoi" = nhân vật khác | "giu" = không đụng vào
+function Light.Kind(obj)
+    local parent = obj.Parent
+    if not parent then return "giu" end
+    local known = Light.loose[parent]
+    if known then return known end
+    local top, second = obj, nil
+    while top.Parent and top.Parent ~= Workspace do top, second = top.Parent, top end
+    local kind = "giu"
+    if top.Parent == Workspace then
+        local name = string.lower(top.Name)
+        if name == "_worldorigin" then
+            -- Giữ mốc vị trí các đảo và chỗ quái xuất hiện
+            local sub = second and string.lower(second.Name) or ""
+            kind = (sub:find("location", 1, true) or sub:find("spawn", 1, true)) and "giu" or "fx"
+        elseif top:IsA("Camera") then
+            kind = "fx"
+        elseif name == "characters" or (top:IsA("Model") and Players:GetPlayerFromCharacter(top)) then
+            local own = LocalPlayer.Character
+            kind = own and (obj == own or obj:IsDescendantOf(own)) and "giu" or "nguoi"
+        elseif top ~= obj and not Light.KEEP[name] and not top:IsA("Folder") and not top:FindFirstChildOfClass("Humanoid")
+            and not (name:find("harpoon", 1, true) or name:find("leviathan", 1, true) or name:find("frozen", 1, true)) then
+            kind = "fx"
+        end
+    end
+    if parent ~= Workspace and parent ~= top then Light.loose[parent] = kind end
+    return kind
+end
+
+function Light.Slim(obj)
+    local class = obj.ClassName
+    if class == "ParticleEmitter" then
+        obj.Enabled = false
+        obj.Lifetime = NumberRange.new(0) -- game gọi Emit() được cả khi đã tắt
+    elseif Light.FX[class] then
+        obj.Enabled = false
+    elseif class == "Explosion" then
+        obj.Visible = false
+    elseif Light.SHAPE[class] then
+        local kind = Light.Kind(obj)
+        if kind == "giu" then return end
+        if kind == "nguoi" and class ~= "BillboardGui" and class ~= "SurfaceGui" and not obj:FindFirstAncestorOfClass("Accessory") then
+            if class ~= "Decal" and class ~= "Texture" then obj.CastShadow = false end
+            return
+        end
+        if class == "BillboardGui" or class == "SurfaceGui" then
+            obj.Enabled = false
+        else
+            obj.LocalTransparencyModifier = 1
+            if class ~= "Decal" and class ~= "Texture" then obj.CastShadow = false end
+        end
+    end
+end
+
+function Light.Start()
+    if not CONFIG.LowGraphics then return end
+    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+    pcall(function()
+        local lighting = game:GetService("Lighting")
+        lighting.GlobalShadows = false
+        local function dim(e)
+            if e:IsA("PostEffect") then e.Enabled = false end
+        end
+        for _, e in ipairs(lighting:GetDescendants()) do pcall(dim, e) end
+        table.insert(Light.conns, lighting.DescendantAdded:Connect(function(e) pcall(dim, e) end))
+    end)
+    pcall(function()
+        local terrain = Workspace:FindFirstChildOfClass("Terrain")
+        terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance = 0, 0, 0
+    end)
+    pcall(function()
+        local counter = ReplicatedStorage.Assets:FindFirstChild("DamageCounter", true)
+        if counter and counter:IsA("LayerCollector") then counter.Enabled = false end
+    end)
+    table.insert(Light.conns, Workspace.DescendantAdded:Connect(function(obj)
+        local class = obj.ClassName
+        if class == "ParticleEmitter" or Light.FX[class] or Light.SHAPE[class] or class == "Explosion" then
+            pcall(Light.Slim, obj)
+        end
+    end))
+    -- Dọn những thứ có sẵn, mỗi khung hình một ít để không khựng
+    task.spawn(function()
+        for _, name in ipairs({ "_WorldOrigin", "Characters", "Boats", "Enemies", "SeaBeasts" }) do
+            local box = Workspace:FindFirstChild(name)
+            for i, obj in ipairs(box and box:GetDescendants() or {}) do
+                if i % 300 == 0 then
+                    RunService.Heartbeat:Wait()
+                    if not isRunning() then return end
+                end
+                pcall(Light.Slim, obj)
+            end
+        end
+        log("Đã bật chế độ giảm lag.")
+    end)
+end
+
+-- Thành viên không cần nhìn: tắt hẳn hình 3D thì nhẹ máy nhất
+function Light.Blank(on)
+    if on == (Light.blank == true) then return end
+    Light.blank = on
+    pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+end
+
+function Light.Stop()
+    for _, c in ipairs(Light.conns) do pcall(function() c:Disconnect() end) end
+    Light.conns = {}
+    Light.Blank(false)
+end
+
+-- ==========================================
 -- NÚT DỪNG
 -- ==========================================
 local Stopper = { file = "AutoLeviathan_stop.txt" }
@@ -4246,6 +4440,7 @@ end
 function Stopper.Clean()
     pcall(cleanup)
     pcall(function() BoatLearn.Key("Space", false) end)
+    Light.Stop()
     if Combat.conn then pcall(function() Combat.conn:Disconnect() end) end
     for _, d in ipairs(Combat.seatsOff or {}) do
         pcall(function() if d.Parent then d.CanTouch = true end end)
@@ -4621,6 +4816,7 @@ function Startup.Run()
     Stopper.Mark("0")
     Startup.Team()
     if not isRunning() or not Startup.GoSea3() then return false end
+    Light.Start()
     Startup.Melee()
     return isRunning()
 end
@@ -4646,6 +4842,10 @@ task.spawn(function()
     if not Crew.IsCaptain() then
         state = "MEMBER"
         log("Acc này là THÀNH VIÊN, đi theo: " .. table.concat(CONFIG.Captains, ", "))
+        if CONFIG.MemberDisable3D and isRunning() then
+            log("Tắt hình 3D cho nhẹ máy. Bấm DỪNG SCRIPT để bật lại.")
+            Light.Blank(true)
+        end
     elseif #CONFIG.Captains > 0 then
         log("Acc này là THUYỀN TRƯỞNG.")
     end
