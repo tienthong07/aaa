@@ -23,9 +23,19 @@ local LocalPlayer = Players.LocalPlayer
 -- CẤU HÌNH THÔNG SỐ
 -- ==========================================
 local CONFIG = {
+    -- Tên các thuyền trưởng (tên tài khoản hoặc tên hiển thị). Acc không có trong đây là thành viên, tự đi theo.
+    -- Để trống {} thì acc nào cũng tự lái thuyền riêng
+    Captains = {},
+    CrewWaitSeconds = 60,           -- Thuyền trưởng chờ thành viên lên thuyền tối đa (giây)
+    RegroupSeconds = 15,            -- Đánh quái xong, thuyền trưởng chờ thành viên ngồi lại tối đa (giây)
+    BuySpy = true,                  -- Thành viên tự hối lộ Spy nếu đủ Fragments
+    SpyCost = 1500,                 -- Fragments mỗi lần
+    SpyMaxBuys = 6,                 -- Mỗi acc mua tối đa chừng này lần
+
     BoatName = "Beast Hunter",
     AutoBuyBoat = true,             -- Chưa có thuyền thì tự mua ở bến đông Tiki (tốn $5,000 trong game mỗi lần)
-    AutoBuyMax = 5,                 -- Số lần mua tối đa trong một lần chạy script
+    BoatRecallDistance = 8000,      -- Thuyền cũ xa hơn mức này (vd. vừa hồi sinh) thì bỏ, mua chiếc mới ở Tiki
+    AutoBuyMax = 20,                -- Số lần mua tối đa trong một lần chạy script
     IslandName = "Frozen Dimension",
     HeartName = "Leviathan Heart",
 
@@ -51,7 +61,27 @@ local CONFIG = {
     AttackSideOffset = 5,           -- Lệch ngang để không nhìn thẳng đứng xuống mục tiêu
     AttackInterval = 0.15,          -- Giãn cách giữa 2 đòn đánh (giây)
     MinSafeWaterY = 18,
-    WeaponCategory = "Melee",       -- "Melee", "Sword", "Blox Fruit"
+    RetreatHealth = 0.5,            -- Máu dưới mức này thì bay lên cao, lượn vòng tròn né chiêu
+    ResumeHealth = 0.95,            -- Hồi tới mức này thì xuống đánh tiếp
+    RetreatHeight = 300,            -- Độ cao khi né (studs)
+    RetreatRadius = 130,            -- Bán kính vòng lượn
+    RetreatSpeed = 240,             -- Tốc độ lượn (studs/giây)
+
+    AvoidRoughSea = true,           -- Vòng tránh Rough Sea (vùng sét đánh), lỡ ở trong thì chạy ra ngay
+    RoughSeaRadius = 1000,          -- Bán kính tạm tính khi game không cho biết kích thước vùng (studs)
+
+    FightSeaMobs = true,            -- Gặp quái biển thì đánh hết rồi mới lái tiếp
+    SeaMobs = { "Shark", "Piranha", "Terrorshark" }, -- Quái cần đánh (thêm "Fish Crew" nếu muốn)
+    SeaMobRange = 400,              -- Quái cách thuyền chừng này thì dừng lại đánh
+
+    -- Chiêu sẽ dùng cho từng loại vũ khí. Chiêu nào không có / chưa mở thì tự bỏ qua
+    SkillKeys = {
+        ["Melee"] = { "Z", "X", "C" },
+        ["Sword"] = { "Z", "X" },
+        ["Gun"] = { "Z", "X" },
+        ["Blox Fruit"] = { "Z", "X", "C", "V" },
+    },
+    WeaponCategory = "Melee",       -- Vũ khí đánh thường khi mọi chiêu đang hồi: "Melee" hoặc "Sword"
     NoTargetTimeout = 60,           -- Không thấy boss sau ngần này giây thì triệu hồi lại
 
     HarpoonDistances = { 100, 150, 70, 200 }, -- Khoảng cách NÒNG SÚNG tới tim (ngang), không được thì thử số kế
@@ -160,6 +190,19 @@ local function moveCharacter(hrp, targetCFrame, stopCondition)
         local _, currentHrp = getCharacter()
         return currentHrp ~= hrp or (stopCondition ~= nil and stopCondition())
     end)
+end
+
+-- Đi xa thì bay lên cao rồi mới sang ngang và hạ xuống: bay sát mặt nước là chìm và mất máu tới chết
+local TRAVEL_HEIGHT = 150
+local function travelTo(hrp, pos, stopCondition)
+    if flatDistance(hrp.Position, pos) > 60 then
+        local high = math.max(TRAVEL_HEIGHT, hrp.Position.Y, pos.Y + 60)
+        if not moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z), stopCondition)
+            or not moveCharacter(hrp, CFrame.new(pos.X, high, pos.Z), stopCondition) then
+            return false
+        end
+    end
+    return moveCharacter(hrp, CFrame.new(pos), stopCondition)
 end
 
 -- ==========================================
@@ -964,6 +1007,7 @@ end
 
 -- Chỗ vừa bị kẹt: coi là có vật cản trong 4 phút dù máy mình không nhìn thấy gì
 function BoatNav.Marked(ix, iz)
+    if BoatNav.stormy and BoatNav.stormy(ix * BoatNav.cell, iz * BoatNav.cell) then return true end
     local untilAt = BoatNav.marks[ix * 100003 + iz]
     return untilAt ~= nil and tick() < untilAt
 end
@@ -1288,6 +1332,7 @@ end
 function BoatNav.FarLen(pos, a, lim)
     local dx, dz, cs = math.cos(a), math.sin(a), BoatNav.cell
     for d = 300, lim, cs do
+        if BoatNav.stormy and BoatNav.stormy(pos.X + dx * d, pos.Z + dz * d) then return d end
         if BoatNav.Rock(math.floor((pos.X + dx * d) / cs + 0.5), math.floor((pos.Z + dz * d) / cs + 0.5)) >= 1.5 then return d end
     end
     return lim
@@ -1502,9 +1547,173 @@ function BoatNav.Exit(boat, pos)
 end
 
 -- ==========================================
+-- NÉ ROUGH SEA (vùng biển tối, có sét đánh)
+-- ==========================================
+local Storm = { zones = {}, labels = {}, said = setmetatable({}, { __mode = "k" }) }
+
+local function isRough(text)
+    local low = string.lower(text)
+    -- Chỉ nhận chữ "rough" đứng đầu một từ, tránh nhầm với "Through..."
+    return string.find(low, "%f[%a]rough") ~= nil or string.find(low, "thunderstorm", 1, true) ~= nil
+end
+
+-- Tâm và bán kính của vật đánh dấu vùng biển. Vùng trong _WorldOrigin.Locations ghi kích thước ở Mesh.Scale
+function Storm.Measure(obj)
+    local pos = getObjectPosition(obj)
+    if not pos then return nil end
+    local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+    local wide = part and math.max(part.Size.X, part.Size.Z) or 0
+    if obj:IsA("Model") then
+        local ok, size = pcall(function() return obj:GetExtentsSize() end)
+        if ok then wide = math.max(wide, size.X, size.Z) end
+    end
+    local mesh = part and part:FindFirstChildWhichIsA("SpecialMesh")
+    if mesh then wide = math.max(wide, mesh.Scale.X, mesh.Scale.Z) end
+    -- Vật quá nhỏ chỉ là điểm đánh dấu: dùng bán kính mặc định
+    local r = wide >= 400 and math.min(wide / 2, 3000) or CONFIG.RoughSeaRadius
+    return pos, r
+end
+
+-- Game đang hiện chữ "Rough Sea" trên màn hình = đang ở trong vùng
+function Storm.TitleShown()
+    local now = tick()
+    if now - (Storm.labelAt or -99) > 20 then
+        Storm.labelAt = now
+        Storm.labels = {}
+        for _, d in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+            if d:IsA("TextLabel") then Storm.labels[#Storm.labels + 1] = d end
+        end
+    end
+    for _, d in ipairs(Storm.labels) do
+        if d.Parent and d.Visible and d.TextTransparency < 0.9 and #d.Text < 60
+            and string.find(string.lower(d.Text), "rough sea", 1, true) then
+            local cur = d.Parent
+            while cur and cur ~= LocalPlayer.PlayerGui do
+                if cur:IsA("GuiObject") and not cur.Visible or cur:IsA("ScreenGui") and not cur.Enabled then break end
+                cur = cur.Parent
+            end
+            if cur == LocalPlayer.PlayerGui then return true end
+        end
+    end
+    return false
+end
+
+function Storm.Scan(pos, ang)
+    if not CONFIG.AvoidRoughSea or tick() - (Storm.scanAt or -9) < 1 then return end
+    Storm.scanAt = tick()
+    local now, zones, near = tick(), {}, false
+    local origin = Workspace:FindFirstChild("_WorldOrigin")
+    for _, box in ipairs({ origin and origin:FindFirstChild("Locations") or Workspace, origin or Workspace,
+        Workspace:FindFirstChild("Map") or Workspace, Workspace }) do
+        for _, obj in ipairs(box:GetChildren()) do
+            if isRough(obj.Name) and not Storm.seenIn(zones, obj) then
+                local at, r = Storm.Measure(obj)
+                if at then
+                    zones[#zones + 1] = { x = at.X, z = at.Z, r = r + 200, obj = obj }
+                    if flatDistance(at, pos) < r + 600 then near = true end
+                    if not Storm.said[obj] then
+                        Storm.said[obj] = true
+                        log(string.format("Phát hiện %s cách %d studs, bán kính %d -> vòng tránh. (%s)",
+                            obj.Name, flatDistance(at, pos), r, obj:GetFullName()))
+                    end
+                end
+            end
+        end
+    end
+    -- Không có vật đánh dấu mà game báo đang ở trong: coi vùng nằm chếch phía trước mũi thuyền
+    local guess = Storm.guess
+    if not near and Storm.TitleShown() then
+        if not guess or now > guess.untilAt or math.sqrt((guess.x - pos.X) ^ 2 + (guess.z - pos.Z) ^ 2) > guess.r then
+            local r = CONFIG.RoughSeaRadius
+            guess = { x = pos.X + math.cos(ang) * r * 0.5, z = pos.Z + math.sin(ang) * r * 0.5, r = r }
+            Storm.guess = guess
+            local names, places = {}, origin and origin:FindFirstChild("Locations")
+            for _, o in ipairs(places and places:GetChildren() or {}) do
+                local p = getObjectPosition(o)
+                if p and #names < 6 and flatDistance(p, pos) < 4000 then names[#names + 1] = o.Name end
+            end
+            log("Đang ở trong Rough Sea -> chạy ra ngoài. Vùng gần đây: " .. table.concat(names, ", "))
+        end
+        guess.untilAt = now + 90
+    end
+    if guess and now < guess.untilAt then zones[#zones + 1] = guess end
+    Storm.zones = zones
+
+    -- Trong vùng sét thì bật Haki quan sát để né sét
+    local inside = Storm.Inside(pos.X, pos.Z) ~= nil
+    if inside and now - (Storm.kenAt or -99) > 15 then
+        Storm.kenAt = now
+        pcall(function() ReplicatedStorage.Remotes.CommE:FireServer("Ken", true) end)
+    end
+    if Storm.was and not inside then log("Đã ra khỏi Rough Sea.") end
+    Storm.was = inside
+end
+
+function Storm.seenIn(zones, obj)
+    for _, z in ipairs(zones) do
+        if z.obj == obj then return true end
+    end
+    return false
+end
+
+-- Vùng đang chứa điểm này
+function Storm.Inside(x, z)
+    for _, s in ipairs(Storm.zones) do
+        if (s.x - x) ^ 2 + (s.z - z) ^ 2 < s.r * s.r then return s end
+    end
+    return nil
+end
+
+-- Ô này có bị vùng bão chắn không. Bỏ qua vùng thuyền đang ở trong và vùng chứa đích đến
+function Storm.Blocks(x, z)
+    for _, s in ipairs(Storm.zones) do
+        if not s.free and (s.x - x) ^ 2 + (s.z - z) ^ 2 < s.r * s.r then return true end
+    end
+    return false
+end
+
+-- Đánh dấu vùng nào được phép đi vào (đích nằm trong đó, hoặc thuyền đã ở trong)
+function Storm.Prepare(pos, target)
+    for _, s in ipairs(Storm.zones) do
+        s.goal = (s.x - target.X) ^ 2 + (s.z - target.Z) ^ 2 < s.r * s.r
+        s.free = s.goal or (s.x - pos.X) ^ 2 + (s.z - pos.Z) ^ 2 < s.r * s.r
+    end
+end
+
+-- Đang ở trong bão: hướng thoát nhanh nhất mà không đâm đá, ưu tiên hướng gần với đường đang đi
+function Storm.Escape(pos, ang, target)
+    local s = Storm.Inside(pos.X, pos.Z)
+    if not s or s.goal then
+        Storm.outAng = nil
+        return nil
+    end
+    if Storm.outAng and tick() - (Storm.outAt or 0) < 1.5 then return Storm.outAng end
+    Storm.outAt = tick()
+    local toGoal = math.atan2(target.Z - pos.Z, target.X - pos.X)
+    local function wrap(a) return (a + math.pi) % (math.pi * 2) - math.pi end
+    local best, bestCost = nil, math.huge
+    for i = 0, 23 do
+        local a = i * math.pi / 12
+        local dx, dz = math.cos(a), math.sin(a)
+        -- Quãng đường tới mép vùng theo hướng a
+        local ox, oz = pos.X - s.x, pos.Z - s.z
+        local b = ox * dx + oz * dz
+        local far = -b + math.sqrt(math.max(b * b - (ox * ox + oz * oz - s.r * s.r), 0))
+        local clear = BoatNav.Reach(pos, a, 900)
+        local cost = far + math.abs(wrap(a - ang)) * 180 + math.abs(wrap(a - toGoal)) * 100
+            + math.max(math.min(far, 900) - clear, 0) * 6
+        if Storm.outAng and math.abs(wrap(a - Storm.outAng)) > 0.3 then cost = cost + 150 end -- đừng đổi ý liên tục
+        if cost < bestCost then best, bestCost = a, cost end
+    end
+    Storm.outAng = best
+    return best
+end
+
+-- ==========================================
 -- BỘ LÁI: chạy riêng theo khung hình, máy trạng thái chỉ giao đích đến
 -- ==========================================
 local BoatDrive = { cmdF = 0, cmdSteer = 0 }
+BoatNav.stormy = Storm.Blocks
 
 local function wrapAngle(a)
     return (a + math.pi) % (math.pi * 2) - math.pi
@@ -1567,6 +1776,8 @@ function BoatDrive.Think(boat, seat, goal)
 
     BoatNav.Scan()
     BoatNav.Compass(pos)
+    Storm.Scan(pos, ang)
+    Storm.Prepare(pos, target)
     if goal.useExit and BoatNav.exitBoat == boat and BoatNav.exitIdx then
         BoatNav.eyeFront = nil -- sát cầu cảng dễ nhìn nhầm, đã có lối ra định sẵn
     else
@@ -1585,6 +1796,9 @@ function BoatDrive.Think(boat, seat, goal)
     local exitAng = goal.useExit and BoatNav.Exit(boat, pos) or nil
     local mode = exitAng and "exit" or BoatNav.Mode(pos, dist, reactLen, lim)
     local want = exitAng or mode == "plan" and BoatNav.Heading(boat, pos, target) or reactAng
+
+    local out = mode ~= "exit" and Storm.Escape(pos, ang, target) or nil
+    if out then want, mode = out, "react" end
 
     local speed = 0
     if BoatDrive.spdAt and now > BoatDrive.spdAt and now - BoatDrive.spdAt < 1 then
@@ -1624,6 +1838,7 @@ function BoatDrive.Think(boat, seat, goal)
         BoatDrive.sayAt = now
         log(string.format("Lái %s: (%d, %d), còn %d studs, %s", BoatDrive.mode, pos.X, pos.Z, dist,
             mode == "exit" and ("lối ra Tiki điểm " .. BoatNav.exitIdx)
+                or out and "đang thoát Rough Sea"
                 or mode == "plan" and "đi đường vòng"
                 or BoatNav.side and "đang lách vật cản" or "chạy thẳng"))
     end
@@ -1797,6 +2012,17 @@ local function leaveSeat()
     end
 end
 
+-- Thuyền đã bỏ lại ngoài khơi: không dùng nữa, trừ khi nó lại ở gần mình (game có thể dùng lại chiếc cũ khi mua)
+BoatLearn.dropped = setmetatable({}, { __mode = "k" })
+function BoatLearn.Dropped(boat, hrp)
+    if not BoatLearn.dropped[boat] then return false end
+    if hrp and flatDistance(boat:GetPivot().Position, hrp.Position) < 1500 then
+        BoatLearn.dropped[boat] = nil
+        return false
+    end
+    return true
+end
+
 -- Ưu tiên thuyền của mình; không đọc được chủ thì lấy chiếc gần nhất
 local function findBeastHunterBoat()
     local boatsFolder = Workspace:FindFirstChild("Boats")
@@ -1806,7 +2032,7 @@ local function findBeastHunterBoat()
     local best, bestDist = nil, math.huge
     for _, boat in ipairs(boatsFolder:GetChildren()) do
         local name = string.gsub(string.lower(boat.Name), "%s", "")
-        if name == wanted and boat:IsA("Model") and BoatLearn.Alive(boat) then
+        if name == wanted and boat:IsA("Model") and BoatLearn.Alive(boat) and not BoatLearn.Dropped(boat, hrp) then
             local owner = BoatLearn.Owner(boat)
             if owner == true then return boat end
             if owner == nil then
@@ -1839,7 +2065,7 @@ local function takeHelm(boat)
         cf = helmCF or boat:GetPivot()
     end
     BoatDrive.Stop()
-    if (hrp.Position - cf.Position).Magnitude > 25 and not moveCharacter(hrp, CFrame.new(cf.Position + Vector3.new(0, 5, 0))) then
+    if (hrp.Position - cf.Position).Magnitude > 25 and not travelTo(hrp, cf.Position + Vector3.new(0, 5, 0), function() return not boat.Parent end) then
         return nil
     end
 
@@ -2054,7 +2280,16 @@ end
 -- Tìm thuyền của mình, chưa có thì tới Boat Dealer mua (cách mua lấy từ kaitun_draco)
 local function getOrBuyBoat()
     local boat = findBeastHunterBoat()
-    if boat then return boat end
+    if boat then
+        local root = HumanoidRootPart()
+        local gap = root and flatDistance(boat:GetPivot().Position, root.Position) or 0
+        if not CONFIG.AutoBuyBoat or gap <= CONFIG.BoatRecallDistance
+            or flatDistance(root.Position, DEALER.Position) > 4000 then
+            return boat
+        end
+        log(string.format("Thuyền cũ ở xa %d studs -> bỏ, mua chiếc mới ở Tiki.", gap))
+        BoatLearn.dropped[boat] = true
+    end
     if not CONFIG.AutoBuyBoat then
         sayNoBoat("Chưa có thuyền " .. CONFIG.BoatName .. ", bạn hãy mua ở bến đông Tiki.")
         return nil
@@ -2075,18 +2310,13 @@ local function getOrBuyBoat()
     end
     local dealer = DEALER.Position
     if flatDistance(hrp.Position, dealer) > 4000 then
-        sayNoBoat("Chưa có thuyền và đang ở quá xa Tiki, bạn hãy về Tiki rồi script sẽ tự mua.")
-        return nil
+        log("Mất thuyền giữa biển -> bay về Tiki mua thuyền mới...")
     end
+    leaveSeat()
     log("Chưa có thuyền -> tới Boat Dealer mua " .. CONFIG.BoatName .. "...")
     if (hrp.Position - dealer).Magnitude > 12 then
-        -- Bay vòng trên cao để khỏi kẹt nhà cửa
-        local high = math.max(hrp.Position.Y, dealer.Y) + 60
-        local moveEnd = tick() + 40
-        local function late() return tick() > moveEnd end
-        if not moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z), late)
-            or not moveCharacter(hrp, CFrame.new(dealer.X, high, dealer.Z), late)
-            or not moveCharacter(hrp, CFrame.new(dealer + Vector3.new(0, 3, 0)), late) then
+        local moveEnd = tick() + 40 + flatDistance(hrp.Position, dealer) / CONFIG.PlayerMoveSpeed * 1.5
+        if not travelTo(hrp, dealer + Vector3.new(0, 3, 0), function() return tick() > moveEnd end) then
             logWarn("Chưa bay tới được Boat Dealer, thử lại...")
             return nil
         end
@@ -2205,7 +2435,16 @@ local function summonLeviathan(islandPos)
     if not hrp or not hum then return false end
 
     leaveSeat()
-    if not moveCharacter(hrp, CFrame.new(islandPos + Vector3.new(0, 25, 0))) then
+    local map = Workspace:FindFirstChild("Map")
+    local gate = map and map:FindFirstChild("LeviathanGate")
+    local gatePos = gate and getObjectPosition(gate)
+    if gatePos then
+        log("Bay tới cổng Leviathan...")
+        islandPos = gatePos - Vector3.new(0, 15, 0)
+    else
+        logWarn("Chưa thấy Map.LeviathanGate, gọi triệu hồi ở giữa đảo.")
+    end
+    if not travelTo(hrp, islandPos + Vector3.new(0, 25, 0)) then
         return false
     end
 
@@ -2219,71 +2458,551 @@ local function summonLeviathan(islandPos)
     return true
 end
 
--- Ưu tiên Segment gần nhất, hết Segment mới tới thân chính
-local function findLeviathanTarget(fromPos)
-    local segment, segmentDist, mainBoss = nil, math.huge, nil
+-- ---------- BỘ CHIẾN ĐẤU: đánh bằng click và phím như người chơi, xoay vòng mọi vũ khí và chiêu đang có ----------
+local Combat = { cd = {}, miss = {}, turn = 0, said = {} }
+Combat.Types = { "Melee", "Sword", "Gun", "Blox Fruit" }
 
-    for _, folderName in ipairs({ "SeaBeasts", "Enemies" }) do
-        local folder = Workspace:FindFirstChild(folderName)
-        if folder then
-            for _, enemy in ipairs(folder:GetChildren()) do
-                local isSegment = string.find(enemy.Name, "Segment", 1, true)
-                local isBoss = string.find(enemy.Name, "Leviathan", 1, true)
-                if (isSegment or isBoss) and enemy:IsA("Model") then
-                    local hum = enemy:FindFirstChildOfClass("Humanoid")
-                    local root = enemy:FindFirstChild("HumanoidRootPart") or enemy.PrimaryPart
-                    if root and (not hum or hum.Health > 0) then
-                        if isSegment then
-                            local dist = (root.Position - fromPos).Magnitude
-                            if dist < segmentDist then
-                                segment, segmentDist = root, dist
-                            end
+function Combat.Tool(kind)
+    for _, box in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+        for _, item in ipairs(box:GetChildren()) do
+            if item:IsA("Tool") and (item.ToolTip == kind or item:GetAttribute("WeaponType") == kind) then return item end
+        end
+    end
+    return nil
+end
+
+function Combat.Equip(tool)
+    local char, _, hum = getCharacter()
+    if not char or not tool or not tool.Parent then return false end
+    if tool.Parent == char then return true end
+    pcall(function() hum:EquipTool(tool) end)
+    local endAt = tick() + 0.6
+    while tool.Parent ~= char and tick() < endAt do task.wait(0.05) end
+    task.wait(0.15) -- chờ bảng chiêu đổi theo vũ khí
+    return tool.Parent == char
+end
+
+-- Khung chiêu trên màn hình: PlayerGui.Main.Skills.<tên vũ khí>.<Z/X/C/V>
+function Combat.SkillFrame(tool)
+    local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
+    local skills = main and main:FindFirstChild("Skills")
+    if not skills then return nil end
+    local first = skills:FindFirstChild(tool.Name)
+    if first and first:IsA("GuiObject") and first.Visible then return first end
+    local want = string.gsub(string.lower(tool.Name), "[^%w]", "")
+    for _, f in ipairs(skills:GetChildren()) do
+        if f:IsA("GuiObject") and f.Visible and string.gsub(string.lower(f.Name), "[^%w]", "") == want then return f end
+    end
+    return nil
+end
+
+-- "co" = dùng được | "hoi" = đang hồi chiêu | "khong" = không có / chưa mở | "?" = không đọc được bảng chiêu
+function Combat.SkillState(tool, key)
+    local frame = Combat.SkillFrame(tool)
+    if not frame then return "?" end
+    local slot = frame:FindFirstChild(key)
+    if not slot or not slot:IsA("GuiObject") or not slot.Visible then return "khong", slot end
+    for _, d in ipairs(slot:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d.TextTransparency < 0.85 then
+            local text = string.lower(d.Text)
+            if text:find("locked", 1, true) or text:find("required", 1, true) or text:find("unlock at", 1, true) then
+                return "khong", slot
+            end
+        end
+    end
+    local bar = slot:FindFirstChild("Cooldown")
+    if bar and bar:IsA("GuiObject") and bar.Visible and bar.BackgroundTransparency < 0.95
+        and bar.AbsoluteSize.X > math.max(8, slot.AbsoluteSize.X * 0.08) then
+        return "hoi", slot
+    end
+    return "co", slot
+end
+
+function Combat.Energy()
+    local char = LocalPlayer.Character
+    local e = char and char:FindFirstChild("Energy")
+    return e and e:IsA("ValueBase") and tonumber(e.Value) or nil
+end
+
+function Combat.Busy()
+    local char = LocalPlayer.Character
+    local b = char and char:FindFirstChild("Busy")
+    return b ~= nil and b:IsA("ValueBase") and b.Value == true
+end
+
+-- Quay camera và đưa chuột vào mục tiêu. Trả về tọa độ màn hình (tránh các nút ở rìa)
+function Combat.AimAt(pos)
+    local camera, hrp = Workspace.CurrentCamera, HumanoidRootPart()
+    local view = camera.ViewportSize
+    local x, y = view.X * 0.5, view.Y * 0.45
+    if hrp and (pos - hrp.Position).Magnitude > 1 then
+        pcall(function()
+            local dir = (pos - hrp.Position).Unit
+            camera.CFrame = CFrame.lookAt(hrp.Position - dir * 14 + Vector3.new(0, 4, 0), pos)
+            local p, seen = camera:WorldToViewportPoint(pos)
+            if seen then
+                x = math.clamp(p.X, view.X * 0.35, view.X * 0.65)
+                y = math.clamp(p.Y, view.Y * 0.25, view.Y * 0.68)
+            end
+        end)
+    end
+    pcall(function() VirtualInputManager:SendMouseMoveEvent(x, y, game) end)
+    return x, y
+end
+
+function Combat.Click(x, y)
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+
+-- Tung một chiêu. Trả về true nếu chiêu thật sự ra (vào hồi chiêu / tốn năng lượng)
+function Combat.Cast(tool, key, slot, targetPos)
+    local before = Combat.Energy()
+    local x, y = Combat.AimAt(targetPos)
+    local function started()
+        if Combat.SkillState(tool, key) == "hoi" or Combat.Busy() then return true end
+        local now = Combat.Energy()
+        return before ~= nil and now ~= nil and now < before
+    end
+    local function waitStart(seconds)
+        local endAt = tick() + seconds
+        repeat
+            if started() then return true end
+            task.wait(0.05)
+        until tick() > endAt
+        return false
+    end
+
+    local missed = Combat.miss[tool.Name .. key] or 0
+    -- Máy FPS thấp: nhấn nhả nhanh quá game không nhận, trượt thì lần sau giữ lâu hơn
+    pcall(function() VirtualInputManager:SendKeyEvent(true, Enum.KeyCode[key], false, game) end)
+    task.wait(0.15 + math.min(missed, 3) * 0.1)
+    pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode[key], false, game) end)
+    local ok = waitStart(0.5)
+    if not ok and slot and Shop.Shown(slot) then
+        -- Bản mobile: chạm ô chiêu rồi chạm vào mục tiêu
+        Shop.ClickGui(slot)
+        ok = waitStart(0.25)
+        if not ok then
+            x, y = Combat.AimAt(targetPos)
+            Combat.Click(x, y)
+            ok = waitStart(0.4)
+        end
+    end
+    if ok then
+        local endAt = tick() + 1.5
+        while Combat.Busy() and tick() < endAt do task.wait(0.05) end
+    end
+    return ok
+end
+
+-- Một nhịp đánh: vũ khí kế tiếp còn chiêu thì tung hết chiêu, xen đòn thường. Hết chiêu thì đánh thường
+function Combat.Act(getPos, alive)
+    local now = tick()
+    local char = LocalPlayer.Character
+    if char and not char:FindFirstChild("HasBuso") and now - (Combat.busoAt or -9) > 6 then
+        Combat.busoAt = now
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.J, false, game)
+            task.wait(0.1)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.J, false, game)
+        end)
+    end
+
+    local function basic(times)
+        for _ = 1, times do
+            if not alive() then return end
+            local pos = getPos()
+            if not pos then return end
+            Combat.Click(Combat.AimAt(pos))
+            task.wait(CONFIG.AttackInterval)
+        end
+    end
+
+    for step = 1, #Combat.Types do
+        local kind = Combat.Types[(Combat.turn + step - 1) % #Combat.Types + 1]
+        local keys, tool = CONFIG.SkillKeys[kind] or {}, Combat.Tool(kind)
+        local any = false
+        for _, key in ipairs(tool and keys or {}) do
+            if tick() >= (Combat.cd[tool.Name .. key] or 0) then any = true end
+        end
+        if any and Combat.Equip(tool) then
+            Combat.turn = (Combat.turn + step) % #Combat.Types -- lần sau tới vũ khí kế tiếp
+            local fired = 0
+            for _, key in ipairs(keys) do
+                local id = tool.Name .. key
+                if not alive() then return end
+                if tick() >= (Combat.cd[id] or 0) then
+                    local state, slot = Combat.SkillState(tool, key)
+                    local pos = getPos()
+                    if not pos then return end
+                    if state == "khong" then
+                        Combat.cd[id] = tick() + 90 -- không có chiêu này: bỏ qua
+                    elseif state == "hoi" then
+                        Combat.cd[id] = tick() + 1.5
+                    elseif Combat.Cast(tool, key, slot, pos) then
+                        fired += 1
+                        Combat.miss[id] = 0
+                        Combat.cd[id] = tick() + 4
+                        if not Combat.said[id] then
+                            Combat.said[id] = true
+                            log("Ra chiêu: " .. tool.Name .. " [" .. key .. "]")
+                        end
+                    else
+                        Combat.miss[id] = (Combat.miss[id] or 0) + 1
+                        Combat.cd[id] = tick() + (Combat.miss[id] >= 3 and 60 or 2)
+                        if Combat.miss[id] == 3 then
+                            logWarn("Chiêu " .. tool.Name .. " [" .. key .. "] bấm 3 lần không ra, tạm bỏ qua.")
+                        end
+                    end
+                end
+            end
+            if fired > 0 then
+                if kind ~= "Gun" then basic(2) end
+                return
+            end
+        end
+    end
+
+    Combat.Equip(Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
+    basic(4)
+end
+
+function Combat.LowHealth(limit)
+    local _, _, hum = getCharacter()
+    return hum ~= nil and hum.Health / math.max(hum.MaxHealth, 1) < (limit or CONFIG.RetreatHealth)
+end
+
+-- Điểm kế tiếp trên vòng lượn né chiêu. Lên cao rồi mà vẫn mất máu thì bay cao thêm
+function Combat.CirclePoint(circle, center, dt)
+    local _, hrp, hum = getCharacter()
+    if not hrp then return center end
+    if not circle.angle then
+        local d = flatDirection(center, hrp.Position, Vector3.zAxis)
+        circle.angle, circle.extra, circle.hp, circle.at = math.atan2(d.Z, d.X), 0, hum.Health, tick()
+    end
+    circle.angle = (circle.angle + dt * CONFIG.RetreatSpeed / CONFIG.RetreatRadius) % (math.pi * 2)
+    if tick() - circle.at > 1.5 then
+        if hum.Health < circle.hp - 20 and hrp.Position.Y > CONFIG.RetreatHeight * 0.7 then
+            circle.extra = math.min(circle.extra + 60, 240)
+        end
+        circle.hp, circle.at = hum.Health, tick()
+    end
+    return Vector3.new(center.X + math.cos(circle.angle) * CONFIG.RetreatRadius,
+        math.max(center.Y, 0) + CONFIG.RetreatHeight + circle.extra,
+        center.Z + math.sin(circle.angle) * CONFIG.RetreatRadius)
+end
+
+-- Bước tới điểm want, tối đa speed studs/giây. Đang thấp thì ưu tiên bay lên trước
+function Combat.StepTo(hrp, want, speed, dt, lookAt)
+    if hrp.Position.Y < 60 and want.Y > hrp.Position.Y + 30 and flatDistance(want, hrp.Position) > 60 then
+        want = Vector3.new(hrp.Position.X, want.Y, hrp.Position.Z) -- đang sát nước: bốc thẳng lên đã
+    end
+    local delta = want - hrp.Position
+    local step = speed * math.min(dt, 0.1)
+    if delta.Magnitude > step then want = hrp.Position + delta.Unit * step end
+    local look = Vector3.new(lookAt.X, want.Y - 2, lookAt.Z)
+    if flatDistance(look, want) < 0.5 then look = look + Vector3.new(0, 0, 1) end
+    hrp.CFrame = CFrame.lookAt(want, look)
+    hrp.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- Không đánh ai mà máu thấp (đang lái, đang chờ): lượn vòng trên cao tới khi hồi máu
+function Combat.Recover(center)
+    if not Combat.LowHealth() then return false end
+    log("Máu dưới " .. math.floor(CONFIG.RetreatHealth * 100) .. "% -> bay lên cao lượn vòng hồi máu.")
+    Combat.Unseat()
+    local circle, from = {}, tick()
+    while isRunning() and Combat.LowHealth(CONFIG.ResumeHealth) and tick() - from < 120 do
+        local dt = RunService.Heartbeat:Wait()
+        local _, hrp = getCharacter()
+        if not hrp then break end
+        Combat.StepTo(hrp, Combat.CirclePoint(circle, center, dt), CONFIG.RetreatSpeed * 1.5, dt, center)
+    end
+    log("Hồi máu xong, tiếp tục.")
+    return true
+end
+
+function Combat.Root(model)
+    if not model or not model.Parent then return nil end
+    if model:IsA("BasePart") then return model end
+    return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- Máu của mục tiêu, nil nếu game không cho đọc
+function Combat.Health(model)
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum then return hum.Health end
+    for _, name in ipairs({ "Health", "Humanoid", "HP" }) do
+        local v = model:FindFirstChild(name)
+        if v and v:IsA("ValueBase") and tonumber(v.Value) then return tonumber(v.Value) end
+        if type(model:GetAttribute(name)) == "number" then return model:GetAttribute(name) end
+    end
+    return nil
+end
+
+function Combat.Alive(model)
+    if not Combat.Root(model) then return false end
+    local hp = Combat.Health(model)
+    return hp == nil or hp > 0
+end
+
+-- Rời ghế lái, và rời súng nếu lỡ chạm vào súng móc / đại bác trên thuyền
+function Combat.Unseat()
+    local char, hum = LocalPlayer.Character, Humanoid()
+    if not char or not hum then return end
+    if hum.Sit or BoatDrive.seat then leaveSeat() end
+    local controller = char:FindFirstChild("CannonController")
+    if controller and controller:FindFirstChild("Cannon") then
+        hum.Jump = true
+        BoatLearn.Key("Space", true)
+        task.wait(0.15)
+        BoatLearn.Key("Space", false)
+        task.wait(0.3)
+    end
+end
+
+-- Đánh tới khi pick() hết mục tiêu. opts: heights, minY, noDamage (giây), giveUp(model), stop()
+-- Trả về "het" | "chet" | "dung"
+function Combat.Run(pick, opts)
+    -- Đánh sát thuyền dễ chạm ghế lái / ghế súng rồi bị ngồi lại: tạm tắt chạm của các ghế
+    local seats = {}
+    local boats = Workspace:FindFirstChild("Boats")
+    for _, d in ipairs(boats and boats:GetDescendants() or {}) do
+        if d:IsA("BasePart") and (d.Name == "VehicleSeat" or d.Name == "Seat" or d:IsA("Seat")) and d.CanTouch then
+            seats[#seats + 1] = d
+            d.CanTouch = false
+        end
+    end
+    Combat.Unseat()
+    local cur, retreat, quietAt, result = nil, false, nil, nil
+    local hp, hitAt, level, levelAt = nil, tick(), 1, tick()
+    local circle, center, retreatAt = {}, nil, 0
+
+    -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
+    local conn = RunService.Heartbeat:Connect(function(dt)
+        local _, hrp, hum = getCharacter()
+        if not hrp or not hum then return end
+        local root = Combat.Root(cur)
+        if root then center = root.Position end
+        if retreat and center then
+            Combat.StepTo(hrp, Combat.CirclePoint(circle, center, dt), CONFIG.RetreatSpeed * 1.5, dt, center)
+            return
+        end
+        if not root then
+            if hrp.Position.Y < 30 and not hum.Sit then
+                hrp.CFrame = hrp.CFrame + Vector3.new(0, 60 * dt, 0) -- giữa hai mục tiêu: đừng rơi xuống nước
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            end
+            return
+        end
+        local at = root.Position
+        local y = math.max(at.Y + opts.heights[level], opts.minY)
+        -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
+        if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
+        local want = Vector3.new(at.X, y, at.Z + CONFIG.AttackSideOffset)
+        local near = (want - hrp.Position).Magnitude <= 25
+        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at)
+    end)
+
+    local ok, err = pcall(function()
+        while not result do
+            local _, hrp, hum = getCharacter()
+            if not isRunning() or (opts.stop and opts.stop()) then
+                result = "dung"
+            elseif not hrp then
+                result = "chet"
+            else
+                Combat.Unseat()
+                local health = hum.Health / math.max(hum.MaxHealth, 1)
+                if retreat then
+                    -- Chờ hồi đủ máu; quá 2 phút mà máu đã trên ngưỡng né thì xuống luôn
+                    if health >= CONFIG.ResumeHealth or (tick() - retreatAt > 120 and health > CONFIG.RetreatHealth + 0.1) then
+                        retreat, hitAt, levelAt = false, tick(), tick()
+                        log("Hồi máu xong -> xuống đánh tiếp.")
+                    end
+                elseif health < CONFIG.RetreatHealth and (cur or center) then
+                    retreat, retreatAt, circle = true, tick(), {}
+                    log("Máu dưới " .. math.floor(CONFIG.RetreatHealth * 100) .. "% -> bay lên cao lượn vòng né chiêu.")
+                end
+
+                local nextTarget = pick(cur)
+                if nextTarget ~= cur then
+                    cur, hp, level = nextTarget, nil, 1
+                    hitAt, levelAt = tick(), tick()
+                    if cur then log("Đánh: " .. cur.Name) end
+                end
+                if not cur and retreat then
+                    task.wait(0.2)
+                elseif not cur then
+                    quietAt = quietAt or tick()
+                    if tick() - quietAt > 1.5 then result = "het" end
+                    task.wait(0.1)
+                elseif retreat then
+                    quietAt = nil
+                    task.wait(0.2)
+                else
+                    quietAt = nil
+                    local target = cur
+                    local nowHp = Combat.Health(target)
+                    if nowHp and (hp == nil or nowHp < hp - 0.5) then hitAt, levelAt = tick(), tick() end
+                    hp = nowHp
+                    -- Đánh không mất máu thì đổi độ cao cho vừa tầm
+                    if nowHp and tick() - levelAt > 4 then
+                        level, levelAt = level % #opts.heights + 1, tick()
+                    end
+                    if nowHp and opts.giveUp and tick() - hitAt > opts.noDamage then
+                        logWarn("Đánh " .. target.Name .. " mãi không mất máu, tạm bỏ qua.")
+                        opts.giveUp(target)
+                    else
+                        local root = Combat.Root(target)
+                        if root and (root.Position - hrp.Position).Magnitude > opts.heights[level] + 40 then
+                            task.wait(0.1) -- còn đang bay tới
                         else
-                            mainBoss = root
+                            Combat.Act(function()
+                                local r = Combat.Root(target)
+                                return r and r.Position
+                            end, function()
+                                local _, h, me = getCharacter()
+                                return h ~= nil and me.Health / math.max(me.MaxHealth, 1) >= CONFIG.RetreatHealth
+                                    and isRunning() and Combat.Alive(target)
+                            end)
+                            RunService.Heartbeat:Wait()
                         end
                     end
                 end
             end
         end
+    end)
+    conn:Disconnect()
+    for _, d in ipairs(seats) do
+        if d.Parent then d.CanTouch = true end
     end
-    return segment or mainBoss
+    if not ok then
+        logWarn("Lỗi khi đánh: " .. tostring(err))
+        task.wait(0.5)
+    end
+    return result or "dung"
 end
 
-local function isWantedWeapon(tool)
-    return tool:IsA("Tool")
-        and (tool:GetAttribute("WeaponType") == CONFIG.WeaponCategory
-            or tool.ToolTip == CONFIG.WeaponCategory)
+-- ---------- QUÁI BIỂN: gặp thì dừng thuyền đánh hết rồi mới lái tiếp ----------
+local SeaMobs = { skip = setmetatable({}, { __mode = "k" }) }
+
+function SeaMobs.Match(model)
+    local name = string.gsub(string.lower(model.Name), "%s", "")
+    for _, key in ipairs(CONFIG.SeaMobs) do
+        if string.find(name, string.gsub(string.lower(key), "%s", ""), 1, true) then return true end
+    end
+    return false
 end
 
-local lastAttack = 0
-local function equipAndAttack()
-    if os.clock() - lastAttack < CONFIG.AttackInterval then return end
-    lastAttack = os.clock()
+-- Con gần nhất quanh điểm at, giữ nguyên con đang đánh cho tới khi nó chết
+function SeaMobs.Nearest(at, range, current)
+    local function valid(m)
+        local root = m:IsA("Model") and SeaMobs.Match(m) and tick() > (SeaMobs.skip[m] or 0) and Combat.Alive(m) and Combat.Root(m)
+        local dist = root and flatDistance(root.Position, at)
+        return dist and dist <= range and dist or nil
+    end
+    if current and current.Parent and valid(current) then return current end
+    local best, bestDist = nil, math.huge
+    for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
+        local folder = Workspace:FindFirstChild(folderName)
+        for _, m in ipairs(folder and folder:GetChildren() or {}) do
+            local dist = valid(m)
+            if dist and dist < bestDist then best, bestDist = m, dist end
+        end
+    end
+    return best
+end
 
-    local char, _, hum = getCharacter()
-    if not char or not hum then return end
+-- Có quái gần thuyền không (nhìn lại 3 lần mỗi giây cho nhẹ máy)
+function SeaMobs.Near(pos)
+    if not CONFIG.FightSeaMobs or tick() < (SeaMobs.pauseUntil or 0) then return false end
+    if Storm.Inside(pos.X, pos.Z) then return false end -- ra khỏi vùng sét đã rồi mới dừng đánh
+    if tick() - (SeaMobs.at or -9) > 0.3 then
+        SeaMobs.at = tick()
+        SeaMobs.found = SeaMobs.Nearest(pos, CONFIG.SeaMobRange) ~= nil
+    end
+    return SeaMobs.found == true
+end
 
-    local equipped = char:FindFirstChildOfClass("Tool")
-    if not equipped or not isWantedWeapon(equipped) then
-        -- Đang cầm sai loại vũ khí thì cũng đổi lại
-        for _, item in ipairs(LocalPlayer.Backpack:GetChildren()) do
-            if isWantedWeapon(item) then
-                hum:EquipTool(item)
-                equipped = item
-                break
+-- Dọn hết quái quanh thuyền. Trả về true nếu có đánh
+function SeaMobs.Clear(center)
+    local function at()
+        return type(center) == "function" and center() or center
+    end
+    if not CONFIG.FightSeaMobs or tick() < (SeaMobs.pauseUntil or 0) or not SeaMobs.Nearest(at(), CONFIG.SeaMobRange) then return false end
+    log("Gặp quái biển -> dừng thuyền đánh hết rồi mới đi tiếp.")
+    local from, killed, giveUps = tick(), 0, 0
+    local result = Combat.Run(function(current)
+        local target = SeaMobs.Nearest(at(), CONFIG.SeaMobRange + 200, current)
+        if current and target ~= current and not Combat.Alive(current) then killed += 1 end
+        return target
+    end, {
+        heights = { 12, 8, 18, 25 },
+        minY = 10,
+        noDamage = 25,
+        giveUp = function(m)
+            SeaMobs.skip[m] = tick() + 120
+            giveUps += 1
+        end,
+        stop = function() return giveUps >= 3 end, -- 3 con liền đánh không mất máu: đừng đứng mãi cho chúng cắn thuyền
+    })
+    SeaMobs.at = -9
+    if giveUps > 0 and killed == 0 then
+        SeaMobs.pauseUntil = tick() + 60
+        logWarn("Không gây được sát thương cho quái, lái tiếp 60 giây rồi mới đánh lại.")
+    end
+    log(string.format("Đánh quái biển xong: hạ %d con trong %d giây (%s).", killed, tick() - from, result))
+    return true
+end
+
+-- Đánh từng đoạn thân: khóa một đoạn tới khi vỡ hẳn rồi sang đoạn gần nhất, hết đoạn thân mới đánh đầu
+local function findLeviathanTarget(fromPos, current)
+    local part, partDist, head = nil, math.huge, nil
+    local function consider(m)
+        if not Combat.Alive(m) then return end
+        local dist = m == current and -1 or (Combat.Root(m).Position - fromPos).Magnitude
+        if dist < partDist then part, partDist = m, dist end
+    end
+    for _, folderName in ipairs({ "SeaBeasts", "Enemies" }) do
+        local folder = Workspace:FindFirstChild(folderName)
+        for _, m in ipairs(folder and folder:GetChildren() or {}) do
+            local name = string.lower(m.Name)
+            if string.find(name, "segment", 1, true) then
+                if m:IsA("Model") or m:IsA("BasePart") then consider(m) end
+            elseif string.find(name, "leviathan", 1, true) and m:IsA("Model")
+                and not (name:find("heart", 1, true) or name:find("scale", 1, true) or name:find("gate", 1, true) or name:find("boat", 1, true)) then
+                -- Đoạn thân có thể nằm ngay trong model Leviathan
+                for _, d in ipairs(m:GetDescendants()) do
+                    if (d:IsA("Model") or d:IsA("BasePart")) and string.find(string.lower(d.Name), "segment", 1, true)
+                        and not string.find(string.lower(d.Parent.Name), "segment", 1, true) then
+                        consider(d)
+                    end
+                end
+                if string.gsub(name, "%s", "") == "leviathan" then
+                    if Combat.Alive(m) then head = m end
+                else
+                    consider(m)
+                end
             end
         end
-        if not equipped then
-            equipped = LocalPlayer.Backpack:FindFirstChildOfClass("Tool")
-            if equipped then hum:EquipTool(equipped) end
-        end
     end
+    return part or head
+end
 
-    if equipped then
-        pcall(function()
-            equipped:Activate()
-        end)
-    end
+-- Cách đánh Leviathan, dùng chung cho thuyền trưởng và thành viên
+local function leviathanFight()
+    local base = CONFIG.AttackHeightOffset
+    return {
+        heights = { base, math.max(base - 12, 10), math.max(base - 20, 8), base + 12 },
+        minY = CONFIG.MinSafeWaterY,
+        noDamage = 9999,
+        stop = function() return findLeviathanHeart() ~= nil end,
+    }
 end
 
 -- ---------- SÚNG MÓC (theo log thật: Harpoon.Seat, CannonController.Cannon, Workspace.HarpoonPath) ----------
@@ -2322,7 +3041,7 @@ function Harpoon.Enter(gun)
         try += 1
         local seatPos = gun.seat.Position
         if (hrp.Position - seatPos).Magnitude > 25
-            and not moveCharacter(hrp, CFrame.new(seatPos + Vector3.new(0, 6, 0))) then
+            and not travelTo(hrp, seatPos + Vector3.new(0, 6, 0)) then
             return false
         end
         hrp.AssemblyLinearVelocity = Vector3.zero
@@ -2589,7 +3308,7 @@ function Harpoon.Track(boat, heart, seconds, fire)
 end
 
 -- Trả về true nếu đạn tới sát tim. Bước kéo sẽ kiểm tra lại xem tim có đi theo thuyền thật không
-local function fireHarpoonAtHeart(boat, heart)
+local function fireHarpoonAtHeart(boat, heart, keepSeat)
     local gun = Harpoon.Get(boat)
     if not gun then
         logWarn("Không thấy Harpoon.Seat / CannonHinge trên thuyền!")
@@ -2638,8 +3357,335 @@ local function fireHarpoonAtHeart(boat, heart)
             logWarn("Không thấy đạn bay ra.")
         end
     end
-    Harpoon.Leave()
+    if not keepSeat then Harpoon.Leave() end
     return hit
+end
+
+-- ==========================================
+-- THỦY THỦ ĐOÀN: acc không có trong CONFIG.Captains sẽ đi theo thuyền trưởng
+-- ==========================================
+local Crew = { bad = setmetatable({}, { __mode = "k" }) }
+
+function Crew.InList(player)
+    local name, shown = string.lower(player.Name), string.lower(player.DisplayName)
+    for i, want in ipairs(CONFIG.Captains) do
+        want = string.lower(tostring(want))
+        if want == name or want == shown then return i end
+    end
+    return nil
+end
+
+function Crew.IsCaptain()
+    return #CONFIG.Captains == 0 or Crew.InList(LocalPlayer) ~= nil
+end
+
+-- Thuyền trưởng đang có trong server (người đứng trước trong danh sách được ưu tiên)
+function Crew.Captain()
+    local best, bestIndex = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        local i = Crew.InList(p)
+        if i and i < bestIndex then best, bestIndex = p, i end
+    end
+    return best
+end
+
+local function rootOf(player)
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return hrp and hum and hum.Health > 0 and hrp or nil
+end
+
+function Crew.Owns(player, boat)
+    local function same(v)
+        if v == nil then return false end
+        return v == player or v == player.Character or tostring(v) == player.Name or tostring(v) == tostring(player.UserId)
+    end
+    for _, d in ipairs(boat:GetChildren()) do
+        if d:IsA("ValueBase") and string.find(string.lower(d.Name), "owner", 1, true) and same(d.Value) then return true end
+    end
+    for k, v in pairs(boat:GetAttributes()) do
+        if string.find(string.lower(k), "owner", 1, true) and same(v) then return true end
+    end
+    return false
+end
+
+function Crew.Boat(captain)
+    local boats = Workspace:FindFirstChild("Boats")
+    local capRoot = rootOf(captain)
+    local wanted = string.gsub(string.lower(CONFIG.BoatName), "%s", "")
+    local near, nearDist = nil, 150
+    for _, b in ipairs(boats and boats:GetChildren() or {}) do
+        if b:IsA("Model") and BoatLearn.Alive(b) then
+            if Crew.Owns(captain, b) then return b end
+            if capRoot and string.gsub(string.lower(b.Name), "%s", "") == wanted then
+                local d = flatDistance(b:GetPivot().Position, capRoot.Position)
+                if d < nearDist then near, nearDist = b, d end
+            end
+        end
+    end
+    return near
+end
+
+-- 5 chỗ ngồi: súng móc trước, rồi 4 khẩu pháo (xếp theo vị trí trên thuyền để mọi acc tính ra cùng thứ tự)
+function Crew.Slots(boat)
+    local list = {}
+    local gun = Harpoon.Get(boat)
+    if gun then list[1] = { kind = "súng móc", seat = gun.seat } end
+    local cannons, pivot = {}, boat:GetPivot()
+    for _, m in ipairs(boat:GetChildren()) do
+        if m.Name == "Cannon" then
+            local seat = m:FindFirstChild("Seat")
+            if seat and seat:IsA("BasePart") then
+                local p = pivot:PointToObjectSpace(seat.Position)
+                cannons[#cannons + 1] = { kind = "pháo", seat = seat, key = math.floor(p.X / 5 + 0.5) * 1000 + p.Z }
+            end
+        end
+    end
+    table.sort(cannons, function(a, b) return a.key < b.key end)
+    for i, c in ipairs(cannons) do
+        c.kind = "pháo " .. i
+        list[#list + 1] = c
+    end
+    return list
+end
+
+function Crew.Taken(slot)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local hrp = rootOf(p)
+            if hrp and (hrp.Position - slot.seat.Position).Magnitude < 7 then return p end
+        end
+    end
+    return nil
+end
+
+-- Chỗ dành cho mình, nil = hết chỗ. Các acc xếp theo tên nên không tranh nhau
+function Crew.Pick(boat)
+    local slots, free, sitting = Crew.Slots(boat), {}, {}
+    for _, s in ipairs(slots) do
+        local who = Crew.Taken(s)
+        if who then sitting[who] = true
+        elseif tick() > (Crew.bad[s.seat] or 0) then free[#free + 1] = s end
+    end
+    if #free == 0 then
+        Crew.freeAt = nil
+        return nil
+    end
+    local at, names = boat:GetPivot().Position, { LocalPlayer.Name }
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and not sitting[p] and not Crew.InList(p) then
+            local hrp = rootOf(p)
+            if hrp and flatDistance(hrp.Position, at) < 600 then names[#names + 1] = p.Name end
+        end
+    end
+    table.sort(names)
+    local rank = table.find(names, LocalPlayer.Name)
+    if rank <= #free then return free[rank] end
+    -- Còn ghế trống mà lâu không ai ngồi (người lạ đứng gần chẳng hạn) thì mình ngồi
+    Crew.freeAt = Crew.freeAt or tick()
+    if tick() - Crew.freeAt > 8 + (rank - #free) * 5 then return free[1] end
+    return nil
+end
+
+-- Bay theo một điểm đang di chuyển. Còn xa thì bay trên cao cho khỏi chạm nước
+function Crew.FollowTo(hrp, want, dt)
+    local flat = flatDistance(want, hrp.Position)
+    if flat > 150 then want = Vector3.new(want.X, math.max(want.Y, TRAVEL_HEIGHT), want.Z) end
+    Combat.StepTo(hrp, want, flat > 60 and CONFIG.PlayerMoveSpeed * 1.2 or 900, dt, want + Vector3.new(0, 0, 5))
+end
+
+function Crew.Sit(slot)
+    local endAt, touchAt = tick() + 40, 0
+    local closeAt, lastSeat
+    while isRunning() and tick() < endAt do
+        local dt = RunService.Heartbeat:Wait()
+        local _, hrp, hum = getCharacter()
+        if not hrp or not slot.seat.Parent or Combat.LowHealth() then return false end
+        if Harpoon.Inside() then
+            Crew.slot = slot
+            log("Đã ngồi vào " .. slot.kind .. ".")
+            return true
+        end
+        if Crew.Taken(slot) then return false end
+        -- Thuyền đang chạy: đón đầu một khung hình, không thì luôn tụt lại sau ghế
+        local seatPos = slot.seat.Position
+        local lead = lastSeat and seatPos - lastSeat or Vector3.zero
+        lastSeat = seatPos
+        if lead.Magnitude > 30 then lead = Vector3.zero end
+        if (hrp.Position - slot.seat.Position).Magnitude > 20 then
+            Crew.FollowTo(hrp, slot.seat.Position + Vector3.new(0, 4, 0), dt)
+        else
+            closeAt = closeAt or tick()
+            if tick() - closeAt > 8 then break end
+            if hum.Sit then hum.Sit = false end
+            -- Nhấp nhô trên ghế để game nhận chạm, và bám theo thuyền đang chạy
+            local high = (tick() * 1.5) % 1 < 0.5 and 4 or 1.5
+            hrp.CFrame = (slot.seat.CFrame * CFrame.new(0, high, 0)) + lead
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            if type(firetouchinterest) == "function" and tick() - touchAt > 0.6 then
+                touchAt = tick()
+                pcall(function()
+                    firetouchinterest(hrp, slot.seat, 0)
+                    firetouchinterest(hrp, slot.seat, 1)
+                end)
+            end
+        end
+    end
+    Crew.bad[slot.seat] = tick() + 25
+    logWarn("Chưa ngồi được vào " .. slot.kind .. ", thử chỗ khác.")
+    return false
+end
+
+-- Đỉnh cột cờ của thuyền
+function Crew.FlagPoint(boat)
+    if Crew.flagOf ~= boat or not Crew.flag or not Crew.flag.Parent then
+        Crew.flagOf, Crew.flag = boat, nil
+        local flag, top, flagY, topY = nil, nil, -math.huge, -math.huge
+        for _, d in ipairs(boat:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local y = d.Position.Y + d.Size.Y / 2
+                if string.find(string.lower(d.Name), "flag", 1, true) and y > flagY then flag, flagY = d, y end
+                if y > topY then top, topY = d, y end
+            end
+        end
+        Crew.flag = flag or top
+    end
+    if not Crew.flag then return nil end
+    -- Mỗi acc lệch một chút cho khỏi chồng lên nhau
+    local a = (LocalPlayer.UserId % 12) * math.pi / 6
+    return Crew.flag.Position + Vector3.new(math.cos(a) * 9, Crew.flag.Size.Y / 2 + 6, math.sin(a) * 9)
+end
+
+function Crew.Hover(getPoint, seconds)
+    local endAt = tick() + seconds
+    while isRunning() and tick() < endAt do
+        local dt = RunService.Heartbeat:Wait()
+        local _, hrp, hum = getCharacter()
+        local p = getPoint()
+        if not hrp or not p then return end
+        if hum.Sit then hum.Sit = false end
+        Crew.FollowTo(hrp, p, dt)
+    end
+end
+
+-- ---------- SPY: hối lộ bằng Fragments để Frozen Dimension dễ xuất hiện ----------
+function Crew.Fragments()
+    local data = LocalPlayer:FindFirstChild("Data")
+    local f = data and data:FindFirstChild("Fragments")
+    return f and tonumber(f.Value) or 0
+end
+
+function Crew.SpyLevel()
+    local status, reply = callServer(6, "InfoLeviathan", "1")
+    if status ~= "ok" then return nil, status end
+    return tonumber(string.match(tostring(reply), "%-?%d+")), tostring(reply)
+end
+
+function Crew.BuySpy()
+    if not CONFIG.BuySpy or tick() < (Crew.spyAt or 0) then return end
+    Crew.spyAt = tick() + 300 -- hỏi lại 5 phút một lần, ở ngoài khơi cũng hỏi được
+    local _, me = getCharacter()
+    local nearTiki = me ~= nil and flatDistance(me.Position, DEALER.Position) < 4000
+    -- Ở bến các acc hỏi lệch giờ nhau, acc sau thấy đã đủ thì khỏi mua
+    if nearTiki and not Crew.spyAsked then task.wait((LocalPlayer.UserId % 11) * 1.5) end
+    Crew.spyAsked = true
+    local bought = 0
+    for _ = 1, CONFIG.SpyMaxBuys do
+        local level, raw = Crew.SpyLevel()
+        if level == 5 then
+            log("Spy báo Leviathan đã xuất hiện, không cần mua thêm.")
+            return
+        end
+        if level == nil then
+            logWarn("Không hỏi được Spy (" .. tostring(raw) .. ").")
+            return
+        end
+        if level ~= Crew.spyLevel then
+            Crew.spyLevel = level
+            log("Trạng thái Spy: " .. tostring(raw) .. (level == -1 and " (có thể đang hồi, cần hạ thêm quái biển)" or ""))
+        end
+        local before = Crew.Fragments()
+        if before < CONFIG.SpyCost then
+            log(string.format("Không đủ Fragments mua Spy (có %d, cần %d).", before, CONFIG.SpyCost))
+            return
+        end
+        callServer(6, "InfoLeviathan", "2")
+        task.wait(1.5)
+        local paid = before - Crew.Fragments()
+        if paid <= 0 then
+            -- Có thể phải đứng gần Spy: tới đó thử thêm một lần
+            local npcs = Workspace:FindFirstChild("NPCs")
+            local spy = npcs and npcs:FindFirstChild("Spy") or Workspace:FindFirstChild("Spy")
+            local _, hrp = getCharacter()
+            if level ~= -1 and nearTiki and spy and hrp and not Crew.nearSpy then
+                Crew.nearSpy = true
+                travelTo(hrp, spy:GetPivot().Position + Vector3.new(0, 3, 4))
+            else
+                log("Spy chưa nhận tiền (trạng thái " .. tostring(raw) .. "), 5 phút nữa hỏi lại.")
+                return
+            end
+        else
+            bought += 1
+            log(string.format("Đã mua Spy lần %d, tốn %d Fragments.", bought, paid))
+        end
+    end
+end
+
+-- ---------- PHÍA THUYỀN TRƯỞNG ----------
+-- Có người đang ngồi súng móc không (khi đó để người ấy bắn)
+function Crew.Gunner(boat)
+    if #CONFIG.Captains == 0 then return nil end
+    local gun = Harpoon.Get(boat)
+    return gun and Crew.Taken({ seat = gun.seat })
+end
+
+-- Đánh quái xong: chờ thành viên về lại thuyền rồi mới lái tiếp
+function Crew.Regroup(boat)
+    if #CONFIG.Captains == 0 or not Crew.IsCaptain() then return end
+    local endAt, said = tick() + CONFIG.RegroupSeconds, false
+    while isRunning() and tick() < endAt and boat.Parent do
+        local at, near, seated = boat:GetPivot().Position, 0, 0
+        local slots = Crew.Slots(boat)
+        for _, p in ipairs(Players:GetPlayers()) do
+            local hrp = p ~= LocalPlayer and not Crew.InList(p) and rootOf(p)
+            if hrp and flatDistance(hrp.Position, at) < 700 then near += 1 end
+        end
+        for _, s in ipairs(slots) do
+            if Crew.Taken(s) then seated += 1 end
+        end
+        if seated >= math.min(near, #slots) or SeaMobs.Nearest(at, CONFIG.SeaMobRange) then break end
+        if not said then
+            said = true
+            log("Chờ thành viên ngồi lại lên thuyền...")
+        end
+        task.wait(0.5)
+    end
+end
+
+-- Ở bến thì chờ thành viên lên thuyền trước khi nhổ neo
+function Crew.WaitAboard(boat, seat)
+    if #CONFIG.Captains == 0 or Crew.waited == boat then return end
+    Crew.waited = boat
+    if flatDistance(seat.Position, DEALER.Position) > 800 then return end
+    local others = 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and not Crew.InList(p) then others += 1 end
+    end
+    local need, endAt, said = math.min(5, others), tick() + CONFIG.CrewWaitSeconds, -1
+    while isRunning() and tick() < endAt and seat.Parent do
+        local aboard = 0
+        for _, p in ipairs(Players:GetPlayers()) do
+            local hrp = p ~= LocalPlayer and rootOf(p)
+            if hrp and flatDistance(hrp.Position, seat.Position) < 160 then aboard += 1 end
+        end
+        if aboard ~= said then
+            said = aboard
+            log(string.format("Chờ thành viên lên thuyền: %d/%d", aboard, need))
+        end
+        if aboard >= need then break end
+        task.wait(1)
+    end
 end
 
 -- ==========================================
@@ -2651,6 +3697,112 @@ local lastPlayerCount = -1
 
 local States = {}
 
+-- Có quái quanh thuyền thì đánh hết. Thuyền chìm giữa chừng thì đánh quanh chỗ mình đang đứng
+local function clearSea(boat)
+    local ok, pos = pcall(function()
+        local seat = BoatLearn.Seat(boat)
+        return seat and seat.Position or boat:GetPivot().Position
+    end)
+    if ok and SeaMobs.Clear(pos) then
+        Crew.Regroup(boat)
+        return true
+    end
+    return ok and Combat.Recover(pos)
+end
+
+-- 0. Acc thành viên: mua Spy, ngồi pháo / súng móc hoặc bay trên cờ, cùng đánh quái và Leviathan
+function States.MEMBER()
+    local _, hrp = getCharacter()
+    if not hrp then
+        Crew.slot = nil
+        task.wait(1)
+        return nil
+    end
+    Crew.BuySpy()
+
+    local captain = Crew.Captain()
+    if not captain then
+        sayNoBoat("Chưa thấy thuyền trưởng nào trong server.")
+        return nil
+    end
+    local heart = findLeviathanHeart()
+    if not heart and Combat.Recover(hrp.Position) then return nil end
+
+    -- Leviathan
+    local levi = not heart and findLeviathanTarget(hrp.Position)
+    if levi and flatDistance(Combat.Root(levi).Position, hrp.Position) < 5000 then
+        Crew.slot = nil
+        Combat.Run(function(current)
+            local _, me = getCharacter()
+            return me and findLeviathanTarget(me.Position, current)
+        end, leviathanFight())
+        return nil
+    end
+
+    local boat = Crew.Boat(captain)
+    if not boat then
+        -- Chưa thấy thuyền: bám theo thuyền trưởng nếu nhìn thấy, không thì tới chỗ thuyền lần cuối
+        local capRoot = rootOf(captain)
+        if capRoot then
+            Crew.Hover(function()
+                local r = rootOf(captain)
+                return r and r.Position + Vector3.new(0, 25, 8)
+            end, 1)
+        elseif Crew.lastPos and tick() - Crew.lastAt < 300 and flatDistance(Crew.lastPos, hrp.Position) > 100 then
+            Crew.Hover(function() return Crew.lastPos + Vector3.new(0, 120, 0) end, 1)
+        else
+            sayNoBoat("Chưa thấy thuyền của " .. captain.Name .. ", đang chờ.")
+        end
+        return nil
+    end
+    local function boatPos()
+        return boat.Parent and boat:GetPivot().Position or Crew.lastPos
+    end
+    Crew.lastPos, Crew.lastAt = boatPos(), tick()
+    if Crew.said ~= boat then
+        Crew.said = boat
+        log("Đi theo thuyền của " .. captain.Name .. ".")
+    end
+
+    -- Quái biển quanh thuyền. Đang kéo tim thì người giữ súng móc ở yên tại chỗ
+    local onGun = Crew.slot and Crew.slot.kind == "súng móc" and Harpoon.Inside()
+    if not (heart and onGun) and flatDistance(hrp.Position, boatPos()) < 1500 and SeaMobs.Clear(boatPos) then
+        Crew.slot = nil
+        return nil
+    end
+
+    -- Người giữ súng móc: tim rơi ra, thuyền đứng yên và đủ gần thì bắn
+    if heart and onGun then
+        local from = boatPos()
+        task.wait(0.6)
+        local speed = flatDistance(boatPos(), from) / 0.6
+        local pos = getObjectPosition(heart)
+        local gun = Harpoon.Get(boat)
+        if pos and gun and speed < 12 and tick() > (Crew.gunAt or 0)
+            and flatDistance(gun.hinge.Position, pos) < 350 then
+            local hit = fireHarpoonAtHeart(boat, heart, true)
+            Crew.gunAt = tick() + (hit and 30 or 4) -- trúng rồi thì chờ thuyền trưởng kéo thử
+        end
+        return nil
+    end
+
+    -- Đang ngồi đúng chỗ thì thôi
+    if Crew.slot and Crew.slot.seat.Parent and Harpoon.Inside()
+        and (Crew.slot.seat.Position - hrp.Position).Magnitude < 25 then
+        task.wait(0.4)
+        return nil
+    end
+    Crew.slot = nil
+    local slot = Crew.Pick(boat)
+    if slot then
+        Crew.Sit(slot)
+    else
+        if Harpoon.Inside() then Harpoon.Leave() end
+        Crew.Hover(function() return boat.Parent and Crew.FlagPoint(boat) end, 1)
+    end
+    return nil
+end
+
 -- 1. Lái thuyền tìm đảo băng
 function States.FIND_ISLAND()
     if getIslandPosition() then
@@ -2660,11 +3812,13 @@ function States.FIND_ISLAND()
 
     local boat = getOrBuyBoat()
     if not boat then return nil end
+    if clearSea(boat) then return nil end
     local seat = takeHelm(boat)
     if not seat then return nil end
 
+    Crew.WaitAboard(boat, seat)
     BoatNav.Ignore(nil)
-    local leg = SailPath.leg
+    local leg, metMobs = SailPath.leg, false
     local result = sailTo(boat, seat, {
         id = "tim" .. leg,
         arrive = 400,
@@ -2683,12 +3837,17 @@ function States.FIND_ISLAND()
         end,
     }, function()
         if findFrozenDimension() ~= nil then return true end
+        if SeaMobs.Near(seat.Position) or Combat.LowHealth() then
+            metMobs = true
+            return true
+        end
         -- Điểm mốc nằm đúng vào đá: tới gần là được, chuyển chặng kế
         local p = SailPath.Point(leg)
+        if not BoatDrive.goHome and Storm.Inside(p.X, p.Z) and flatDistance(seat.Position, p) < 4000 then return true end
         return flatDistance(seat.Position, p) < 1300
             and BoatNav.Rock(math.floor(p.X / BoatNav.cell + 0.5), math.floor(p.Z / BoatNav.cell + 0.5)) > 0
     end)
-    if not findFrozenDimension() and (result == "arrived" or result == "stopped") then
+    if not metMobs and not findFrozenDimension() and (result == "arrived" or result == "stopped") then
         SailPath.leg = SailPath.leg % 4 + 1
     end
     return nil
@@ -2701,6 +3860,7 @@ function States.APPROACH_ISLAND()
 
     local boat = getOrBuyBoat()
     if not boat then return nil end
+    if clearSea(boat) then return nil end
     local seat = takeHelm(boat)
     if not seat then return nil end
 
@@ -2710,7 +3870,7 @@ function States.APPROACH_ISLAND()
         arrive = CONFIG.IslandStopDistance,
         target = getIslandPosition,
     }, function()
-        return findFrozenDimension() == nil
+        return findFrozenDimension() == nil or SeaMobs.Near(seat.Position) or Combat.LowHealth()
     end)
     if result ~= "arrived" then return nil end
     lastPlayerCount = -1
@@ -2741,6 +3901,7 @@ function States.WAIT_PLAYERS()
         log(string.format("Đang đợi người chơi: %d/%d", count, CONFIG.RequiredPlayers))
     end
 
+    if count < CONFIG.RequiredPlayers and (SeaMobs.Clear(hrp.Position) or Combat.Recover(hrp.Position)) then return nil end
     if count >= CONFIG.RequiredPlayers then
         log("Đã đủ người! Tiến hành triệu hồi Leviathan...")
         if summonLeviathan(islandPos) then
@@ -2760,14 +3921,12 @@ function States.FIGHT_LEVIATHAN()
         return "HARPOON_HEART"
     end
 
-    local _, hrp, hum = getCharacter()
-    if not hrp or not hum then
+    local _, hrp = getCharacter()
+    if not hrp then
         task.wait(0.5)
         return nil
     end
-
-    local target = findLeviathanTarget(hrp.Position)
-    if not target then
+    if not findLeviathanTarget(hrp.Position) then
         if os.clock() - lastTargetTime > CONFIG.NoTargetTimeout then
             logWarn("Quá lâu không thấy Leviathan, quay lại đảo để thử lại...")
             return "APPROACH_ISLAND"
@@ -2775,24 +3934,12 @@ function States.FIGHT_LEVIATHAN()
         task.wait(0.5)
         return nil
     end
+
+    Combat.Run(function(current)
+        local _, me = getCharacter()
+        return me and findLeviathanTarget(me.Position, current)
+    end, leviathanFight())
     lastTargetTime = os.clock()
-
-    leaveSeat()
-    local targetPos = target.Position
-    local safeY = math.max(targetPos.Y + CONFIG.AttackHeightOffset, CONFIG.MinSafeWaterY)
-    local attackPos = Vector3.new(targetPos.X, safeY, targetPos.Z + CONFIG.AttackSideOffset)
-    local attackCF = CFrame.lookAt(attackPos, targetPos)
-
-    if (hrp.Position - attackPos).Magnitude > 60 then
-        -- Còn xa (đổi Segment / vừa hồi sinh): bay tới, dừng nếu mục tiêu mất hoặc đã dời đi
-        moveCharacter(hrp, attackCF, function()
-            return not target.Parent or (target.Position - targetPos).Magnitude > 30
-        end)
-    else
-        hrp.CFrame = attackCF
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        equipAndAttack()
-    end
     return nil
 end
 
@@ -2836,7 +3983,21 @@ function States.HARPOON_HEART()
     if aimed ~= "arrived" and aimed ~= "timeout" then return nil end
     task.wait(0.5)
 
-    if fireHarpoonAtHeart(boat, heart) then
+    local hooked
+    local gunner = Crew.Gunner(boat)
+    if gunner then
+        -- Thành viên ngồi súng móc sẽ bắn, thuyền trưởng giữ thuyền đứng yên
+        log("Chờ " .. gunner.Name .. " bắn móc...")
+        local near = Harpoon.HeartRadius(heart) * 1.8 + 10
+        local waitEnd = tick() + 100
+        while isRunning() and not hooked and tick() < waitEnd and heart.Parent and Crew.Gunner(boat) do
+            local fired, nearest = Harpoon.Track(boat, heart, 25)
+            hooked = fired and nearest <= near
+        end
+    else
+        hooked = fireHarpoonAtHeart(boat, heart)
+    end
+    if hooked then
         log("Đạn đã tới tim, thử kéo...")
         return "TOW_TO_TIKI"
     end
@@ -2916,6 +4077,12 @@ end
 task.spawn(function()
     log("Khởi động chu trình săn Leviathan...")
     local state = "FIND_ISLAND"
+    if not Crew.IsCaptain() then
+        state = "MEMBER"
+        log("Acc này là THÀNH VIÊN, đi theo: " .. table.concat(CONFIG.Captains, ", "))
+    elseif #CONFIG.Captains > 0 then
+        log("Acc này là THUYỀN TRƯỞNG.")
+    end
 
     while isRunning() do
         local ok, result = pcall(States[state])
