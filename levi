@@ -2555,6 +2555,7 @@ end
 -- ---------- BỘ CHIẾN ĐẤU: đánh bằng click và phím như người chơi, xoay vòng mọi vũ khí và chiêu đang có ----------
 local Combat = { cd = {}, miss = {}, turn = 0, said = {} }
 Combat.need = {}
+Combat.swings, Combat.lost = 0, 0
 Combat.Types = { "Melee", "Sword", "Gun", "Blox Fruit" }
 
 Combat.Melees = { "karate", "kungfu", "godhuman", "superhuman", "electric", "electro", "blackleg", "darkstep", "deathstep",
@@ -2771,6 +2772,7 @@ function Combat.Act(getPos, alive)
             local held = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildWhichIsA("Tool")
             if held and isRunning() then pcall(function() held:Activate() end) end
             Combat.hitAt = tick()
+            Combat.swings += 1
             task.wait(CONFIG.AttackInterval)
         end
     end
@@ -2847,10 +2849,38 @@ function Combat.SwordWorth()
     return ok and worth and Combat.Tool("Sword") ~= nil
 end
 
--- Góc lượn chung của cả đội: lấy theo giờ server nên các acc quay cùng nhịp, không đâm vào nhau
-function Combat.OrbitTurn()
-    local ok, t = pcall(function() return Workspace:GetServerTimeNow() end)
-    return ((ok and t or tick()) * 3) % (math.pi * 2)
+function Combat.Stunned()
+    local char = LocalPlayer.Character
+    local s = char and char:FindFirstChild("Stun")
+    return s ~= nil and s:IsA("ValueBase") and (tonumber(s.Value) or 0) > 0
+end
+
+-- Điểm cao nhất của con quái so với tâm nó (đo lại 4 lần mỗi giây vì nó nghiêng, ngóc đầu liên tục)
+Combat.tops = setmetatable({}, { __mode = "k" })
+function Combat.TopOf(model, root)
+    local saved = Combat.tops[model]
+    if saved and tick() < saved.untilAt then return saved.up end
+    local up = 6
+    pcall(function()
+        local cf, size = model:GetBoundingBox()
+        local half = (math.abs(cf.RightVector.Y) * size.X + math.abs(cf.UpVector.Y) * size.Y + math.abs(cf.LookVector.Y) * size.Z) / 2
+        up = math.clamp(cf.Position.Y + half - root.Position.Y, 3, 30)
+    end)
+    Combat.tops[model] = { up = up, untilAt = tick() + 0.25 }
+    return up
+end
+
+-- Độ cao mặt trên của mục tiêu. Có Terrorshark nằm chồng lên thì tính theo lưng nó, khỏi chui vào bụng nó
+function Combat.HeadY(model, root)
+    local y = root.Position.Y + Combat.TopOf(model, root)
+    local folder = Workspace:FindFirstChild("Enemies")
+    for _, m in ipairs(folder and folder:GetChildren() or {}) do
+        if m ~= model and string.find(string.lower(m.Name), "terrorshark", 1, true) and Combat.Alive(m) then
+            local r = Combat.Root(m)
+            if flatDistance(r.Position, root.Position) < 25 then y = math.max(y, r.Position.Y + Combat.TopOf(m, r)) end
+        end
+    end
+    return y
 end
 
 function Combat.CirclePoint(circle, center, dt)
@@ -3067,22 +3097,16 @@ function Combat.Run(pick, opts)
             local v = root.AssemblyLinearVelocity or Vector3.zero
             v = Vector3.new(v.X, 0, v.Z)
             if v.Magnitude > 90 then v = v.Unit * 90 end
-            -- Lượn vòng liên tục quanh con cá, mỗi acc giữ một góc riêng
-            local a = Combat.OrbitTurn() + slotAngle
-            ring = Vector3.new(math.cos(a) * 4.5, 0, math.sin(a) * 4.5)
+            -- Đứng ngay trên đầu nó; nhiều acc thì lệch nhau 2 studs cho khỏi trùng một chỗ
+            ring = Vector3.new(math.cos(slotAngle) * 2, 0, math.sin(slotAngle) * 2)
             at = at + v * math.clamp(dt * 0.5, 0.03, 0.08)
         end
-        local y = math.max(at.Y + opts.heights[level], opts.minY)
-        -- Terrorshark phóng lên khỏi mặt nước để táp: nhấc cao thêm
-        if opts.close and string.find(string.lower(cur.Name), "terrorshark", 1, true)
-            and (root.Position.Y > 14 or (root.AssemblyLinearVelocity or Vector3.zero).Y > 15) then
-            y = y + 14
-        end
+        local y = math.max((opts.close and Combat.HeadY(cur, root) or at.Y) + opts.heights[level], opts.minY)
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
         local near = (want - hrp.Position).Magnitude <= (opts.close and 60 or 25)
-        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close)
+        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close and level % 2 == 0)
     end)
     Combat.conn = conn
 
@@ -3125,7 +3149,8 @@ function Combat.Run(pick, opts)
                 local nextTarget = pick(cur)
                 if nextTarget ~= cur then
                     dry, Combat.altWeapon = 0, false
-                    cur, hp, level = nextTarget, nil, 1
+                    Combat.swings, Combat.lost = 0, 0
+                    cur, hp, level = nextTarget, nil, opts.close and Combat.goodLevel or 1
                     hitAt, levelAt = tick(), tick()
                     if cur then log("Đánh: " .. cur.Name) end
                 end
@@ -3136,13 +3161,25 @@ function Combat.Run(pick, opts)
                     if tick() - quietAt > 1.5 then result = "het" end
                     task.wait(0.1)
                 elseif retreat then
+                    Combat.status = string.format("Đang né, hồi máu: %d%% -> %d%%", health * 100, CONFIG.ResumeHealth * 100)
                     quietAt = nil
                     task.wait(0.2)
                 else
                     quietAt = nil
                     local target = cur
                     local nowHp = Combat.Health(target)
-                    if nowHp and (hp == nil or nowHp < hp - 0.5) then hitAt, levelAt, dry = tick(), tick(), 0 end
+                    if nowHp and (hp == nil or nowHp < hp - 0.5) then 
+                        if hp and nowHp then
+                            Combat.lost += hp - nowHp
+                            if opts.close then Combat.goodLevel = level end
+                        end
+                        hitAt, levelAt, dry = tick(), tick(), 0
+                    end
+                    if opts.close then
+                        local r = Combat.Root(target)
+                        Combat.status = string.format("%s | M1: %d | quái mất: %d máu | cao: %d%s", target.Name, Combat.swings, Combat.lost,
+                            r and hrp.Position.Y - r.Position.Y or 0, Combat.Stunned() and " | BỊ CHOÁNG" or "")
+                    end
                     hp = nowHp
                     -- Đánh không mất máu thì đổi độ cao cho vừa tầm
                     if nowHp and tick() - levelAt > (opts.close and 2.5 or 4) then
@@ -3160,7 +3197,7 @@ function Combat.Run(pick, opts)
                         opts.giveUp(target)
                     else
                         local root = Combat.Root(target)
-                        if root and (root.Position - hrp.Position).Magnitude > opts.heights[level] + 40 then
+                        if root and (root.Position - hrp.Position).Magnitude > opts.heights[level] + (opts.close and 60 or 40) then
                             task.wait(0.1) -- còn đang bay tới
                         else
                             Combat.Act(function()
@@ -3182,7 +3219,7 @@ function Combat.Run(pick, opts)
     for _, d in ipairs(seats) do
         if d.Parent then d.CanTouch = true end
     end
-    Combat.conn, Combat.seatsOff = nil, nil
+    Combat.conn, Combat.seatsOff, Combat.status = nil, nil, nil
     if not ok then
         logWarn("Lỗi khi đánh: " .. tostring(err))
         task.wait(0.5)
@@ -3251,7 +3288,7 @@ function SeaMobs.Clear(center)
         if current and target ~= current and not Combat.Alive(current) then killed += 1 end
         return target
     end, {
-        heights = CONFIG.UseSkills and { 12, 8, 18, 25 } or { 5, 8, 3, 11 }, -- M1 tầm ngắn nên phải áp sát
+        heights = CONFIG.UseSkills and { 12, 8, 18, 25 } or { 4, 2, 7, 0 }, -- M1: cao hơn đầu con quái chừng này studs
         close = not CONFIG.UseSkills,
         sea = true,
         minY = CONFIG.UseSkills and 10 or 4,
@@ -4597,6 +4634,25 @@ function Stopper.Create()
         corner.Parent = button
     end)
     button.Activated:Connect(Stopper.Press)
+    local note = Instance.new("TextLabel")
+    note.Name = "Status"
+    note.Position = UDim2.new(0, 8, 0.2, -26)
+    note.Size = UDim2.new(0, 330, 0, 22)
+    note.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    note.BackgroundTransparency = 0.35
+    note.TextColor3 = Color3.new(1, 1, 1)
+    note.TextSize = 13
+    note.Visible = false
+    note.Text = ""
+    note.Parent = gui
+    task.spawn(function()
+        while isRunning() do
+            note.Text = Combat.status or ""
+            note.Visible = Combat.status ~= nil
+            task.wait(0.3)
+        end
+        note.Visible = false
+    end)
     Stopper.gui, Stopper.button = gui, button
     -- Ưu tiên chỗ riêng của executor, không được thì đặt trong PlayerGui
     local placed = type(gethui) == "function" and pcall(function() gui.Parent = gethui() end)
