@@ -15,7 +15,22 @@ local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local RealInput = game:GetService("VirtualInputManager")
+
+-- Mọi phím / chuột giả đi qua đây: đã bấm dừng thì chỉ còn được NHẢ, không nhấn thêm
+local VirtualInputManager = {}
+local function inputAllowed()
+    return Env.AutoLeviathan == true and Env.AutoLeviathanToken == RUN_TOKEN
+end
+function VirtualInputManager:SendKeyEvent(down, ...)
+    if not down or inputAllowed() then RealInput:SendKeyEvent(down, ...) end
+end
+function VirtualInputManager:SendMouseButtonEvent(x, y, button, down, ...)
+    if not down or inputAllowed() then RealInput:SendMouseButtonEvent(x, y, button, down, ...) end
+end
+function VirtualInputManager:SendMouseMoveEvent(...)
+    if inputAllowed() then RealInput:SendMouseMoveEvent(...) end
+end
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -453,7 +468,7 @@ function BoatLearn.Board(boat, seat, seconds, stopFn, onTick)
         if onTick then onTick() end
         local hum, root = Humanoid(), HumanoidRootPart()
         if not hum or not root or hum.Health <= 0 or not boat.Parent or not seat.Parent then return "dung" end
-        if type(stopFn) == "function" and stopFn() == true then return "dung" end
+        if not isRunning() or (type(stopFn) == "function" and stopFn() == true) then return "dung" end
         if BoatLearn.Seated(hum, seat) then return "ngoi" end
         return nil, hum, root
     end
@@ -2117,6 +2132,7 @@ local function callServer(seconds, ...)
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
     local commF = remotes and remotes:FindFirstChild("CommF_")
     if not commF then return "khong co remote" end
+    if not isRunning() then return "da dung" end
     local args, status, result = table.pack(...), nil, nil
     task.spawn(function()
         local ok, reply = pcall(function() return commF:InvokeServer(table.unpack(args, 1, args.n)) end)
@@ -2781,6 +2797,7 @@ function Combat.Run(pick, opts)
             d.CanTouch = false
         end
     end
+    Combat.seatsOff = seats
     Combat.Unseat()
     local cur, retreat, quietAt, result = nil, false, nil, nil
     local hp, hitAt, level, levelAt = nil, tick(), 1, tick()
@@ -2789,7 +2806,7 @@ function Combat.Run(pick, opts)
     -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
     local conn = RunService.Heartbeat:Connect(function(dt)
         local _, hrp, hum = getCharacter()
-        if not hrp or not hum then return end
+        if not hrp or not hum or not isRunning() then return end
         local root = Combat.Root(cur)
         if root then center = root.Position end
         if retreat and center then
@@ -2811,6 +2828,7 @@ function Combat.Run(pick, opts)
         local near = (want - hrp.Position).Magnitude <= 25
         Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at)
     end)
+    Combat.conn = conn
 
     local ok, err = pcall(function()
         while not result do
@@ -2885,6 +2903,7 @@ function Combat.Run(pick, opts)
     for _, d in ipairs(seats) do
         if d.Parent then d.CanTouch = true end
     end
+    Combat.conn, Combat.seatsOff = nil, nil
     if not ok then
         logWarn("Lỗi khi đánh: " .. tostring(err))
         task.wait(0.5)
@@ -4076,6 +4095,95 @@ function States.TOW_TO_TIKI()
 end
 
 -- ==========================================
+-- NÚT DỪNG
+-- ==========================================
+local Stopper = { file = "AutoLeviathan_stop.txt" }
+
+-- Ghi dấu để bản hẹn chạy lại sau khi đổi sea biết là người dùng đã bấm dừng
+function Stopper.Mark(text)
+    if type(writefile) == "function" then pcall(writefile, Stopper.file, text) end
+end
+
+function Stopper.Show(text, color)
+    pcall(function()
+        Stopper.button.Text = text
+        Stopper.button.BackgroundColor3 = color
+    end)
+end
+
+-- Dọn mọi thứ script đang giữ: phím, thuyền, ghế đang tắt chạm
+function Stopper.Clean()
+    pcall(cleanup)
+    pcall(function() BoatLearn.Key("Space", false) end)
+    if Combat.conn then pcall(function() Combat.conn:Disconnect() end) end
+    for _, d in ipairs(Combat.seatsOff or {}) do
+        pcall(function() if d.Parent then d.CanTouch = true end end)
+    end
+    Combat.conn, Combat.seatsOff = nil, nil
+end
+
+function Stopper.Press()
+    if Stopper.pressed then return end
+    Stopper.pressed = true
+    if Env.AutoLeviathanToken == RUN_TOKEN then Env.AutoLeviathan = false end
+    logWarn("Đã bấm nút DỪNG.")
+    Stopper.Show("Đang dừng...", Color3.fromRGB(150, 110, 20))
+    Stopper.Mark("1")
+    local clear = (type(clear_teleport_queue) == "function" and clear_teleport_queue)
+        or (type(clearteleportqueue) == "function" and clearteleportqueue)
+    if clear then pcall(clear) end
+    Stopper.Clean() -- nhả phím, dừng thuyền ngay, không chờ vòng lặp chính
+    local endAt = tick() + 2
+    while not Stopper.finished and tick() < endAt do task.wait(0.1) end
+    if not Stopper.finished then
+        -- Vòng lặp đang kẹt ở đâu đó: cắt hẳn
+        pcall(task.cancel, Stopper.thread)
+        Stopper.Clean()
+        logWarn("Script bị kẹt nên đã cắt hẳn.")
+    end
+    Stopper.Finish()
+end
+
+-- Script đã dừng (bấm nút, xong việc hoặc lỗi): báo rồi gỡ nút
+function Stopper.Finish()
+    if Stopper.said then return end
+    Stopper.finished, Stopper.said = true, true
+    log("Đã dừng.")
+    Stopper.Show("ĐÃ DỪNG", Color3.fromRGB(80, 80, 80))
+    task.delay(5, function() pcall(function() Stopper.gui:Destroy() end) end)
+end
+
+function Stopper.Create()
+    pcall(function() if Env.AutoLeviathanGui then Env.AutoLeviathanGui:Destroy() end end)
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AutoLeviathanStop"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 9999
+    local button = Instance.new("TextButton")
+    button.Name = "Stop"
+    -- Mép trái màn hình: script chỉ tự bấm ở giữa nên không bấm nhầm vào đây
+    button.Position = UDim2.new(0, 8, 0.2, 0)
+    button.Size = UDim2.new(0, 130, 0, 42)
+    button.BackgroundColor3 = Color3.fromRGB(200, 40, 40)
+    button.TextColor3 = Color3.new(1, 1, 1)
+    button.TextSize = 16
+    button.Text = "DỪNG SCRIPT"
+    button.Parent = gui
+    pcall(function()
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = button
+    end)
+    button.Activated:Connect(Stopper.Press)
+    Stopper.gui, Stopper.button = gui, button
+    -- Ưu tiên chỗ riêng của executor, không được thì đặt trong PlayerGui
+    local placed = type(gethui) == "function" and pcall(function() gui.Parent = gethui() end)
+    if not placed or not gui.Parent then placed = pcall(function() gui.Parent = game:GetService("CoreGui") end) end
+    if not placed or not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui", 10) end
+    Env.AutoLeviathanGui = gui
+end
+
+-- ==========================================
 -- CHUẨN BỊ: chọn phe, sang Sea 3, học võ
 -- ==========================================
 local Startup = {
@@ -4158,6 +4266,8 @@ function Startup.Queue()
         "task.wait(6)",
         "local E = (type(getgenv) == 'function' and getgenv()) or _G",
         "if E.AutoLeviathanJob == game.JobId then return end",
+        "local ok, mark = pcall(function() return readfile('" .. Stopper.file .. "') end)",
+        "if ok and mark == '1' then return end",
         "E.AutoLeviathan = true",
         "E.LeviConfig = " .. Startup.Dump(type(Env.LeviConfig) == "table" and Env.LeviConfig or {}),
         "loadstring(game:HttpGet(" .. string.format("%q", Startup.url) .. "))()",
@@ -4256,6 +4366,7 @@ end
 -- Trả về true nếu sẵn sàng đi săn
 function Startup.Run()
     Env.AutoLeviathanJob = game.JobId
+    Stopper.Mark("0")
     Startup.Team()
     if not isRunning() or not Startup.GoSea3() then return false end
     Startup.Melee()
@@ -4265,13 +4376,18 @@ end
 -- ==========================================
 -- VÒNG LẶP CHÍNH
 -- ==========================================
+local okGui, guiErr = pcall(Stopper.Create)
+if not okGui then logWarn("Không tạo được nút dừng: " .. tostring(guiErr)) end
+
 task.spawn(function()
+    Stopper.thread = coroutine.running()
     log("Khởi động chu trình săn Leviathan...")
     local ready, result = pcall(Startup.Run)
     if not ready then
         logWarn("Lỗi khi chuẩn bị: " .. tostring(result))
     elseif not result then
-        log("Đã dừng.")
+        Stopper.Clean()
+        Stopper.Finish()
         return
     end
     local state = "FIND_ISLAND"
@@ -4294,6 +4410,6 @@ task.spawn(function()
         -- Đợi đúng 1 frame để khi đánh boss nhân vật không bị rơi giữa các lần cập nhật
         RunService.Heartbeat:Wait()
     end
-    cleanup()
-    log("Đã dừng.")
+    Stopper.Clean()
+    Stopper.Finish()
 end)
