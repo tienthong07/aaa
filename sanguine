@@ -42,6 +42,8 @@ local DefaultSettings = {
     ["Raid Timeout"] = 900,
     ["Team Fist"] = {
         ["Enabled"] = true,
+        ["Server URL"] = "https://souls-norm-repeated-modeling.trycloudflare.com", -- dán link server nhóm vào đây
+        ["Server Key"] = "",
         ["Group"] = "default",
         ["Max Players"] = 12,
         ["Min Gather"] = 15,
@@ -6664,7 +6666,8 @@ do
     end
 
     -- ===== PHỐI HỢP NHÓM: FIST OF DARKNESS =====
-    -- Mỗi acc chỉ ghi file trạng thái của chính nó trong thư mục chung, nên không ghi đè lẫn nhau
+    -- Có Server URL: các acc báo trạng thái qua server (nhiều giả lập / nhiều máy)
+    -- Không có: dùng file, chỉ chạy được khi các acc chung một thư mục workspace
     local Team = {
         Records = {}, Role = nil, Event = nil,
         Hold = false, HoldSince = nil, HoldLastSeen = -math.huge,
@@ -6673,6 +6676,7 @@ do
         ProtectedAt = -math.huge, Protected = false,
         Dmg = 0, Done = false, Skip = {}, WatchId = nil, WatchDmg = 0, WatchAt = 0,
         Fought = false, FoughtKey = nil, BossGoneAt = nil, HopTries = 0,
+        TimeOffset = 0, Seq = 0, Session = HttpService:GenerateGUID(false), NetOk = false,
         FRESH = 20, MISSING = 75, JOIN_WINDOW = 120,
     }
     getgenv().__SanguineTeamInterrupt = false
@@ -6684,7 +6688,57 @@ do
         return v
     end
 
+    Team.Url = (tostring(Team.Cfg("Server URL", "") or ""):gsub("%s+", ""):gsub("/+$", ""))
+    Team.Request = GetRequestFunction()
+
+    -- Giờ chung của cả nhóm; đồng hồ các máy có thể lệch nhau
+    function Team.Now()
+        return os.time() + Team.TimeOffset
+    end
+
+    function Team.Sync(rec)
+        Team.Seq = Team.Seq + 1
+        local ok, res = pcall(Team.Request, {
+            Url = Team.Url .. "/sync",
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode({
+                key = tostring(Team.Cfg("Server Key", "")), group = tostring(Team.Cfg("Group", "default")),
+                session = Team.Session, seq = Team.Seq, rec = rec,
+            }),
+        })
+        local data = nil
+        if ok and type(res) == "table" then
+            local decodeOk, decoded = pcall(function() return HttpService:JSONDecode(res.Body or res.body) end)
+            data = decodeOk and decoded or nil
+        end
+        Team.NetOk = type(data) == "table" and type(data.records) == "table" and tonumber(data.now) ~= nil
+        if not Team.NetOk then
+            if os.clock() - (Team.WarnedAt or -math.huge) >= 30 then
+                Team.WarnedAt = os.clock()
+                warn("[TeamFist] Không kết nối được server nhóm: " .. tostring(ok and type(res) == "table" and (res.StatusCode or res.Body) or res))
+            end
+            return
+        end
+        Team.TimeOffset = data.now - os.time()
+        for id, other in pairs(data.records) do
+            if id ~= Team.Me then Team.Records[id] = other end
+        end
+    end
+
+    -- Số acc khác trong nhóm đang liên lạc được
+    function Team.OnlineCount()
+        local n = 0
+        for id, rec in pairs(Team.Records) do
+            if id ~= Team.Me and Team.Now() - rec.t <= Team.MISSING then n = n + 1 end
+        end
+        return n
+    end
+
     function Team.Supported()
+        if Team.Cfg("Enabled", true) == true and Team.Url ~= "" then
+            return type(Team.Request) == "function"
+        end
         return Team.Cfg("Enabled", true) == true
             and type(readfile) == "function" and type(writefile) == "function"
             and type(listfiles) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
@@ -6699,6 +6753,7 @@ do
     end
 
     function Team.ReadAll()
+        if Team.Url ~= "" then return end
         local ok, files = pcall(listfiles, Team.Folder)
         if not ok or type(files) ~= "table" then return end
         for _, path in ipairs(files) do
@@ -6721,7 +6776,7 @@ do
             table.insert(ids, tostring(p.UserId))
         end
         local rec = {
-            id = Team.Me, job = Team.Job, t = os.time(),
+            id = Team.Me, job = Team.Job, t = Team.Now(),
             enabled = Team.Enabled, eligible = Team.Eligible, need = Team.Need,
             alive = not IsDied(LocalPlayer.Character),
             hold = Team.Hold, holdSince = Team.HoldSince, phase = Team.Phase,
@@ -6731,6 +6786,10 @@ do
             blocked = os.clock() < Team.BlockedUntil,
         }
         Team.Records[Team.Me] = rec
+        if Team.Url ~= "" then
+            Team.Sync(rec)
+            return
+        end
         pcall(function()
             if not isfolder(Team.Folder) then makefolder(Team.Folder) end
             writefile(Team.Folder .. "/" .. Team.Me .. ".json", HttpService:JSONEncode(rec))
@@ -6740,7 +6799,7 @@ do
     function Team.PickEvent()
         local best = nil
         for id, rec in pairs(Team.Records) do
-            if rec.hold and rec.holdSince and os.time() - rec.t <= Team.FRESH then
+            if rec.hold and rec.holdSince and Team.Now() - rec.t <= Team.FRESH then
                 if not best or rec.holdSince < best.holdSince
                     or (rec.holdSince == best.holdSince and tostring(id) < tostring(best.id)) then
                     best = rec
@@ -6752,7 +6811,7 @@ do
 
     -- Acc chưa ở trong server sự kiện, xếp hạng: đang vào > UserId (chỉ acc còn thiếu Dark Fragment)
     function Team.Candidates(event, maxAge)
-        local inside, list, now = {}, {}, os.time()
+        local inside, list, now = {}, {}, Team.Now()
         for _, id in ipairs(event.ids or {}) do inside[tostring(id)] = true end
         for id, rec in pairs(Team.Records) do
             if rec.job ~= event.job and not inside[id] and rec.enabled and rec.need and not rec.hold and not rec.blocked then
@@ -6774,7 +6833,7 @@ do
         if elapsed >= (tonumber(Team.Cfg("Gather Timeout", 240)) or 240) then return true end
         if elapsed < (tonumber(Team.Cfg("Min Gather", 15)) or 15) then return false end
 
-        local present, now = {}, os.time()
+        local present, now = {}, Team.Now()
         for _, p in ipairs(Players:GetPlayers()) do present[tostring(p.UserId)] = true end
         for id, rec in pairs(Team.Records) do
             if id ~= Team.Me and present[id] then
@@ -6787,13 +6846,15 @@ do
             end
         end
         if #event.ids >= event.cap then return true end
+        -- Không thấy acc nào khác thì chờ tới hết Gather Timeout, không đi đánh một mình ngay
+        if Team.OnlineCount() == 0 then return false end
         return #Team.Candidates(event, Team.MISSING) == 0
     end
 
     function Team.EveryoneAtArena()
         for id, rec in pairs(Team.Records) do
             if id ~= Team.Me and rec.job == Team.Job and rec.enabled and rec.need
-                and os.time() - rec.t <= Team.FRESH and not rec.arena then
+                and Team.Now() - rec.t <= Team.FRESH and not rec.arena then
                 return false
             end
         end
@@ -6818,7 +6879,7 @@ do
             and (CheckTool("Fist of Darkness") or (Team.Hold and Team.Phase == "go" and (bossAlive or waitingBoss))) then
             Team.HoldLastSeen = os.clock()
             if not Team.Hold then
-                Team.Hold, Team.HoldSince = true, os.time()
+                Team.Hold, Team.HoldSince = true, Team.Now()
                 Team.Phase, Team.GatherSince, Team.GoAt, Team.Summon = "gather", nil, nil, false
             end
         elseif Team.Hold and (not Team.Enabled or os.clock() - Team.HoldLastSeen >= 4) then
@@ -6899,7 +6960,7 @@ do
         local list = {}
         for id, rec in pairs(Team.Records) do
             if rec.job == Team.Job and rec.enabled and rec.need and not rec.done and not Team.Skip[id]
-                and os.time() - rec.t <= Team.FRESH then
+                and Team.Now() - rec.t <= Team.FRESH then
                 table.insert(list, rec)
             end
         end
@@ -7024,7 +7085,7 @@ do
                 return true
             end
             Team.JoinTries = Team.JoinTries + 1
-            Team.Joining, Team.JoiningAt = event.job, os.time()
+            Team.Joining, Team.JoiningAt = event.job, Team.Now()
             Team.NextTry = os.clock() + 8
             Team.Publish()
             if not CheckSea(2) then
@@ -7046,11 +7107,13 @@ do
             else
                 Tween(false)
             end
-            SetText(string.format("TEAM FIST | %s\nĐợi ở vùng an toàn | Server: %d/%d người",
+            SetText(string.format("TEAM FIST | %s\nĐợi ở vùng an toàn | Server: %d/%d người\n%s",
                 role == "holder" and "Đang giữ Fist, chờ các acc vào"
                     or role == "queue" and "Đang giữ Fist, chờ nhóm xong boss trước"
                     or "Đã vào server, chờ đủ người",
-                #Players:GetPlayers(), Team.Cap()))
+                #Players:GetPlayers(), Team.Cap(),
+                Team.Url ~= "" and not Team.NetOk and "⚠ KHÔNG KẾT NỐI ĐƯỢC SERVER NHÓM"
+                    or ("Liên lạc được: " .. Team.OnlineCount() .. " acc khác")))
             return true
         end
 
@@ -7082,7 +7145,7 @@ do
             end
         end)
     elseif Team.Cfg("Enabled", true) == true then
-        warn("[TeamFist] Executor thiếu listfiles/readfile/writefile/makefolder, tắt phối hợp nhóm")
+        warn("[TeamFist] Executor thiếu hàm request (hoặc hàm đọc/ghi file nếu không dùng Server URL), tắt phối hợp nhóm")
     end
     -- ===== HẾT PHỐI HỢP NHÓM =====
 
