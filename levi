@@ -2748,12 +2748,17 @@ end
 function Combat.Act(getPos, alive)
     local now = tick()
     local char = LocalPlayer.Character
-    if char and not char:FindFirstChild("HasBuso") and now - (Combat.busoAt or -9) > 6 then
+    if char and not char:FindFirstChild("HasBuso") and now - (Combat.busoAt or -9) > 4 then
         Combat.busoAt = now
+        task.spawn(callServer, 3, "Buso")
+    end
+    -- Haki quan sát và kỹ năng tộc, như lúc draco đánh Terrorshark
+    if now - (Combat.buffAt or -99) > 5 then
+        Combat.buffAt = now
         pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.J, false, game)
-            task.wait(0.1)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.J, false, game)
+            local commE = ReplicatedStorage.Remotes:FindFirstChild("CommE")
+            commE:FireServer("Ken", true)
+            commE:FireServer("ActivateAbility")
         end)
     end
 
@@ -2822,7 +2827,7 @@ function Combat.Act(getPos, alive)
         end
     end
 
-    Combat.Equip(Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
+    Combat.Equip(Combat.altWeapon and Combat.Tool("Sword") or Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
     basic(4)
 end
 
@@ -2832,6 +2837,22 @@ function Combat.LowHealth(limit)
 end
 
 -- Điểm kế tiếp trên vòng lượn né chiêu. Lên cao rồi mà vẫn mất máu thì bay cao thêm
+-- Kiếm chỉ đáng dùng thay võ khi chỉ số Sword đủ cao, không thì đánh gần như không mất máu
+function Combat.SwordWorth()
+    local ok, worth = pcall(function()
+        local stats = LocalPlayer.Data.Stats
+        local melee, sword = stats.Melee.Level.Value, stats.Sword.Level.Value
+        return sword >= 1000 and sword >= melee * 0.6
+    end)
+    return ok and worth and Combat.Tool("Sword") ~= nil
+end
+
+-- Góc lượn chung của cả đội: lấy theo giờ server nên các acc quay cùng nhịp, không đâm vào nhau
+function Combat.OrbitTurn()
+    local ok, t = pcall(function() return Workspace:GetServerTimeNow() end)
+    return ((ok and t or tick()) * 3) % (math.pi * 2)
+end
+
 function Combat.CirclePoint(circle, center, dt)
     local _, hrp, hum = getCharacter()
     if not hrp then return center end
@@ -2987,7 +3008,9 @@ function Combat.Run(pick, opts)
     local function mayRetreat() return opts.retreat or Combat.Danger() end
 
     -- Mỗi acc đứng một góc quanh mục tiêu, chia đều theo số người đang ở gần, khỏi đánh trúng nhau
-    local ring, ringAt = Vector3.new(0, 0, opts.close and 4 or CONFIG.AttackSideOffset), 0
+    local ring, ringAt, slotAngle = Vector3.new(0, 0, opts.close and 4 or CONFIG.AttackSideOffset), 0, 0
+    local shock, shockAt, shockHp, popped, dry = false, tick(), nil, false, 0
+    Combat.altWeapon = false
     local function updateRing(at)
         if tick() < ringAt then return end
         ringAt = tick() + 2
@@ -2998,6 +3021,7 @@ function Combat.Run(pick, opts)
         end
         if #ids < 2 then return end
         table.sort(ids)
+        slotAngle = (table.find(ids, LocalPlayer.UserId) or 1) / #ids * math.pi * 2
         local angle = (table.find(ids, LocalPlayer.UserId) or 1) / #ids * math.pi * 2
         local r = opts.close and 4.5 or math.max(CONFIG.AttackSideOffset, 8)
         ring = Vector3.new(math.cos(angle) * r, 0, math.sin(angle) * r)
@@ -3009,7 +3033,23 @@ function Combat.Run(pick, opts)
         if not hrp or not hum or not isRunning() then return end
         local root = Combat.Root(cur)
         if root then center = root.Position end
-        if retreat and center then
+        if opts.sea then
+            -- Mất từ 20% máu trong chưa tới 1 giây là vừa bị Terrorshark táp: né ngay, không chờ xuống 50%
+            shockHp = shockHp or hum.Health
+            local full = math.max(hum.MaxHealth, 1)
+            if not retreat and (shockHp - hum.Health) / full >= 0.2 and hum.Health / full < 0.65 and Combat.Danger()
+                and (Combat.ShipHealth() or 1) >= CONFIG.SaveShipHealth then -- thuyền sắp chìm thì lo hạ cá trước
+                shock = true
+            end
+            if tick() - shockAt >= 0.85 then shockAt, shockHp = tick(), hum.Health end -- so xong mới đặt lại mốc
+        end
+        if (retreat or shock) and center and not popped then
+            -- Vọt ngay lên 55 studs để thoát khỏi miệng cá / xoáy nước, rồi mới bay lượn
+            popped = true
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = hrp.CFrame + Vector3.new(0, 55, 0)
+        end
+        if (retreat or shock) and center then
             Combat.StepTo(hrp, Combat.CirclePoint(circle, center, dt), CONFIG.RetreatSpeed * 1.5, dt, center)
             return
         end
@@ -3027,9 +3067,17 @@ function Combat.Run(pick, opts)
             local v = root.AssemblyLinearVelocity or Vector3.zero
             v = Vector3.new(v.X, 0, v.Z)
             if v.Magnitude > 90 then v = v.Unit * 90 end
+            -- Lượn vòng liên tục quanh con cá, mỗi acc giữ một góc riêng
+            local a = Combat.OrbitTurn() + slotAngle
+            ring = Vector3.new(math.cos(a) * 4.5, 0, math.sin(a) * 4.5)
             at = at + v * math.clamp(dt * 0.5, 0.03, 0.08)
         end
         local y = math.max(at.Y + opts.heights[level], opts.minY)
+        -- Terrorshark phóng lên khỏi mặt nước để táp: nhấc cao thêm
+        if opts.close and string.find(string.lower(cur.Name), "terrorshark", 1, true)
+            and (root.Position.Y > 14 or (root.AssemblyLinearVelocity or Vector3.zero).Y > 15) then
+            y = y + 14
+        end
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
@@ -3048,7 +3096,13 @@ function Combat.Run(pick, opts)
             else
                 Combat.Unseat()
                 local health = hum.Health / math.max(hum.MaxHealth, 1)
-                if retreat then
+                if shock and not retreat then
+                    retreat, retreatAt, circle = true, tick(), {}
+                    log("Bị cắn mạnh -> vọt lên cao né.")
+                end
+                if retreat and tick() - retreatAt < 2.5 then
+                    task.wait() -- vừa bay lên: ở trên ít nhất 2,5 giây
+                elseif retreat then
                     -- Chờ hồi đủ máu; quá 2 phút mà máu đã trên ngưỡng né thì xuống luôn
                     if health >= CONFIG.ResumeHealth or (tick() - retreatAt > 120 and health > CONFIG.RetreatHealth + 0.1) then
                         retreat, hitAt, levelAt = false, tick(), tick()
@@ -3066,8 +3120,11 @@ function Combat.Run(pick, opts)
                     log("Máu dưới " .. math.floor(CONFIG.RetreatHealth * 100) .. "% -> bay lên cao lượn vòng né chiêu.")
                 end
 
+                if not retreat then shock, popped = false, false end
+
                 local nextTarget = pick(cur)
                 if nextTarget ~= cur then
+                    dry, Combat.altWeapon = 0, false
                     cur, hp, level = nextTarget, nil, 1
                     hitAt, levelAt = tick(), tick()
                     if cur then log("Đánh: " .. cur.Name) end
@@ -3085,11 +3142,18 @@ function Combat.Run(pick, opts)
                     quietAt = nil
                     local target = cur
                     local nowHp = Combat.Health(target)
-                    if nowHp and (hp == nil or nowHp < hp - 0.5) then hitAt, levelAt = tick(), tick() end
+                    if nowHp and (hp == nil or nowHp < hp - 0.5) then hitAt, levelAt, dry = tick(), tick(), 0 end
                     hp = nowHp
                     -- Đánh không mất máu thì đổi độ cao cho vừa tầm
                     if nowHp and tick() - levelAt > (opts.close and 2.5 or 4) then
                         level, levelAt = level % #opts.heights + 1, tick()
+                        dry += 1
+                        if opts.close then
+                            -- Cất vũ khí rồi cầm lại cho hết kẹt đòn; hụt 3 lần liền thì đổi võ <-> kiếm
+                            if dry % 3 == 0 then Combat.altWeapon = not Combat.altWeapon and Combat.SwordWorth() end
+                            pcall(function() hum:UnequipTools() end)
+                            task.wait(0.1)
+                        end
                     end
                     if nowHp and opts.giveUp and tick() - hitAt > opts.noDamage then
                         logWarn("Đánh " .. target.Name .. " mãi không mất máu, tạm bỏ qua.")
@@ -3104,7 +3168,7 @@ function Combat.Run(pick, opts)
                                 return r and r.Position
                             end, function()
                                 local _, h, me = getCharacter()
-                                return h ~= nil and (me.Health / math.max(me.MaxHealth, 1) >= CONFIG.RetreatHealth or not mayRetreat())
+                                return h ~= nil and not shock and (me.Health / math.max(me.MaxHealth, 1) >= CONFIG.RetreatHealth or not mayRetreat())
                                     and isRunning() and Combat.Alive(target)
                             end)
                             RunService.Heartbeat:Wait()
@@ -3189,6 +3253,7 @@ function SeaMobs.Clear(center)
     end, {
         heights = CONFIG.UseSkills and { 12, 8, 18, 25 } or { 5, 8, 3, 11 }, -- M1 tầm ngắn nên phải áp sát
         close = not CONFIG.UseSkills,
+        sea = true,
         minY = CONFIG.UseSkills and 10 or 4,
         noDamage = 25,
         giveUp = function(m)
