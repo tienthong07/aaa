@@ -24,6 +24,8 @@ local LocalPlayer = Players.LocalPlayer
 -- ==========================================
 local CONFIG = {
     BoatName = "Beast Hunter",
+    AutoBuyBoat = true,             -- Chưa có thuyền thì tự mua ở bến đông Tiki (tốn $5,000 trong game mỗi lần)
+    AutoBuyMax = 5,                 -- Số lần mua tối đa trong một lần chạy script
     IslandName = "Frozen Dimension",
     HeartName = "Leviathan Heart",
 
@@ -1808,8 +1810,9 @@ local function findBeastHunterBoat()
             local owner = BoatLearn.Owner(boat)
             if owner == true then return boat end
             if owner == nil then
+                -- Không rõ chủ: chỉ nhận chiếc ở sát mình, kẻo lấy nhầm thuyền người khác
                 local dist = hrp and (boat:GetPivot().Position - hrp.Position).Magnitude or 1e9
-                if dist < bestDist then best, bestDist = boat, dist end
+                if dist < 400 and dist < bestDist then best, bestDist = boat, dist end
             end
         end
     end
@@ -1825,6 +1828,7 @@ local function takeHelm(boat)
     end
     local seat = BoatLearn.Seat(boat)
     if seat and BoatLearn.Seated(hum, seat) then
+        BoatLearn.mine[boat] = true
         if not BoatLearn.modeOf[boat] then BoatLearn.Probe(boat, seat) end
         return seat
     end
@@ -1872,8 +1876,100 @@ local function takeHelm(boat)
     if not BoatLearn.Seated(hum, seat) and not BoatLearn.Board(boat, seat, 12, function() return not isRunning() end) then
         return nil
     end
+    BoatLearn.mine[boat] = true
     if not BoatLearn.modeOf[boat] then BoatLearn.Probe(boat, seat) end
     return seat
+end
+
+local function sayNoBoat(msg)
+    if tick() - (BoatLearn.sayAt or -99) > 10 then
+        BoatLearn.sayAt = tick()
+        logWarn(msg)
+    end
+    task.wait(2)
+end
+
+-- Tìm thuyền của mình, chưa có thì tới Boat Dealer mua (cách mua lấy từ kaitun_draco)
+local function getOrBuyBoat()
+    local boat = findBeastHunterBoat()
+    if boat then return boat end
+    if not CONFIG.AutoBuyBoat then
+        sayNoBoat("Chưa có thuyền " .. CONFIG.BoatName .. ", bạn hãy mua ở bến đông Tiki.")
+        return nil
+    end
+    BoatLearn.buys = BoatLearn.buys or 0
+    if (BoatLearn.misses or 0) >= 2 then
+        sayNoBoat("Mua 2 lần liền không thấy thuyền nên ngừng mua để khỏi tốn tiền, bạn hãy tự mua thuyền.")
+        return nil
+    end
+    if BoatLearn.buys >= CONFIG.AutoBuyMax then
+        sayNoBoat("Đã mua " .. BoatLearn.buys .. " lần nên không mua thêm nữa, bạn hãy tự mua thuyền.")
+        return nil
+    end
+    local _, hrp = getCharacter()
+    if not hrp then
+        task.wait(1)
+        return nil
+    end
+    local dealer = DEALER.Position
+    if flatDistance(hrp.Position, dealer) > 4000 then
+        sayNoBoat("Chưa có thuyền và đang ở quá xa Tiki, bạn hãy về Tiki rồi script sẽ tự mua.")
+        return nil
+    end
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local commF = remotes and remotes:FindFirstChild("CommF_")
+    if not commF then
+        sayNoBoat("Không tìm thấy Remotes.CommF_ để mua thuyền!")
+        return nil
+    end
+
+    log("Chưa có thuyền -> tới Boat Dealer mua " .. CONFIG.BoatName .. "...")
+    if (hrp.Position - dealer).Magnitude > 12 then
+        -- Bay vòng trên cao để khỏi kẹt nhà cửa
+        local high = math.max(hrp.Position.Y, dealer.Y) + 60
+        if not moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z))
+            or not moveCharacter(hrp, CFrame.new(dealer.X, high, dealer.Z))
+            or not moveCharacter(hrp, CFrame.new(dealer + Vector3.new(0, 3, 0))) then
+            return nil
+        end
+        task.wait(0.5)
+    end
+
+    local boats = Workspace:FindFirstChild("Boats")
+    local before = {}
+    for _, b in ipairs(boats and boats:GetChildren() or {}) do before[b] = true end
+    BoatLearn.buys += 1
+    pcall(function() commF:InvokeServer("SetSpawnPoint") end) -- hồi sinh ngay tại Tiki
+    local ok, reply = pcall(function() return commF:InvokeServer("BuyBoat", CONFIG.BoatName) end)
+    log("Server trả về khi mua thuyền: " .. tostring(ok) .. " " .. tostring(reply))
+
+    local wanted = string.gsub(string.lower(CONFIG.BoatName), "%s", "")
+    local endAt = tick() + 9
+    while isRunning() and tick() < endAt do
+        task.wait(0.25)
+        boat = findBeastHunterBoat()
+        if not boat then
+            boats = Workspace:FindFirstChild("Boats")
+            for _, b in ipairs(boats and boats:GetChildren() or {}) do
+                if not before[b] and string.gsub(string.lower(b.Name), "%s", "") == wanted
+                    and BoatLearn.Owner(b) ~= false
+                    and flatDistance(b:GetPivot().Position, dealer) < 650 then
+                    boat = b
+                end
+            end
+        end
+        if boat then
+            BoatLearn.mine[boat] = true
+            BoatLearn.misses = 0
+            log("Đã có thuyền " .. boat.Name .. "!")
+            task.wait(1.5) -- chờ thuyền tải đủ bộ phận
+            return boat
+        end
+    end
+    BoatLearn.misses = (BoatLearn.misses or 0) + 1
+    logWarn("Đã gọi mua nhưng không thấy thuyền xuất hiện (thiếu tiền, hoặc game đổi lệnh mua).")
+    task.wait(5)
+    return nil
 end
 
 local function cleanup()
@@ -2390,11 +2486,6 @@ local lastTargetTime = os.clock()
 local harpoonRounds = 0
 local lastPlayerCount = -1
 
-local function warnNoBoat()
-    logWarn("Không tìm thấy thuyền Beast Hunter của bạn trong Workspace.Boats!")
-    task.wait(2)
-end
-
 local States = {}
 
 -- 1. Lái thuyền tìm đảo băng
@@ -2404,11 +2495,8 @@ function States.FIND_ISLAND()
         return "APPROACH_ISLAND"
     end
 
-    local boat = findBeastHunterBoat()
-    if not boat then
-        warnNoBoat()
-        return nil
-    end
+    local boat = getOrBuyBoat()
+    if not boat then return nil end
     local seat = takeHelm(boat)
     if not seat then return nil end
 
@@ -2448,11 +2536,8 @@ function States.APPROACH_ISLAND()
     local islandPos = getIslandPosition()
     if not islandPos then return "FIND_ISLAND" end
 
-    local boat = findBeastHunterBoat()
-    if not boat then
-        warnNoBoat()
-        return nil
-    end
+    local boat = getOrBuyBoat()
+    if not boat then return nil end
     local seat = takeHelm(boat)
     if not seat then return nil end
 
