@@ -81,6 +81,7 @@ local CONFIG = {
     AttackInterval = 0.15,          -- Giãn cách giữa 2 đòn đánh (giây)
     MinSafeWaterY = 18,
     RetreatHealth = 0.5,            -- Máu dưới mức này thì bay lên cao, lượn vòng tròn né chiêu
+    RetreatMobs = { "Terrorshark", "Leviathan" }, -- Chỉ bay lên hồi máu khi có những con này ở gần, con khác thì đánh tới cùng
     ResumeHealth = 0.95,            -- Hồi tới mức này thì xuống đánh tiếp
     RetreatHeight = 300,            -- Độ cao khi né (studs)
     RetreatRadius = 130,            -- Bán kính vòng lượn
@@ -175,10 +176,54 @@ local function getObjectPosition(obj)
     return part and part.Position or nil
 end
 
+-- Bay xuyên tường: tắt va chạm của nhân vật trong lúc bay, tự bật lại ngay khi thôi bay
+local Noclip = { off = {}, untilAt = 0, scanAt = 0 }
+
+function Noclip.Stop()
+    if Noclip.conn then Noclip.conn:Disconnect() end
+    Noclip.conn, Noclip.untilAt = nil, 0
+    for part in pairs(Noclip.off) do
+        if part.Parent then pcall(function() part.CanCollide = true end) end
+    end
+    Noclip.off, Noclip.parts, Noclip.char = {}, nil, nil
+end
+
+function Noclip.Apply()
+    if tick() > Noclip.untilAt then
+        Noclip.Stop()
+        return
+    end
+    local char = LocalPlayer.Character
+    if not char then return end
+    if char ~= Noclip.char or tick() > Noclip.scanAt then
+        Noclip.char, Noclip.scanAt, Noclip.parts = char, tick() + 1, {}
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then table.insert(Noclip.parts, d) end
+        end
+    end
+    -- Game bật va chạm lại liên tục nên khung hình nào cũng phải tắt
+    for _, part in ipairs(Noclip.parts) do
+        if part.CanCollide then
+            Noclip.off[part] = true
+            part.CanCollide = false
+        end
+    end
+end
+
+-- Gọi mỗi khung hình khi đang bay
+function Noclip.Keep()
+    Noclip.untilAt = tick() + 0.25
+    if not Noclip.conn then
+        Noclip.Apply()
+        Noclip.conn = RunService.Stepped:Connect(Noclip.Apply)
+    end
+end
+
 -- Di chuyển mượt đến CFrame đích. Trả về true CHỈ khi thật sự tới nơi.
 local function movePartSmoothly(part, targetCFrame, speed, stopCondition)
     local targetPos = targetCFrame.Position
     local rotation = targetCFrame.Rotation
+    local best, bestAt = math.huge, tick()
 
     while isRunning() and part and part.Parent do
         if stopCondition and stopCondition() then
@@ -190,6 +235,8 @@ local function movePartSmoothly(part, targetCFrame, speed, stopCondition)
 
         local delta = targetPos - part.Position
         local dist = delta.Magnitude
+        if dist < best - 5 then best, bestAt = dist, tick() end
+        if tick() - bestAt > 1.5 then return false, "ket" end -- đứng yên một chỗ: có gì đó chặn
         local step = speed * dt
         local arrived = dist <= math.max(step, 0.5)
 
@@ -206,6 +253,7 @@ end
 -- Di chuyển nhân vật, tự dừng nếu nhân vật chết
 local function moveCharacter(hrp, targetCFrame, stopCondition)
     return movePartSmoothly(hrp, targetCFrame, CONFIG.PlayerMoveSpeed, function()
+        Noclip.Keep()
         local _, currentHrp = getCharacter()
         return currentHrp ~= hrp or (stopCondition ~= nil and stopCondition())
     end)
@@ -214,14 +262,22 @@ end
 -- Đi xa thì bay lên cao rồi mới sang ngang và hạ xuống: bay sát mặt nước là chìm và mất máu tới chết
 local TRAVEL_HEIGHT = 150
 local function travelTo(hrp, pos, stopCondition)
-    if flatDistance(hrp.Position, pos) > 60 then
-        local high = math.max(TRAVEL_HEIGHT, hrp.Position.Y, pos.Y + 60)
-        if not moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z), stopCondition)
-            or not moveCharacter(hrp, CFrame.new(pos.X, high, pos.Z), stopCondition) then
-            return false
+    local ok, why
+    for try = 0, 3 do
+        if flatDistance(hrp.Position, pos) > 60 then
+            -- Bị chặn thì lần sau bay cao thêm 300 studs để vượt qua
+            local high = math.max(TRAVEL_HEIGHT, hrp.Position.Y, pos.Y + 60) + (try > 0 and 300 or 0)
+            ok, why = moveCharacter(hrp, CFrame.new(hrp.Position.X, high, hrp.Position.Z), stopCondition)
+            if ok then ok, why = moveCharacter(hrp, CFrame.new(pos.X, high, pos.Z), stopCondition) end
+        else
+            ok, why = true, nil
         end
+        if ok then ok, why = moveCharacter(hrp, CFrame.new(pos), stopCondition) end
+        if ok or why ~= "ket" then break end
+        logWarn("Bị vật cản chặn khi bay, thử bay cao hơn (lần " .. (try + 1) .. ")...")
     end
-    return moveCharacter(hrp, CFrame.new(pos), stopCondition)
+    if ok then Noclip.Stop() end -- tới nơi: bật va chạm lại ngay để đứng được trên sàn
+    return ok == true
 end
 
 -- ==========================================
@@ -2396,6 +2452,7 @@ end
 
 local function cleanup()
     BoatDrive.Stop()
+    Noclip.Stop()
     if fpsConn then fpsConn:Disconnect() end
     if BoatNav.seaConn then BoatNav.seaConn:Disconnect() end
     if BoatNav.probe then BoatNav.probe:Destroy() end
@@ -2726,6 +2783,7 @@ end
 
 -- Bước tới điểm want, tối đa speed studs/giây. Đang thấp thì ưu tiên bay lên trước
 function Combat.StepTo(hrp, want, speed, dt, lookAt)
+    Noclip.Keep()
     if hrp.Position.Y < 60 and want.Y > hrp.Position.Y + 30 and flatDistance(want, hrp.Position) > 60 then
         want = Vector3.new(hrp.Position.X, want.Y, hrp.Position.Z) -- đang sát nước: bốc thẳng lên đã
     end
@@ -2739,18 +2797,45 @@ function Combat.StepTo(hrp, want, speed, dt, lookAt)
 end
 
 -- Không đánh ai mà máu thấp (đang lái, đang chờ): lượn vòng trên cao tới khi hồi máu
+-- Có con nào trong RetreatMobs còn sống ở gần không (quét tối đa 3 lần mỗi giây)
+function Combat.Danger()
+    if tick() - (Combat.dangerAt or -9) < 0.3 then return Combat.danger end
+    Combat.dangerAt, Combat.danger = tick(), false
+    local _, hrp = getCharacter()
+    if not hrp then return false end
+    for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
+        local folder = Workspace:FindFirstChild(folderName)
+        for _, m in ipairs(folder and folder:GetChildren() or {}) do
+            local name = string.gsub(string.lower(m.Name), "%s", "")
+            for _, key in ipairs(CONFIG.RetreatMobs) do
+                if string.find(name, string.gsub(string.lower(key), "%s", ""), 1, true) and Combat.Alive(m)
+                    and flatDistance(Combat.Root(m).Position, hrp.Position) < 800 then
+                    Combat.danger = true
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Máu thấp VÀ đang gặp con nguy hiểm thì mới cần bay lên hồi máu
+function Combat.NeedRetreat()
+    return Combat.LowHealth() and Combat.Danger()
+end
+
 function Combat.Recover(center)
-    if not Combat.LowHealth() then return false end
+    if not Combat.NeedRetreat() then return false end
     log("Máu dưới " .. math.floor(CONFIG.RetreatHealth * 100) .. "% -> bay lên cao lượn vòng hồi máu.")
     Combat.Unseat()
     local circle, from = {}, tick()
-    while isRunning() and Combat.LowHealth(CONFIG.ResumeHealth) and tick() - from < 120 do
+    while isRunning() and Combat.LowHealth(CONFIG.ResumeHealth) and Combat.Danger() and tick() - from < 120 do
         local dt = RunService.Heartbeat:Wait()
         local _, hrp = getCharacter()
         if not hrp then break end
         Combat.StepTo(hrp, Combat.CirclePoint(circle, center, dt), CONFIG.RetreatSpeed * 1.5, dt, center)
     end
-    log("Hồi máu xong, tiếp tục.")
+    log("Thôi bay hồi máu, tiếp tục.")
     return true
 end
 
@@ -2810,6 +2895,7 @@ function Combat.Run(pick, opts)
     local cur, retreat, quietAt, result = nil, false, nil, nil
     local hp, hitAt, level, levelAt = nil, tick(), 1, tick()
     local circle, center, retreatAt = {}, nil, 0
+    local function mayRetreat() return opts.retreat or Combat.Danger() end
 
     -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
     local conn = RunService.Heartbeat:Connect(function(dt)
@@ -2853,8 +2939,11 @@ function Combat.Run(pick, opts)
                     if health >= CONFIG.ResumeHealth or (tick() - retreatAt > 120 and health > CONFIG.RetreatHealth + 0.1) then
                         retreat, hitAt, levelAt = false, tick(), tick()
                         log("Hồi máu xong -> xuống đánh tiếp.")
+                    elseif not mayRetreat() then
+                        retreat, hitAt, levelAt = false, tick(), tick()
+                        log("Hết Terrorshark / Leviathan -> xuống đánh tiếp.")
                     end
-                elseif health < CONFIG.RetreatHealth and (cur or center) then
+                elseif health < CONFIG.RetreatHealth and (cur or center) and mayRetreat() then
                     retreat, retreatAt, circle = true, tick(), {}
                     log("Máu dưới " .. math.floor(CONFIG.RetreatHealth * 100) .. "% -> bay lên cao lượn vòng né chiêu.")
                 end
@@ -2897,7 +2986,7 @@ function Combat.Run(pick, opts)
                                 return r and r.Position
                             end, function()
                                 local _, h, me = getCharacter()
-                                return h ~= nil and me.Health / math.max(me.MaxHealth, 1) >= CONFIG.RetreatHealth
+                                return h ~= nil and (me.Health / math.max(me.MaxHealth, 1) >= CONFIG.RetreatHealth or not mayRetreat())
                                     and isRunning() and Combat.Alive(target)
                             end)
                             RunService.Heartbeat:Wait()
@@ -3032,6 +3121,7 @@ local function leviathanFight()
         heights = { base, math.max(base - 12, 10), math.max(base - 20, 8), base + 12 },
         minY = CONFIG.MinSafeWaterY,
         noDamage = 9999,
+        retreat = true, -- Leviathan: máu thấp thì luôn bay lên hồi
         stop = function() return findLeviathanHeart() ~= nil end,
     }
 end
@@ -3532,7 +3622,7 @@ function Crew.Sit(slot)
     while isRunning() and tick() < endAt do
         local dt = RunService.Heartbeat:Wait()
         local _, hrp, hum = getCharacter()
-        if not hrp or not slot.seat.Parent or Combat.LowHealth() then return false end
+        if not hrp or not slot.seat.Parent or Combat.NeedRetreat() then return false end
         if Harpoon.Inside() then
             Crew.slot = slot
             log("Đã ngồi vào " .. slot.kind .. ".")
@@ -3868,7 +3958,7 @@ function States.FIND_ISLAND()
         end,
     }, function()
         if findFrozenDimension() ~= nil then return true end
-        if SeaMobs.Near(seat.Position) or Combat.LowHealth() then
+        if SeaMobs.Near(seat.Position) or Combat.NeedRetreat() then
             metMobs = true
             return true
         end
@@ -3901,7 +3991,7 @@ function States.APPROACH_ISLAND()
         arrive = CONFIG.IslandStopDistance,
         target = getIslandPosition,
     }, function()
-        return findFrozenDimension() == nil or SeaMobs.Near(seat.Position) or Combat.LowHealth()
+        return findFrozenDimension() == nil or SeaMobs.Near(seat.Position) or Combat.NeedRetreat()
     end)
     if result ~= "arrived" then return nil end
     lastPlayerCount = -1
@@ -4177,10 +4267,14 @@ function Stopper.Create()
     button.Size = UDim2.new(0, 130, 0, 42)
     button.BackgroundColor3 = Color3.fromRGB(200, 40, 40)
     button.TextColor3 = Color3.new(1, 1, 1)
-    button.TextSize = 16
+    button.TextScaled = true
     button.Text = "DỪNG SCRIPT"
     button.Parent = gui
     pcall(function()
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+        pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 9), UDim.new(0, 9)
+        pad.Parent = button
         local corner = Instance.new("UICorner")
         corner.CornerRadius = UDim.new(0, 8)
         corner.Parent = button
