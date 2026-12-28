@@ -5922,7 +5922,7 @@ end
 local RunTyrant
 do
     -- Xả chiêu trên giao diện mobile: thử phím, chạm nút Use, rồi tín hiệu nút; cách nào ra chiêu thật thì nhớ lại
-    local TriggerSkill, SkillNote = (function()
+    local TriggerSkill, SkillNote, Skill = (function()
         local Workspace = workspace
         local StatusGui = nil
         local CombatState = {}
@@ -6125,6 +6125,88 @@ do
             return bestUseBtn, slotBtn, dedicatedRowUse
         end
 
+        -- Bản game mới dời bảng chiêu khỏi Main.Skills: dò theo chữ "Use", "[Z]", "Energy a/b" đang hiện trên màn hình
+        CombatState.ScreenUi = function()
+            local ui = CombatState.ui
+            local function Shown(n)
+                return n.Parent ~= nil and n.AbsoluteSize.X > 4 and n.AbsoluteSize.Y > 4 and IsSkillUiChainVisible(n, nil)
+            end
+            local function AnyShown(list)
+                for _, n in ipairs(list) do if Shown(n) then return true end end
+                return false
+            end
+            if ui and (AnyShown(ui.use) or os.clock() - ui.at < 4) then return ui, Shown end
+            ui = { at = os.clock(), use = {}, keys = { Z = {}, X = {}, C = {}, V = {} } }
+            CombatState.ui = ui
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            for _, n in ipairs(pg and pg:GetDescendants() or {}) do
+                if n:IsA("TextLabel") or n:IsA("TextButton") then
+                    local txt = string.lower(tostring(n.Text or "")):gsub("<[^>]*>", ""):gsub("%s+", "")
+                    if txt == "use" then
+                        table.insert(ui.use, n)
+                    elseif txt:match("^%[[zxcv]%]$") then
+                        table.insert(ui.keys[string.upper(txt:sub(2, 2))], n)
+                    elseif txt:match("^energy[%d,%.]+/") then
+                        ui.energy = n
+                    end
+                end
+            end
+            return ui, Shown
+        end
+
+        CombatState.ScreenEnergy = function()
+            local ui = CombatState.ScreenUi()
+            local n = ui.energy
+            if not n or not n.Parent then return nil end
+            local txt = string.lower(tostring(n.Text)):gsub("<[^>]*>", ""):gsub("%s+", "")
+            return tonumber(((txt:match("^energy([%d,%.]+)/") or ""):gsub("[^%d]", "")))
+        end
+
+        local FindInOldFrame = FindMobileUseButtonForSkill
+        FindMobileUseButtonForSkill = function(tool, keyStr)
+            local useBtn, slotBtn, own = FindInOldFrame(tool, keyStr)
+            if useBtn then return useBtn, slotBtn, own end
+            local ui, Shown = CombatState.ScreenUi()
+            local function Mid(n) return n.AbsolutePosition.Y + n.AbsoluteSize.Y / 2 end
+            local function Button(n)
+                if n:IsA("GuiButton") then return n end
+                -- Bỏ qua nút bao cả bảng, bấm vào giữa nó sẽ lệch hàng
+                local b = n:FindFirstAncestorWhichIsA("GuiButton")
+                return b and b.AbsoluteSize.Y <= n.AbsoluteSize.Y * 2.5 and b or n
+            end
+            local key
+            for _, n in ipairs(ui.keys[keyStr] or {}) do
+                if Shown(n) then key = n break end
+            end
+            if not key then return nil, slotBtn, false end
+            -- Nút Use nằm cùng hàng với chữ [Z]/[X]/[C]
+            local best, bestD = nil, math.huge
+            for _, n in ipairs(ui.use) do
+                if Shown(n) then
+                    local d = math.abs(Mid(n) - Mid(key))
+                    if d < bestD then best, bestD = n, d end
+                end
+            end
+            return best and Button(best) or nil, slotBtn or Button(key), best ~= nil
+        end
+
+        -- Dấu hiệu chiêu đã ra, không phụ thuộc bảng chiêu cũ
+        CombatState.MarkCast = function()
+            local ch = LocalPlayer.Character
+            local busy = ch and ch:FindFirstChild("Busy")
+            CombatState.mark = { energy = CombatState.ScreenEnergy(), busy = busy ~= nil and busy.Value == true }
+        end
+        CombatState.CastSeen = function()
+            local mark = CombatState.mark
+            if not mark then return false end
+            if CombatState.Evidence and CombatState.Evidence() then return true end
+            local now = mark.energy and CombatState.ScreenEnergy()
+            if now and now < mark.energy then return true end
+            local ch = LocalPlayer.Character
+            local busy = ch and ch:FindFirstChild("Busy")
+            return busy ~= nil and busy.Value == true and not mark.busy
+        end
+
         local KEYCODE_BY_STR = {
             ["Z"] = Enum.KeyCode.Z,
             ["X"] = Enum.KeyCode.X,
@@ -6306,6 +6388,7 @@ do
         end
 
         local function HasMobileSkillConsumedOrStarted(tool, keyStr, energyBefore)
+            if CombatState.CastSeen() then return true end
             if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
                 return true
             end
@@ -6645,7 +6728,10 @@ do
         CombatState.TapUse = function(tool, keyStr, _, onStep, aim)
             local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
             local btn = useBtn or slotBtn
-            if not btn then return false end
+            local cam = Workspace.CurrentCamera
+            -- Không dò ra nút: chạm theo tỉ lệ vị trí nút Use trên màn hình
+            local rowY = ({ Z = 0.812, X = 0.885, C = 0.959 })[keyStr]
+            if not btn and not (cam and rowY) then return false end
             local ch = LocalPlayer.Character
             local en = ch and ch:FindFirstChild("Energy")
             local before = en and tonumber(en.Value) or nil
@@ -6653,12 +6739,13 @@ do
             local function Tap(kind, x, y)
                 if kind == "touch" then
                     VirtualInputManager:SendTouchEvent(9, 0, x, y)
-                    task.wait(0.06)
+                    -- Giữ ít nhất 3 khung hình để máy FPS thấp vẫn nhận
+                    task.wait(0.06) task.wait() task.wait()
                     VirtualInputManager:SendTouchEvent(9, 2, x, y)
                 else
                     VirtualInputManager:SendMouseMoveEvent(x, y, game)
                     VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-                    task.wait(0.06)
+                    task.wait(0.06) task.wait() task.wait()
                     VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
                 end
             end
@@ -6675,12 +6762,13 @@ do
             local styles = CombatState.tapStyle and { CombatState.tapStyle }
                 or { { "touch", 1 }, { "touch", 0 }, { "mouse", 1 }, { "mouse", 0 } }
             for _, st in ipairs(styles) do
-                local x = math.floor(btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2)
-                local y = math.floor(btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 + inset * st[2])
+                local x = btn and btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2 or cam.ViewportSize.X * 0.779
+                local y = btn and btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 or cam.ViewportSize.Y * rowY - inset
+                x, y = math.floor(x), math.floor(y + inset * st[2])
                 pcall(Tap, st[1], x, y)
-                WaitFor(0.25, function() return Fired() or IsMobileUseButtonArmed(btn) end)
-                if not Fired() and IsMobileUseButtonArmed(btn) then
-                    -- Nút đã sáng vàng: chạm vào mục tiêu để bắn
+                WaitFor(0.25, function() return Fired() or (btn ~= nil and IsMobileUseButtonArmed(btn)) end)
+                if not Fired() then
+                    -- Chiêu cần ngắm: chạm vào mục tiêu để bắn
                     local ax, ay = Compute3DAimViewportXY(tool, aim)
                     pcall(Tap, st[1], ax, ay)
                     WaitFor(0.3, Fired)
@@ -6703,8 +6791,9 @@ do
             local root = main and main:FindFirstChild("Skills")
             local frame = CombatState.SkillFrame(root, tool.Name)
             local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
-            return string.format("%s [%s] | khung %s | Use %s | cách %s%s", tool.Name, keyStr,
-                frame and frame.Name or "KHÔNG", useBtn and useBtn.ClassName or slotBtn and "chỉ có ô" or "KHÔNG",
+            local spot = useBtn and string.format("%s(%d,%d)", useBtn.ClassName, useBtn.AbsolutePosition.X, useBtn.AbsolutePosition.Y)
+            return string.format("%s [%s] | khung %s | NL %s | Use %s | cách %s%s", tool.Name, keyStr,
+                frame and frame.Name or "mới", tostring(CombatState.ScreenEnergy()), spot or slotBtn and "chỉ có ô" or "KHÔNG",
                 CombatState.skillWay or "chưa có", CombatState.tapStyle and ("/" .. CombatState.tapStyle[1] .. CombatState.tapStyle[2]) or "")
         end
 
@@ -6714,6 +6803,7 @@ do
             local ch = LocalPlayer.Character
             local en = ch and ch:FindFirstChild("Energy")
             local before = en and tonumber(en.Value) or nil
+            CombatState.MarkCast()
             local good = CombatState.skillWay
             local list = good and (CombatState.skillMiss or 0) < 3 and { good } or ways
             for _, way in ipairs(list) do
@@ -6743,7 +6833,7 @@ do
             return false
         end
 
-        return TriggerMobileUseSkillButton, CombatState.Note
+        return TriggerMobileUseSkillButton, CombatState.Note, CombatState
     end)()
 
     local T = {
@@ -6961,7 +7051,9 @@ do
     end
 
     -- Đứng sát chum phía trong sân, quay mặt vào chum, xả 1 chiêu đã hồi. true = chiêu ra thật
-    function T.HitSpot(at)
+    function T.HitSpot(at, jar)
+        -- Chum vỡ ngay sau khi bấm cũng là bằng chứng chiêu đã ra
+        Skill.Evidence = jar and function() return not T.Intact(jar) end or nil
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then return false end
@@ -7040,7 +7132,7 @@ do
                     if (root.Position - best.at).Magnitude > 14 then T.FlyTo(best.at + Vector3.new(0, 5, 0)) end
                     local by, shots = os.clock() + 14, 0
                     while os.clock() < by and shots < 4 and T.Intact(best.obj) and not T.Boss() and not T.Stop() do
-                        local hit = T.HitSpot(best.at)
+                        local hit = T.HitSpot(best.at, best.obj)
                         T.Say(string.format("Đập chum gọi boss (còn %d, đã vỡ %d)...\n%s", #jars, broke, T.note or ""))
                         if hit then
                             shots = shots + 1
