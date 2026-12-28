@@ -40,6 +40,16 @@ local DefaultSettings = {
     ["Roll Fruit For Raid"] = true,
     ["Allow Beli Raid Chip"] = false,
     ["Raid Timeout"] = 900,
+    ["Team Fist"] = {
+        ["Enabled"] = true,
+        ["Group"] = "default",
+        ["Max Players"] = 12,
+        ["Min Gather"] = 15,
+        ["Gather Timeout"] = 240,
+        ["Arena Timeout"] = 120,
+        ["Damage Share"] = 10,
+        ["Safe Position"] = Vector3.new(-380, 73, 298),
+    },
 }
 
 getgenv().Settings = getgenv().Settings or {}
@@ -97,6 +107,12 @@ if getgenv().WARCLOADER then
     return
 end
 getgenv().WARCLOADER = true
+-- Mỗi lần execute có một token riêng; vòng lặp của lần chạy cũ thấy token đổi thì tự dừng
+local RunToken = {}
+getgenv().__SanguineRunToken = RunToken
+local function IsCurrentRun()
+    return getgenv().__SanguineRunToken == RunToken
+end
 task.delay(10, function()
     getgenv().WARCLOADER = nil
 end)
@@ -289,30 +305,6 @@ if TeamPlayer.Team == nil then
 	task.wait(1)
 end
 
-task.spawn(function()
-    xpcall(function()
-        if not LocalPlayer.Team then
-            if LocalPlayer.PlayerGui:FindFirstChild("LoadingScreen") then
-                repeat task.wait(1) until not LocalPlayer.PlayerGui:FindFirstChild("LoadingScreen")
-            end
-            xpcall(function()
-                COMMF_:InvokeServer("SetTeam", "Marines")
-            end, function()
-                local mainGui = LocalPlayer.PlayerGui:FindFirstChild("Main") or LocalPlayer.PlayerGui:FindFirstChild("Main (minimal)")
-                if mainGui and mainGui:FindFirstChild("ChooseTeam") then
-                    local choose = mainGui.ChooseTeam.Container:FindFirstChild("Marines")
-                    if choose then
-                        firesignal(choose)
-                    end
-                end
-            end)
-            task.wait(2)
-        end
-    end, function(err)
-        warn("Auto Team Error:", err)
-    end)
-end)
-
 LocalPlayer.CharacterAdded:Connect(function(char)
     Character = char
     Humanoid = char:WaitForChild("Humanoid")
@@ -376,7 +368,7 @@ label.TextSize = 48
 label.TextColor3 = Color3.fromRGB(255, 255, 255)
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if not gameProcessed and input.KeyCode == Enum.KeyCode.F4 then
+    if IsCurrentRun() and not gameProcessed and input.KeyCode == Enum.KeyCode.F4 then
         Black.Visible = not Black.Visible
         RunService:Set3dRenderingEnabled(not Black.Visible)
         StarterGui:SetCore("SendNotification", {
@@ -387,7 +379,6 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
     end
 end)
 
-local lastText = ""
 local function SetText(...)
     local args = {...}
     local newText = ""
@@ -395,7 +386,6 @@ local function SetText(...)
         newText = newText .. tostring(v) .. " "
     end
     label.Text = newText
-    lastText = newText
 end
 
 local SEA_PLACE_IDS = {
@@ -657,6 +647,7 @@ local MATERIAL_FALLBACK_IDS = {
 
 local MaterialIdCache = {}
 local MaterialHighWater = {}
+local MaterialDropSince = {}
 local LeviHeartSeen = false
 
 local function ResolveMaterialId(itemName)
@@ -709,7 +700,17 @@ local function CheckMaterial(itemName)
     local previous = tonumber(MaterialHighWater[itemName]) or 0
 
     if known then
-        MaterialHighWater[itemName] = math.max(previous, count)
+        if count >= previous then
+            MaterialHighWater[itemName] = count
+            MaterialDropSince[itemName] = nil
+        else
+            -- Số lượng giảm: chờ 5s để loại trừ đọc nhầm, sau đó nhận số thật
+            MaterialDropSince[itemName] = MaterialDropSince[itemName] or os.clock()
+            if os.clock() - MaterialDropSince[itemName] >= 5 then
+                MaterialHighWater[itemName] = count
+                MaterialDropSince[itemName] = nil
+            end
+        end
     elseif previous > 0 then
         return previous
     end
@@ -1301,7 +1302,13 @@ do
         return isChestTweening or isChestTouching
     end
 
-    RunService.Stepped:Connect(function()
+    local noclipChar, noclipParts, noclipAt = nil, {}, 0
+    local noclipConn
+    noclipConn = RunService.Stepped:Connect(function()
+        if not IsCurrentRun() then
+            noclipConn:Disconnect()
+            return
+        end
         if getgenv().SanguineEnabled == false and not getgenv().__SanguineForceTween then
             return
         end
@@ -1312,8 +1319,18 @@ do
         if not char then
             return
         end
-        for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and part.CanCollide then
+        -- Chỉ liệt kê lại các part mỗi 0.5s thay vì mỗi frame
+        if noclipChar ~= char or os.clock() - noclipAt >= 0.5 then
+            noclipChar, noclipAt = char, os.clock()
+            noclipParts = {}
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    table.insert(noclipParts, part)
+                end
+            end
+        end
+        for _, part in ipairs(noclipParts) do
+            if part.CanCollide then
                 part.CanCollide = false
             end
         end
@@ -1820,7 +1837,13 @@ do
         end
     end
 
+    local cachedAnchors, cachedAnchorsAt, cachedAnchorsRoot = nil, 0, nil
     local function BuildRemoteScanAnchors(rootPos)
+        if cachedAnchors
+            and os.clock() - cachedAnchorsAt < 4
+            and IsSameDimensionZone(cachedAnchorsRoot, rootPos) then
+            return cachedAnchors
+        end
         local seaIdx = DetectEffectiveSea()
         local anchors = {}
         local seenPoints = {}
@@ -1924,6 +1947,7 @@ do
             end
         end
 
+        cachedAnchors, cachedAnchorsAt, cachedAnchorsRoot = anchors, os.clock(), rootPos
         return anchors
     end
 
@@ -2148,6 +2172,7 @@ do
 
             for idx, item in ipairs(queue) do
                 if getgenv().SanguineEnabled == false
+                    or getgenv().__SanguineTeamInterrupt
                     or getgenv().__SanguineManualDarkArena
                     or getgenv().__SanguineManualJobJoin
                     or CheckTool("Fist of Darkness")
@@ -2484,6 +2509,7 @@ do
         local abortReason = nil
         local preStreamed500 = false
         local preStreamed200 = false
+        local lastRebindAt = 0
 
         isChestTweening = not arrived
         isChestTouching = arrived
@@ -2608,7 +2634,8 @@ do
                     task.spawn(RequestStreamAt, chestPos, 0.75)
                 end
 
-                if curDist <= 300 and (not isConfirmed or not chestObj or not chestObj.Parent) then
+                if curDist <= 300 and os.clock() - lastRebindAt >= 0.2 and (not isConfirmed or not chestObj or not chestObj.Parent) then
+                    lastRebindAt = os.clock()
                     TryRebindLiveChest()
                 end
 
@@ -2653,7 +2680,7 @@ do
                     task.wait(0.35)
                     return "RUBBERBAND"
                 end
-            until arrived or IsDied(Character) or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin or tick() - started >= timeout
+            until arrived or getgenv().__SanguineTeamInterrupt or IsDied(Character) or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin or tick() - started >= timeout
         end
 
         if abortReason == "EMPTY_STREAMED" then
@@ -2663,7 +2690,7 @@ do
             return "EMPTY_STREAMED"
         end
 
-        if IsDied(Character) or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin then
+        if getgenv().__SanguineTeamInterrupt or IsDied(Character) or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin then
             DisconnectChestLoopOnly()
             return false
         end
@@ -3388,12 +3415,12 @@ local function APIorHOP(x, c)
             return true
         end
     end
-    return HopServer(8, nil, tostring(x or "Hop"))
+    return HopServer(nil, nil, tostring(x or "Hop"))
 end
 
 local lastKenCall = tick()
 local lastCombatBusoAt = 0
-local function KillMonster(x)
+local function KillMonster(x, preferred)
     xpcall(function()
         local targetLower = tostring(x or ""):lower()
         if targetLower == "" then return end
@@ -3405,7 +3432,11 @@ local function KillMonster(x)
 
         local enemiesFolder = workspace:FindFirstChild("Enemies")
         if enemiesFolder then
-            for _, v in ipairs(enemiesFolder:GetChildren()) do
+            local candidates = enemiesFolder:GetChildren()
+            if preferred and preferred.Parent == enemiesFolder then
+                table.insert(candidates, 1, preferred)
+            end
+            for _, v in ipairs(candidates) do
                 local vhrp = v:FindFirstChild("HumanoidRootPart")
                 if not IsDied(v, false) and vhrp and (v.Name == x or v.Name:lower():find(targetLower, 1, true)) then
                     local isDarkbeard = v.Name:lower():find("darkbeard", 1, true) ~= nil
@@ -3507,7 +3538,9 @@ local function FarmBeli()
     local midairDiverts = 0
     local fullSweepAttempts = 0
 
-    while getgenv().SanguineEnabled ~= false
+    while IsCurrentRun()
+        and not getgenv().__SanguineTeamInterrupt
+        and getgenv().SanguineEnabled ~= false
         and not getgenv().__SanguineManualDarkArena
         and not getgenv().__SanguineManualJobJoin
         and all < maxChests
@@ -3602,6 +3635,10 @@ local function FarmBeli()
         task.wait(0.03)
     end
 
+    if not IsCurrentRun() or getgenv().__SanguineTeamInterrupt then
+        CancelChestTween()
+        return
+    end
     getgenv().__SanguineChestFarmActive = false
     CancelChestTween()
     if not CheckTool("Fist of Darkness")
@@ -3616,7 +3653,7 @@ local function FarmBeli()
         end
         local URL = getgenv().Settings.URL_API
         if not URL or URL == "" then
-            HopServer(8, nil, "ChestFarm")
+            HopServer(nil, nil, "ChestFarm")
         else
             APIorHOP("Darkbeard", "BREAK")
         end
@@ -3879,7 +3916,7 @@ do
                                 and not matchedContainers[d]
                                 and IsGuiChainVisible(d, playerGui) then
                                 matchedContainers[d] = true
-                            elseif (d:IsA("TextLabel") or d:IsA("TextButton")) and IsTextLabelReadable(d, playerGui) then
+                            elseif d:IsA("TextLabel") or d:IsA("TextButton") then
                                 local txt = ReadLabelCleanText(d)
                                 if txt ~= "" then
                                     local low = txt:lower()
@@ -3889,7 +3926,7 @@ do
                                         or (low:find("%(%d+%s*/%s*%d+%)") ~= nil and not low:find("^mastery"))
                                     local isQuestHeader = (low == "quest" or low == "nhiệm vụ" or low == "reward:" or low == "phần thưởng:")
 
-                                    if isObjectiveLine or isQuestHeader then
+                                    if (isObjectiveLine or isQuestHeader) and IsTextLabelReadable(d, playerGui) then
                                         local cluster = AscendQuestClusterRoot(d, playerGui)
                                         if cluster and not matchedContainers[cluster] then
                                             matchedContainers[cluster] = true
@@ -4467,13 +4504,20 @@ local function MoveToShafi()
         Tween(false)
         Tween(targetCFrame)
 
-        local timeout = math.max(distance / (tonumber(getgenv().Settings["Tween Speed"]) or 350) + 15, 20)
+        local timeout = math.max(distance / GetSafeFlightSpeed(distance, getgenv().Settings["Tween Speed"]) + 15, 20)
         local started = tick()
         local lastRefresh = 0
         local activeTarget = targetCFrame
 
         while tick() - started < timeout do
             task.wait(0.15)
+
+            if not IsCurrentRun()
+                or getgenv().SanguineEnabled == false
+                or getgenv().__SanguineManualDarkArena
+                or getgenv().__SanguineManualJobJoin then
+                return false, "WAITING"
+            end
 
             if not CheckSea(3) then
                 Tween(false)
@@ -4782,7 +4826,7 @@ local function FarmBoneForBeli(mats, targetBeli)
         local humanoid = target:FindFirstChildOfClass("Humanoid")
         local percent = humanoid and humanoid.MaxHealth > 0 and math.floor(humanoid.Health / humanoid.MaxHealth * 100) or 0
         SetText("FARM BELI - FARM BONE\nTarget: " .. target.Name .. " | Health: " .. tostring(percent) .. "%\nBeli: " .. tostring(mats.beli or 0) .. "/" .. tostring(targetBeli))
-        KillMonster(target.Name)
+        KillMonster(target.Name, target)
         return
     end
 
@@ -5511,7 +5555,6 @@ local function PrepareRaidChip(mats)
     local deadline = os.clock() + 6
     repeat
         task.wait(0.15)
-        ScanInventory(true)
         if HasRaidChip() then
             return true
         end
@@ -5693,7 +5736,7 @@ local function RunActiveRaid(mats)
                 ResourceMoveTarget = nil
             end
             SetText("FRUIT RAID - ĐANG FARM FRAGMENT\nTarget: " .. enemy.Name .. "\n" .. FormatStatus(mats))
-            KillMonster(enemy.Name)
+            KillMonster(enemy.Name, enemy)
         elseif island then
             SetText("FRUIT RAID - ĐANG FARM FRAGMENT\nĐang sang " .. island.Name .. "\n" .. FormatStatus(mats))
             MoveResourceTo(island.CFrame * CFrame.new(0, 100, 0), 70)
@@ -5750,7 +5793,7 @@ local function StartRaidWithChip(mats)
     activator, part = FindRaidActivator()
     if not activator then
         pcall(function()
-            workspace:RequestStreamAroundAsync(RAID_SUMMON_POSITION, 2)
+            LocalPlayer:RequestStreamAroundAsync(RAID_SUMMON_POSITION, 2)
         end)
         SetText("THIẾU FRAGMENT - FRUIT RAID\nĐang tải nút Raid trong Boat Castle\n" .. FormatStatus(mats))
         return false
@@ -6126,7 +6169,7 @@ task.spawn(function()
                             SetMiniStatus("Đang đánh Darkbeard (" .. tostring(hpPct) .. "%)", Color3.fromRGB(120, 235, 140))
                             SetText("TP DARK ARENA -> KILLING DARKBEARD\nHealth: " .. tostring(hpPct) .. "%")
                             if liveBoss then
-                                KillMonster(liveBoss.Name)
+                                KillMonster(liveBoss.Name, liveBoss)
                             else
                                 getgenv().__SanguineForceTween = true
                                 Tween(arenaCF * CFrame.new(0, 22, 0))
@@ -6581,6 +6624,7 @@ do
         ZoneRadius = 1500,
         Hopping = false,
         LastHopAt = 0,
+        BuyRejects = 0,
     }
 
     local function HasProtectedItemBeforeHop()
@@ -6619,15 +6663,438 @@ do
         return nil, nil
     end
 
+    -- ===== PHỐI HỢP NHÓM: FIST OF DARKNESS =====
+    -- Mỗi acc chỉ ghi file trạng thái của chính nó trong thư mục chung, nên không ghi đè lẫn nhau
+    local Team = {
+        Records = {}, Role = nil, Event = nil,
+        Hold = false, HoldSince = nil, HoldLastSeen = -math.huge,
+        Phase = "gather", GatherSince = nil, GoAt = nil, Summon = false, GiveUpUntil = 0,
+        AtArena = false, Joining = nil, JoiningAt = nil, JoinTries = 0, NextTry = 0, BlockedUntil = 0,
+        ProtectedAt = -math.huge, Protected = false,
+        Dmg = 0, Done = false, Skip = {}, WatchId = nil, WatchDmg = 0, WatchAt = 0,
+        Fought = false, FoughtKey = nil, BossGoneAt = nil, HopTries = 0,
+        FRESH = 20, MISSING = 75, JOIN_WINDOW = 120,
+    }
+    getgenv().__SanguineTeamInterrupt = false
+
+    function Team.Cfg(key, default)
+        local cfg = getgenv().Settings["Team Fist"]
+        local v = type(cfg) == "table" and cfg[key]
+        if v == nil or type(cfg) ~= "table" then return default end
+        return v
+    end
+
+    function Team.Supported()
+        return Team.Cfg("Enabled", true) == true
+            and type(readfile) == "function" and type(writefile) == "function"
+            and type(listfiles) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
+    end
+
+    Team.Me = tostring(LocalPlayer.UserId)
+    Team.Job = tostring(game.JobId)
+    Team.Folder = "sanguine_team_" .. (tostring(Team.Cfg("Group", "default")):gsub("[^%w_%-]", ""))
+
+    function Team.Cap()
+        return math.min(tonumber(Players.MaxPlayers) or 12, tonumber(Team.Cfg("Max Players", 12)) or 12)
+    end
+
+    function Team.ReadAll()
+        local ok, files = pcall(listfiles, Team.Folder)
+        if not ok or type(files) ~= "table" then return end
+        for _, path in ipairs(files) do
+            local id = tostring(path):match("([^/\\]+)%.json$")
+            if id and id ~= Team.Me then
+                -- Đọc trúng lúc acc khác đang ghi thì giữ bản đọc được gần nhất
+                local readOk, rec = pcall(function()
+                    return HttpService:JSONDecode(readfile(Team.Folder .. "/" .. id .. ".json"))
+                end)
+                if readOk and type(rec) == "table" and tonumber(rec.t) then
+                    Team.Records[id] = rec
+                end
+            end
+        end
+    end
+
+    function Team.Publish()
+        local ids = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            table.insert(ids, tostring(p.UserId))
+        end
+        local rec = {
+            id = Team.Me, job = Team.Job, t = os.time(),
+            enabled = Team.Enabled, eligible = Team.Eligible, need = Team.Need,
+            alive = not IsDied(LocalPlayer.Character),
+            hold = Team.Hold, holdSince = Team.HoldSince, phase = Team.Phase,
+            ids = ids, cap = Team.Cap(), arena = Team.AtArena,
+            dmg = Team.Dmg, done = Team.Done,
+            joining = Team.Joining, joiningAt = Team.JoiningAt,
+            blocked = os.clock() < Team.BlockedUntil,
+        }
+        Team.Records[Team.Me] = rec
+        pcall(function()
+            if not isfolder(Team.Folder) then makefolder(Team.Folder) end
+            writefile(Team.Folder .. "/" .. Team.Me .. ".json", HttpService:JSONEncode(rec))
+        end)
+    end
+
+    function Team.PickEvent()
+        local best = nil
+        for id, rec in pairs(Team.Records) do
+            if rec.hold and rec.holdSince and os.time() - rec.t <= Team.FRESH then
+                if not best or rec.holdSince < best.holdSince
+                    or (rec.holdSince == best.holdSince and tostring(id) < tostring(best.id)) then
+                    best = rec
+                end
+            end
+        end
+        return best
+    end
+
+    -- Acc chưa ở trong server sự kiện, xếp hạng: đang vào > UserId (chỉ acc còn thiếu Dark Fragment)
+    function Team.Candidates(event, maxAge)
+        local inside, list, now = {}, {}, os.time()
+        for _, id in ipairs(event.ids or {}) do inside[tostring(id)] = true end
+        for id, rec in pairs(Team.Records) do
+            if rec.job ~= event.job and not inside[id] and rec.enabled and rec.need and not rec.hold and not rec.blocked then
+                local joining = rec.joining == event.job and now - (rec.joiningAt or 0) <= Team.JOIN_WINDOW
+                if joining or (rec.eligible and now - rec.t <= maxAge) then
+                    table.insert(list, { id = id, joining = joining })
+                end
+            end
+        end
+        table.sort(list, function(a, b)
+            if a.joining ~= b.joining then return a.joining end
+            return a.id < b.id
+        end)
+        return list
+    end
+
+    function Team.ReadyToGo(event)
+        local elapsed = os.clock() - Team.GatherSince
+        if elapsed >= (tonumber(Team.Cfg("Gather Timeout", 240)) or 240) then return true end
+        if elapsed < (tonumber(Team.Cfg("Min Gather", 15)) or 15) then return false end
+
+        local present, now = {}, os.time()
+        for _, p in ipairs(Players:GetPlayers()) do present[tostring(p.UserId)] = true end
+        for id, rec in pairs(Team.Records) do
+            if id ~= Team.Me and present[id] then
+                -- Có mặt nhưng script chưa báo về server này = chưa load xong
+                if rec.job ~= Team.Job then
+                    if rec.joining == Team.Job and now - (rec.joiningAt or 0) <= Team.JOIN_WINDOW then return false end
+                elseif rec.enabled and rec.need and now - rec.t <= Team.FRESH and not rec.alive then
+                    return false
+                end
+            end
+        end
+        if #event.ids >= event.cap then return true end
+        return #Team.Candidates(event, Team.MISSING) == 0
+    end
+
+    function Team.EveryoneAtArena()
+        for id, rec in pairs(Team.Records) do
+            if id ~= Team.Me and rec.job == Team.Job and rec.enabled and rec.need
+                and os.time() - rec.t <= Team.FRESH and not rec.arena then
+                return false
+            end
+        end
+        return true
+    end
+
+    function Team.Tick()
+        local busy = CachedSanguineOwned or ReadyForSanguineLocked
+            or IsRaidTimerVisible() or RaidState.Starting or RaidState.Active
+        Team.Enabled = getgenv().SanguineEnabled ~= false
+            and not getgenv().__SanguineManualDarkArena and not busy
+        if os.clock() - Team.ProtectedAt >= 6 then
+            Team.ProtectedAt = os.clock()
+            Team.Protected = HasProtectedItemBeforeHop()
+        end
+        Team.Need = CheckMaterial("Dark Fragment") < 2
+        Team.Eligible = Team.Enabled and Team.Need and not Team.Protected
+
+        local bossAlive = CheckMonster("Darkbeard") ~= false
+        local waitingBoss = os.clock() < (tonumber(getgenv().__SanguineDarkbeardWaitUntil) or 0)
+        if Team.Enabled and os.clock() >= Team.GiveUpUntil
+            and (CheckTool("Fist of Darkness") or (Team.Hold and Team.Phase == "go" and (bossAlive or waitingBoss))) then
+            Team.HoldLastSeen = os.clock()
+            if not Team.Hold then
+                Team.Hold, Team.HoldSince = true, os.time()
+                Team.Phase, Team.GatherSince, Team.GoAt, Team.Summon = "gather", nil, nil, false
+            end
+        elseif Team.Hold and (not Team.Enabled or os.clock() - Team.HoldLastSeen >= 4) then
+            Team.Hold, Team.HoldSince = false, nil
+        end
+
+        if Team.Joining and Team.Joining == Team.Job then Team.Joining = nil end
+        Team.ReadAll()
+        Team.Publish()
+
+        local event = Team.PickEvent()
+        Team.Event = event
+        local role = nil
+        if event and Team.Enabled then
+            if event.id == Team.Me then
+                role = "holder"
+                Team.GatherSince = Team.GatherSince or os.clock()
+                if Team.Phase == "gather" and Team.ReadyToGo(event) then
+                    Team.Phase, Team.GoAt = "go", os.clock()
+                    Team.Publish()
+                elseif Team.Phase == "go" then
+                    if not Team.Summon and (Team.EveryoneAtArena()
+                        and os.clock() - Team.GoAt >= 6
+                        or os.clock() - Team.GoAt >= (tonumber(Team.Cfg("Arena Timeout", 120)) or 120)) then
+                        Team.Summon = true
+                    end
+                    -- Bệ không nhận Fist quá lâu: trả các acc khác về farm
+                    if not bossAlive and os.clock() - Team.GoAt >= 420 then
+                        Team.GiveUpUntil = os.clock() + 600
+                    end
+                end
+            elseif Team.Hold and event.job ~= Team.Job then
+                role = "queue"
+            elseif event.job == Team.Job and (Team.Need or Team.Hold) then
+                role = "member"
+            elseif Team.Eligible and event.phase == "gather" and os.clock() >= Team.BlockedUntil then
+                local free = event.cap - #event.ids
+                for rank, c in ipairs(Team.Candidates(event, Team.FRESH)) do
+                    if rank > free then break end
+                    if c.id == Team.Me then role = "join" break end
+                end
+            end
+        end
+        if role ~= "join" and Team.Joining then
+            Team.Joining, Team.JoiningAt = nil, nil
+        end
+        if role == nil or role == "join" or role == "queue" then Team.AtArena = false end
+        Team.Role = role
+        getgenv().__SanguineTeamInterrupt = role ~= nil
+    end
+
+    function Team.HoldPosition(cf)
+        local root = HumanoidRootPart
+        if not root then return math.huge end
+        getgenv().__SanguineCombatHoverUntil = os.clock() + 1.0
+        Tween(cf)
+        SetFlightStabilizer(root, true)
+        return (root.Position - cf.Position).Magnitude
+    end
+
+    function Team.WaitSpot()
+        local angle = math.rad((tonumber(Team.Me) or 0) % 12 * 30)
+        return CFrame.new(3777.08203 + math.cos(angle) * 14, 70, -3498.81909 + math.sin(angle) * 14)
+    end
+
+    function Team.LiveBoss()
+        local enemies = workspace:FindFirstChild("Enemies")
+        for _, m in ipairs(enemies and enemies:GetChildren() or {}) do
+            if m:IsA("Model") and not IsDied(m, false) and m.Name:lower():find("darkbeard", 1, true) then
+                return m, m:FindFirstChildOfClass("Humanoid")
+            end
+        end
+        return nil, nil
+    end
+
+    -- Trả về id acc đang tới lượt; nil = mọi acc đã đủ phần, tất cả cùng đánh nốt
+    function Team.Turn()
+        local list = {}
+        for id, rec in pairs(Team.Records) do
+            if rec.job == Team.Job and rec.enabled and rec.need and not rec.done and not Team.Skip[id]
+                and os.time() - rec.t <= Team.FRESH then
+                table.insert(list, rec)
+            end
+        end
+        table.sort(list, function(a, b)
+            if (a.alive == true) ~= (b.alive == true) then return a.alive == true end
+            return a.id < b.id
+        end)
+        local cur = list[1]
+        if not cur then return nil end
+        local dmg = tonumber(cur.dmg) or 0
+        if Team.WatchId ~= cur.id or dmg ~= Team.WatchDmg then
+            Team.WatchId, Team.WatchDmg, Team.WatchAt = cur.id, dmg, os.clock()
+        elseif os.clock() - Team.WatchAt >= 15 then
+            -- Tới lượt mà 15s không gây được sát thương thì bỏ qua để không kẹt cả nhóm
+            Team.Skip[cur.id] = true
+            return Team.Turn()
+        end
+        return cur.id
+    end
+
+    function Team.Fight()
+        local share = tonumber(Team.Cfg("Damage Share", 10)) or 10
+        local turn = Team.Turn()
+        local boss = Team.LiveBoss()
+        if not boss or (turn and turn ~= Team.Me) then
+            Team.HoldPosition(Team.WaitSpot())
+            SetText(string.format("TEAM FIST | Darkbeard\n%s | Đã đánh: %.1f%%/%d%%",
+                not boss and "Đang chờ boss tải" or Team.Done and "Đã đủ phần, nhường acc khác" or "Đang chờ tới lượt",
+                Team.Dmg, share))
+            return
+        end
+
+        -- Chờ sát thương của acc trước hết hẳn rồi mới bắt đầu tính phần của mình
+        local settleUntil = turn and os.clock() + 0.6 or 0
+        local lastHp, recheckAt = nil, os.clock() + 0.5
+        repeat
+            task.wait(0.05)
+            local model, hum = Team.LiveBoss()
+            if not model or not hum then break end
+            if turn then
+                if lastHp and hum.Health < lastHp and os.clock() >= settleUntil then
+                    Team.Dmg = Team.Dmg + (lastHp - hum.Health) / math.max(hum.MaxHealth, 1) * 100
+                end
+                lastHp = hum.Health
+                if Team.Dmg >= share then
+                    Team.Done = true
+                    Team.Publish()
+                    break
+                end
+            end
+            if os.clock() >= settleUntil then
+                KillMonster(model.Name, model)
+            else
+                Team.HoldPosition(Team.WaitSpot())
+            end
+            SetText(string.format("TEAM FIST | Darkbeard: %d%%\n%s | Đã đánh: %.1f%%/%d%%",
+                math.floor(hum.Health / math.max(hum.MaxHealth, 1) * 100),
+                turn and "Tới lượt acc này" or "Mọi acc đã đủ phần, cùng đánh nốt", Team.Dmg, share))
+            if os.clock() >= recheckAt then
+                recheckAt = os.clock() + 0.5
+                if Team.Turn() ~= turn then break end
+            end
+        until not IsCurrentRun() or not Team.Role or IsDied(LocalPlayer.Character)
+            or getgenv().SanguineEnabled == false
+            or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin
+    end
+
+    -- Sau khi boss chết: đủ 2 Dark Fragment thì farm nguyên liệu khác, chưa đủ thì hop để nhặt chest
+    function Team.AfterBoss(bossAlive)
+        if bossAlive then
+            Team.BossGoneAt = nil
+            return false
+        end
+        Team.BossGoneAt = Team.BossGoneAt or os.clock()
+        local goneFor = os.clock() - Team.BossGoneAt
+        if goneFor >= 3 then
+            Team.Dmg, Team.Done, Team.Skip = 0, false, {}
+        end
+        if not Team.Fought then return false end
+
+        local event = Team.Event
+        local nextEvent = Team.Role and event and (event.id .. "_" .. tostring(event.holdSince)) ~= Team.FoughtKey
+        if CheckTool("Fist of Darkness") or (nextEvent and goneFor >= 3) then
+            Team.Fought = false
+            return false
+        end
+        Tween(false)
+        if goneFor < 8 then
+            SetText("TEAM FIST\nBoss đã chết, chờ nhận thưởng...")
+            return true
+        end
+        if CheckMaterial("Dark Fragment") >= 2 or Team.HopTries >= 3 then
+            Team.Fought, Team.HopTries = false, 0
+            return false
+        end
+        Team.HopTries = Team.HopTries + 1
+        HopServer(nil, nil, "Boss xong, tìm chest")
+        return true
+    end
+
+    -- true = nhóm đã xử lý lượt này | "FIGHT" = chạy nhánh Dark Fragment có sẵn | nil = farm bình thường
+    function Team.Step()
+        local bossAlive = CheckMonster("Darkbeard") ~= false
+        if Team.AfterBoss(bossAlive) then return true end
+        local role, event = Team.Role, Team.Event
+        if not role or not event then return nil end
+        MaterialFarmState.Active = false
+        MaterialFarmState.ZonePos = nil
+        getgenv().__SanguineChestFarmActive = false
+
+        if role == "join" then
+            Tween(false)
+            CancelChestTween()
+            if os.clock() < Team.NextTry or getgenv().__SanguineHopTeleporting then
+                SetText("TEAM FIST\nChờ vào server của acc giữ Fist...")
+                return true
+            end
+            if Team.JoinTries >= 3 then
+                Team.JoinTries = 0
+                Team.BlockedUntil = os.clock() + 90
+                Team.Joining, Team.JoiningAt = nil, nil
+                return true
+            end
+            Team.JoinTries = Team.JoinTries + 1
+            Team.Joining, Team.JoiningAt = event.job, os.time()
+            Team.NextTry = os.clock() + 8
+            Team.Publish()
+            if not CheckSea(2) then
+                TeleportSea(2, "TEAM FIST\nĐang sang Sea 2 để vào server của acc giữ Fist...")
+            else
+                pcall(StoreNonRaidPhysicalFruits)
+                if type(getgenv().JoinJobId) == "function" then
+                    getgenv().JoinJobId(event.job)
+                end
+            end
+            return true
+        end
+
+        if role == "queue" or event.phase ~= "go" and (role == "holder" and Team.Phase ~= "go" or role == "member") then
+            local safe = Team.Cfg("Safe Position", nil)
+            safe = typeof(safe) == "Vector3" and safe or Vector3.new(-380, 73, 298)
+            if HumanoidRootPart and (HumanoidRootPart.Position - safe).Magnitude > 12 then
+                Tween(CFrame.new(safe))
+            else
+                Tween(false)
+            end
+            SetText(string.format("TEAM FIST | %s\nĐợi ở vùng an toàn | Server: %d/%d người",
+                role == "holder" and "Đang giữ Fist, chờ các acc vào"
+                    or role == "queue" and "Đang giữ Fist, chờ nhóm xong boss trước"
+                    or "Đã vào server, chờ đủ người",
+                #Players:GetPlayers(), Team.Cap()))
+            return true
+        end
+
+        if bossAlive then
+            Team.Fought, Team.HopTries = true, 0
+            Team.FoughtKey = event.id .. "_" .. tostring(event.holdSince)
+            Team.Fight()
+            return true
+        end
+        if role == "holder" and Team.Summon then return "FIGHT" end
+
+        -- Mỗi acc đứng lệch nhau trên không, không chạm bệ trước khi đủ người
+        Team.AtArena = Team.HoldPosition(Team.WaitSpot()) <= 45
+        SetText("TEAM FIST\n" .. (Team.AtArena and "Đã tới Dark Arena, chờ triệu hồi Darkbeard" or "Đang tới Dark Arena..."))
+        return true
+    end
+
+    if Team.Supported() then
+        task.spawn(function()
+            while IsCurrentRun() do
+                local ok, err = pcall(Team.Tick)
+                if not ok then
+                    Team.Role = nil
+                    getgenv().__SanguineTeamInterrupt = false
+                    warn("[TeamFist] " .. tostring(err))
+                end
+                local inFight = Team.Fought or (Team.Role and Team.Event and Team.Event.phase == "go")
+                task.wait(inFight and 0.5 or 2)
+            end
+        end)
+    elseif Team.Cfg("Enabled", true) == true then
+        warn("[TeamFist] Executor thiếu listfiles/readfile/writefile/makefolder, tắt phối hợp nhóm")
+    end
+    -- ===== HẾT PHỐI HỢP NHÓM =====
+
     task.spawn(function()
-        while true do
+        while IsCurrentRun() do
             local checkEvery = tonumber(getgenv().NearCheckEvery)
                 or tonumber(getgenv().Settings["Near Check Interval"])
                 or 1
             task.wait(math.max(checkEvery, 0.25))
 
             xpcall(function()
-                if getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin then return end
+                if not IsCurrentRun() or getgenv().__SanguineTeamInterrupt or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin then return end
 
                 local autoHopEnabled
                 if getgenv().AutoHopNearPlayers ~= nil then
@@ -6657,13 +7124,13 @@ do
                     end
                 end
 
-                if HasProtectedItemBeforeHop() then return end
-
                 local nearDist = tonumber(getgenv().NearDistance)
                     or tonumber(getgenv().Settings["Near Player Distance"])
                     or 150
                 local nearPlayer, dist = FindNearbyPlayer(nearDist)
                 if not nearPlayer then return end
+                -- Quét kho đồ khá nặng nên chỉ làm khi thật sự có người ở gần
+                if HasProtectedItemBeforeHop() then return end
 
                 if not StoreNonRaidPhysicalFruits() then
                     return
@@ -6702,8 +7169,13 @@ do
         end
     end)
 
-    spawn(function()
+    task.spawn(function()
         while task.wait(0.2) do
+            if not IsCurrentRun() then
+                pcall(function() Tween(false) end)
+                pcall(CancelChestTween)
+                break
+            end
             xpcall(function()
                 if getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin then
                     MaterialFarmState.Active = false
@@ -6730,6 +7202,11 @@ do
 
                 local mats = GetMaterialStatus()
                 local readyToBuy = UpdateSanguineReadyLock(mats)
+                local teamStep = nil
+                if not readyToBuy and not CachedSanguineOwned then
+                    teamStep = Team.Step()
+                    if teamStep == true then return end
+                end
 
                 if HasSanguineArt() then
                     MaterialFarmState.Active = false
@@ -6789,6 +7266,17 @@ do
                                     end)
                                 end
                             elseif buyResult ~= "WAITING" then
+                                -- Server từ chối mua mà kho thật sự không đủ -> gỡ Ready Lock cũ để farm lại
+                                if (buyResult == nil or type(buyResult) == "number")
+                                    and not MaterialsReadyForSanguine(GetMaterialStatus()) then
+                                    MaterialFarmState.BuyRejects = MaterialFarmState.BuyRejects + 1
+                                    if MaterialFarmState.BuyRejects >= 5 then
+                                        MaterialFarmState.BuyRejects = 0
+                                        ClearSanguineReadyLock()
+                                    end
+                                else
+                                    MaterialFarmState.BuyRejects = 0
+                                end
                                 local resultText = tostring(buyResult)
                                 if buyResult == 0 then
                                     resultText = "Thiếu Beli hoặc Fragment"
@@ -6810,7 +7298,7 @@ do
                             end
                         end
                     end
-                elseif mats.darkFragment < 2 then
+                elseif mats.darkFragment < 2 or teamStep == "FIGHT" then
                     if CheckSea(2) then
                         if IsDied(LocalPlayer.Character or Character) then
                             RefreshCharacter(6)
@@ -6924,7 +7412,7 @@ do
 
                                 if liveBoss then
                                     SetText("Farm Dark Fragment\nKilling Darkbeard | Health: " .. tostring(hpPct) .. "%\n" .. FormatStatus(mats))
-                                    KillMonster(liveBoss.Name)
+                                    KillMonster(liveBoss.Name, liveBoss)
                                 else
                                     local destCF = ToCFrame(bossModel) or DARKBEARD_ARENA_CF
                                     if (destCF.Position - DARKBEARD_ARENA_CF.Position).Magnitude > 800 then
@@ -6936,7 +7424,7 @@ do
                                     SetText("Farm Dark Fragment\nĐang bay đến Darkbeard (" .. tostring(distToArena) .. "m)\n" .. FormatStatus(mats))
                                     Tween(destCF * CFrame.new(0, 24, 0))
                                 end
-                            until not CheckMonster("Darkbeard") or IsDied(LocalPlayer.Character or Character) or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin
+                            until not IsCurrentRun() or not CheckMonster("Darkbeard") or IsDied(LocalPlayer.Character or Character) or getgenv().SanguineEnabled == false or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin
 
                             Tween(false)
                             task.wait(0.6)
@@ -7103,6 +7591,7 @@ do
                         MaterialFarmState.Active = false
                         MaterialFarmState.ZonePos = nil
                         TeleportSea(2, "Travel to Sea 2 for Dark Fragment")
+                        task.wait(5)
                     end
                 elseif getgenv().Settings.Farm["Vampire Fang"] and mats.vampireFang < 20 then
                     if not CheckSea(2) then
@@ -7142,10 +7631,12 @@ do
                                     local vHum = liveVampire:FindFirstChildOfClass("Humanoid")
                                     local hpPct = (vHum and vHum.MaxHealth > 0) and math.floor(vHum.Health / vHum.MaxHealth * 100) or 0
                                     SetText("Farm Vampire Fang | Killing Vampire (" .. tostring(hpPct) .. "%)\n" .. FormatStatus(mats))
-                                    KillMonster("Vampire")
+                                    KillMonster("Vampire", liveVampire)
                                 until IsDied(liveVampire)
                                     or IsDied(LocalPlayer.Character or Character)
                                     or MaterialFarmState.Hopping
+                                    or not IsCurrentRun()
+                                    or getgenv().__SanguineTeamInterrupt
                                     or getgenv().SanguineEnabled == false
                                     or getgenv().__SanguineManualDarkArena
                                     or getgenv().__SanguineManualJobJoin
@@ -7227,10 +7718,12 @@ do
                                 local dHum = liveDemonic:FindFirstChildOfClass("Humanoid")
                                 local hpPct = (dHum and dHum.MaxHealth > 0) and math.floor(dHum.Health / dHum.MaxHealth * 100) or 0
                                 SetText("Farm Demonic Wisp | Killing Demonic Soul (" .. tostring(hpPct) .. "%)\n" .. FormatStatus(mats))
-                                KillMonster("Demonic Soul")
+                                KillMonster("Demonic Soul", liveDemonic)
                             until IsDied(liveDemonic)
                                 or IsDied(LocalPlayer.Character or Character)
                                 or MaterialFarmState.Hopping
+                                or not IsCurrentRun()
+                                or getgenv().__SanguineTeamInterrupt
                                 or getgenv().SanguineEnabled == false
                                 or getgenv().__SanguineManualDarkArena
                                 or getgenv().__SanguineManualJobJoin
@@ -7244,12 +7737,17 @@ do
                         MaterialFarmState.Active = false
                         MaterialFarmState.ZonePos = nil
                         TeleportSea(3, "Teleport Sea 3 to Farm Demonic Wisp")
+                        task.wait(5)
                     end
                 else
                     MaterialFarmState.Active = false
                     MaterialFarmState.ZonePos = nil
                     Tween(false)
-                    SetText("Đang kiểm tra nguyên liệu...\n" .. FormatStatus(mats))
+                    local missing = {}
+                    if not mats.leviHeart then table.insert(missing, "Leviathan Heart (script không tự farm)") end
+                    if mats.vampireFang < 20 then table.insert(missing, "Vampire Fang (đang tắt trong Settings.Farm)") end
+                    if mats.demonicWisp < 20 then table.insert(missing, "Demonic Wisp (đang tắt trong Settings.Farm)") end
+                    SetText("CÒN THIẾU: " .. table.concat(missing, ", ") .. "\n" .. FormatStatus(mats))
                     task.wait(1)
                 end
             end, function(err)
@@ -7260,6 +7758,7 @@ do
 
     task.spawn(function()
         while task.wait(4) do
+            if not IsCurrentRun() then break end
             xpcall(function()
                 if getgenv().SanguineEnabled == false or MaterialFarmState.Hopping then return end
                 if not Character or not Character:FindFirstChildOfClass("Humanoid") or Character:FindFirstChildOfClass("Humanoid").Health <= 0 then
@@ -7288,6 +7787,7 @@ do
 
     task.spawn(function()
         while task.wait(tonumber(getgenv().TradeBonesDelay) or 0.25) do
+            if not IsCurrentRun() then break end
             if getgenv().AutoTradeBones and getgenv().SanguineEnabled ~= false and not MaterialFarmState.Hopping then
                 if COMMF_ then
                     pcall(function()
@@ -7299,10 +7799,11 @@ do
     end)
 
     TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, message)
-        MaterialFarmState.Hopping = false
-        if teleportResult == Enum.TeleportResult.GameFull then
-            inHopPP = false
-        elseif not getgenv().__SanguineHopTeleporting
+        -- HopServer/Join Job ID tự thử server khác, không mở lại farm giữa chừng
+        if not getgenv().__SanguineHopTeleporting then
+            MaterialFarmState.Hopping = false
+        end
+        if not getgenv().__SanguineHopTeleporting
             and teleportResult == Enum.TeleportResult.IsTeleporting
             and type(message) == "string"
             and message:find("previous teleport", 1, true) then
