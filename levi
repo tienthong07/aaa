@@ -51,6 +51,7 @@ local CONFIG = {
     MemberDisable3D = false,        -- true: acc thành viên tắt hẳn hình 3D (màn hình đứng yên, script vẫn chạy), nhẹ máy nhất
     AutoSea3 = true,                -- Không ở Sea 3 thì tự chuyển sang
     Team = "Marines",               -- Phe tự chọn khi vào server: "Marines" (Hải Quân) hoặc "Pirates" (Hải Tặc)
+    AllowPirates = false,           -- Hải Tặc đánh trúng nhau được nên mặc định luôn vào Hải Quân, kể cả khi Team ghi "Pirates"
     AutoFightingStyle = true,       -- Tự lấy Sharkman Karate, không được thì Water Kung Fu (tốn tiền nếu chưa từng mua)
 
     BoatName = "Beast Hunter",
@@ -2992,12 +2993,36 @@ function Combat.StepTo(hrp, want, speed, dt, lookAt, face)
 end
 
 -- Không đánh ai mà máu thấp (đang lái, đang chờ): lượn vòng trên cao tới khi hồi máu
+-- Người chơi đánh trúng nhau được với mình (khác phe, hoặc cùng là Hải Tặc), còn sống, ở gần điểm pos
+function Combat.Foe(pos, range)
+    local mine = LocalPlayer.Team and LocalPlayer.Team.Name
+    for _, plr in ipairs(mine and Players:GetPlayers() or {}) do
+        local team = plr.Team and plr.Team.Name
+        if plr ~= LocalPlayer and team and (team ~= mine or mine == "Pirates") then
+            local char = plr.Character
+            local root, hum = char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 and (root.Position - pos).Magnitude <= range then return plr end
+        end
+    end
+    return nil
+end
+
+-- Hai acc khác phe cùng tranh một con: acc có UserId lớn hơn nhường, khỏi đấm nhau
+function Combat.MustYield(pos)
+    local foe = Combat.Foe(pos, 35)
+    return foe ~= nil and foe.UserId < LocalPlayer.UserId and foe or nil
+end
+
 -- Có con nào trong RetreatMobs còn sống ở gần không (quét tối đa 3 lần mỗi giây)
 function Combat.Danger()
     if tick() - (Combat.dangerAt or -9) < 0.3 then return Combat.danger end
     Combat.dangerAt, Combat.danger = tick(), false
     local _, hrp = getCharacter()
     if not hrp then return false end
+    if Combat.Foe(hrp.Position, 60) then -- đang bị người chơi khác phe đánh cũng là nguy hiểm
+        Combat.danger = true
+        return true
+    end
     for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
         local folder = Workspace:FindFirstChild(folderName)
         for _, m in ipairs(folder and folder:GetChildren() or {}) do
@@ -3114,6 +3139,7 @@ function Combat.Run(pick, opts)
     -- Mỗi acc đứng một góc quanh mục tiêu, chia đều theo số người đang ở gần, khỏi đánh trúng nhau
     local ring, ringAt, slotAngle = Vector3.new(0, 0, opts.close and 4 or CONFIG.AttackSideOffset), 0, 0
     local pack, packHp, packAt, measureAt, fighting = {}, {}, 0, tick(), true
+    local yieldTo, yieldAt, yieldScan = nil, nil, 0
     local shock, shockAt, shockHp, popped, dry = false, tick(), nil, false, 0
     Combat.altWeapon = false
     local function updateRing(at)
@@ -3189,6 +3215,7 @@ function Combat.Run(pick, opts)
             at = at + v * math.clamp(dt * 0.5, 0.03, 0.08)
         end
         local y = math.max((opts.close and Combat.HeadY(cur, root) or at.Y) + opts.heights[level], opts.minY)
+        if yieldTo then y = y + 60 end -- nhường: đứng chờ trên cao
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
@@ -3216,6 +3243,7 @@ function Combat.Run(pick, opts)
                 local _, hrp = getCharacter()
                 local root = cur and Combat.Root(cur)
                 return hrp ~= nil and root ~= nil and not retreat and not shock and (root.Position - hrp.Position).Magnitude < 45
+                    and not yieldTo and not Combat.Foe(hrp.Position, 22)
             end, function()
                 local root = cur and Combat.Root(cur)
                 return root and root.Position
@@ -3279,6 +3307,22 @@ function Combat.Run(pick, opts)
                 else
                     quietAt = nil
                     local target = cur
+                    if opts.sea and tick() >= yieldScan then
+                        yieldScan = tick() + 0.3
+                        local r = Combat.Root(target)
+                        yieldTo = r and Combat.MustYield(r.Position)
+                    end
+                    if yieldTo then
+                        if not yieldAt then
+                            yieldAt = tick()
+                            logWarn("Khác phe với " .. yieldTo.Name .. " đang đánh con này -> nhường, khỏi đấm nhau. Hãy cho mọi acc vào Hải Quân.")
+                        end
+                        hitAt, levelAt = tick(), tick()
+                        Combat.status = "KHÁC PHE với " .. yieldTo.Name .. ": đang nhường"
+                        if tick() - yieldAt > 20 then result = "khac phe" end
+                    else
+                        yieldAt = nil
+                    end
                     local nowHp = Combat.Health(target)
                     local lost = hp and nowHp and hp - nowHp or 0
                     if opts.close then
@@ -3297,7 +3341,7 @@ function Combat.Run(pick, opts)
                         end
                         hitAt, levelAt, dry = tick(), tick(), 0
                     end
-                    if opts.close then
+                    if opts.close and not yieldTo then
                         local r = Combat.Root(target)
                         local style, spent = Combat.style, math.min(tick() - measureAt, 0.5)
                         measureAt = tick()
@@ -3333,6 +3377,8 @@ function Combat.Run(pick, opts)
                         local root = Combat.Root(target)
                         if root and (root.Position - hrp.Position).Magnitude > opts.heights[level] + (opts.close and 60 or 40) then
                             task.wait(0.1) -- còn đang bay tới
+                        elseif yieldTo then
+                            task.wait(0.1)
                         elseif opts.close then
                             -- Đòn đánh do vòng lặp riêng lo, ở đây chỉ giữ vũ khí và Haki
                             Combat.Buffs()
@@ -3390,7 +3436,7 @@ function SeaMobs.Nearest(at, range, current)
         local dist = root and flatDistance(root.Position, at)
         return dist and dist <= range and dist or nil
     end
-    if current and current.Parent and valid(current) then return current end
+    if current and current.Parent and valid(current) and not Combat.MustYield(Combat.Root(current).Position) then return current end
     -- Ưu tiên con ít máu và có nhiều con khác bơi sát bên (một đòn trúng cả đám), rồi mới tới con gần
     local found = {}
     for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
@@ -3406,7 +3452,7 @@ function SeaMobs.Nearest(at, range, current)
         for _, b in ipairs(found) do
             if a ~= b and flatDistance(a.pos, b.pos) <= 14 then near += 1 end
         end
-        local score = a.hp * 10 / (1 + near * 0.5) + a.dist
+        local score = a.hp * 10 / (1 + near * 0.5) + a.dist + (Combat.MustYield(a.pos) and 1e9 or 0) + (a.m == current and -1 or 0)
         if score < bestScore then best, bestScore = a.m, score end
     end
     return best
@@ -3448,6 +3494,10 @@ function SeaMobs.Clear(center)
         stop = function() return giveUps >= 3 end, -- 3 con liền đánh không mất máu: đừng đứng mãi cho chúng cắn thuyền
     })
     SeaMobs.at = -9
+    if result == "khac phe" then
+        SeaMobs.pauseUntil = tick() + 30
+        logWarn("Người khác phe vẫn đang đánh đám cá này, đi tiếp.")
+    end
     if giveUps > 0 and killed == 0 then
         SeaMobs.pauseUntil = tick() + 60
         logWarn("Không gây được sát thương cho quái, lái tiếp 60 giây rồi mới đánh lại.")
@@ -4870,7 +4920,11 @@ end
 
 -- Vào đúng phe đã chọn. Chưa có phe thì chọn, đang ở phe khác thì đổi sang
 function Startup.Team()
-    local want = string.find(string.lower(tostring(CONFIG.Team)), "pirate", 1, true) and "Pirates" or "Marines"
+    local pirate = string.find(string.lower(tostring(CONFIG.Team)), "pirate", 1, true) ~= nil
+    if pirate and not CONFIG.AllowPirates then
+        log("Cấu hình ghi Pirates, nhưng vào Hải Quân để các acc khỏi đánh trúng nhau.")
+    end
+    local want = pirate and CONFIG.AllowPirates and "Pirates" or "Marines"
     if Startup.TeamName() == want then
         log("Đang ở phe " .. want .. ".")
         return
