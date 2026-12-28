@@ -40,6 +40,11 @@ local DefaultSettings = {
     ["Roll Fruit For Raid"] = true,
     ["Allow Beli Raid Chip"] = false,
     ["Raid Timeout"] = 900,
+    ["Fragment Method"] = "Tyrant", -- "Tyrant" hoặc "Raid"
+    ["Tyrant Hop"] = true,
+    ["Tyrant Min Eyes"] = 2,
+    ["Tyrant Reduce Lag"] = true,
+    ["Tyrant No Render"] = false,
     ["Team Fist"] = {
         ["Enabled"] = true,
         ["Server URL"] = "https://souls-norm-repeated-modeling.trycloudflare.com", -- dán link server nhóm vào đây
@@ -3084,7 +3089,7 @@ do
         return combined
     end
 
-    HopServer = function(MaxPlayers, ForcedRegion, Reason)
+    HopServer = function(MaxPlayers, ForcedRegion, Reason, MinPlayers)
         if HopBusy then
             return false
         end
@@ -3120,7 +3125,7 @@ do
                             if validJob and count and count >= 1 and count < maxP
                                 and (not ForcedRegion or region == ForcedRegion or region == "Public") then
                                 local entry = { JobId = jid, Players = count, Region = region }
-                                if count >= 2 and count <= MaxPlayers then
+                                if count >= (MinPlayers or 2) and count <= MaxPlayers then
                                     table.insert(preferred, entry)
                                 elseif count == 1 then
                                     table.insert(singlePlayer, entry)
@@ -5395,6 +5400,58 @@ local function RestorePhysicalFruit(fruit)
     end
 end
 
+-- Từ Update 31 server bắt chọn cách trả khi mua chip. Tên tham số không được công bố
+-- nên thử lần lượt, cách nào được thì nhớ lại. method: "Fruit" hoặc "Beli"
+function RaidState.IsPaymentError(result)
+    return type(result) == "string" and result:lower():find("payment", 1, true) ~= nil
+end
+
+function RaidState.SelectChip(raidType, method, tool)
+    local function Call(...)
+        local args = {...}
+        local ok, result = pcall(function()
+            return COMMF_:InvokeServer("RaidsNpc", "Select", raidType, unpack(args))
+        end)
+        if not ok then return tostring(result) end
+        if result ~= 1 and not RaidState.IsPaymentError(result) then
+            task.wait(0.4)
+            if HasRaidChip() then return 1 end
+        end
+        return result
+    end
+
+    RaidState.PayArg = RaidState.PayArg or {}
+    if RaidState.PayArg[method] ~= nil then
+        return Call(RaidState.PayArg[method])
+    end
+
+    local result = Call()
+    if not RaidState.IsPaymentError(result) then return result end
+
+    local options
+    if method == "Beli" then
+        options = {"Beli", "beli", "Money", "Cash"}
+    else
+        options = {"Fruit", "fruit", "BloxFruit", "Blox Fruit", "PhysicalFruit", "Physical Fruit", "DevilFruit"}
+        if tool then
+            table.insert(options, tool:GetAttribute("OriginalName") or tool.Name)
+            table.insert(options, tool.Name)
+        end
+    end
+    for _, option in ipairs(options) do
+        task.wait(0.35)
+        result = Call(option)
+        if not RaidState.IsPaymentError(result) then
+            if result == 1 then
+                RaidState.PayArg[method] = option
+                warn("[Raid] Cách trả chip đúng: " .. tostring(option))
+            end
+            return result
+        end
+    end
+    return result
+end
+
 local function BuyRaidChipWithBeli()
     if getgenv().Settings["Allow Beli Raid Chip"] ~= true then
         return false
@@ -5406,10 +5463,7 @@ local function BuyRaidChipWithBeli()
         return false
     end
 
-    local ok, result = pcall(function()
-        return COMMF_:InvokeServer("RaidsNpc", "Select", GetRaidType())
-    end)
-    if not ok or result ~= 1 then
+    if RaidState.SelectChip(GetRaidType(), "Beli") ~= 1 then
         return false
     end
 
@@ -5518,30 +5572,24 @@ local function PrepareRaidChip(mats)
     SetText("THIẾU FRAGMENT - FRUIT RAID\nĐổi " .. tostring(physical.DisplayName or physical.StorageKey) .. " lấy Special Microchip\n" .. FormatStatus(mats))
 
     local raidType = GetRaidType()
-    local ok, result = pcall(function()
-        return COMMF_:InvokeServer("RaidsNpc", "Select", raidType)
-    end)
+    local tool = physical.Tool
+    local result = RaidState.SelectChip(raidType, "Fruit", tool)
 
-    if (not ok or result ~= 1) and raidType ~= "Flame" then
-        ok, result = pcall(function()
-            return COMMF_:InvokeServer("RaidsNpc", "Select", "Flame")
-        end)
-        if ok and result == 1 then
+    -- Vẫn chưa được thì cầm fruit trên tay rồi thử lại
+    if result ~= 1 and tool and tool.Parent and Humanoid then
+        pcall(function() Humanoid:EquipTool(tool) end)
+        task.wait(0.25)
+        result = RaidState.SelectChip(raidType, "Fruit", tool)
+    end
+
+    if result ~= 1 and raidType ~= "Flame" and not RaidState.IsPaymentError(result) then
+        result = RaidState.SelectChip("Flame", "Fruit", tool)
+        if result == 1 then
             RaidState.RaidType = "Flame"
         end
     end
 
-    if (not ok or result ~= 1) and physical.Tool and physical.Tool.Parent and Humanoid then
-        pcall(function()
-            Humanoid:EquipTool(physical.Tool)
-        end)
-        task.wait(0.25)
-        ok, result = pcall(function()
-            return COMMF_:InvokeServer("RaidsNpc", "Select", RaidState.RaidType or "Flame")
-        end)
-    end
-
-    if not ok or result ~= 1 then
+    if result ~= 1 then
         if Humanoid then
             pcall(function() Humanoid:UnequipTools() end)
         end
@@ -5549,7 +5597,7 @@ local function PrepareRaidChip(mats)
         if physical.BaseName and physical.BaseName ~= "" then
             RaidState.FailedFruits[physical.BaseName] = os.clock() + 45
         end
-        RaidState.FruitRetry = os.clock() + (typeof(result) == "string" and 15 or 4)
+        RaidState.FruitRetry = os.clock() + (RaidState.IsPaymentError(result) and 60 or typeof(result) == "string" and 15 or 4)
         SetText("THIẾU FRAGMENT - FRUIT RAID\nĐổi fruit thất bại: " .. tostring(result) .. "\n" .. FormatStatus(mats))
         return false, result
     end
@@ -5869,6 +5917,1394 @@ local function RunFruitRaid(mats)
     return true
 end
 
+
+-- ===== TYRANT OF THE SKIES (chuyển từ kaitun draco): kiếm Fragment thay cho raid =====
+local RunTyrant
+do
+    -- Xả chiêu trên giao diện mobile: thử phím, chạm nút Use, rồi tín hiệu nút; cách nào ra chiêu thật thì nhớ lại
+    local TriggerSkill = (function()
+        local Workspace = workspace
+        local StatusGui = nil
+        local CombatState = {}
+        local function SafeFireSignal(sig, ...)
+            if type(firesignal) ~= "function" or not sig then return false end
+            local args = table.pack(...)
+            task.spawn(function() pcall(function() firesignal(sig, table.unpack(args, 1, args.n)) end) end)
+            return true
+        end
+        CombatState.SkillFrame = function(skillsRoot, name)
+            if not skillsRoot then return nil end
+            local first = skillsRoot:FindFirstChild(name)
+            if first and first:IsA("GuiObject") and first.Visible then return first end
+            local want, loose = string.lower(tostring(name)):gsub("[^%w]", ""), nil
+            for _, f in ipairs(skillsRoot:GetChildren()) do
+                if f:IsA("GuiObject") and f.Visible and f:FindFirstChild("X") then
+                    if string.lower(f.Name):gsub("[^%w]", "") == want then return f end
+                    for _, d in ipairs(f:GetChildren()) do
+                        if d:IsA("TextLabel") and string.lower(tostring(d.Text)):gsub("[^%w]", "") == want then loose = f end
+                    end
+                end
+            end
+            return loose or first
+        end
+
+        local function GetVolcanoLiveUiCooldownState(tool, keyStr)
+            if not tool or not keyStr then
+                return false, false, 0
+            end
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local main = pg and pg:FindFirstChild("Main")
+            local skillsRoot = main and main:FindFirstChild("Skills")
+            if skillsRoot and not skillsRoot.Visible then
+                pcall(function() skillsRoot.Visible = true end)
+            end
+            local toolFrame = CombatState.SkillFrame(skillsRoot, tool.Name)
+            local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
+            if not (toolFrame and toolFrame:IsA("GuiObject") and toolFrame.Visible
+                and keyFrame and keyFrame:IsA("GuiObject") and keyFrame.Visible
+                and keyFrame.AbsoluteSize.X > 12 and keyFrame.AbsoluteSize.Y > 8)
+            then
+                return false, false, 0
+            end
+
+            local cdBar = keyFrame:FindFirstChild("Cooldown")
+            if cdBar and cdBar:IsA("GuiObject") and cdBar.Visible and cdBar.BackgroundTransparency < 0.95 then
+                local kfW = keyFrame.AbsoluteSize.X
+                if cdBar.AbsoluteSize.X > math.max(8, kfW * 0.08) and cdBar.AbsoluteSize.Y > 4 then
+                    local ratio = math.clamp(cdBar.AbsoluteSize.X / kfW, 0.08, 1.0)
+                    return true, true, ratio
+                end
+            end
+            return false, true, 0
+        end
+
+        local function IsVolcanoSkillOnUiCooldown(tool, keyStr)
+            local onCd = GetVolcanoLiveUiCooldownState(tool, keyStr)
+            return onCd
+        end
+
+        local function IsSkillUiChainVisible(node, stopParent)
+            local cur = node
+            while cur and cur ~= game do
+                if cur:IsA("GuiObject") and not cur.Visible then
+                    return false
+                elseif cur:IsA("ScreenGui") and not cur.Enabled then
+                    return false
+                end
+                if cur == stopParent then
+                    break
+                end
+                cur = cur.Parent
+            end
+            return true
+        end
+
+        local function FindMobileUseButtonForSkill(tool, keyStr)
+            if not tool or not keyStr then return nil, nil, false end
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local main = pg and pg:FindFirstChild("Main")
+            local skillsRoot = main and main:FindFirstChild("Skills")
+            if skillsRoot and not skillsRoot.Visible then
+                pcall(function() skillsRoot.Visible = true end)
+            end
+            local toolFrame = CombatState.SkillFrame(skillsRoot, tool.Name)
+            local keyFrame = toolFrame and toolFrame:FindFirstChild(keyStr)
+            if not toolFrame or not keyFrame then return nil, nil, false end
+
+            local slotBtn = nil
+            if keyFrame:IsA("GuiButton") and IsSkillUiChainVisible(keyFrame, skillsRoot) then
+                slotBtn = keyFrame
+            else
+                for _, d in ipairs(keyFrame:GetDescendants()) do
+                    if d:IsA("GuiButton") and IsSkillUiChainVisible(d, skillsRoot) and d.AbsoluteSize.X > 8 and d.AbsoluteSize.Y > 8 then
+                        local dt = d:IsA("TextButton") and string.lower(tostring(d.Text or "")) or ""
+                        local dn = string.lower(tostring(d.Name or ""))
+                        if not dt:find("use", 1, true) and not dn:find("use", 1, true) then
+                            slotBtn = d
+                            break
+                        end
+                    end
+                end
+                if not slotBtn and keyFrame:IsA("GuiObject") and IsSkillUiChainVisible(keyFrame, skillsRoot) and keyFrame.AbsoluteSize.X > 12 then
+                    slotBtn = keyFrame
+                end
+            end
+
+            local bestUseBtn, bestScore, bestIsDedicated = nil, -1, false
+            local seenUseTargets = {}
+            local totalUseTargets = 0
+            local kfCy = keyFrame.AbsolutePosition.Y + keyFrame.AbsoluteSize.Y * 0.5
+
+            local function scanUseNode(d, inKeyFrame)
+                if not d:IsA("GuiObject") or d.AbsoluteSize.X <= 8 or d.AbsoluteSize.Y <= 8 then
+                    return
+                end
+                if not IsSkillUiChainVisible(d, skillsRoot) then
+                    return
+                end
+                local txt = (d:IsA("TextButton") or d:IsA("TextLabel")) and string.lower(tostring(d.Text or "")) or ""
+                local nm = string.lower(tostring(d.Name or ""))
+                local hasUseWord = (txt == "use") or (txt:find("use", 1, true) ~= nil) or (nm:find("use", 1, true) ~= nil)
+                if not hasUseWord then
+                    return
+                end
+
+                local target = d:IsA("GuiButton") and d
+                    or d:FindFirstAncestorWhichIsA("GuiButton")
+                    or ((d.Parent and d.Parent:IsA("GuiObject") and d.Parent ~= toolFrame and d.Parent ~= skillsRoot) and d.Parent or d)
+                if not target or target == toolFrame or target == skillsRoot or not IsSkillUiChainVisible(target, skillsRoot) then
+                    return
+                end
+
+                if not seenUseTargets[target] then
+                    seenUseTargets[target] = true
+                    totalUseTargets = totalUseTargets + 1
+                end
+
+                local tgCy = target.AbsolutePosition.Y + target.AbsoluteSize.Y * 0.5
+                local dy = math.abs(kfCy - tgCy)
+                local dyPenalty = math.min(dy * 0.15, 25)
+                local score = (txt == "use" and 110 or 85)
+                    + (inKeyFrame and 25 or 0)
+                    + (target:IsA("GuiButton") and 10 or 0)
+                    - dyPenalty
+
+                if score > bestScore then
+                    bestScore = score
+                    bestUseBtn = target
+                    bestIsDedicated = inKeyFrame or (dy <= 20)
+                end
+            end
+
+            for _, d in ipairs(keyFrame:GetDescendants()) do
+                scanUseNode(d, true)
+            end
+            if not bestUseBtn then
+                for _, d in ipairs(toolFrame:GetDescendants()) do
+                    scanUseNode(d, false)
+                end
+            end
+            if not bestUseBtn and skillsRoot then
+                for _, ch in ipairs(skillsRoot:GetChildren()) do
+                    if ch == toolFrame then
+                        -- đã quét ở trên
+                    elseif ch:IsA("GuiObject") and IsSkillUiChainVisible(ch, skillsRoot) then
+                        -- Bỏ qua khung chiêu của vũ khí khác (có ô con tên Z), quét toàn bộ nút Use chung trên Mobile UI
+                        local isOtherWeaponFrame = (ch:FindFirstChild("Z") ~= nil)
+                        if not isOtherWeaponFrame then
+                            scanUseNode(ch, false)
+                            for _, sub in ipairs(ch:GetDescendants()) do
+                                scanUseNode(sub, false)
+                            end
+                        end
+                    end
+                end
+            end
+            if not bestUseBtn and main then
+                for _, ch in ipairs(main:GetChildren()) do
+                    if ch ~= skillsRoot and ch:IsA("GuiObject") and ch.Visible then
+                        local chLow = string.lower(ch.Name)
+                        if chLow:find("use", 1, true) or chLow:find("skill", 1, true) or chLow:find("mobile", 1, true) then
+                            scanUseNode(ch, false)
+                            for _, sub in ipairs(ch:GetDescendants()) do
+                                scanUseNode(sub, false)
+                            end
+                        end
+                    end
+                end
+            end
+
+            local dedicatedRowUse = bestUseBtn ~= nil and (bestUseBtn:IsDescendantOf(keyFrame) or (totalUseTargets >= 2 and bestIsDedicated))
+            return bestUseBtn, slotBtn, dedicatedRowUse
+        end
+
+        local KEYCODE_BY_STR = {
+            ["Z"] = Enum.KeyCode.Z,
+            ["X"] = Enum.KeyCode.X,
+            ["C"] = Enum.KeyCode.C,
+            ["V"] = Enum.KeyCode.V,
+        }
+
+        local function ComputeGuiObjectTapXY(guiObj)
+            if not guiObj or not guiObj.Parent or not guiObj:IsA("GuiObject") then
+                return nil, nil
+            end
+            local insetY = GuiService:GetGuiInset().Y
+            local tx = math.floor(guiObj.AbsolutePosition.X + guiObj.AbsoluteSize.X * 0.5)
+            local ty = math.floor(guiObj.AbsolutePosition.Y + guiObj.AbsoluteSize.Y * 0.5 + insetY)
+            local cam = Workspace.CurrentCamera
+            if cam and cam.ViewportSize.X > 0 then
+                if tx < 2 or ty < 2 or tx > (cam.ViewportSize.X - 2) or ty > (cam.ViewportSize.Y - 2) then
+                    return nil, nil
+                end
+            end
+            return tx, ty
+        end
+
+        local function IsYellowArmedColor(c)
+            return typeof(c) == "Color3"
+                and c.R >= 0.56
+                and c.G >= 0.40
+                and c.B <= 0.42
+                and (c.R - c.B) >= 0.28
+                and c.R > (c.B * 1.45)
+                and c.G > (c.B * 1.18)
+        end
+
+        -- Nhận diện nút Use trên Mobile UI đã chuyển sang màu VÀNG (chế độ Tap-to-Aim chờ chạm mục tiêu trên màn hình 3D để bắn chiêu X/Z)
+        local function IsMobileUseButtonArmed(useBtn)
+            if not useBtn or not useBtn.Parent or not useBtn:IsA("GuiObject") then
+                return false
+            end
+            if not IsSkillUiChainVisible(useBtn, nil) then
+                return false
+            end
+            local rootBox = useBtn
+            local par = useBtn.Parent
+            if par and par:IsA("GuiObject") and par.AbsoluteSize.X <= 140 and par.AbsoluteSize.Y <= 80 then
+                local pLow = string.lower(par.Name)
+                if pLow ~= "z" and pLow ~= "x" and pLow ~= "c" and pLow ~= "v" and pLow ~= "f" then
+                    rootBox = par
+                end
+            end
+            local nodes = rootBox:GetDescendants()
+            nodes[#nodes + 1] = rootBox
+            if rootBox ~= useBtn then
+                nodes[#nodes + 1] = useBtn
+            end
+            for i = 1, #nodes do
+                local n = nodes[i]
+                if n:IsA("GuiObject") and n.Visible then
+                    local grad = n:FindFirstChildOfClass("UIGradient")
+                    local gradCol = nil
+                    if grad and grad.Enabled then
+                        local okK, kps = pcall(function() return grad.Color.Keypoints end)
+                        if okK and type(kps) == "table" and kps[1] then
+                            gradCol = kps[1].Value
+                        end
+                    end
+                    if n.BackgroundTransparency < 0.92 then
+                        local bg = n.BackgroundColor3
+                        if gradCol then
+                            bg = Color3.new(bg.R * gradCol.R, bg.G * gradCol.G, bg.B * gradCol.B)
+                        end
+                        if IsYellowArmedColor(bg) then
+                            return true
+                        end
+                    end
+                    if (n:IsA("ImageLabel") or n:IsA("ImageButton")) and n.Image ~= "" and n.ImageTransparency < 0.92 then
+                        local ic = n.ImageColor3
+                        if gradCol then
+                            ic = Color3.new(ic.R * gradCol.R, ic.G * gradCol.G, ic.B * gradCol.B)
+                        end
+                        if IsYellowArmedColor(ic) then
+                            return true
+                        end
+                    end
+                elseif n:IsA("UIStroke") and n.Enabled and n.Transparency < 0.92 and IsYellowArmedColor(n.Color) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        -- Tính tọa độ điểm ngắm 3D trên màn hình chuẩn WorldToViewportPoint (không cộng chồng GuiInset.Y)
+        -- và giới hạn trong vùng 3D sạch giữa màn hình (tránh cần gạt di chuyển bên trái, cụm nút Use bên phải và thanh Hotbar dưới đáy)
+        local function Compute3DAimViewportXY(tool, aimVecOrFn)
+            local aimVec = (type(aimVecOrFn) == "function") and aimVecOrFn() or aimVecOrFn
+            if typeof(aimVec) ~= "Vector3" and tool then
+                local mp = tool:FindFirstChild("MousePos", true)
+                if mp then
+                    if mp:IsA("Vector3Value") then
+                        aimVec = mp.Value
+                    elseif mp:IsA("CFrameValue") then
+                        aimVec = mp.Value.Position
+                    end
+                end
+            end
+            local cam = Workspace.CurrentCamera
+            local insetY = GuiService:GetGuiInset().Y
+            if not cam or cam.ViewportSize.X <= 0 or cam.ViewportSize.Y <= 0 then
+                return 640, 360, math.max(360 - insetY, 60)
+            end
+
+            local vpW, vpH = cam.ViewportSize.X, cam.ViewportSize.Y
+            local minX = math.floor(vpW * 0.42)
+            local maxX = math.max(minX + 40, math.min(vpW - 260, math.floor(vpW * 0.62)))
+            local minY = math.max(64, math.floor(vpH * 0.22))
+            local maxY = math.max(minY + 40, math.floor(vpH * 0.68))
+
+            local vx = vpW * 0.50
+            local vy = vpH * 0.50
+            if typeof(aimVec) == "Vector3" then
+                local vp, onScr = cam:WorldToViewportPoint(aimVec)
+                if onScr then
+                    vx = math.clamp(vp.X, minX, maxX)
+                    vy = math.clamp(vp.Y, minY, maxY)
+                end
+            end
+            local finalX = math.floor(vx + 0.5)
+            local finalVpY = math.floor(vy + 0.5)
+            local finalScreenY = math.max(math.floor(vy - insetY + 0.5), 24)
+            return finalX, finalVpY, finalScreenY
+        end
+
+        local function TapGuiObjectMouseInstant(guiObj)
+            local tapX, tapY = ComputeGuiObjectTapXY(guiObj)
+            if not tapX or not tapY then return false end
+            pcall(function()
+                VirtualInputManager:SendMouseMoveEvent(tapX, tapY, game)
+            end)
+            local sentDown = VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, true, game, 1)
+            if not sentDown then
+                return false
+            end
+            task.wait(0.03)
+            VirtualInputManager:SendMouseButtonEvent(tapX, tapY, 0, false, game, 1)
+            return true
+        end
+
+        -- Bấm & nhả tức thì 0.03s (KHÔNG giữ), tự đồng bộ cùng hệ Touch hoặc Mouse với bước ngắm 3D để thanh Health/Energy đứng im tuyệt đối
+        local function TapGuiObjectSingle(guiObj)
+            local tapX, tapY = ComputeGuiObjectTapXY(guiObj)
+            if not tapX or not tapY then return false end
+
+            if getgenv().__DojoMobileAimNeedsTouch == true and getgenv().__DojoGuiTouchMode ~= "mouse" then
+                local insetY = GuiService:GetGuiInset().Y
+                local touchY = (getgenv().__DojoGuiTouchMode == "scr") and math.max(tapY - insetY, 4) or tapY
+                if VirtualInputManager:SendTouchEvent(6, 0, tapX, touchY) then
+                    task.wait(0.028)
+                    VirtualInputManager:SendTouchEvent(6, 2, tapX, touchY)
+                    return true
+                end
+            end
+
+            return TapGuiObjectMouseInstant(guiObj)
+        end
+
+        local function DidMobileSkillReleaseOrCooldown(tool, keyStr, energyBefore)
+            if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+                return true
+            end
+            local ch = LocalPlayer.Character
+            local enObj = ch and ch:FindFirstChild("Energy")
+            local enNow = enObj and tonumber(enObj.Value) or nil
+            if energyBefore ~= nil and enNow ~= nil and enNow < energyBefore then
+                local isBusy = ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true
+                if not isBusy then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function HasMobileSkillConsumedOrStarted(tool, keyStr, energyBefore)
+            if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+                return true
+            end
+            local ch = LocalPlayer.Character
+            local enObj = ch and ch:FindFirstChild("Energy")
+            local enNow = enObj and tonumber(enObj.Value) or nil
+            if energyBefore ~= nil and enNow ~= nil and enNow < energyBefore then
+                return true
+            end
+            return false
+        end
+
+        local function IsCharacterStuckHoldingSkill(tool, keyStr)
+            if IsVolcanoSkillOnUiCooldown(tool, keyStr) then
+                return false
+            end
+            local ch = LocalPlayer.Character
+            if ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true then
+                return true
+            end
+            local uBtn = FindMobileUseButtonForSkill(tool, keyStr)
+            if uBtn and IsMobileUseButtonArmed(uBtn) then
+                return true
+            end
+            return false
+        end
+
+        local function SetStatusPanelClickThrough(clickThrough)
+            pcall(function()
+                local panel = StatusGui and StatusGui:FindFirstChild("MainPanel")
+                if panel then
+                    panel.Interactable = not clickThrough
+                end
+            end)
+        end
+
+        -- Chạm & thả ra NGAY LẬP TỨC (0.025s - 0.03s, tuyệt đối không giữ) trên không gian 3D để phóng đạn [X]/[Z] ngay khi nút Use sáng vàng
+        local function ReleaseArmedMobileSkillIn3DWorld(tool, keyStr, _holdSec, onHoldStepFn, aimVecOrFn, energyBefore)
+            SetStatusPanelClickThrough(true)
+
+            local okRun, firedResult = pcall(function()
+                if type(onHoldStepFn) == "function" then
+                    pcall(onHoldStepFn)
+                end
+                local preUseBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr))
+                local wasArmedYellow = (preUseBtn ~= nil and IsMobileUseButtonArmed(preUseBtn))
+                local aimX, aimVpY, aimScreenY = Compute3DAimViewportXY(tool, aimVecOrFn)
+
+                local function isStillArmedYellow()
+                    local curBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr))
+                    return curBtn ~= nil and IsMobileUseButtonArmed(curBtn)
+                end
+
+                local function waitTapConfirmed(windowSec)
+                    local tEnd = tick() + (tonumber(windowSec) or 0.08)
+                    while tick() < tEnd do
+                        if type(onHoldStepFn) == "function" then
+                            pcall(onHoldStepFn)
+                        end
+                        if HasMobileSkillConsumedOrStarted(tool, keyStr, energyBefore) then
+                            return true
+                        end
+                        if wasArmedYellow and (not isStillArmedYellow()) then
+                            return true
+                        end
+                        local ch = LocalPlayer.Character
+                        if (not wasArmedYellow) and ch and ch:FindFirstChild("Busy") and ch.Busy.Value == true then
+                            return true
+                        end
+                        task.wait(0.02)
+                    end
+                    return HasMobileSkillConsumedOrStarted(tool, keyStr, energyBefore)
+                        or (wasArmedYellow and not isStillArmedYellow())
+                end
+
+                -- Nhánh 1: Nếu chưa xác định cần Touch, thử click-thả 0.03s bằng MouseButton1 trước (giữ nguyên PC HUD không đổi layout)
+                if getgenv().__DojoMobileAimNeedsTouch ~= true then
+                    pcall(function()
+                        VirtualInputManager:SendMouseMoveEvent(aimX, aimVpY, game)
+                    end)
+                    if VirtualInputManager:SendMouseButtonEvent(aimX, aimVpY, 0, true, game, 1) then
+                        task.wait(0.03)
+                        VirtualInputManager:SendMouseButtonEvent(aimX, aimVpY, 0, false, game, 1)
+                        if waitTapConfirmed(0.08) then
+                            return true
+                        end
+                    end
+                end
+
+                -- Nhánh 2: Chạm-thả 0.025s bằng Touch trên 3D World (khi Mobile Tap-to-Aim yêu cầu sự kiện Touch để bắn đạn [X])
+                if (not HasMobileSkillConsumedOrStarted(tool, keyStr, energyBefore)) and (isStillArmedYellow() or getgenv().__DojoMobileAimNeedsTouch == true or not wasArmedYellow) then
+                    if wasArmedYellow and isStillArmedYellow() then
+                        getgenv().__DojoMobileAimNeedsTouch = true
+                    end
+                    if type(onHoldStepFn) == "function" then
+                        pcall(onHoldStepFn)
+                    end
+                    aimX, aimVpY, aimScreenY = Compute3DAimViewportXY(tool, aimVecOrFn)
+                    if VirtualInputManager:SendTouchEvent(7, 0, aimX, aimVpY) then
+                        task.wait(0.025)
+                        VirtualInputManager:SendTouchEvent(7, 2, aimX, aimVpY)
+                        if waitTapConfirmed(0.09) then
+                            return true
+                        end
+                    end
+                    if isStillArmedYellow() and aimScreenY ~= aimVpY and VirtualInputManager:SendTouchEvent(8, 0, aimX, aimScreenY) then
+                        task.wait(0.025)
+                        VirtualInputManager:SendTouchEvent(8, 2, aimX, aimScreenY)
+                        if waitTapConfirmed(0.08) then
+                            return true
+                        end
+                    end
+                end
+
+                return HasMobileSkillConsumedOrStarted(tool, keyStr, energyBefore)
+                    or (wasArmedYellow and not isStillArmedYellow())
+            end)
+
+            SetStatusPanelClickThrough(false)
+            return okRun and (firedResult == true)
+        end
+
+        local function FlushStuckHeldSkillInput(tool, keyCode, keyStr, onAimStepFn, aimVecOrFn)
+            local kc = keyCode or KEYCODE_BY_STR[tostring(keyStr or "")]
+            if type(onAimStepFn) == "function" then
+                pcall(onAimStepFn)
+            end
+
+            local uBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr))
+            if uBtn and IsMobileUseButtonArmed(uBtn) then
+                ReleaseArmedMobileSkillIn3DWorld(tool, keyStr, 0.03, onAimStepFn, aimVecOrFn, nil)
+                return
+            end
+
+            if kc and not UserInputService.TouchEnabled and IsCharacterStuckHoldingSkill(tool, keyStr) then
+                VirtualInputManager:SendKeyEvent(false, kc, false, game)
+                task.wait(0.03)
+            end
+        end
+
+        local function DisarmStuckMobileYellowUse(targetTool)
+            local ch = LocalPlayer.Character
+            local tool = targetTool or (ch and ch:FindFirstChildOfClass("Tool")) or nil
+            if not tool then return false end
+
+            local disarmedAny = false
+            for _, kStr in ipairs({ "Z", "X", "C", "V", "F" }) do
+                local uBtn = select(1, FindMobileUseButtonForSkill(tool, kStr))
+                if uBtn and IsMobileUseButtonArmed(uBtn) then
+                    TapGuiObjectSingle(uBtn)
+                    task.wait(0.04)
+                    if IsMobileUseButtonArmed(uBtn) then
+                        TapGuiObjectMouseInstant(uBtn)
+                        task.wait(0.04)
+                    end
+                    disarmedAny = true
+                end
+            end
+            return disarmedAny
+        end
+
+        CombatState.TapSkill = function(tool, keyStr, _holdSec, onHoldStepFn, aimVecOrFn)
+            local useBtn, slotBtn, dedicatedRowUse = FindMobileUseButtonForSkill(tool, keyStr)
+            if not useBtn and not slotBtn then return false end
+
+            local ch0 = LocalPlayer.Character
+            local enObj0 = ch0 and ch0:FindFirstChild("Energy")
+            local enBefore = enObj0 and tonumber(enObj0.Value) or nil
+
+            -- Nếu nút Use đang kẹt vàng từ trước thì tắt sạch trước khi bấm mới
+            if useBtn and IsMobileUseButtonArmed(useBtn) then
+                TapGuiObjectSingle(useBtn)
+                task.wait(0.04)
+                if IsMobileUseButtonArmed(useBtn) then
+                    TapGuiObjectMouseInstant(useBtn)
+                    task.wait(0.04)
+                end
+            end
+
+            local function armOrFireViaTargetBtn(targetBtn)
+                if not targetBtn then return false end
+                TapGuiObjectSingle(targetBtn)
+                local checkEnd = tick() + 0.06
+                while tick() < checkEnd do
+                    if type(onHoldStepFn) == "function" then
+                        pcall(onHoldStepFn)
+                    end
+                    local chNow = LocalPlayer.Character
+                    if HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore)
+                        or IsMobileUseButtonArmed(targetBtn)
+                        or (chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true)
+                    then
+                        if getgenv().__DojoMobileAimNeedsTouch == true and getgenv().__DojoGuiTouchMode == nil then
+                            getgenv().__DojoGuiTouchMode = "vp"
+                        end
+                        return true
+                    end
+                    task.wait(0.02)
+                end
+
+                -- Nếu chế độ Touch trên nút Use cần tọa độ trừ GuiInset hoặc cần Mouse click trên GuiButton thì tự hiệu chỉnh 1 lần duy nhất
+                if getgenv().__DojoMobileAimNeedsTouch == true and getgenv().__DojoGuiTouchMode ~= "mouse" then
+                    local tapX, tapY = ComputeGuiObjectTapXY(targetBtn)
+                    local scrY = tapY and math.max(tapY - GuiService:GetGuiInset().Y, 4) or nil
+                    if tapX and scrY and scrY ~= tapY and VirtualInputManager:SendTouchEvent(6, 0, tapX, scrY) then
+                        task.wait(0.028)
+                        VirtualInputManager:SendTouchEvent(6, 2, tapX, scrY)
+                        task.wait(0.04)
+                        local chNow = LocalPlayer.Character
+                        if HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore)
+                            or IsMobileUseButtonArmed(targetBtn)
+                            or (chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true)
+                        then
+                            getgenv().__DojoGuiTouchMode = "scr"
+                            return true
+                        end
+                    end
+                    getgenv().__DojoGuiTouchMode = "mouse"
+                    TapGuiObjectMouseInstant(targetBtn)
+                    task.wait(0.04)
+                end
+                return true
+            end
+
+            -- Bước 1: Bấm & thả ngay nút Use (0.03s, không giữ)
+            if dedicatedRowUse and useBtn then
+                armOrFireViaTargetBtn(useBtn)
+            else
+                if slotBtn and slotBtn ~= useBtn then
+                    local tappedSlot = TapGuiObjectSingle(slotBtn)
+                    if not tappedSlot and slotBtn:IsA("GuiButton") then
+                        SafeFireSignal(slotBtn.Activated)
+                        SafeFireSignal(slotBtn.MouseButton1Click)
+                    end
+                    task.wait(0.04)
+                    if HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore) then
+                        return true
+                    end
+                    local refreshedUseBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr))
+                    if refreshedUseBtn then
+                        useBtn = refreshedUseBtn
+                    end
+                end
+                local targetBtn = useBtn or slotBtn
+                if targetBtn and not IsMobileUseButtonArmed(targetBtn) then
+                    armOrFireViaTargetBtn(targetBtn)
+                end
+            end
+
+            -- Kiểm tra nhanh 0.06s: chiêu tự nổ quanh thân (như Dragon Talon [C]) sẽ chạy ngay lập tức
+            local armedYellow = false
+            local quickCheckEnd = tick() + 0.06
+            while tick() < quickCheckEnd do
+                if type(onHoldStepFn) == "function" then
+                    pcall(onHoldStepFn)
+                end
+                useBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr)) or useBtn
+                local chNow = LocalPlayer.Character
+                if HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore)
+                    or (chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true and not (useBtn and IsMobileUseButtonArmed(useBtn)))
+                then
+                    return true
+                end
+                if useBtn and IsMobileUseButtonArmed(useBtn) then
+                    armedYellow = true
+                    break
+                end
+                task.wait(0.02)
+            end
+
+            -- Bước 2: Chạm & thả ra NGAY LẬP TỨC (0.025s - 0.03s) trên không gian 3D tại tâm tảng đá để bắn đạn [X]/[Z] không cần giữ!
+            local releasedOk = false
+            if armedYellow or not HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore) then
+                releasedOk = ReleaseArmedMobileSkillIn3DWorld(tool, keyStr, 0.03, onHoldStepFn, aimVecOrFn, enBefore)
+            end
+
+            local verifyEnd = tick() + 0.20
+            while tick() < verifyEnd do
+                if type(onHoldStepFn) == "function" then
+                    pcall(onHoldStepFn)
+                end
+                useBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr)) or useBtn
+                local stillYellow = (useBtn ~= nil and IsMobileUseButtonArmed(useBtn))
+                local chNow = LocalPlayer.Character
+                if HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore)
+                    or DidMobileSkillReleaseOrCooldown(tool, keyStr, enBefore)
+                    or (releasedOk and not stillYellow and chNow and chNow:FindFirstChild("Busy") and chNow.Busy.Value == true)
+                then
+                    return true
+                end
+                task.wait(0.025)
+            end
+
+            useBtn = select(1, FindMobileUseButtonForSkill(tool, keyStr)) or useBtn
+            if useBtn and IsMobileUseButtonArmed(useBtn) then
+                DisarmStuckMobileYellowUse(tool)
+                return false
+            end
+            return HasMobileSkillConsumedOrStarted(tool, keyStr, enBefore)
+        end
+
+        -- Bấm phím Z/X/C như bàn phím (giữ đủ lâu để máy FPS thấp vẫn nhận)
+        CombatState.KeySkill = function(tool, keyStr, _, onStep, aim)
+            local kc = KEYCODE_BY_STR[tostring(keyStr or "")]
+            if not kc then return false end
+            pcall(function()
+                local x, y = Compute3DAimViewportXY(tool, aim)
+                VirtualInputManager:SendMouseMoveEvent(x, y, game)
+            end)
+            if type(onStep) == "function" then pcall(onStep) end
+            if not VirtualInputManager:SendKeyEvent(true, kc, false, game) then return false end
+            -- Máy 14-20 FPS: nhấn nhả nhanh hơn một khung hình là game không nhận; trượt thì lần sau giữ lâu hơn
+            local miss = math.min(CombatState.skillMiss or 0, 3)
+            local untilAt, frames = tick() + 0.1 + miss * 0.07, 0
+            repeat
+                task.wait()
+                frames = frames + 1
+                if type(onStep) == "function" then pcall(onStep) end
+            until tick() >= untilAt and frames >= 3 + miss
+            VirtualInputManager:SendKeyEvent(false, kc, false, game)
+            return true
+        end
+
+        -- Kích thẳng tín hiệu của nút Use / ô chiêu
+        CombatState.SignalSkill = function(tool, keyStr, _, onStep)
+            local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
+            local btn = useBtn or slotBtn
+            if not btn or not btn:IsA("GuiButton") then return false end
+            if type(onStep) == "function" then pcall(onStep) end
+            for _, n in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
+                pcall(function() SafeFireSignal(btn[n]) end)
+            end
+            return true
+        end
+
+        -- Ra chiêu: thử phím -> chạm nút -> tín hiệu nút, cách nào ra chiêu thật (tốn năng lượng / vào hồi chiêu) thì nhớ để dùng tiếp
+        local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onStep, aim)
+            local ways = { "KeySkill", "TapSkill", "SignalSkill" }
+            local ch = LocalPlayer.Character
+            local en = ch and ch:FindFirstChild("Energy")
+            local before = en and tonumber(en.Value) or nil
+            local good = CombatState.skillWay
+            local list = good and (CombatState.skillMiss or 0) < 3 and { good } or ways
+            for _, way in ipairs(list) do
+                local ok, sent = pcall(CombatState[way], tool, keyStr, holdSec, onStep, aim)
+                local endAt = tick() + (ok and sent and 0.6 or 0.05)
+                repeat
+                    if HasMobileSkillConsumedOrStarted(tool, keyStr, before) then
+                        if CombatState.skillWay ~= way then
+                            print("[CHIEU]", string.format("%s [%s] ra chieu bang cach %s", tostring(tool.Name), tostring(keyStr), way))
+                        end
+                        CombatState.skillWay, CombatState.skillMiss = way, 0
+                        return true
+                    end
+                    if type(onStep) == "function" then pcall(onStep) end
+                    task.wait(0.03)
+                until tick() >= endAt
+            end
+            CombatState.skillMiss = (CombatState.skillMiss or 0) + 1
+            if tick() - (CombatState.skillSayAt or 0) > 6 then
+                CombatState.skillSayAt = tick()
+                local useBtn, slotBtn = FindMobileUseButtonForSkill(tool, keyStr)
+                local busy = ch and ch:FindFirstChild("Busy")
+                print("[CHIEU]", string.format("%s [%s] KHONG RA: nut Use %s, o chieu %s, Busy %s, nang luong %s, cam tren tay %s",
+                    tostring(tool.Name), tostring(keyStr), useBtn and "co" or "khong", slotBtn and "co" or "khong",
+                    tostring(busy and busy.Value), tostring(before), tostring(tool.Parent == ch)))
+            end
+            return false
+        end
+
+        return TriggerMobileUseSkillButton
+    end)()
+
+    local T = {
+        ARENA_AT = Vector3.new(-16268.3, 152.6, 1390.8),
+        HOME = Vector3.new(-16206.6, 40, 474.7),
+        MOBS = { "isle outlaw", "island boy", "sun-kissed warrior", "isle champion", "serpent hunter", "skull slayer" },
+        JAR_SPOTS = {
+            Vector3.new(-16332.5, 155, 1440.3), Vector3.new(-16288.6, 155, 1470.4), Vector3.new(-16245.4, 155, 1463.4), Vector3.new(-16212.5, 155, 1466.3),
+            Vector3.new(-16211.9, 155, 1322.4), Vector3.new(-16260.9, 153, 1323.6), Vector3.new(-16297.1, 156, 1317.2), Vector3.new(-16335.1, 156, 1324.9),
+        },
+        HUNT_FILE = "sanguine_tyrant_" .. tostring(LocalPlayer.UserId) .. ".txt",
+        kills = 0, dryJar = 0, hopAfter = 0, spot = 0, tries = {}, miss = {}, won = false,
+        high = { list = { 24, 45, 34, 15 }, dps = {} },
+    }
+
+    function T.Log(msg) print("[TYRANT] " .. msg) end
+    function T.Frags() return ReadDataNumber("Fragments") end
+    function T.Paused()
+        return not IsCurrentRun() or getgenv().SanguineEnabled == false
+            or getgenv().__SanguineManualDarkArena or getgenv().__SanguineManualJobJoin
+    end
+    function T.Stop()
+        return T.Paused() or IsDied(LocalPlayer.Character) or T.Frags() >= SANGUINE_FRAGMENT_COST
+    end
+    function T.Say(msg)
+        SetText(string.format("FARM FRAGMENT - TYRANT\n%s\nFragment: %d/%d | Ready Lock: %s",
+            msg, T.Frags(), SANGUINE_FRAGMENT_COST, ReadyForSanguineLocked and "ON" or "OFF"))
+    end
+
+    function T.FindMob(match)
+        local root, best, bestD = HumanoidRootPart, nil, math.huge
+        local folder = workspace:FindFirstChild("Enemies")
+        for _, m in ipairs(folder and folder:GetChildren() or {}) do
+            local h, r = m:FindFirstChildOfClass("Humanoid"), m:FindFirstChild("HumanoidRootPart")
+            if h and r and h.Health > 0 and match(m.Name:lower()) then
+                local d = root and (r.Position - root.Position).Magnitude or 0
+                if d < bestD then best, bestD = m, d end
+            end
+        end
+        return best, best and best:FindFirstChildOfClass("Humanoid")
+    end
+    function T.Boss()
+        return T.FindMob(function(low) return low:find("tyrant of the skies", 1, true) ~= nil end)
+    end
+    function T.Mob()
+        return T.FindMob(function(low)
+            for _, n in ipairs(T.MOBS) do if low:find(n, 1, true) then return true end end
+            return false
+        end)
+    end
+
+    -- Bay tới điểm; dừng sớm khi stopWhen() trả về true
+    function T.FlyTo(pos, stopWhen, reach)
+        local root = HumanoidRootPart
+        if not root then return false end
+        local by = os.clock() + (root.Position - pos).Magnitude / 190 + 15
+        while os.clock() < by do
+            root = HumanoidRootPart
+            if T.Paused() or IsDied(LocalPlayer.Character) or not root then break end
+            if stopWhen and stopWhen() then break end
+            if (root.Position - pos).Magnitude <= (reach or 12) then
+                Tween(false)
+                return true
+            end
+            Tween(CFrame.new(pos))
+            task.wait(0.1)
+        end
+        Tween(false)
+        return false
+    end
+
+    -- ---------- MẮT TƯỢNG ----------
+    function T.Tiki()
+        local map = workspace:FindFirstChild("Map")
+        return map and (map:FindFirstChild("TikiOutpost") or map:FindFirstChild("Tiki Outpost"))
+    end
+
+    -- Số mắt sáng, tổng số mắt thấy được. Quét cả đảo rất nặng nên nhớ lại kết quả
+    function T.Eyes()
+        if not T.eyeParts or (#T.eyeParts < 4 and os.clock() - T.eyeScan > 60) or (T.eyeParts[1] and not T.eyeParts[1].Parent) then
+            T.eyeParts, T.eyeScan = {}, os.clock()
+            local tiki = T.Tiki()
+            for _, o in ipairs(tiki and tiki:GetDescendants() or {}) do
+                if o:IsA("BasePart") and o.Name:lower():match("^eye%s*%d?$") then table.insert(T.eyeParts, o) end
+            end
+        end
+        local lit, all = 0, 0
+        for _, o in ipairs(T.eyeParts) do
+            if o.Parent then
+                all = all + 1
+                if o.Transparency < 0.5 then lit = lit + 1 end
+            end
+        end
+        return lit, all
+    end
+
+    function T.CountEyes()
+        local lit, all = T.Eyes()
+        local by, near = os.clock() + 14, false
+        while all < 4 and os.clock() < by and not T.Stop() do
+            if not near then
+                near = true
+                T.Say("Bay tới tượng đếm mắt...")
+                T.FlyTo(T.ARENA_AT + Vector3.new(0, 90, 0))
+                by = os.clock() + 14
+            end
+            task.wait(1)
+            T.eyeParts = nil
+            lit, all = T.Eyes()
+        end
+        return lit, all
+    end
+
+    -- ---------- TÌM SERVER CÓ SẴN MẮT ----------
+    function T.Hops()
+        if not T.hunt then
+            T.hunt = 0
+            pcall(function()
+                if isfile(T.HUNT_FILE) then
+                    local hops, at = readfile(T.HUNT_FILE):match("^(%d+)|(%d+)")
+                    if at and os.time() - tonumber(at) < 900 then T.hunt = tonumber(hops) end
+                end
+            end)
+        end
+        return T.hunt
+    end
+    function T.SaveHops(n)
+        T.hunt = n
+        pcall(function() writefile(T.HUNT_FILE, n .. "|" .. os.time()) end)
+    end
+
+    function T.CanHop()
+        if getgenv().Settings["Tyrant Hop"] == false then return false end
+        for _, name in ipairs(ProtectedHopItems) do
+            if HasCharacterOrBackpackItem(name) then
+                if not T.keepLogged then
+                    T.keepLogged = true
+                    T.Log("Dang giu " .. name .. " -> khong doi server, farm tai cho")
+                end
+                return false
+            end
+        end
+        return true
+    end
+
+    -- Trả về true nếu đã thử đổi server
+    function T.SeekEyes()
+        if not T.CanHop() or T.Boss() then return false end
+        if not T.won and (os.clock() < T.hopAfter or T.kills >= 60) then return false end
+        local hops, lit, all = T.Hops(), 0, 4
+        -- Vừa hạ boss thì mắt về 0, đổi luôn khỏi đếm
+        if not T.won then lit, all = T.CountEyes() end
+        if T.Boss() or T.Stop() then return false end
+        if all < 4 then
+            T.hopAfter = os.clock() + 300
+            return false
+        end
+        local want = math.clamp(tonumber(getgenv().Settings["Tyrant Min Eyes"]) or 2, 1, 4)
+        want = hops >= 20 and 0 or hops >= 12 and math.max(want - 1, 1) or want
+        if not T.won and lit >= want then
+            T.SaveHops(0)
+            T.hopAfter = os.clock() + 600
+            return false
+        end
+        T.SaveHops(T.won and 0 or hops + 1)
+        T.Say(string.format("Mắt %d/4, tìm server có sẵn %d mắt (lần %d)...", lit, want, hops + 1))
+        -- Server đông người thì mắt sáng nhanh hơn
+        HopServer(11, nil, "Tìm mắt Tyrant", 6)
+        T.won = false
+        T.hopAfter = os.clock() + 180
+        return true
+    end
+
+    -- ---------- ĐẬP CHUM GỌI BOSS ----------
+    function T.Arena()
+        if T.arena and T.arena.Parent then return T.arena end
+        local tiki = T.Tiki()
+        T.arena = tiki and tiki:FindFirstChild("EagleBossArena", true) or nil
+        return T.arena
+    end
+    function T.Intact(o)
+        return o.Parent ~= nil and not o:GetAttribute("AlreadyDestroyedClient")
+    end
+    function T.JarAt(o)
+        if o:IsA("BasePart") then return o.Position end
+        local ok, cf, size = pcall(function() return o:GetBoundingBox() end)
+        if ok and cf and size.Magnitude > 0.5 and size.Magnitude < 60 then return cf.Position end
+        return o:GetPivot().Position
+    end
+    function T.Jars()
+        local out, arena = {}, T.Arena()
+        for _, o in ipairs(arena and arena:GetChildren() or {}) do
+            if o.Name == "Tree" and (o:IsA("Model") or o:IsA("BasePart")) and T.Intact(o) then
+                table.insert(out, { obj = o, at = T.JarAt(o) })
+            end
+        end
+        return out
+    end
+
+    function T.Mastery(tool)
+        local v = tool:FindFirstChild("Level") or tool:FindFirstChild("Mastery")
+        return v and v:IsA("ValueBase") and tonumber(v.Value)
+            or tonumber(tool:GetAttribute("Level") or tool:GetAttribute("Mastery")) or 0
+    end
+    function T.Tools()
+        local out = {}
+        for _, tip in ipairs({ "Melee", "Sword", "Gun" }) do
+            for _, box in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+                for _, t in ipairs(box and box:GetChildren() or {}) do
+                    if t:IsA("Tool") and t.ToolTip == tip and (tip == "Melee" or T.Mastery(t) >= 200) then table.insert(out, t) end
+                end
+            end
+        end
+        return out
+    end
+
+    -- Đứng sát chum phía trong sân, quay mặt vào chum, xả 1 chiêu đã hồi. true = chiêu ra thật
+    function T.HitSpot(at)
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return false end
+        local flat = Vector3.new(T.ARENA_AT.X - at.X, 0, T.ARENA_AT.Z - at.Z)
+        flat = flat.Magnitude > 1 and flat.Unit or Vector3.new(0, 0, 1)
+        local p = at + flat * 6 + Vector3.new(0, 2.5, 0)
+        local stand = CFrame.new(p, Vector3.new(at.X, p.Y, at.Z))
+        local function hold()
+            local root = HumanoidRootPart
+            if root and root.Parent then
+                getgenv().__SanguineCombatHoverUntil = os.clock() + 1
+                SetFlightStabilizer(root, true)
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = stand
+            end
+        end
+        hold()
+        for _, tool in ipairs(T.Tools()) do
+            local fist = tool.ToolTip == "Melee"
+            for _, key in ipairs(fist and { "X", "Z", "C" } or { "Z", "X" }) do
+                local id = tool.Name .. key
+                if os.clock() >= (T.tries[id] or 0) then
+                    if tool.Parent ~= char then
+                        pcall(function() hum:EquipTool(tool) end)
+                        local by = os.clock() + 0.25
+                        while os.clock() < by do hold() task.wait(0.05) end
+                    end
+                    local ok, fired = pcall(TriggerSkill, tool, key, 0.03, hold, at)
+                    if not ok then T.Log("Loi xa chieu: " .. tostring(fired)) end
+                    fired = ok and fired == true
+                    T.miss[id] = fired and 0 or (T.miss[id] or 0) + 1
+                    -- Không ra chiêu 3 lần liền (chưa đủ mastery...) thì nghỉ chiêu đó 1 phút
+                    local rest = T.miss[id] >= 3 and 60 or 1.5
+                    if fired then rest = (not fist or key == "X") and 10 or key == "C" and 16 or 6 end
+                    T.tries[id] = os.clock() + rest
+                    return fired
+                end
+            end
+        end
+        return false
+    end
+
+    function T.BreakJars(seconds)
+        local endAt, broke, rest, waitAt, spot = os.clock() + seconds, 0, {}, nil, 0
+        T.Say("Đủ mắt, bay tới sân boss...")
+        T.FlyTo(T.ARENA_AT + Vector3.new(0, 10, 0), nil, 60)
+        local loadBy = os.clock() + 6
+        while not T.Arena() and os.clock() < loadBy do task.wait(0.3) end
+        while os.clock() < endAt and not T.Boss() and not T.Stop() do
+            local root = HumanoidRootPart
+            if not T.Arena() then
+                -- Máy chưa tải sân boss: đánh lần lượt 8 vị trí chum đã biết
+                spot = spot % #T.JAR_SPOTS + 1
+                T.Say(string.format("Đập chum theo tọa độ (%d/%d)...", spot, #T.JAR_SPOTS))
+                T.FlyTo(T.JAR_SPOTS[spot] + Vector3.new(0, 5, 0))
+                local by, shots = os.clock() + 6, 0
+                while os.clock() < by and shots < 2 and not T.Stop() do
+                    if T.HitSpot(T.JAR_SPOTS[spot]) then shots = shots + 1 end
+                    task.wait(0.1)
+                end
+            else
+                local jars, best, bestD = T.Jars(), nil, math.huge
+                for _, j in ipairs(jars) do
+                    local d = (j.at - root.Position).Magnitude + (os.clock() < (rest[j.obj] or 0) and 10000 or 0)
+                    if d < bestD then best, bestD = j, d end
+                end
+                if best then
+                    waitAt = nil
+                    T.Say(string.format("Đập chum gọi boss (còn %d, đã vỡ %d)...", #jars, broke))
+                    if (root.Position - best.at).Magnitude > 14 then T.FlyTo(best.at + Vector3.new(0, 5, 0)) end
+                    local by, shots = os.clock() + 14, 0
+                    while os.clock() < by and shots < 4 and T.Intact(best.obj) and not T.Boss() and not T.Stop() do
+                        if T.HitSpot(best.at) then
+                            shots = shots + 1
+                            local w = os.clock() + 0.8
+                            while os.clock() < w and T.Intact(best.obj) do task.wait(0.05) end
+                        else
+                            task.wait(0.1)
+                        end
+                    end
+                    if T.Intact(best.obj) then rest[best.obj] = os.clock() + 20 end
+                    for _, j in ipairs(jars) do
+                        if not T.Intact(j.obj) then broke = broke + 1 end
+                    end
+                else
+                    waitAt = waitAt or os.clock()
+                    T.Say(string.format("Chờ chum mọc lại (đã vỡ %d)...", broke))
+                    T.FlyTo(T.ARENA_AT + Vector3.new(0, 8, 0), T.Boss, 30)
+                    if os.clock() - waitAt > 60 then break end
+                    task.wait(0.3)
+                end
+            end
+            task.wait(0.03)
+        end
+        Tween(false)
+        T.Log(string.format("Dap chum: vo %d, boss %s", broke, T.Boss() and "DA RA" or "chua ra"))
+        return T.Boss() ~= nil
+    end
+
+    -- ---------- GIẢM GIẬT KHI ĐÁNH BOSS ----------
+    T.BODY = { Head = true, Torso = true, HumanoidRootPart = true, UpperTorso = true, LowerTorso = true }
+    for _, side in ipairs({ "Left", "Right" }) do
+        for _, n in ipairs({ " Arm", " Leg", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot" }) do T.BODY[side .. n] = true end
+    end
+
+    function T.Render(on)
+        pcall(function() RunService:Set3dRenderingEnabled(on and not Black.Visible) end)
+    end
+
+    -- Ẩn cánh, mũ, xích, hiệu ứng của boss (chỉ trên máy mình), giữ lại thân
+    function T.SlimBoss(boss)
+        for _, d in ipairs(boss:GetDescendants()) do
+            if not T.slim[d] then
+                T.slim[d] = true
+                if d:IsA("BasePart") then
+                    d.CastShadow = false
+                    if not T.BODY[d.Name] then d.Transparency = 1 end
+                elseif d:IsA("Decal") or d:IsA("Texture") then
+                    d.Transparency = 1
+                elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Light") or d:IsA("Highlight") then
+                    d.Enabled = false
+                end
+            end
+        end
+    end
+
+    -- Tạm ngắt các lệnh vẽ hiệu ứng server gửi xuống (chỉ hình ảnh), hết trận nối lại
+    function T.MuteFx(F)
+        if type(getconnections) ~= "function" then return end
+        pcall(function()
+            for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+                if o:IsA("RemoteEvent") or o.ClassName == "UnreliableRemoteEvent" then
+                    local low = o.Name:lower()
+                    if low:find("effect", 1, true) or low:find("vfx", 1, true) or low == "fx" or low:find("particle", 1, true) or low:find("shake", 1, true) then
+                        local ok, list = pcall(getconnections, o.OnClientEvent)
+                        for _, c in ipairs(ok and type(list) == "table" and list or {}) do
+                            if pcall(function() c:Disable() end) then table.insert(F.muted, c) end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    -- Giật nặng (dưới 6 FPS) thì thử tắt hình 3D 6 giây; có đỡ thì giữ tới hết trận, không đỡ thì bật lại
+    function T.TestDark(F, fps)
+        if F.darkDone then return false end
+        if F.darkAt then
+            if os.clock() - F.darkAt < 6 then return true end
+            F.darkDone = true
+            local better = fps >= math.max(F.darkFrom * 1.4, F.darkFrom + 1)
+            T.Log(string.format("Tat hinh 3D: %.1f -> %.1f FPS -> %s", F.darkFrom, fps, better and "giu" or "bat lai"))
+            if not better then
+                F.dark = false
+                T.Render(true)
+            end
+            return true
+        end
+        if os.clock() - F.from < 6 then return true end
+        F.slow = fps < 6 and (F.slow or 0) + 1 or 0
+        if F.slow >= 2 then
+            F.darkAt, F.darkFrom, F.dark = os.clock(), math.max(fps, 0.5), true
+            T.Render(false)
+        end
+        return true
+    end
+
+    -- FPS vẫn thấp thì đánh thưa lại; không đỡ giật thì trả về như cũ
+    function T.PaceHits(F, fps)
+        if F.paceAt then
+            if os.clock() - F.paceAt < 5 then return end
+            F.paceAt = nil
+            if fps < F.paceFrom * 1.4 then F.gap, F.paceLocked = 0.05, true end
+        elseif not F.paceLocked and fps < 6 and F.gap < 0.2 then
+            F.paceFrom, F.paceAt, F.gap = math.max(fps, 0.5), os.clock(), F.gap * 2
+        end
+    end
+
+    -- Dính theo boss từng khung hình. Thử lần lượt các độ cao, chọn chỗ cao nhất mà sát thương vẫn tốt
+    function T.Stick(F)
+        local H = T.high
+        H.i, H.at, H.hp = H.best == nil and (H.i or 1) or nil, nil, nil
+        table.insert(F.conns, RunService.Heartbeat:Connect(function()
+            F.frames = F.frames + 1
+            local boss, bh, root = F.boss, F.bossHum, HumanoidRootPart
+            local hrp = boss and boss.Parent and boss:FindFirstChild("HumanoidRootPart")
+            if not F.near or not hrp or not bh or bh.Health <= 0 or not root or not root.Parent or T.Paused() then
+                H.at = nil
+                return
+            end
+            local at, now = hrp.Position, os.clock()
+            -- Chờ thử xong phần giảm giật rồi mới so độ cao, không thì so sai
+            if H.i and (F.darkDone or now - F.from > 18) then
+                if not H.at then
+                    H.at, H.hp = now, bh.Health
+                elseif now - H.at >= 6 then
+                    H.dps[H.i] = math.max(H.hp - bh.Health, 0) / (now - H.at)
+                    H.i, H.at = H.i + 1, nil
+                    if H.i > #H.list then
+                        local top = 0
+                        for _, v in pairs(H.dps) do top = math.max(top, v) end
+                        for i, y in ipairs(H.list) do
+                            if H.dps[i] >= top * 0.75 and (not H.best or y > H.best) then H.best = y end
+                        end
+                        H.i = nil
+                        -- Boss đang bất tử lúc thử thì thử lại
+                        if top <= 0 then H.best, H.i, H.dps = nil, 1, {} end
+                    end
+                end
+            end
+            local y = H.i and H.list[H.i] or H.best or 24
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(Vector3.new(at.X, at.Y + y, at.Z + 2), Vector3.new(at.X, at.Y + y - 2, at.Z))
+        end))
+    end
+
+    function T.FightMode(on)
+        local F = T.fight
+        if F then
+            T.fight = nil
+            for _, c in ipairs(F.conns) do c:Disconnect() end
+            for _, c in ipairs(F.muted) do pcall(function() c:Enable() end) end
+            if F.dark then T.Render(true) end
+        end
+        if not on then return nil end
+        F = { conns = {}, muted = {}, frames = 0, fps = 0, gap = 0.05, from = os.clock(), darkDone = false }
+        T.fight, T.slim = F, setmetatable({}, { __mode = "k" })
+        T.Stick(F)
+        if getgenv().Settings["Tyrant Reduce Lag"] == false then
+            F.darkDone, F.noTune = true, true
+        else
+            T.MuteFx(F)
+            -- Hiệu ứng chiêu dồn đống trong _WorldOrigin: nửa giây sau là xóa
+            local keep = { Locations = true, EnemySpawns = true, EnemyRegions = true, PlayerSpawns = true }
+            local wo = workspace:FindFirstChild("_WorldOrigin")
+            if wo then
+                table.insert(F.conns, wo.ChildAdded:Connect(function(o)
+                    if keep[o.Name] or o:IsA("Folder") or o.Name:lower():find("flower", 1, true) then return end
+                    task.delay(0.5, function() pcall(function() o:Destroy() end) end)
+                end))
+            end
+            if getgenv().Settings["Tyrant No Render"] == true then
+                F.dark, F.darkDone = true, true
+                T.Render(false)
+            end
+        end
+        task.spawn(function()
+            local last = os.clock()
+            while T.fight == F do
+                task.wait(2)
+                if T.fight ~= F then break end
+                F.fps = F.frames / math.max(os.clock() - last, 0.1)
+                last, F.frames = os.clock(), 0
+                if not F.noTune and F.boss and F.boss.Parent then
+                    pcall(T.SlimBoss, F.boss)
+                    if F.near and not T.TestDark(F, F.fps) then T.PaceHits(F, F.fps) end
+                end
+            end
+        end)
+        return F
+    end
+
+    -- Đánh tới khi boss chết / biến mất. Mình chết thì hồi sinh bay lại đánh tiếp
+    function T.Fight()
+        local F = T.FightMode(true)
+        local ok, err = pcall(function()
+            local quit, seenAt, kenAt, busoAt = os.clock() + 460, os.clock(), 0, 0
+            Tween(false)
+            while os.clock() < quit and os.clock() - seenAt < 14 and not T.Paused() do
+                local char = LocalPlayer.Character
+                if IsDied(char) then
+                    F.near = false
+                    Tween(false)
+                    RefreshCharacter(15)
+                    seenAt = os.clock()
+                else
+                    local boss, bh = T.Boss()
+                    F.boss, F.bossHum = boss, bh
+                    local root = HumanoidRootPart
+                    local hrp = boss and boss:FindFirstChild("HumanoidRootPart")
+                    if hrp and root then
+                        seenAt = os.clock()
+                        local far = (hrp.Position - root.Position).Magnitude > (F.near and 90 or 60)
+                        if far then
+                            F.near = false
+                            Tween(CFrame.new(hrp.Position + Vector3.new(0, 24, 0)))
+                        else
+                            if not F.near then
+                                Tween(false)
+                                F.near = true
+                            end
+                            getgenv().__SanguineCombatHoverUntil = os.clock() + 1
+                            SetFlightStabilizer(root, true)
+                            EquipWeapon("Melee")
+                            if os.clock() - busoAt >= 3 and not char:FindFirstChild("HasBuso") then
+                                busoAt = os.clock()
+                                task.spawn(function() pcall(function() COMMF_:InvokeServer("Buso") end) end)
+                            end
+                            if os.clock() - kenAt >= 10 then
+                                kenAt = os.clock()
+                                pcall(function() ReplicatedStorage.Remotes.CommE:FireServer("Ken", true) end)
+                            end
+                            FastAttack(boss.Name)
+                        end
+                        T.Say(string.format("Đánh Tyrant of the Skies: %d%% | %d FPS%s",
+                            math.floor(bh.Health / math.max(bh.MaxHealth, 1) * 100), math.floor(F.fps + 0.5), F.dark and " | Tắt hình 3D" or ""))
+                    else
+                        F.near = false
+                        if root and (root.Position - T.ARENA_AT).Magnitude > 60 then
+                            seenAt = math.max(seenAt, os.clock() - 8)
+                            Tween(CFrame.new(T.ARENA_AT + Vector3.new(0, 30, 0)))
+                        end
+                    end
+                end
+                task.wait(F.gap)
+            end
+        end)
+        T.FightMode(false)
+        Tween(false)
+        if not ok then T.Log("Loi danh boss: " .. tostring(err)) end
+    end
+
+    -- ---------- FARM QUÁI TIKI ----------
+    function T.Spawns()
+        if T.spawns and #T.spawns > 0 then return T.spawns end
+        local out = {}
+        local wo = workspace:FindFirstChild("_WorldOrigin")
+        for _, folder in ipairs({ wo and wo:FindFirstChild("EnemySpawns") or false, ReplicatedStorage:FindFirstChild("FortBuilderReplicatedSpawnPositionsFolder") or false }) do
+            for _, sp in ipairs(folder and folder:GetDescendants() or {}) do
+                if sp:IsA("BasePart") then
+                    local low = sp.Name:lower() .. "|" .. sp.Parent.Name:lower()
+                    for _, n in ipairs(T.MOBS) do
+                        if low:find(n, 1, true) then table.insert(out, sp.Position) break end
+                    end
+                end
+            end
+            if #out > 0 then break end
+        end
+        T.spawns = out
+        return out
+    end
+
+    function T.FarmMobs(seconds, lit, all)
+        local untilAt = os.clock() + seconds
+        while os.clock() < untilAt and not T.Boss() and not T.Stop() do
+            T.Say(string.format("Farm quái Tiki gọi boss | Mắt %d/%d | Đã giết %d/300", lit, math.max(all, 4), T.kills))
+            local mob, h = T.Mob()
+            if mob then
+                local by = os.clock() + 40
+                repeat
+                    task.wait()
+                    KillMonster(mob.Name, mob)
+                until not mob.Parent or h.Health <= 0 or os.clock() > by or T.Boss() or T.Stop()
+                if h.Health <= 0 or not mob.Parent then T.kills = T.kills + 1 end
+            else
+                local spots = T.Spawns()
+                T.spot = #spots > 0 and T.spot % #spots + 1 or 0
+                T.FlyTo((spots[T.spot] or T.HOME) + Vector3.new(0, 30, 0), T.Mob)
+                task.wait(0.4)
+            end
+        end
+    end
+
+    RunTyrant = function(mats)
+        ResourceMoveTarget = nil
+        if not CheckSea(3) then
+            Tween(false)
+            TeleportSea(3, "FARM FRAGMENT - TYRANT\nĐang chuyển sang Sea 3...")
+            task.wait(5)
+            return
+        end
+        local root = HumanoidRootPart
+        if not root then return end
+        if (root.Position - T.ARENA_AT).Magnitude > 2500 then
+            T.Say("Đang bay tới Tiki Outpost...")
+            if not T.FlyTo(T.HOME) then return end
+        end
+        if not T.spawnSet and (HumanoidRootPart.Position - T.HOME).Magnitude < 300 then
+            T.spawnSet = true
+            pcall(function() COMMF_:InvokeServer("SetSpawnPoint") end)
+        end
+
+        if T.Boss() then
+            local before = T.Frags()
+            T.Fight()
+            if T.Paused() then return end
+            task.wait(3)
+            if T.Frags() > before or not T.Boss() then
+                T.Log(string.format("Xong mot tran, fragment %d -> %d", before, T.Frags()))
+                T.kills, T.dryJar, T.hopAfter = 0, 0, 0
+                T.won = T.Frags() > before
+            end
+            return
+        end
+        -- Vừa thắng mà không được đổi server: mắt tượng còn sáng thêm một lúc nên farm trước đã
+        if T.won and not T.CanHop() then
+            T.won = false
+            T.FarmMobs(60, 0, 4)
+            return
+        end
+        if T.SeekEyes() then return end
+
+        local lit, all = T.Eyes()
+        local ready = (all >= 4 and lit >= all) or (all < 4 and T.kills >= 300)
+        if ready and T.dryJar < 3 then
+            if not T.BreakJars(240) and not T.Stop() then T.dryJar = T.dryJar + 1 end
+            return
+        end
+        if ready then
+            -- Đập chum 3 lượt không ra boss: đổi server, không đổi được thì farm tiếp rồi thử lại
+            T.dryJar, T.kills, T.hopAfter = 0, 0, 0
+            if T.CanHop() then HopServer(11, nil, "Tyrant", 6) end
+        end
+        T.FarmMobs(60, lit, all)
+    end
+end
+-- ===== HẾT TYRANT =====
 
 -- ===== TOGGLE ON/OFF + JOB ID + TP DARK ARENA =====
 task.spawn(function()
@@ -7303,7 +8739,11 @@ do
                     if IsRaidTimerVisible() or RaidState.Starting or RaidState.Active then
                         RunFruitRaid(mats)
                     elseif (tonumber(mats.fragments) or 0) < SANGUINE_FRAGMENT_COST then
-                        RunFruitRaid(mats)
+                        if getgenv().Settings["Fragment Method"] == "Raid" then
+                            RunFruitRaid(mats)
+                        else
+                            RunTyrant(mats)
+                        end
                     elseif (tonumber(mats.beli) or 0) < SANGUINE_BELI_COST then
                         FarmBoneForBeli(mats, SANGUINE_BELI_COST)
                     else
