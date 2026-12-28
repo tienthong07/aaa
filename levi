@@ -2763,6 +2763,8 @@ function Combat.Act(getPos, alive)
             local pos = getPos()
             if not pos then return end
             Combat.Click(Combat.AimAt(pos))
+            local held = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildWhichIsA("Tool")
+            if held and isRunning() then pcall(function() held:Activate() end) end
             Combat.hitAt = tick()
             task.wait(CONFIG.AttackInterval)
         end
@@ -2850,7 +2852,7 @@ function Combat.CirclePoint(circle, center, dt)
 end
 
 -- Bước tới điểm want, tối đa speed studs/giây. Đang thấp thì ưu tiên bay lên trước
-function Combat.StepTo(hrp, want, speed, dt, lookAt)
+function Combat.StepTo(hrp, want, speed, dt, lookAt, face)
     Noclip.Keep()
     if hrp.Position.Y < 60 and want.Y > hrp.Position.Y + 30 and flatDistance(want, hrp.Position) > 60 then
         want = Vector3.new(hrp.Position.X, want.Y, hrp.Position.Z) -- đang sát nước: bốc thẳng lên đã
@@ -2859,6 +2861,8 @@ function Combat.StepTo(hrp, want, speed, dt, lookAt)
     local step = speed * math.min(dt, 0.1)
     if delta.Magnitude > step then want = hrp.Position + delta.Unit * step end
     local look = Vector3.new(lookAt.X, want.Y - 2, lookAt.Z)
+    -- Đánh cá: cúi mặt thẳng vào nó, nhìn ngang thì cú đấm lướt qua đầu cá
+    if face and (lookAt - want).Magnitude > 1 then look = lookAt end
     if flatDistance(look, want) < 0.5 then look = look + Vector3.new(0, 0, 1) end
     hrp.CFrame = CFrame.lookAt(want, look)
     hrp.AssemblyLinearVelocity = Vector3.zero
@@ -2982,10 +2986,22 @@ function Combat.Run(pick, opts)
     local circle, center, retreatAt = {}, nil, 0
     local function mayRetreat() return opts.retreat or Combat.Danger() end
 
-    -- Mỗi acc đứng một góc quanh mục tiêu, khỏi chồng lên nhau rồi đánh trúng nhau
-    local spread = #CONFIG.Captains > 0 and math.max(CONFIG.AttackSideOffset, 8) or CONFIG.AttackSideOffset
-    local turn = (LocalPlayer.UserId * 2.39996) % (math.pi * 2)
-    local ring = Vector3.new(math.cos(turn) * spread, 0, math.sin(turn) * spread)
+    -- Mỗi acc đứng một góc quanh mục tiêu, chia đều theo số người đang ở gần, khỏi đánh trúng nhau
+    local ring, ringAt = Vector3.new(0, 0, opts.close and 4 or CONFIG.AttackSideOffset), 0
+    local function updateRing(at)
+        if tick() < ringAt then return end
+        ringAt = tick() + 2
+        local ids = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if plr == LocalPlayer or root and (root.Position - at).Magnitude < 150 then table.insert(ids, plr.UserId) end
+        end
+        if #ids < 2 then return end
+        table.sort(ids)
+        local angle = (table.find(ids, LocalPlayer.UserId) or 1) / #ids * math.pi * 2
+        local r = opts.close and 4.5 or math.max(CONFIG.AttackSideOffset, 8)
+        ring = Vector3.new(math.cos(angle) * r, 0, math.sin(angle) * r)
+    end
 
     -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
     local conn = RunService.Heartbeat:Connect(function(dt)
@@ -3005,12 +3021,20 @@ function Combat.Run(pick, opts)
             return
         end
         local at = root.Position
+        updateRing(at)
+        if opts.close then
+            -- Cá bơi vòng quanh thuyền rất nhanh: đón trước hướng nó bơi tới
+            local v = root.AssemblyLinearVelocity or Vector3.zero
+            v = Vector3.new(v.X, 0, v.Z)
+            if v.Magnitude > 90 then v = v.Unit * 90 end
+            at = at + v * math.clamp(dt * 0.5, 0.03, 0.08)
+        end
         local y = math.max(at.Y + opts.heights[level], opts.minY)
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
-        local near = (want - hrp.Position).Magnitude <= 25
-        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at)
+        local near = (want - hrp.Position).Magnitude <= (opts.close and 60 or 25)
+        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close)
     end)
     Combat.conn = conn
 
@@ -3064,7 +3088,7 @@ function Combat.Run(pick, opts)
                     if nowHp and (hp == nil or nowHp < hp - 0.5) then hitAt, levelAt = tick(), tick() end
                     hp = nowHp
                     -- Đánh không mất máu thì đổi độ cao cho vừa tầm
-                    if nowHp and tick() - levelAt > 4 then
+                    if nowHp and tick() - levelAt > (opts.close and 2.5 or 4) then
                         level, levelAt = level % #opts.heights + 1, tick()
                     end
                     if nowHp and opts.giveUp and tick() - hitAt > opts.noDamage then
@@ -3163,8 +3187,9 @@ function SeaMobs.Clear(center)
         if current and target ~= current and not Combat.Alive(current) then killed += 1 end
         return target
     end, {
-        heights = { 12, 8, 18, 25 },
-        minY = 10,
+        heights = CONFIG.UseSkills and { 12, 8, 18, 25 } or { 5, 8, 3, 11 }, -- M1 tầm ngắn nên phải áp sát
+        close = not CONFIG.UseSkills,
+        minY = CONFIG.UseSkills and 10 or 4,
         noDamage = 25,
         giveUp = function(m)
             SeaMobs.skip[m] = tick() + 120
