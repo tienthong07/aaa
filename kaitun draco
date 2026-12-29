@@ -19592,16 +19592,41 @@ function CombatState.FindNpc(word)
 end
 
 local function FindDragonHunterNPC()
+    local found
     local npcs = Workspace:FindFirstChild("NPCs")
     if npcs then
         for _, npc in ipairs(npcs:GetChildren()) do
             if string.lower(npc.Name):find("dragon hunter", 1, true) then
-                return npc
+                found = npc
+                break
             end
         end
     end
-    return CombatState.FindNpc("dragon hunter")
+    found = found or CombatState.FindNpc("dragon hunter")
+    -- Nhớ chỗ NPC đứng thật: lần sau bay thẳng tới, khỏi ghé toạ độ cũ rồi mới vòng lại
+    local hrp = found and found:FindFirstChild("HumanoidRootPart")
+    if hrp and (hrp.Position - DRAGON_HUNTER_POS.Position).Magnitude < 1500 then
+        local at = (hrp.CFrame * CFrame.new(0, 0, 2.8)).Position
+        if (at - DRAGON_HUNTER_POS.Position).Magnitude > 4 then
+            print("[DragonHunter]", string.format("NPC dung o %.0f, %.0f, %.0f", at.X, at.Y, at.Z))
+            DRAGON_HUNTER_POS = CFrame.new(at)
+            pcall(function() writefile("kaitun_dragon_hunter.txt", string.format("%.2f,%.2f,%.2f", at.X, at.Y, at.Z)) end)
+        end
+    end
+    return found
 end
+pcall(function()
+    if not isfile("kaitun_dragon_hunter.txt") then return end
+    local x, y, z = readfile("kaitun_dragon_hunter.txt"):match("^([%-%d%.]+),([%-%d%.]+),([%-%d%.]+)$")
+    local at = x and Vector3.new(tonumber(x), tonumber(y), tonumber(z))
+    if at and (at - DRAGON_HUNTER_POS.Position).Magnitude < 1500 then DRAGON_HUNTER_POS = CFrame.new(at) end
+end)
+
+-- Bãi quái Hydra: hai loài đứng cách nhau vài trăm studs, game chưa nạp điểm sinh quái thì đi theo các chỗ này
+CombatState.HydraSpots = {
+    venomous = { CFrame.new(4638, 1098, 882), CFrame.new(4675, 1152, 996), CFrame.new(4880, 1110, 1104) },
+    enforcer = { CFrame.new(4547, 1022, 334), CFrame.new(4550, 1022, 620) },
+}
 
 local function WaitCharacterReady(timeoutSec)
     local deadline = tick() + (tonumber(timeoutSec) or 15)
@@ -21366,6 +21391,18 @@ local EnsureVolcanicMagnet
 
         local sIdx = 1
         local spawnList, hasRealSpawns = buildCenteredSpawns(opts.spawns, opts.fallbackCF)
+        -- Thêm các chỗ đã biết của loài này, chỗ nào trùng thì bỏ
+        local function addSpots()
+            for _, cf in ipairs(opts.extraSpots or {}) do
+                local dup = false
+                for _, have in ipairs(spawnList) do
+                    if (have.Position - cf.Position).Magnitude < 60 then dup = true break end
+                end
+                if not dup then spawnList[#spawnList + 1] = cf end
+            end
+        end
+        addSpots()
+        local emptySince, emptyTried = tick(), 0
 
         local function findUnstreamedZoneMobCF()
             for _, m in ipairs(ReplicatedStorage:GetChildren()) do
@@ -21448,6 +21485,7 @@ local EnsureVolcanicMagnet
                         spottedMidPlr, spottedMidDist = nil, nil
                         Farming = true
                         local killed = goo(mob)
+                        emptySince, emptyTried = tick(), 0
                         if killed and type(opts.onKill) == "function" then
                             opts.onKill(mob)
                         end
@@ -21481,8 +21519,20 @@ local EnsureVolcanicMagnet
                                 local refreshed = GetMobSpawnCFrames(opts.spawnKeywords)
                                 if #refreshed > 0 then
                                     spawnList, hasRealSpawns = buildCenteredSpawns(refreshed, opts.fallbackCF)
+                                    addSpots()
                                     sIdx = 1
                                 end
+                            end
+                            -- Đi hết các chỗ mà vẫn không có con nào: đổi server
+                            if opts.emptyHopSec and emptyTried > #spawnList and tick() - emptySince >= opts.emptyHopSec then
+                                emptySince, emptyTried = tick(), 0
+                                if type(opts.beforeHop) == "function" then opts.beforeHop() end
+                                if opts.isDone() == true then break end
+                                HopServerFromCraftMaterial(opts.hopTag, "Không thấy " .. tostring(opts.mobLabel or "quái") .. " ở server này", true)
+                            end
+                            emptyTried = emptyTried + 1
+                            if opts.mobLabel then
+                                SetDojoStatus(string.format("Đang tìm %s (chỗ %d/%d)...", opts.mobLabel, sIdx, #spawnList))
                             end
                             local unstreamedCF = findUnstreamedZoneMobCF()
                             local cf = unstreamedCF or spawnList[sIdx] or opts.fallbackCF
@@ -21676,7 +21726,6 @@ local EnsureVolcanicMagnet
         local emberQuestTitle = emberOnlyGoal and "Cày Blaze Ember (Dragonheart & Dragonstorm)" or "Cày Blaze Ember (Volcanic Magnet)"
         local emberHopTag     = emberOnlyGoal and "Blaze Ember (Vũ khí Rồng)" or "Blaze Ember (Magnet)"
         local rfHunter = GetDragonHunterRF()
-        local hydraSpawns = GetMobSpawnCFrames({ "hydra enforcer", "venomous assailant" })
         local HYDRA_ARENA_POS = HYDRA_ARENA_CENTER
 
         local hunterTaskCompleted = false
@@ -22655,15 +22704,22 @@ local EnsureVolcanicMagnet
                     SweepFinalEmbersAfterQuest()
                 end
             else
-                local targetSpawns = hydraSpawns
+                local targetSpawns = GetMobSpawnCFrames({ "hydra enforcer", "venomous assailant" })
                 local mobLabel = "Hydra Enforcer"
+                local spots, mobWords = {}, {}
+                if wantVenomous then
+                    mobWords[#mobWords + 1] = "venomous assailant"
+                    for _, cf in ipairs(CombatState.HydraSpots.venomous) do spots[#spots + 1] = cf end
+                end
+                if wantEnforcer then
+                    mobWords[#mobWords + 1] = "hydra enforcer"
+                    for _, cf in ipairs(CombatState.HydraSpots.enforcer) do spots[#spots + 1] = cf end
+                end
                 if wantEnforcer and not wantVenomous then
-                    local enf = GetMobSpawnCFrames({ "hydra enforcer" })
-                    if #enf > 0 then targetSpawns = enf end
+                    targetSpawns = GetMobSpawnCFrames({ "hydra enforcer" })
                     mobLabel = "Hydra Enforcer"
                 elseif wantVenomous and not wantEnforcer then
-                    local ven = GetMobSpawnCFrames({ "venomous assailant" })
-                    if #ven > 0 then targetSpawns = ven end
+                    targetSpawns = GetMobSpawnCFrames({ "venomous assailant" })
                     mobLabel = "Venomous Assailant"
                 end
 
@@ -22694,7 +22750,7 @@ local EnsureVolcanicMagnet
                 end
 
                 SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái (Auto Hop Near)...")
-                TweenTo(targetSpawns[1] or HYDRA_MOB_POS, 240, true, function()
+                TweenTo(targetSpawns[1] or spots[1] or HYDRA_MOB_POS, 240, true, function()
                     local m = GetNearestMob(IsTargetHunterMob)
                     local r = HumanoidRootPart()
                     return r ~= nil and m ~= nil and m:FindFirstChild("HumanoidRootPart") ~= nil and (r.Position - m.HumanoidRootPart.Position).Magnitude <= 200
@@ -22705,7 +22761,11 @@ local EnsureVolcanicMagnet
                     zoneKind            = "hydra_ember",
                     hopTag              = emberHopTag,
                     spawns              = targetSpawns,
-                    fallbackCF          = HYDRA_MOB_POS,
+                    fallbackCF          = spots[1] or HYDRA_MOB_POS,
+                    spawnKeywords       = mobWords,
+                    extraSpots          = spots,
+                    mobLabel            = mobLabel,
+                    emptyHopSec         = 25,
                     roamSpeed           = 240,
                     roamWaitSec         = 0.35,
                     filter              = IsTargetHunterMob,
