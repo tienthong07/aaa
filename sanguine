@@ -40,6 +40,7 @@ local DefaultSettings = {
     ["Roll Fruit For Raid"] = true,
     ["Allow Beli Raid Chip"] = false,
     ["Raid Timeout"] = 900,
+    ["Load Timeout"] = 120,
     ["Fragment Method"] = "Tyrant", -- "Tyrant" hoặc "Raid"
     ["Tyrant Hop"] = true,
     ["Tyrant Team"] = true, -- gọi các acc thiếu Fragment vào server đủ 4 mắt
@@ -376,6 +377,23 @@ label.Font = Enum.Font.GothamSemibold
 label.TextSize = 48
 label.TextColor3 = Color3.fromRGB(255, 255, 255)
 
+-- Theo dõi bước tải: hiện đang kẹt ở đâu, quá lâu thì tự vào lại game
+local LoadState = { step = "bắt đầu", at = os.clock(), done = false }
+task.spawn(function()
+    local limit = math.max(tonumber(getgenv().Settings["Load Timeout"]) or 120, 60)
+    while IsCurrentRun() and not LoadState.done do
+        local waited = math.floor(os.clock() - LoadState.at)
+        label.Text = string.format("Đang tải dữ liệu: %s (%ds)", LoadState.step, waited)
+        if waited >= limit and getgenv().Settings["Auto Reconnect"] ~= false then
+            label.Text = "Tải quá lâu ở bước: " .. LoadState.step .. "\nĐang vào lại game..."
+            warn("[Load] Ket o buoc: " .. LoadState.step)
+            pcall(function() game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer) end)
+            task.wait(30)
+        end
+        task.wait(1)
+    end
+end)
+
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if IsCurrentRun() and not gameProcessed and input.KeyCode == Enum.KeyCode.F4 then
         Black.Visible = not Black.Visible
@@ -394,6 +412,7 @@ local function SetText(...)
     for _, v in pairs(args) do
         newText = newText .. tostring(v) .. " "
     end
+    LoadState.done = true
     label.Text = newText
 end
 
@@ -465,6 +484,7 @@ end
 
 local remoteAttack, idremote
 local seed = 0
+LoadState.step = "kết nối server game"
 pcall(function()
     local net = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
     local seedRemote = net:WaitForChild("seed", 10)
@@ -529,16 +549,47 @@ if not getgenv().Settings.URL_API or getgenv().Settings.URL_API == "" then
 end
 
 
-local Inventory = require(ReplicatedStorage:WaitForChild("Controllers"):WaitForChild("UI"):WaitForChild("Inventory"))
-local ItemConfig = require(ReplicatedStorage:WaitForChild("ItemConfig"))
-local ItemService = require(ReplicatedStorage:WaitForChild("ItemReplicationService"))
-local KEYS = require(ReplicatedStorage.ItemReplicationService:WaitForChild("KEYS"))
-local ItemId = require(
-    ReplicatedStorage:WaitForChild("Economy"):WaitForChild("ItemId")
-)
+-- Nạp module của game; lỗi thì thử lại thay vì chết đứng ở màn hình tải
+function LoadState.Require(name, ...)
+    LoadState.step = "module " .. name
+    while true do
+        local node = ReplicatedStorage
+        for _, child in ipairs({...}) do
+            node = node:WaitForChild(child)
+        end
+        local ok, result = pcall(require, node)
+        if ok and result ~= nil then return result end
+        LoadState.step = "module " .. name .. " lỗi: " .. tostring(result):sub(1, 80)
+        task.wait(2)
+    end
+end
 
-repeat task.wait(0.2)
-until Inventory:GetIfInitialized() and ItemService.IsInitialized == true
+-- Giao diện kho chưa sẵn sàng thì coi như không có ô nào, vẫn dùng số liệu từ server
+function LoadState.Tiles(inv)
+    local ok, tiles = pcall(function() return inv:GetTiles() end)
+    return ok and type(tiles) == "table" and tiles or {}
+end
+
+local Inventory = LoadState.Require("Inventory", "Controllers", "UI", "Inventory")
+local ItemConfig = LoadState.Require("ItemConfig", "ItemConfig")
+local ItemService = LoadState.Require("ItemReplicationService", "ItemReplicationService")
+local KEYS = LoadState.Require("KEYS", "ItemReplicationService", "KEYS")
+local ItemId = LoadState.Require("ItemId", "Economy", "ItemId")
+
+do
+    local dataAt = nil
+    while true do
+        local uiOk, uiReady = pcall(function() return Inventory:GetIfInitialized() end)
+        uiReady = uiOk and uiReady
+        local dataReady = ItemService.IsInitialized == true
+        if dataReady then dataAt = dataAt or os.clock() end
+        -- Dữ liệu đồ đã có mà giao diện kho mãi chưa lên thì vẫn chạy tiếp sau 20 giây
+        if dataReady and (uiReady or os.clock() - dataAt >= 20) then break end
+        LoadState.step = dataReady and "giao diện kho đồ" or "server gửi kho đồ"
+        task.wait(0.2)
+    end
+end
+LoadState.step = "khởi động script"
 
 local InventoryCache = {}
 local ItemMetaCache = {}
@@ -600,7 +651,7 @@ local function ScanInventory(force)
             end
         end
 
-        for _, tile in pairs(Inventory:GetTiles() or {}) do
+        for _, tile in pairs(LoadState.Tiles(Inventory)) do
             if tile and tile.ItemId ~= nil then
                 itemIds[tile.ItemId] = true
             end
@@ -5056,7 +5107,7 @@ function RaidState.GetStoredRaidFruits()
     end)
 
     pcall(function()
-        for _, tile in pairs(Inventory:GetTiles() or {}) do
+        for _, tile in pairs(LoadState.Tiles(Inventory)) do
             if tile and tile.ItemId ~= nil then
                 itemIds[tile.ItemId] = true
                 if amounts[tile.ItemId] == nil then
@@ -9017,6 +9068,7 @@ do
         end
     end)
 
+    LoadState.done = true
     task.spawn(function()
         while task.wait(0.2) do
             if not IsCurrentRun() then
