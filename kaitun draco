@@ -12456,6 +12456,485 @@ local function RunGreenBeltSea6(belt, displayBelt)
 end
 
 -- ============================================================================
+-- GỌI CÁC ACC VÀO CHUNG MỘT SERVER ĐỂ TRADE (ĐAI CAM) VÀ DROP FRUIT (ĐAI XANH DƯƠNG)
+-- Cùng kiểu gửi / nhận với server nhóm của script Sanguine (POST /sync), khác Group nên hai script không lẫn nhau.
+-- Đổi cài đặt trước khi chạy script, ví dụ:  getgenv().DojoTeam = { Url = "https://...", Group = "nhom1" }
+-- ============================================================================
+;(function()
+    local cfg = type(getgenv().DojoTeam) == "table" and getgenv().DojoTeam or {}
+    getgenv().DojoTeam = cfg
+    for k, v in pairs({
+        Enabled = true,
+        Url = "https://desktop-5779spd.tail58cce3.ts.net", -- link server nhóm
+        Key = "",
+        Group = "default",
+        BlueMax = 6,        -- tối đa bao nhiêu acc chung một lượt drop fruit
+        GatherTimeout = 90, -- giây chờ đủ người trước khi bắt đầu drop
+    }) do
+        if cfg[k] == nil then cfg[k] = v end
+    end
+
+    local Http, Tp = game:GetService("HttpService"), nil
+    local Meet = {
+        Records = {}, offset = 0, seq = 0, okAt = -999, blockedUntil = 0, tries = 0, jobs = {}, bad = {},
+        FRESH = 25, JOIN_WINDOW = 150, TABLES = 3,
+        me = tostring(LocalPlayer.UserId), job = tostring(game.JobId), place = tonumber(game.PlaceId),
+        url = (string.gsub(string.gsub(tostring(cfg.Url or ""), "%s+", ""), "/+$", "")),
+    }
+    getgenv().DojoMeet = Meet
+    Meet.session = Http:GenerateGUID(false)
+    Meet.file = "kaitun_nhom_" .. Meet.me .. ".txt"
+    Meet.folder = "draco_team_" .. (string.gsub(tostring(cfg.Group), "[^%w_%-]", ""))
+    Meet.request = (type(request) == "function" and request) or (type(http_request) == "function" and http_request)
+        or (type(http) == "table" and http.request) or (type(syn) == "table" and syn.request) or (type(fluxus) == "table" and fluxus.request) or nil
+
+    -- Giờ chung của cả nhóm (đồng hồ các máy có thể lệch)
+    function Meet.Now() return os.time() + Meet.offset end
+    -- Đang liên lạc được với nhóm. Không được thì mọi thứ chạy như bản cũ
+    function Meet.On() return cfg.Enabled ~= false and Meet.task ~= nil and tick() - Meet.okAt < 20 end
+
+    function Meet.Record()
+        local ids = {}
+        for _, p in ipairs(Players:GetPlayers()) do ids[#ids + 1] = tostring(p.UserId) end
+        return {
+            id = Meet.me, job = Meet.job, t = Meet.Now(), ids = ids, cap = tonumber(Players.MaxPlayers) or 12,
+            enabled = false, need = false, eligible = false, alive = true,
+            ty = {
+                task = Meet.task, since = Meet.since, place = Meet.place, name = LocalPlayer.Name, help = Meet.helping or nil,
+                joining = Meet.joining, joiningAt = Meet.joiningAt, blocked = tick() < Meet.blockedUntil,
+                fruits = Meet.task == "trade" and Meet.fruits or nil, maxStorage = Meet.maxStorage, auto = Meet.auto or nil,
+                jobs = Meet.task == "trade" and #Meet.jobs > 0 and Meet.jobs or nil, done = Meet.doneUid,
+                crew = Meet.crew, spot = Meet.crewSpot, round = Meet.crew and Meet.round or nil, early = Meet.early and true or nil,
+            },
+        }
+    end
+
+    function Meet.Push()
+        local rec = Meet.Record()
+        Meet.Records[Meet.me] = rec
+        if Meet.url ~= "" and Meet.request then
+            Meet.seq = Meet.seq + 1
+            local ok, res = pcall(Meet.request, {
+                Url = Meet.url .. "/sync", Method = "POST", Headers = { ["Content-Type"] = "application/json" },
+                Body = Http:JSONEncode({ key = tostring(cfg.Key or ""), group = "draco_" .. tostring(cfg.Group), session = Meet.session, seq = Meet.seq, rec = rec }),
+            })
+            local good, data = pcall(function() return Http:JSONDecode(res.Body or res.body) end)
+            if ok and good and type(data) == "table" and type(data.records) == "table" and tonumber(data.now) then
+                if Meet.okAt < 0 then print("[NHOM]", "Da ket noi server nhom") end
+                Meet.offset, Meet.okAt = data.now - os.time(), tick()
+                for id, other in pairs(data.records) do
+                    if id ~= Meet.me and type(other) == "table" and tonumber(other.t) then Meet.Records[id] = other end
+                end
+                return true
+            end
+            if tick() - (Meet.warnAt or -99) > 30 then
+                Meet.warnAt = tick()
+                print("[NHOM]", "KHONG ket noi duoc server nhom: " .. tostring(ok and type(res) == "table" and (res.StatusCode or res.Body) or res))
+            end
+            return false
+        end
+        -- Không có link: dùng file, chỉ được khi các acc chung một thư mục workspace
+        return (pcall(function()
+            if not isfolder(Meet.folder) then makefolder(Meet.folder) end
+            writefile(Meet.folder .. "/" .. Meet.me .. ".json", Http:JSONEncode(rec))
+            for _, path in ipairs(listfiles(Meet.folder)) do
+                local id = string.match(tostring(path), "([^/\\]+)%.json$")
+                if id and id ~= Meet.me then
+                    local ok, other = pcall(function() return Http:JSONDecode(readfile(Meet.folder .. "/" .. id .. ".json")) end)
+                    if ok and type(other) == "table" and tonumber(other.t) then Meet.Records[id] = other end
+                end
+            end
+            Meet.okAt = tick()
+        end))
+    end
+
+    -- ---------- CHIA NHÓM ----------
+    -- Mọi acc tính cùng một cách trên cùng dữ liệu nên ra cùng kết quả, không có chuyện hai acc đổi server cho nhau.
+    -- Trả về: move[id] = server cần sang, groups[job] = nhóm ở server đó
+    function Meet.Plan(kind)
+        local now, groups, move, singles = Meet.Now(), {}, {}, {}
+        for id, rec in pairs(Meet.Records) do
+            local ty = rec.ty
+            if type(ty) == "table" and ty.task == kind and ty.place == Meet.place and tonumber(ty.since) then
+                local going = ty.joining ~= nil and now - (tonumber(ty.joiningAt) or 0) <= Meet.JOIN_WINDOW
+                if going or now - rec.t <= Meet.FRESH then
+                    local job = going and ty.joining or rec.job
+                    local g = groups[job] or { job = job, n = 0, list = {}, coming = 0, since = math.huge, free = 0, inside = {} }
+                    groups[job] = g
+                    local m = { id = id, since = tonumber(ty.since), going = going and rec.job ~= job, blocked = ty.blocked == true, rec = rec }
+                    g.n = g.n + 1
+                    g.list[#g.list + 1] = m
+                    if m.going then
+                        g.coming = g.coming + 1
+                    else
+                        if type(ty.crew) == "table" then g.closed = true end
+                        if m.since < g.since or (m.since == g.since and id < g.host) then g.since, g.host = m.since, id end
+                        g.free = (tonumber(rec.cap) or 12) - #(rec.ids or {})
+                        for _, p in ipairs(rec.ids or {}) do g.inside[tostring(p)] = true end
+                    end
+                end
+            end
+        end
+        local list = {}
+        for _, g in pairs(groups) do
+            g.host = g.host or ""
+            for _, m in ipairs(g.list) do
+                if m.going and not g.inside[m.id] then g.free = g.free - 1 end
+            end
+            list[#list + 1] = g
+            if g.n == 1 and g.coming == 0 and not g.closed then singles[#singles + 1] = g end
+        end
+        local function older(a, b)
+            if a.since ~= b.since then return a.since < b.since end
+            return a.host < b.host
+        end
+        table.sort(list, older)
+        table.sort(singles, older)
+        -- Lấy một acc lẻ sang nhóm g
+        local function send(g, i)
+            local m = singles[i].list[1]
+            move[m.id] = g.job
+            g.free, g.n = g.free - 1, g.n + 1
+            table.remove(singles, i)
+        end
+        local function mover(from, skip)
+            for i = from, #singles do
+                if not singles[i].list[1].blocked and singles[i] ~= skip then return i end
+            end
+        end
+
+        if kind == "drop" then
+            -- Dồn tất cả vào nhóm đông nhất (bằng nhau thì nhóm chờ lâu nhất)
+            local best = nil
+            for _, g in ipairs(list) do
+                if not g.closed and g.free > 0 and g.host ~= "" and (not best or g.n > best.n) then best = g end
+            end
+            while best and best.free > 0 and best.n < cfg.BlueMax do
+                local i = mover(1, best)
+                if not i then break end
+                send(best, i)
+            end
+            return move, groups
+        end
+
+        -- Trade: lấp nhóm đang lẻ trước, rồi ghép đôi các acc còn lại
+        local most = Meet.TABLES * 2
+        for _, g in ipairs(list) do
+            if g.n >= 3 and g.n % 2 == 1 and g.n < most and g.free > 0 and g.host ~= "" then
+                local i = mover(1, g)
+                if i then send(g, i) end
+            end
+        end
+        local used = {}
+        while #singles >= 2 do
+            local h = nil
+            for i, g in ipairs(singles) do
+                if g.free > 0 and not used[g] then h = i break end
+            end
+            if not h then break end
+            local g = singles[h]
+            used[g] = true
+            local i = mover(1, g)
+            if not i then break end
+            send(g, i)
+            table.remove(singles, table.find(singles, g))
+        end
+        -- Còn đúng một acc lẻ: chờ 45 giây không thấy ai thì sang nhóm đã có người, xong lượt có acc ở lại giúp
+        if #singles == 1 and now - singles[1].since > 45 and not singles[1].list[1].blocked then
+            for _, g in ipairs(list) do
+                if g ~= singles[1] and g.n >= 2 and g.n < most and g.free > 0 and g.host ~= "" then send(g, 1) break end
+            end
+        end
+        return move, groups
+    end
+
+    -- Các acc cùng việc đang có mặt trong server này
+    function Meet.Here(kind)
+        local out, now = {}, Meet.Now()
+        for id, rec in pairs(Meet.Records) do
+            local ty = rec.ty
+            if type(ty) == "table" and ty.task == kind and rec.job == Meet.job and ty.joining == nil and (id == Meet.me or now - rec.t <= Meet.FRESH) then
+                out[#out + 1] = rec
+            end
+        end
+        table.sort(out, function(a, b) return a.id < b.id end)
+        return out
+    end
+
+    -- nil = không dùng nhóm (để script tự xét như cũ)
+    function Meet.IsMate(userId)
+        if not Meet.On() then return nil end
+        local rec = Meet.Records[tostring(userId)]
+        return rec ~= nil and type(rec.ty) == "table" and rec.ty.task == Meet.task and rec.job == Meet.job and Meet.Now() - rec.t <= 60
+    end
+
+    function Meet.Want(kind, helping)
+        if cfg.Enabled == false then return end
+        Meet.helping, Meet.early = kind ~= nil and helping == true, nil
+        if Meet.task == kind then return end
+        local had = Meet.task
+        Meet.task = kind
+        Meet.crewSpot = nil
+        Meet.crew, Meet.crewReady, Meet.jobs, Meet.planAt, Meet.fails, Meet.auto, Meet.mateAt, Meet.fruits = nil, nil, {}, nil, 0, nil, nil, nil
+        Meet.since = kind and Meet.Now() or nil
+        if had and not kind then
+            pcall(function() if isfile(Meet.file) then writefile(Meet.file, "") end end)
+            task.spawn(Meet.Push) -- báo nhóm là mình xong
+        elseif kind then
+            Meet.Push()
+            Meet.since = Meet.Now()
+        end
+    end
+
+    -- ---------- SANG SERVER CỦA NHÓM ----------
+    function Meet.Join(job)
+        local hop = getgenv().DojoHopState
+        if type(hop) ~= "table" or type(hop.Go) ~= "function" or hop.busyAt or getgenv().ManualJoiningJobId == true then return end
+        Meet.joining, Meet.joiningAt = job, Meet.Now()
+        Meet.Push()
+        SetDojoStatus("🚀 Đang vào server của nhóm (" .. string.sub(job, 1, 8) .. ")...")
+        print("[NHOM]", "Vao server cua nhom " .. string.sub(job, 1, 8))
+        if Meet.beforeJoin then pcall(Meet.beforeJoin) end
+        pcall(K4CancelMoveTween)
+        pcall(function() writefile(Meet.file, tostring(Meet.task) .. "|" .. job .. "|" .. os.time()) end)
+        hop.busyAt = tick()
+        local ok, why = pcall(hop.Go, job)
+        hop.busyAt = nil
+        -- Tới được đây là chưa vào được
+        Meet.joining, Meet.joiningAt = nil, nil
+        Meet.tries = Meet.tries + 1
+        print("[NHOM]", string.format("Chua vao duoc server nhom (lan %d): %s", Meet.tries, tostring(why)))
+        if Meet.tries >= 3 or string.find(tostring(why), "Full", 1, true) then
+            Meet.tries, Meet.blockedUntil = 0, tick() + 90
+        end
+        Meet.Push()
+        task.wait(3)
+    end
+
+    -- Gọi liên tục trong lúc làm nhiệm vụ. true = đang bận đổi server
+    function Meet.Step(kind)
+        if not Meet.On() or Meet.task ~= kind or Meet.crew then return false end
+        if #Meet.Here(kind) >= 2 then
+            Meet.alone = nil
+            return false
+        end
+        Meet.alone = Meet.alone or tick()
+        if tick() - Meet.alone < 7 or tick() < Meet.blockedUntil then return false end
+        local move, groups = Meet.Plan(kind)
+        local job = move[Meet.me]
+        if job and job ~= Meet.job then
+            Meet.Join(job)
+            return true
+        end
+        -- Mình là chỗ hẹn mà server gần đầy: sang server vắng rồi các acc khác vào sau
+        local mine, others = groups[Meet.job], 0
+        for id, rec in pairs(Meet.Records) do
+            if id ~= Meet.me and type(rec.ty) == "table" and rec.ty.task == kind and Meet.Now() - rec.t <= Meet.FRESH then others = others + 1 end
+        end
+        if mine and mine.coming == 0 and mine.free <= 0 and others > 0 and tick() - (Meet.moveAt or -99) > 60 and type(getgenv().DojoHopServerSea3) == "function" then
+            Meet.moveAt = tick()
+            print("[NHOM]", "Server day, doi sang server vang de hen nhom")
+            if Meet.beforeJoin then pcall(Meet.beforeJoin) end
+            getgenv().DojoHopServerSea3("Tìm server vắng để hẹn nhóm", 6)
+            return true
+        end
+        return false
+    end
+
+    function Meet.Note(kind)
+        if cfg.Enabled == false or Meet.task ~= kind then return nil end
+        local label = kind == "trade" and "Trade Đai Cam" or "Drop Đai Xanh Dương"
+        if not Meet.On() then return label .. " | ⚠️ Chưa kết nối được server nhóm, chờ acc khác vào cùng server..." end
+        local here, all, now = #Meet.Here(kind), 0, Meet.Now()
+        for _, rec in pairs(Meet.Records) do
+            if type(rec.ty) == "table" and rec.ty.task == kind and now - rec.t <= Meet.FRESH then all = all + 1 end
+        end
+        return string.format("%s | Cùng server: %d acc, cả nhóm: %d acc | %s", label, here, all, all <= 1 and "chờ acc khác làm tới bước này" or here >= 2 and "chờ đủ người" or "đang gọi acc khác vào")
+    end
+
+    -- ---------- DROP FRUIT: chốt danh sách rồi mới chạy ----------
+    function Meet.Gather()
+        if Meet.task ~= "drop" or Meet.early or not Meet.On() then return end
+        if Meet.crew then
+            -- Acc chốt danh sách đã bỏ lượt này mà mình chưa kịp chạy: bỏ theo
+            local boss = Meet.Records[string.match(tostring(Meet.round), "^(%d+)_") or ""]
+            if not Meet.crewReady and boss and boss.id ~= Meet.me and boss.job == Meet.job and type(boss.ty) == "table" and boss.ty.round ~= Meet.round then Meet.NewRound() end
+            return
+        end
+        local here, loading = {}, 0
+        for _, rec in ipairs(Meet.Here("drop")) do
+            if rec.ty.early then loading = loading + 1 else here[#here + 1] = rec end
+        end
+        if #here < 2 then Meet.mateAt = nil return end
+        Meet.mateAt = Meet.mateAt or tick()
+        local host = nil
+        for _, rec in ipairs(here) do
+            -- Có acc chốt danh sách rồi, trong đó có mình: theo nó
+            if rec.id ~= Meet.me and type(rec.ty.crew) == "table" and table.find(rec.ty.crew, Meet.me) and rec.ty.round ~= Meet.lastRound then
+                Meet.crew, Meet.round, Meet.crewAt, Meet.crewReady, Meet.crewSpot = rec.ty.crew, rec.ty.round, tick(), nil, rec.ty.spot
+                return
+            end
+            if not host or rec.ty.since < host.ty.since or (rec.ty.since == host.ty.since and rec.id < host.id) then host = rec end
+        end
+        if host.id ~= Meet.me then return end
+        local move, groups = Meet.Plan("drop")
+        local coming = groups[Meet.job] and groups[Meet.job].coming or 0
+        for _, job in pairs(move) do if job == Meet.job then coming = coming + 1 end end
+        coming = coming + loading
+        local want = math.max(2, tonumber(getgenv().DojoBlueExpectedAccs) or 0)
+        local waited = tick() - Meet.mateAt
+        if (waited >= 8 and coming == 0 and #here >= want) or waited >= cfg.GatherTimeout then
+            local crew = {}
+            for _, rec in ipairs(here) do
+                if type(rec.ty.crew) ~= "table" and #crew < cfg.BlueMax then crew[#crew + 1] = rec.id end
+            end
+            if #crew < 2 or not Meet.spot then return end
+            Meet.crew, Meet.round, Meet.crewAt, Meet.crewReady, Meet.crewSpot = crew, Meet.me .. "_" .. Meet.Now(), tick(), nil, Meet.spot
+            print("[NHOM]", "Chot danh sach drop fruit: " .. #crew .. " acc")
+            Meet.Push()
+        end
+    end
+
+    -- Danh sách người chạy lượt này, thứ tự giống nhau trên mọi acc
+    function Meet.CrewPlayers(center, radius)
+        if not Meet.crew then return { LocalPlayer } end
+        local list, near = {}, 0
+        for _, id in ipairs(Meet.crew) do
+            local p = Players:GetPlayerByUserId(tonumber(id))
+            if p then
+                list[#list + 1] = p
+                local root = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if root and (root.Position - center).Magnitude <= radius then near = near + 1 end
+            end
+        end
+        table.sort(list, function(a, b) return a.UserId < b.UserId end)
+        if not Meet.crewReady then
+            if near >= #list and #list >= 2 then
+                Meet.crewReady = true
+            elseif tick() - Meet.crewAt > 75 then
+                Meet.NewRound()
+                return { LocalPlayer }
+            else
+                return { LocalPlayer }
+            end
+        end
+        -- Chạy quá lâu hoặc mọi người đã đi hết: hẹn lại lượt mới
+        if #list < 2 then
+            Meet.goneAt = Meet.goneAt or tick()
+            if tick() - Meet.goneAt > 25 then Meet.NewRound() end
+        else
+            Meet.goneAt = nil
+        end
+        return list
+    end
+
+    function Meet.NewRound()
+        Meet.lastRound = Meet.round
+        Meet.crew, Meet.crewReady, Meet.goneAt, Meet.mateAt, Meet.alone, Meet.crewSpot = nil, nil, nil, nil, nil, nil
+    end
+
+    -- ---------- TRADE: kho trái và cặp trade gửi qua server ----------
+    function Meet.Peers(acc)
+        local peers, leader = {}, nil
+        for _, rec in ipairs(Meet.Here("trade")) do
+            local ty = rec.ty
+            if rec.id == Meet.me then
+                peers[#peers + 1] = acc
+            elseif type(ty.fruits) == "table" and not ty.auto then
+                peers[#peers + 1] = { id = ty.name, userId = tonumber(rec.id), fruits = ty.fruits, maxStorage = ty.maxStorage or 1, tradesLeft = 5, busy = false, done = ty.done, jobs = ty.jobs }
+            end
+        end
+        table.sort(peers, function(a, b) return tostring(a.id) < tostring(b.id) end)
+        leader = peers[1]
+        return peers, { jobs = leader and (leader == acc and Meet.jobs or leader.jobs) or {} }
+    end
+
+    -- Cặp đã giao mà chưa xong thì giữ nguyên, chỉ chia thêm cho acc còn rảnh
+    function Meet.KeepJobs(peers)
+        local by, locked, jobs, used = {}, {}, {}, {}
+        for _, p in ipairs(peers) do by[p.id] = p end
+        for _, j in ipairs(Meet.jobs) do
+            local a, b = by[j.accA], by[j.accB]
+            local over = os.time() - j.createdAt > 180 or not a or not b or Meet.doneUid == j.jobUid or a.done == j.jobUid or b.done == j.jobUid
+            if not over then
+                jobs[#jobs + 1] = j
+                locked[j.accA], locked[j.accB], used[j.tableIndex] = true, true, true
+            end
+        end
+        local idx = 1
+        while used[idx] do idx = idx + 1 end
+        return locked, jobs, idx
+    end
+
+    function Meet.JobDone(uid)
+        Meet.doneUid, Meet.planAt = uid, nil
+        Meet.fails = (Meet.fails or 0) + 1
+        -- Hai lần theo cặp mà chưa xong: chuyển sang tự ghép tại bàn
+        if Meet.fails >= 2 then Meet.auto = true end
+        Meet.Push()
+    end
+
+    -- ---------- ACC LẺ ----------
+    function Meet.Waiters(kind)
+        local out, helper, now = {}, nil, Meet.Now()
+        for id, rec in pairs(Meet.Records) do
+            local ty = rec.ty
+            if id ~= Meet.me and type(ty) == "table" and ty.task == kind and ty.place == Meet.place and now - rec.t <= Meet.FRESH then
+                if ty.help then
+                    if not helper or id < helper then helper = id end
+                else
+                    out[#out + 1] = id
+                end
+            end
+        end
+        return out, helper
+    end
+    function Meet.ShouldHelp(kind)
+        if not Meet.On() or cfg.Help == false then return false end
+        Meet.Want(nil)
+        Meet.Want(kind, true)
+        task.wait(5)
+        Meet.Push()
+        local list, helper = Meet.Waiters(kind)
+        local yes = #list == 1 and (not helper or Meet.me < helper)
+        if yes then
+            print("[NHOM]", "O lai giup acc cuoi")
+        else
+            Meet.Want(nil)
+        end
+        return yes
+    end
+    -- Acc giúp: còn ai cần thì còn ở lại
+    function Meet.Needed(kind)
+        if #Meet.Waiters(kind) > 0 then Meet.neededAt = tick() return true end
+        return tick() - (Meet.neededAt or -99) < 20
+    end
+
+    if cfg.Enabled ~= false then
+        -- Vừa vào server hẹn: báo có mặt ngay từ lúc tải script để acc kia chờ
+        pcall(function()
+            local kind, job, at = string.match(readfile(Meet.file), "^(%a+)|([%w%-]+)|(%d+)$")
+            if (kind == "trade" or kind == "drop") and job == Meet.job and os.time() - tonumber(at) < 600 then
+                Meet.task, Meet.since, Meet.early = kind, os.time(), tick()
+            end
+        end)
+        task.spawn(function()
+            while true do
+                if Meet.early and tick() - Meet.early > 240 then Meet.Want(nil) end -- vào server rồi mà không làm tới bước đó
+                if Meet.task then
+                    local ok, err = pcall(function()
+                        Meet.Push()
+                        Meet.Gather()
+                    end)
+                    if not ok then warn("[NHOM] " .. tostring(err)) end
+                end
+                task.wait(2)
+            end
+        end)
+    end
+end)()
+
+-- ============================================================================
 -- TÍCH HỢP MESSAGE_CORE-V7 CHO NHIỆM VỤ ĐAI CAM (AUTO TRADE & DUPLICATE RESET)
 -- ============================================================================
 getgenv().DojoTradeSeatIndex = getgenv().DojoTradeSeatIndex or nil
@@ -12468,8 +12947,11 @@ getgenv().TradeMaxDropValue = getgenv().TradeMaxDropValue or 2000000
 getgenv().TradeDropBlacklist = getgenv().TradeDropBlacklist or {}
 
 -- Tọa độ sân rộng trước cổng Mansion (Sea 3) - thoáng 100%, không cột/tường, dùng cổng requestEntrance Mansion có sẵn!
-getgenv().DojoBlueRelayCenter = getgenv().DojoBlueRelayCenter or CFrame.new(-12548.0, 337.2, -7475.0)
-getgenv().DojoBlueRelayRadius = tonumber(getgenv().DojoBlueRelayRadius) or 26
+-- Để trống = tự tìm bãi phẳng ngoài sân Dojo Trainer. Chỗ cũ ở Mansion còn sót từ lần chạy trước thì bỏ
+if typeof(getgenv().DojoBlueRelayCenter) ~= "CFrame" or (getgenv().DojoBlueRelayCenter.Position - Vector3.new(-12548.0, 337.2, -7475.0)).Magnitude < 1 then
+    getgenv().DojoBlueRelayCenter = nil
+end
+getgenv().DojoDropHeight = tonumber(getgenv().DojoDropHeight) or 26 -- đứng cao bao nhiêu để ném trái xuống
 getgenv().DojoBlueHoldDelay = tonumber(getgenv().DojoBlueHoldDelay) or 1.6
 getgenv().DojoBlueExpectedAccs = tonumber(getgenv().DojoBlueExpectedAccs) or 0 -- Để 0 = tự nhận diện các acc tại sân, hoặc đặt = 3 nếu muốn đợi đủ 3 acc mới bắt đầu
 
@@ -12747,6 +13229,8 @@ local RunBlueBeltRelay = nil;
         if lockedPartnerUserId and Players:GetPlayerByUserId(lockedPartnerUserId) then
             return player.UserId == lockedPartnerUserId
         end
+        local mate = env.DojoMeet.IsMate(player.UserId)
+        if mate ~= nil then return mate end
         local list = env.DojoTradeAccounts
         if type(list) ~= "table" or #list == 0 then return true end
         local n1, n2 = string.lower(player.Name), string.lower(player.DisplayName)
@@ -13691,7 +14175,7 @@ local RunBlueBeltRelay = nil;
         end
 
         SetDojoStatus("Đã ngồi ghế, chờ " .. tostring(partnerName) .. " mở bảng Trade...")
-        local openDeadline = tick() + 35
+        local openDeadline = tick() + (env.DojoMeet.On() and 80 or 35)
         while not getTradeFrame() and tick() < openDeadline do
             if ScreenHasTradeText() then return true end
             task.wait(0.4)
@@ -14013,7 +14497,16 @@ local RunBlueBeltRelay = nil;
         local mode = nil
         local peers, jobData = nil, nil
 
-        if getServerUrl() ~= "" then
+        local meet = env.DojoMeet
+        if meet.On() then
+            meet.fruits, meet.maxStorage = acc.fruits, acc.maxStorage
+            if meet.auto then return false end
+            peers, jobData = meet.Peers(acc)
+            if #peers < 2 then meet.planAt = nil return false end
+            mode, meet.planAt = "meet", meet.planAt or tick()
+        end
+
+        if not mode and getServerUrl() ~= "" then
             local res, err = httpRequestJson("POST", "/sync", acc)
             if res and res.ok then
                 mode = "http"
@@ -14022,7 +14515,7 @@ local RunBlueBeltRelay = nil;
             end
         end
 
-        if not mode then
+        if not mode and not meet.On() then
             local fPeers, fJobs = syncViaWorkspace(acc)
             if fPeers and #fPeers >= 2 then
                 mode = "file"
@@ -14065,12 +14558,14 @@ local RunBlueBeltRelay = nil;
                 end
             end
 
+            if mode == "meet" then GameBridge.standUp() end
             if resetOk then
                 task.wait(1.2)
                 GameBridge.executeLocalTrade(myGive, myJob.tableIndex or 1, mySeat, partner)
             end
 
             completedJobIds[myJob.jobUid] = true
+            if mode == "meet" then meet.JobDone(myJob.jobUid) end
             return true
         end
 
@@ -14107,8 +14602,10 @@ local RunBlueBeltRelay = nil;
             end)
 
             local locked, jobs, tblIdx = {}, {}, 1
+            if mode == "meet" then locked, jobs, tblIdx = meet.KeepJobs(peers) end
+            local kept = #jobs
             for _, plan in ipairs(plans) do
-                if not locked[plan.accA.id] and not locked[plan.accB.id] then
+                if not locked[plan.accA.id] and not locked[plan.accB.id] and not (mode == "meet" and tblIdx > #TRADE_TABLES) then
                     locked[plan.accA.id] = true
                     locked[plan.accB.id] = true
                     local simpleResets = {}
@@ -14130,7 +14627,10 @@ local RunBlueBeltRelay = nil;
                 end
             end
 
-            if #jobs > 0 then
+            if mode == "meet" then
+                meet.jobs = jobs
+                if #jobs > kept then meet.Push() end
+            elseif #jobs > 0 then
                 if mode == "http" then
                     httpRequestJson("POST", "/jobs", { jobId = SERVER_ID, leader = LocalPlayer.Name, jobs = jobs })
                 elseif mode == "file" and hasFileAPI() then
@@ -14143,6 +14643,11 @@ local RunBlueBeltRelay = nil;
             end
         end
 
+        if mode == "meet" then
+            -- Chờ acc trưởng nhóm chia cặp tối đa 15 giây, không có cặp hợp thì tự ghép ngay tại bàn như cũ
+            if tick() - meet.planAt > 15 then return false end
+            SetDojoStatus(string.format("Nhóm trade: %d acc cùng server, đang chia cặp...", #peers))
+        end
         return true
     end
 
@@ -15555,7 +16060,7 @@ local RunBlueBeltRelay = nil;
         return false
     end
 
-    function GameBridge.dropPhysicalFruitTool(tool, retreatCF, aimTargetPos)
+    function GameBridge.dropPhysicalFruitTool(tool, retreatCF, aimTargetPos, highCF)
         if not isPhysicalFruitTool(tool) then
             return false, "Not a physical fruit"
         end
@@ -15576,6 +16081,15 @@ local RunBlueBeltRelay = nil;
             if hum then
                 hum.Sit = false
                 hum.AutoRotate = true
+            end
+            -- Ném từ trên cao: treo người tại chỗ. Server không cho thả ở độ cao này thì lần sau hạ thấp dần
+            local perch = nil
+            if typeof(highCF) == "CFrame" then
+                local down = ({ 0, 0, 0.45, 0.8 })[attempt] * math.clamp(tonumber(env.DojoDropHeight) or 26, 8, 60)
+                perch = highCF - Vector3.new(0, down, 0)
+                TweenTo(perch, 240)
+                K4HoldHoverPosition(perch)
+                root0 = nil
             end
             if root0 then
                 root0.AssemblyLinearVelocity = Vector3.zero
@@ -15646,7 +16160,16 @@ local RunBlueBeltRelay = nil;
             if released then
                 -- Ngay khoảnh khắc trái rời tay ra phía trước mặt -> rút nhanh lùi về sau + bay thẳng về trạm chờ của mình!
                 local root = HumanoidRootPart()
-                if root then
+                if root and perch then
+                    -- Trái rơi thẳng xuống: mình vọt lên trên, chờ nó rơi xa hẳn rồi mới về trạm
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = root.CFrame + Vector3.new(0, 12, 0)
+                    K4HoldHoverPosition(perch + Vector3.new(0, 14, 0))
+                    task.wait(1.1)
+                    if typeof(retreatCF) == "CFrame" then
+                        TweenTo(CFrame.new(retreatCF.Position.X, perch.Position.Y + 10, retreatCF.Position.Z), 240)
+                    end
+                elseif root then
                     root.AssemblyLinearVelocity = Vector3.zero
                     local retreatVec = -root.CFrame.LookVector * 16 + Vector3.new(0, 7, 0)
                     if typeof(retreatCF) == "CFrame" then
@@ -15674,12 +16197,16 @@ local RunBlueBeltRelay = nil;
                 if root then
                     pcall(function() if hum then hum:UnequipTools() end end)
                     task.wait(0.15)
-                    root.CFrame = root.CFrame * CFrame.new(0, 1.5, 3)
+                    if not perch then root.CFrame = root.CFrame * CFrame.new(0, 1.5, 3) end
                 end
                 task.wait(0.25)
             end
         end
 
+        if typeof(highCF) == "CFrame" then
+            print("[DROP]", "Nem 4 lan trai van con tren nguoi")
+            K4CancelMoveTween()
+        end
         return false, "Drop failed after retries"
     end
 
@@ -15784,51 +16311,192 @@ local RunBlueBeltRelay = nil;
         return waitForNewPhysicalFruit(beforeSnap, nil, 0.6)
     end
 
-    -- Di chuyển tới sân thoáng trước cổng Mansion (dùng trực tiếp cổng dịch chuyển MANSION_PORTAL_VEC cực nhanh, không vướng nhà Dojo!)
-    local function goToBlueRelayArea()
-        local centerCF = (typeof(env.DojoBlueRelayCenter) == "CFrame" and env.DojoBlueRelayCenter)
-            or CFrame.new(-12548.0, 337.2, -7475.0)
+    -- ---------- CHỖ DROP FRUIT: nền sỏi phẳng cạnh hồ sen trước tháp Dojo (quanh hồ có mấy ngọn đèn đá) ----------
+    -- Muốn chỉ đúng chỗ: đứng ở đó rồi chạy  getgenv().DojoMarkDrop()  (một acc là đủ, acc chốt danh sách gửi chỗ của nó cho cả nhóm)
+    local DropSpot = { file = "kaitun_cho_drop.txt" }
+    env.DojoMarkDrop = function()
         local root = HumanoidRootPart()
-        local dist = root and (root.Position - centerCF.Position).Magnitude or math.huge
-        if dist <= 42 then
-            return centerCF
-        end
+        if not root then return end
+        local p = root.Position
+        DropSpot.at, DropSpot.marked = CFrame.new(p), true
+        pcall(function() writefile(DropSpot.file, string.format("%.2f,%.2f,%.2f", p.X, p.Y, p.Z)) end)
+        print("[DROP]", string.format("Da luu cho drop fruit: %.1f, %.1f, %.1f", p.X, p.Y, p.Z))
+        SetDojoStatus("✅ Đã lưu chỗ drop fruit")
+    end
 
-        SetDojoStatus("Đang dịch chuyển tới sân rộng Mansion tập kết Đai Lam...")
-        if dist > 800 then
-            local commf = CommF()
-            if commf then
-                if (centerCF.Position - MANSION_PORTAL_VEC).Magnitude < 1500 then
-                    pcall(function()
-                        commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC)
-                    end)
-                    task.wait(0.8)
-                else
-                    for _, portalVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
-                        pcall(function()
-                            commf:InvokeServer("requestEntrance", portalVec)
-                        end)
-                        task.wait(0.5)
-                        root = HumanoidRootPart()
-                        if root and (root.Position - centerCF.Position).Magnitude < 1800 then
-                            break
-                        end
-                    end
+    function DropSpot.params()
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local skip = {}
+        for _, n in ipairs({ "Characters", "Enemies", "_WorldOrigin", "Boats" }) do
+            local f = Workspace:FindFirstChild(n)
+            if f then skip[#skip + 1] = f end
+        end
+        if LocalPlayer.Character then skip[#skip + 1] = LocalPlayer.Character end
+        for _, m in ipairs(Workspace:GetChildren()) do
+            if m:IsA("Tool") then skip[#skip + 1] = m end
+        end
+        params.FilterDescendantsInstances = skip
+        return params
+    end
+
+    -- Độ cao mặt đất tại (x, z). Trời phía trên không thoáng (mái nhà, cây) thì trúng mái nên bị loại vì lệch cao
+    function DropSpot.ground(x, z, y, params)
+        local hit = Workspace:Raycast(Vector3.new(x, y + 75, z), Vector3.new(0, -110, 0), params or DropSpot.params())
+        local part = hit and hit.Instance
+        -- Mặt hồ, lá sen, vật đi xuyên qua được: trái rơi vào đó là mất, không tính là đất
+        if part and (part.CanCollide == false or DropSpot.isPond(part)) then return nil end
+        return hit and hit.Position.Y or nil
+    end
+
+    function DropSpot.isPond(part)
+        if part.Name == "WaterBase-Plane" or part.Name == "DojoWaterWalkPlatform" then return false end
+        local name = string.lower(part.Name .. "|" .. (part.Parent and part.Parent.Name or ""))
+        return name:find("pond", 1, true) ~= nil or name:find("lily", 1, true) ~= nil or name:find("lotus", 1, true) ~= nil or name:find("water", 1, true) ~= nil
+    end
+
+    -- Tâm và bán kính hồ sen. Không thấy tên hồ thì dò mảnh phẳng màu xanh nước, rộng 25 - 160 stud
+    function DropSpot.pond(center)
+        local ok, parts = pcall(function() return Workspace:GetPartBoundsInRadius(center, 260) end)
+        local lo, hi, count, blue = nil, nil, 0, nil
+        for _, p in ipairs(ok and type(parts) == "table" and parts or {}) do
+            local at, size = p.Position, p.Size
+            if math.abs(at.Y - center.Y) < 40 and math.max(size.X, size.Y, size.Z) < 160 then
+                if DropSpot.isPond(p) then
+                    count = count + 1
+                    lo = lo and Vector3.new(math.min(lo.X, at.X), at.Y, math.min(lo.Z, at.Z)) or at
+                    hi = hi and Vector3.new(math.max(hi.X, at.X), at.Y, math.max(hi.Z, at.Z)) or at
+                    blue = blue or 0
+                    blue = math.max(blue, math.max(size.X, size.Y, size.Z) / 2)
                 end
             end
         end
+        if count > 0 then
+            local mid = (lo + hi) * 0.5
+            local r = math.max((hi - lo).Magnitude / 2, blue)
+            if r < 90 then return mid, r end
+        end
+        local best, wide = nil, 25
+        for _, p in ipairs(ok and type(parts) == "table" and parts or {}) do
+            local s, c = p.Size, p.Color
+            local a, b, d = math.max(s.X, s.Y, s.Z), s.X + s.Y + s.Z - math.max(s.X, s.Y, s.Z) - math.min(s.X, s.Y, s.Z), math.min(s.X, s.Y, s.Z)
+            if a > wide and a < 160 and b > 20 and d < 6 and math.abs(p.Position.Y - center.Y) < 40 and c.B > 0.6 and c.G > 0.5 and c.R < c.B - 0.12 then best, wide = p, a end
+        end
+        if best then return best.Position, wide / 2 end
+        return nil
+    end
 
+    function DropSpot.lamps(center)
+        local out, seen = {}, {}
+        local ok, parts = pcall(function() return Workspace:GetPartBoundsInRadius(center, 230) end)
+        for _, p in ipairs(ok and type(parts) == "table" and parts or {}) do
+            local name = string.lower(p.Name .. "|" .. (p.Parent and p.Parent.Name or ""))
+            if name:find("lantern", 1, true) or name:find("lamp", 1, true) or name:find("torch", 1, true) or name:find("brazier", 1, true)
+                or p:FindFirstChildWhichIsA("Light", true) then
+                -- Nhiều mảnh của cùng một ngọn đèn: tính một
+                local fresh = true
+                for _, q in ipairs(seen) do
+                    if (Vector3.new(q.X, 0, q.Z) - Vector3.new(p.Position.X, 0, p.Position.Z)).Magnitude < 5 then fresh = false break end
+                end
+                if fresh and #seen < 80 then
+                    seen[#seen + 1] = p.Position
+                    out[#out + 1] = p.Position
+                end
+            end
+        end
+        return out
+    end
+
+    function DropSpot.scan(center)
+        local params, lamps, best, bestScore = DropSpot.params(), DropSpot.lamps(center), nil, math.huge
+        -- Thấy hồ sen thì tìm vòng quanh hồ, không thấy mới tìm quanh Dojo Trainer
+        local pond, pondR = DropSpot.pond(center)
+        local origin = center
+        if pond then center = Vector3.new(pond.X, center.Y, pond.Z) end
+        for r = pond and pondR + 18 or 40, pond and pondR + 75 or 190, pond and 6 or 10 do
+            local n = math.floor(r * 0.6)
+            for i = 1, n do
+                local a = i / n * math.pi * 2
+                local x, z = center.X + math.cos(a) * r, center.Z + math.sin(a) * r
+                local y = DropSpot.ground(x, z, center.Y, params)
+                if y and math.abs(y - (pond and pond.Y or center.Y)) < (pond and 12 or 30) then
+                    -- Phẳng: 16 điểm xung quanh trong vòng 20 stud phải cùng độ cao
+                    local bad = 0
+                    for k = 0, 15 do
+                        local b, d = k / 8 * math.pi * 2, k < 8 and 10 or 20
+                        local h = DropSpot.ground(x + math.cos(b) * d, z + math.sin(b) * d, y, params)
+                        if not h or math.abs(h - y) > 1.5 then
+                            bad = bad + (d == 10 and 3 or 1)
+                            if bad > 3 then break end
+                        end
+                    end
+                    if bad <= 3 then
+                        local near = {}
+                        for _, l in ipairs(lamps) do
+                            if math.abs(l.Y - y) < 40 then near[#near + 1] = (Vector3.new(l.X, 0, l.Z) - Vector3.new(x, 0, z)).Magnitude end
+                        end
+                        table.sort(near)
+                        local far = 0
+                        for k = 1, 3 do far = far + math.min(near[k] or 90, 90) end
+                        local score = far / 3 * (pond and 0.4 or 1) + r * (pond and 1 or 0.25) + bad * 12 + math.abs(y - (pond and pond.Y or center.Y))
+                        if score < bestScore then best, bestScore = CFrame.new(x, y + 3, z), score end
+                    end
+                end
+            end
+            task.wait()
+        end
+        print("[DROP]", string.format("Dojo %s | ho sen: %s | %d ngon den | cho drop: %s", tostring(origin), pond and string.format("%s, ban kinh %.0f", tostring(pond), pondR) or "khong thay", #lamps, best and tostring(best.Position) or "khong tim thay bai phang"))
+        return best
+    end
+
+    function DropSpot.get()
+        local meet = env.DojoMeet
+        if meet.crew and type(meet.crewSpot) == "table" then
+            return CFrame.new(meet.crewSpot[1], meet.crewSpot[2], meet.crewSpot[3])
+        end
+        if typeof(env.DojoBlueRelayCenter) == "CFrame" then return env.DojoBlueRelayCenter end
+        if not DropSpot.at then
+            pcall(function()
+                local x, y, z = string.match(readfile(DropSpot.file), "([%-%d%.]+),([%-%d%.]+),([%-%d%.]+)")
+                if z then DropSpot.at, DropSpot.marked = CFrame.new(tonumber(x), tonumber(y), tonumber(z)), true end
+            end)
+        end
+        return DropSpot.at
+    end
+
+    -- Bay tới bãi drop
+    local function goToBlueRelayArea()
+        local spot = DropSpot.get()
+        local root = HumanoidRootPart()
+        if spot then env.DojoMeet.spot = { spot.Position.X, spot.Position.Y, spot.Position.Z } end
+        if spot and root and (root.Position - spot.Position).Magnitude <= 42 then return spot end
+        SetDojoStatus("Đang bay tới bãi drop fruit gần Dojo Trainer...")
+        local far = root and (root.Position - (spot and spot.Position or DOJO_TRAINER_POS.Position)).Magnitude or math.huge
+        if not spot or (far > 800 and (spot.Position - DOJO_TRAINER_POS.Position).Magnitude < 800) then
+            GoToDojoTrainer()
+        end
+        if not spot then
+            for try = 1, 3 do
+                spot = DropSpot.scan(DOJO_TRAINER_POS.Position)
+                if spot then break end
+                task.wait(3) -- đảo chưa tải xong
+            end
+            DropSpot.at = spot
+            spot = spot or DOJO_TRAINER_POS
+        end
+        env.DojoMeet.spot = { spot.Position.X, spot.Position.Y, spot.Position.Z }
         root = HumanoidRootPart()
-        if root and (root.Position - centerCF.Position).Magnitude > 42 then
-            SafeFlyTo(centerCF * CFrame.new(0, 2, 0), math.max(centerCF.Position.Y + 110, 440))
+        if root and (root.Position - spot.Position).Magnitude > 42 then
+            SafeFlyTo(spot * CFrame.new(0, 2, 0), math.max(spot.Position.Y + 60, 120))
             K4CancelMoveTween()
         end
-        return centerCF
+        return spot
     end
 
     local function getBlueRelayParticipants(centerPos)
-        local radius = math.max(tonumber(env.DojoBlueRelayRadius) or 26, 20) + 85
+        local radius = 110
         local list = {}
+        if env.DojoMeet.On() then return env.DojoMeet.CrewPlayers(centerPos, radius) end
         for _, p in ipairs(Players:GetPlayers()) do
             if p == LocalPlayer or isMyAccount(p) then
                 local char = p.Character
@@ -15846,20 +16514,37 @@ local RunBlueBeltRelay = nil;
     end
 
     local function calcRelayStationCF(centerCF, rank, totalCount)
-        local radius = math.max(tonumber(env.DojoBlueRelayRadius) or 26, 20)
         local count = math.max(totalCount, 2)
+        local radius = math.max(14, count * 3.5) -- vòng đứng nhỏ cho vừa bãi phẳng, hai acc cạnh nhau vẫn cách trên 20 stud
         local angle = ((rank - 1) / count) * (math.pi * 2)
         local offset = Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
         local pos = centerCF.Position + offset
-        return CFrame.new(pos, centerCF.Position)
+        local y = DropSpot.ground(pos.X, pos.Z, centerCF.Position.Y)
+        if y and math.abs(y + 3 - pos.Y) < 6 then pos = Vector3.new(pos.X, y + 3, pos.Z) end
+        return CFrame.new(pos, Vector3.new(centerCF.Position.X, pos.Y, centerCF.Position.Z))
     end
 
-    -- Điểm đứng vứt trái cho `receiverStationCF`: đứng cách người nhận 11 studs trên mặt sân trống hướng về người nhận
+    -- Điểm ném: lơ lửng trên cao, ngay phía trên chỗ đất trống sát trước mặt người nhận
     local function calcDropStandForStation(centerCF, receiverStationCF)
-        local fromReceiverToCenter = (centerCF.Position - receiverStationCF.Position)
-        local dir = (fromReceiverToCenter.Magnitude > 0.1) and fromReceiverToCenter.Unit or Vector3.new(0, 0, 1)
-        local standPos = receiverStationCF.Position + dir * 11.0
-        return CFrame.new(standPos, receiverStationCF.Position)
+        local dir = centerCF.Position - receiverStationCF.Position
+        dir = Vector3.new(dir.X, 0, dir.Z)
+        dir = (dir.Magnitude > 0.1) and dir.Unit or Vector3.new(0, 0, 1)
+        local at = receiverStationCF.Position + dir * 4 + Vector3.new(0, math.clamp(tonumber(env.DojoDropHeight) or 26, 8, 60), 0)
+        return CFrame.new(at, at - dir)
+    end
+
+    -- Trái ném tới trạm của mình: rơi xuống đất mới nhặt. Treo lơ lửng quá 3,5 giây thì bay lên lấy
+    local floating = setmetatable({}, { __mode = "k" })
+    local function findIncomingFruits(station)
+        local out = {}
+        for _, f in ipairs(findDroppedFruitsNear(station, 75)) do
+            local d = f.handle.Position - station
+            if Vector3.new(d.X, 0, d.Z).Magnitude <= 13 then
+                floating[f.tool] = floating[f.tool] or tick()
+                if math.abs(d.Y) <= 7 or tick() - floating[f.tool] > 3.5 then out[#out + 1] = f end
+            end
+        end
+        return out
     end
 
     local function unstoreCheapestFruitForRelay()
@@ -15884,8 +16569,15 @@ local RunBlueBeltRelay = nil;
         return nil
     end
 
-    RunBlueBeltRelay = function(belt, displayBelt)
+    -- Trước khi sang server khác: cất trái đang cầm, rời ghế, kẻo mất trái
+    env.DojoMeet.beforeJoin = function()
+        if #getPhysicalFruitTools() > 0 then GameBridge.storeAllPhysicalFruitsInBackpack() end
+        if mySeatIndex() or getTradeFrame() then GameBridge.standUp() end
+    end
+
+    RunBlueBeltRelay = function(belt, displayBelt, helping)
         SetDojoProgress(displayBelt, 0, 1)
+        env.DojoMeet.Want("drop", helping)
         local centerCF = goToBlueRelayArea()
 
         local pickedOnceThisRound = false
@@ -15898,19 +16590,23 @@ local RunBlueBeltRelay = nil;
         local waitPeersStart = tick()
         local justDroppedCooldownUntil = 0
 
-        while not HasDojoItem(belt.itemName) do
+        local helpUntil = tick() + 420
+        while (helping and tick() < helpUntil and env.DojoMeet.Needed("drop")) or (not helping and not HasDojoItem(belt.itemName)) do
             local root = HumanoidRootPart()
             local hum = Humanoid()
             if not root or not hum or hum.Health <= 0 then
                 task.wait(1)
+            elseif env.DojoMeet.Step("drop") then
+                task.wait(0.5) -- đang sang server của nhóm
             else
                 if (root.Position - centerCF.Position).Magnitude > 115 then
                     centerCF = goToBlueRelayArea()
                 end
 
+                if env.DojoMeet.crewSpot then centerCF = DropSpot.get() end
                 local participants = getBlueRelayParticipants(centerCF.Position)
                 local totalAccs = #participants
-                local minRequiredAccs = math.max(2, tonumber(env.DojoBlueExpectedAccs) or 2)
+                local minRequiredAccs = env.DojoMeet.crew and 2 or math.max(2, tonumber(env.DojoBlueExpectedAccs) or 2)
                 local myRank = 1
                 for idx, p in ipairs(participants) do
                     if p == LocalPlayer then
@@ -15926,10 +16622,10 @@ local RunBlueBeltRelay = nil;
                         K4CancelMoveTween()
                     end
                     local waited = math.floor(tick() - waitPeersStart)
-                    SetDojoStatus(string.format("Sân Mansion Đai Lam (%d/%d Acc) | Chờ Acc khác tới (%ds)...",
+                    SetDojoStatus(env.DojoMeet.Note("drop") or string.format("Bãi drop Đai Lam (%d/%d Acc) | Chờ Acc khác tới (%ds)...",
                         totalAccs, minRequiredAccs, waited))
 
-                    if tick() >= justDroppedCooldownUntil then
+                    if tick() >= justDroppedCooldownUntil and not env.DojoMeet.On() then -- có nhóm: đừng nhặt trái của lượt khác
                         local stray = findDroppedFruitsNear(centerCF.Position, 65)
                         if #stray > 0 and not pickedOnceThisRound then
                             local got = GameBridge.collectSingleDroppedFruit(centerCF.Position, 65)
@@ -15943,6 +16639,7 @@ local RunBlueBeltRelay = nil;
                         end
                     end
                 else
+                    if env.DojoMeet.crewSpot then centerCF = DropSpot.get() end -- cả nhóm dùng chung chỗ của acc chốt danh sách
                     local myStationCF = calcRelayStationCF(centerCF, myRank, totalAccs)
                     local isRoller = (myRank == 1)
                     local isLastAcc = (myRank == totalAccs)
@@ -15951,7 +16648,7 @@ local RunBlueBeltRelay = nil;
                     local nextStationCF = calcRelayStationCF(centerCF, nextRank, totalAccs)
                     local nextDropStandCF = calcDropStandForStation(centerCF, nextStationCF)
 
-                    -- Đứng đúng trạm của mình trên sân Mansion
+                    -- Đứng đúng trạm của mình trên bãi drop
                     if (root.Position - myStationCF.Position).Magnitude > 5.5 then
                         TweenTo(myStationCF, 220)
                         K4CancelMoveTween()
@@ -15979,11 +16676,8 @@ local RunBlueBeltRelay = nil;
                             if fruitToDrop then
                                 SetDojoStatus(string.format("[Acc 1/%d] Mang %s qua điểm vứt cho Acc 2 (%s)...",
                                     totalAccs, tostring(fruitToDrop.Name), tostring(nextPartner and nextPartner.Name or "Acc 2")))
-                                TweenTo(nextDropStandCF, 220)
-                                K4CancelMoveTween()
-                                task.wait(0.25)
 
-                                local okDrop = select(1, GameBridge.dropPhysicalFruitTool(fruitToDrop, myStationCF, nextStationCF.Position))
+                                local okDrop = select(1, GameBridge.dropPhysicalFruitTool(fruitToDrop, myStationCF, nextStationCF.Position, nextDropStandCF))
                                 if okDrop then
                                     rollerDroppedThisRound = true
                                     justDroppedCooldownUntil = tick() + 5.5
@@ -15998,10 +16692,10 @@ local RunBlueBeltRelay = nil;
                                 end
                             end
                         elseif not rollerReclaimedThisRound and tick() >= justDroppedCooldownUntil then
-                            local returnedFruits = findDroppedFruitsNear(myStationCF.Position, 16)
+                            local returnedFruits = findIncomingFruits(myStationCF.Position)
                             if #returnedFruits > 0 then
                                 SetDojoStatus(string.format("[Acc 1/%d] Acc cuối đã vứt trả trái -> Đang nhặt thu hồi!", totalAccs))
-                                local reclaimedTool = GameBridge.collectSingleDroppedFruit(myStationCF.Position, 18)
+                                local reclaimedTool = GameBridge.collectSingleDroppedFruit(returnedFruits[1].handle.Position, 10)
                                 if reclaimedTool then
                                     rollerReclaimedThisRound = true
                                     pickedOnceThisRound = true
@@ -16047,11 +16741,8 @@ local RunBlueBeltRelay = nil;
                                 or ("chuyển cho Acc " .. tostring(nextRank) .. " (" .. tostring(nextPartner and nextPartner.Name or "") .. ")")
 
                             SetDojoStatus(string.format("[Acc %d/%d] Mang trái %s...", myRank, totalAccs, targetLabel))
-                            TweenTo(nextDropStandCF, 220)
-                            K4CancelMoveTween()
-                            task.wait(0.25)
 
-                            local okPass = select(1, GameBridge.dropPhysicalFruitTool(heldTool, myStationCF, nextStationCF.Position))
+                            local okPass = select(1, GameBridge.dropPhysicalFruitTool(heldTool, myStationCF, nextStationCF.Position, nextDropStandCF))
                             if okPass then
                                 justDroppedCooldownUntil = tick() + 5.5
                                 passedFruitOnward = true
@@ -16065,11 +16756,11 @@ local RunBlueBeltRelay = nil;
                             end
 
                         elseif tick() >= justDroppedCooldownUntil and not passedFruitOnward then
-                            local myIncoming = findDroppedFruitsNear(myStationCF.Position, 17)
+                            local myIncoming = findIncomingFruits(myStationCF.Position)
                             if #myIncoming > 0 then
                                 task.wait(0.35)
                                 SetDojoStatus(string.format("[Acc %d/%d] Thấy trái tại trạm -> Đang nhặt...", myRank, totalAccs))
-                                local pickedTool = GameBridge.collectSingleDroppedFruit(myIncoming[1].handle.Position, 19)
+                                local pickedTool = GameBridge.collectSingleDroppedFruit(myIncoming[1].handle.Position, 10)
                                 if pickedTool then
                                     pickedOnceThisRound = true
                                     SetDojoProgress(displayBelt, 1, 1)
@@ -16082,11 +16773,8 @@ local RunBlueBeltRelay = nil;
                                         and ("TRẢ VỀ ACC RANDOM (" .. tostring(nextPartner and nextPartner.Name or "Acc 1") .. ")")
                                         or ("chuyển cho Acc " .. tostring(nextRank) .. " (" .. tostring(nextPartner and nextPartner.Name or "") .. ")")
 
-                                    TweenTo(nextDropStandCF, 220)
-                                    K4CancelMoveTween()
-                                    task.wait(0.25)
 
-                                    local okPass = select(1, GameBridge.dropPhysicalFruitTool(pickedTool, myStationCF, nextStationCF.Position))
+                                    local okPass = select(1, GameBridge.dropPhysicalFruitTool(pickedTool, myStationCF, nextStationCF.Position, nextDropStandCF))
                                     if okPass then
                                         justDroppedCooldownUntil = tick() + 5.5
                                         passedFruitOnward = true
@@ -16118,6 +16806,7 @@ local RunBlueBeltRelay = nil;
                         SetDojoProgress(displayBelt, progress, goal)
                     end
 
+                    if helping and not dutyDone then reason = nil end
                     local canLeaveToClaim = dutyDone
                         or ((reason == "ready_to_claim" or reason == "completed") and myRank > 1 and passedFruitOnward and #getPhysicalFruitTools() == 0)
                         or ((reason == "ready_to_claim" or reason == "completed") and myRank == 1 and rollerReclaimedThisRound)
@@ -16128,6 +16817,7 @@ local RunBlueBeltRelay = nil;
                         end
 
                         SetDojoStatus("Hoàn tất dây chuyền Đai Lam -> Bay về Dojo Trainer nhận đai...")
+                        if helping then break end
                         GoToDojoTrainer()
                         InvokeDojo("ClaimQuest")
                         task.wait(0.8)
@@ -16148,6 +16838,8 @@ local RunBlueBeltRelay = nil;
                             passedFruitOnward = false
                             rollerDroppedThisRound = false
                             rollerReclaimedThisRound = false
+                            env.DojoMeet.NewRound()
+                            waitPeersStart = tick()
                             centerCF = goToBlueRelayArea()
                         end
                     end
@@ -16156,6 +16848,11 @@ local RunBlueBeltRelay = nil;
 
             task.wait(0.3)
         end
+        -- Còn đúng một acc lẻ đang chờ thì ở lại chạy cùng nó một lượt
+        if not helping and env.DojoMeet.ShouldHelp("drop") then
+            pcall(RunBlueBeltRelay, belt, displayBelt, true)
+        end
+        env.DojoMeet.Want(nil)
     end
 
     env.GameBridge = GameBridge
@@ -16163,7 +16860,7 @@ local RunBlueBeltRelay = nil;
     env.SyncManager = SyncManager
 
     -- Hàm chính thực hiện Nhiệm vụ Đai Cam trong chu trình Kaitun Draco
-    RunOrangeBeltTradeV7 = function(belt, displayBelt)
+    RunOrangeBeltTradeV7 = function(belt, displayBelt, helping)
         SetDojoProgress(displayBelt, 0, 1)
         local completedJobIds = {}
         local lastQuestCheck = 0
@@ -16183,8 +16880,10 @@ local RunBlueBeltRelay = nil;
 
         GameBridge.travelToTradeHub()
 
-        while not HasDojoItem(belt.itemName) do
-            local tradeDone = ScreenHasTradeText()
+        local meet = env.DojoMeet
+        local helpUntil = tick() + 420
+        while (helping and tick() < helpUntil and meet.Needed("trade")) or (not helping and not HasDojoItem(belt.itemName)) do
+            local tradeDone = not helping and ScreenHasTradeText()
 
             if not tradeDone then
                 -- Liên tục đảm bảo có ít nhất 1 fruit > 500,000$ (kể cả khi đang làm nhiệm vụ hoặc vừa Reset mất trái)
@@ -16196,7 +16895,11 @@ local RunBlueBeltRelay = nil;
                     hasHighFruit = select(1, GameBridge.ensureFruitAboveThresholdForOrangeBelt())
                 end
 
-                if hasHighFruit then
+                -- Có trái đủ giá mới báo cho nhóm là sẵn sàng trade
+                meet.Want(hasHighFruit and "trade" or nil, helping)
+                if hasHighFruit and myTableVal <= 0 and meet.Step("trade") then
+                    task.wait(0.5)
+                elseif hasHighFruit then
                     -- Thử chạy đồng bộ v7 (HTTP / Workspace File) trước; nếu không có Server tự chạy Autonomous Table Mode
                     local usedSync = false
                     pcall(function()
@@ -16205,6 +16908,10 @@ local RunBlueBeltRelay = nil;
 
                     if not usedSync then
                         local okStep, stepRes = pcall(AutonomousTableStep)
+                        if not partnerAcross() then
+                            local note = meet.Note("trade")
+                            if note then SetDojoStatus(note) end
+                        end
                         if okStep and stepRes == "trade_closed_after_accept" then
                             acceptedMatchOnTable = false
                             tradeDone = true
@@ -16213,7 +16920,9 @@ local RunBlueBeltRelay = nil;
                 end
             end
 
-            if not tradeDone and (tick() - lastQuestCheck >= 3) then
+            if helping then
+                if tradeDone then break end
+            elseif not tradeDone and (tick() - lastQuestCheck >= 3) then
                 lastQuestCheck = tick()
                 local _, reason, progress, goal = GetDojoQuestState(belt.key)
                 if progress and goal and goal > 0 then
@@ -16248,6 +16957,11 @@ local RunBlueBeltRelay = nil;
 
             task.wait(0.5)
         end
+        if helping then GameBridge.standUp() end
+        if not helping and meet.ShouldHelp("trade") then
+            pcall(RunOrangeBeltTradeV7, belt, displayBelt, true)
+        end
+        meet.Want(nil)
     end
 end)()
 
