@@ -3418,13 +3418,18 @@ RunService.Heartbeat:Connect(task.hook(true, function(deltaTime)
     humanoid.AutoRotate = false
     local velocityMover, gyro = K4GetMoveActuators(root)
     if not velocityMover or not gyro then return end
-    deltaTime = math.clamp(tonumber(deltaTime) or 0.016, 0.001, 0.10)
+    local frame = math.clamp(tonumber(deltaTime) or 0.016, 0.001, 0.25)
+    deltaTime = math.min(frame, 0.10)
     local options = activeMoveOptions
+    -- FPS thấp: mỗi khung hình chỉ kéo lại vừa đủ, kéo mạnh quá là vọt qua chỗ đứng rồi giật ngược lại
+    local slowest = math.max(frame, (options.slowest or 0) * 0.92)
+    options.slowest = slowest
+    local holding = typeof(options.HoldPosition) == "Vector3" -- đứng yên ở một điểm
     local followPart = options.FollowPart
-    local followingPart = typeof(followPart) == "Instance" and followPart:IsA("BasePart") and followPart:IsDescendantOf(Workspace)
-    local rawTargetPosition = activeMoveTarget.Position
+    local followingPart = not holding and typeof(followPart) == "Instance" and followPart:IsA("BasePart") and followPart:IsDescendantOf(Workspace)
+    local rawTargetPosition = holding and options.HoldPosition or activeMoveTarget.Position
     local targetVelocity = Vector3.zero
-    local lookPosition = rawTargetPosition + activeMoveTarget.LookVector
+    local lookPosition = (holding and root.Position or rawTargetPosition) + activeMoveTarget.LookVector
     if followingPart then
         local followOffset = options.FollowOffset
         if typeof(followOffset) ~= "Vector3" then
@@ -3435,7 +3440,7 @@ RunService.Heartbeat:Connect(task.hook(true, function(deltaTime)
         targetVelocity = K4ClampVectorMagnitude(targetVelocity, targetVelocityCap)
         local prediction = math.clamp(tonumber(options.PredictionTime) or 0.08, 0, 0.25)
         rawTargetPosition = followPart.Position + followOffset + targetVelocity * prediction
-        lookPosition = followPart.Position
+        lookPosition = options.KeepFacing and root.Position + activeMoveTarget.LookVector or followPart.Position
     end
     local targetResponsiveness = math.max(tonumber(options.TargetResponsiveness) or (followingPart and 38 or 32), 1)
     local targetAlpha = 1 - math.exp(-targetResponsiveness * deltaTime)
@@ -3450,9 +3455,9 @@ RunService.Heartbeat:Connect(task.hook(true, function(deltaTime)
     local acceleration = math.max(tonumber(options.Acceleration) or 1450, 50)
     local deceleration = math.max(tonumber(options.Deceleration) or 1650, 50)
     local desiredVelocity = Vector3.zero
-    if followingPart then
+    if followingPart or holding then
         local deadZone = math.max(tonumber(options.FollowDeadZone) or 1.25, 0.25)
-        local followGain = math.max(tonumber(options.FollowGain) or 7.5, 0.5)
+        local followGain = math.min(math.max(tonumber(options.FollowGain) or 7.5, 0.5), 0.8 / slowest)
         local correction = Vector3.zero
         if distance > deadZone and distance > 1e-3 then
             local correctedDistance = distance - deadZone
@@ -3468,11 +3473,13 @@ RunService.Heartbeat:Connect(task.hook(true, function(deltaTime)
             if distance > 30 then
                 desiredSpeed = math.max(desiredSpeed, math.min(maximumSpeed, 45))
             end
+            -- Khung hình cuối trước khi tới: không đi quá quãng còn lại
+            desiredSpeed = math.min(desiredSpeed, math.max(brakingDistance / slowest, 12))
             desiredVelocity = offset.Unit * desiredSpeed
         end
     end
     local velocityChangeRate = desiredVelocity.Magnitude < activeMoveVelocity.Magnitude and deceleration or acceleration
-    activeMoveVelocity = K4MoveVectorTowards(activeMoveVelocity, desiredVelocity, velocityChangeRate * deltaTime)
+    activeMoveVelocity = K4MoveVectorTowards(activeMoveVelocity, desiredVelocity, velocityChangeRate * frame)
     if not followingPart and desiredVelocity.Magnitude < 0.5 and activeMoveVelocity.Magnitude < 3 then
         activeMoveVelocity = Vector3.zero
     end
@@ -3518,7 +3525,7 @@ do
         local o = activeMoveOptions
         local v = Vector3.new(activeMoveVelocity.X, 0, activeMoveVelocity.Z)
         if not activeMoveEnabled or not root or not humanoid or humanoid.Health <= 0 or typeof(activeMoveTarget) ~= "CFrame"
-            or not o or o.FollowPart or o.AimPosition or getgenv().VolcanoAimLockCF or (getgenv().DojoShip and getgenv().DojoShip.fight) or v.Magnitude < 120 then
+            or not o or o.FollowPart or o.HoldPosition or o.AimPosition or getgenv().VolcanoAimLockCF or (getgenv().DojoShip and getgenv().DojoShip.fight) or v.Magnitude < 120 then
             hold.dir = nil
             return
         end
@@ -3551,7 +3558,7 @@ do
     function fly.step(dt)
         local _, humanoid, root = K4GetCharacterParts()
         local o = activeMoveOptions
-        if not activeMoveEnabled or not root or not humanoid or humanoid.Health <= 0 or typeof(activeMoveTarget) ~= "CFrame" or not o or o.FollowPart
+        if not activeMoveEnabled or not root or not humanoid or humanoid.Health <= 0 or typeof(activeMoveTarget) ~= "CFrame" or not o or o.FollowPart or o.HoldPosition
             or activeMoveVelocity.Magnitude < 180 or (activeMoveTarget.Position - root.Position).Magnitude < 150 then
             fly.pos = nil
             return
@@ -3577,7 +3584,7 @@ do
     function eye.step()
         local cam, _, _, root = Workspace.CurrentCamera, K4GetCharacterParts()
         if not cam or not root or not activeMoveEnabled or activeMoveVelocity.Magnitude < 120 or cam.CameraType == Enum.CameraType.Scriptable
-            or (activeMoveOptions and activeMoveOptions.FollowPart) then
+            or (activeMoveOptions and (activeMoveOptions.FollowPart or activeMoveOptions.HoldPosition)) then
             eye.look = nil
             return
         end
@@ -4752,16 +4759,61 @@ function CombatState.Tune.Cast(mob, hrp, hum, tool)
     end)
 end
 
--- Mỗi nhịp đánh = 3 lệnh. Trả về số nhịp còn được gửi ngay lúc này
-function CombatState.HitBudget(want)
+-- Mỗi nhịp đánh = 3 lệnh. Còn được gửi nhịp nào ngay lúc này không (hết thì khỏi quét quái cho tốn máy)
+function CombatState.HitReady()
     local now = tick()
     local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec or CombatState.Tune.Arm().rate) or 240, 15) / 3
     local cap = math.max(perSec / 4, 1)
     CombatState.hitTokens = math.min(cap, (CombatState.hitTokens or cap) + (now - (CombatState.hitTokenAt or now)) * perSec)
     CombatState.hitTokenAt = now
+    return CombatState.hitTokens >= 1
+end
+
+-- Trả về số nhịp còn được gửi ngay lúc này
+function CombatState.HitBudget(want)
+    CombatState.HitReady()
     local n = math.min(want, math.floor(CombatState.hitTokens))
     CombatState.hitTokens = CombatState.hitTokens - n
     return n
+end
+
+-- Ngoài biển: đánh 1 con thì gửi vừa đủ, càng nhiều con trong tầm thì gửi càng dày để con nào cũng được đánh đều
+function CombatState.SeaRate(n)
+    if CombatState.NetStalled then CombatState.seaSlow = true end -- server từng đứng khi đang đánh: từ đó gửi thưa thôi
+    CombatState.HitPerSec = tonumber(getgenv().DojoFishRemotePerSec) or tonumber(getgenv().DojoSharkRemotePerSec)
+        or CombatState.seaSlow and 90 or math.clamp(110 + 40 * math.max(n or 1, 1), 150, 240)
+end
+
+-- Terrorshark có cá con theo cùng: đo xem chia bớt đòn cho cá thì Terrorshark có tụt máu chậm đi không, rồi chọn cách tốt hơn
+CombatState.Split = { share = { hp = 0, sec = 0 }, solo = { hp = 0, sec = 0 }, mode = "share", run = 0, wait = 0 }
+function CombatState.Split.On()
+    local P = CombatState.Split
+    return (P.best or P.mode) == "share"
+end
+-- Gọi đều trong lúc đánh: Terrorshark còn bao nhiêu máu, đang có mấy con cá trong tầm
+function CombatState.Split.Feed(hp, small)
+    local P, now = CombatState.Split, tick()
+    local dt, was = now - (P.at or now), P.hp
+    P.at, P.hp = now, hp
+    if P.best then return end
+    if not was or (small or 0) <= 0 or dt > 1.3 or hp > was + 1 then P.wait = 99 return end
+    P.wait = P.wait + dt
+    if hp < was - 1 then
+        -- Nghỉ quá 1,3 giây giữa hai lần mất máu là lúc nó lặn: không tính
+        if P.wait <= 1.3 then
+            local m = P[P.mode]
+            m.hp, m.sec, P.run = m.hp + (was - hp), m.sec + P.wait, P.run + P.wait
+        end
+        P.wait = 0
+    end
+    if P.run < 4 then return end
+    P.run, P.wait, P.mode = 0, 99, P.mode == "share" and "solo" or "share"
+    if P.share.sec >= 8 and P.solo.sec >= 8 then
+        local a, b = P.share.hp / P.share.sec, P.solo.hp / P.solo.sec
+        P.best = a >= b * 0.85 and "share" or "solo"
+        print("[DANH]", string.format("Terrorshark + ca con: danh xoay vong %d mau/giay, chi danh Terrorshark %d mau/giay -> %s", a, b,
+            P.best == "share" and "danh xoay vong ca dan" or "don chinh danh Terrorshark, ca an don lan"))
+    end
 end
 
 -- Theo dõi server còn trả lời không. Đứng quá lâu thì vào lại server (tắt: getgenv().DojoStallRejoin = false)
@@ -4944,6 +4996,32 @@ local function LoadAttack()
     local lastAttack = 0
     local AttackDistance = 95
 
+    -- Tên / loại / tầm đánh của mỗi con dò một lần rồi nhớ, khỏi dò lại mỗi khung hình
+    local known, knownId = setmetatable({}, { __mode = "k" }), 0
+    local seaFar = { at = 0, n = 0 } -- ngoài biển: cá mất máu ở cách mình xa nhất bao nhiêu (tự học)
+    local function know(enemy, now)
+        local k = known[enemy]
+        if k and now - k.at < 3 and k.hrp.Parent and k.hum.Parent == enemy then return k end
+        local hum = enemy:FindFirstChildOfClass("Humanoid")
+        local hrp = enemy:FindFirstChild("HumanoidRootPart") or enemy:IsA("Model") and enemy.PrimaryPart
+        if not hum or not hrp then return nil end
+        local low = string.lower(enemy.Name)
+        local function has(...)
+            for _, word in ipairs({ ... }) do if string.find(low, word, 1, true) then return true end end
+            return false
+        end
+        if not k then
+            knownId = knownId + 1
+            k = { id = knownId, hurtAt = 0, golem = has("golem", "magma"), terror = has("terrorshark"),
+                sea = has("shark", "piranha", "fish crew", "terror eyes", "haunted crew") }
+        end
+        k.at, k.hum, k.hrp = now, hum, hrp
+        k.reach = (k.golem and 125) or ((k.terror or enemy:GetAttribute("IsBoss") == true or has("diablo", "deandre", "urban", "piranha", "shark")) and 165) or AttackDistance
+        if CombatState.SeaFight and k.sea then k.reach = 125 end
+        known[enemy] = k
+        return k
+    end
+
     local function getAttackTargets()
         local char = LocalPlayer.Character
         local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -4961,35 +5039,25 @@ local function LoadAttack()
         for _, enemy in ipairs(enemiesFolder:GetChildren()) do
             local ignoreExp = CombatState.IgnoreUntil[enemy]
             if not (ignoreExp and now < ignoreExp) then
-                local hum = enemy:FindFirstChildOfClass("Humanoid")
-                local hrp = enemy:FindFirstChild("HumanoidRootPart") or enemy.PrimaryPart
-                local head = enemy:FindFirstChild("Head")
-
-                if hum and hrp and hum.Health > 0 and CurrentTargetFilter and CurrentTargetFilter(enemy) then
+                local k = know(enemy, now)
+                if k and k.hum.Health > 0 and CurrentTargetFilter and CurrentTargetFilter(enemy) then
                     CombatState.TrackOrigin(enemy)
-                    local lowName = string.lower(enemy.Name)
-                    local isGolemTarget = string.find(lowName, "golem", 1, true) ~= nil
-                        or string.find(lowName, "magma", 1, true) ~= nil
-                    local maxRange = (isGolemTarget and 125)
-                        or ((enemy:GetAttribute("IsBoss") == true
-                            or string.find(lowName, "terrorshark", 1, true)
-                            or string.find(lowName, "diablo", 1, true)
-                            or string.find(lowName, "deandre", 1, true)
-                            or string.find(lowName, "urban", 1, true)
-                            or string.find(lowName, "piranha", 1, true)
-                            or string.find(lowName, "shark", 1, true)) and 165)
-                        or AttackDistance
-
-                    local dist = (hrp.Position - rootPos).Magnitude
-                    if dist <= maxRange then
-                        local canFocusLead = (enemy == focusMob) and (not isGolemTarget or dist <= 84)
-                        local sortMetric = canFocusLead and -1 or dist
+                    local dist = (k.hrp.Position - rootPos).Magnitude
+                    if dist <= k.reach then
+                        local hp = k.hum.Health
+                        if k.hp and hp < k.hp - 1 then -- vừa mất máu
+                            k.hurtAt = now
+                            if CombatState.SeaFight and not k.terror then seaFar.at, seaFar.n = math.max(seaFar.at - 0.4, dist), seaFar.n + 1 end
+                        end
+                        k.hp = hp
+                        local canFocusLead = (enemy == focusMob) and (not k.golem or dist <= 84)
                         targets[#targets + 1] = {
                             enemy,
-                            hrp or head,
-                            sortMetric,
+                            k.hrp,
+                            canFocusLead and -1 or dist,
                             dist,
-                            isGolemTarget
+                            k.golem,
+                            k
                         }
                     end
                 end
@@ -5044,42 +5112,114 @@ local function LoadAttack()
 
     -- Mỗi đòn có 1 mục tiêu chính + danh sách trúng lan. Giữ mãi 1 con làm mục tiêu chính thì con đó tụt máu trước, mấy con kia chờ.
     -- Với cụm đã gom: mỗi nhịp đổi mục tiêu chính sang con kế tiếp để cả cụm tụt máu cùng lúc. Tắt: getgenv().DojoMultiTarget = false
-    local spinAt = 0
+    -- Lượt nhận đòn chính: xen kẽ "con lâu chưa mất máu nhất" với "lần lượt từng con", nên server tính hồi đòn kiểu nào thì cả cụm vẫn tụt máu đều.
+    -- Con chưa đánh trúng bao giờ thì cho đứng đầu thử 0,9 giây; không ăn (ngoài tầm server cho phép) thì để cuối hàng, khỏi phí đòn của mấy con kia
+    local spinAt, beatNo, probing, probeFrom, probeAt = 0, 0, nil, nil, 0
+    local function byTurn(list, now, withBoss)
+        local hit, new, out, limit = {}, {}, {}, 999
+        if CombatState.SeaFight and seaFar.n >= 6 then
+            for _, t in ipairs(list) do limit = math.min(limit, t[4] + 1) end
+            limit = math.max(limit, seaFar.at + 4)
+        end
+        for _, t in ipairs(list) do
+            local k = t[6]
+            if now - k.hurtAt < 6 then hit[#hit + 1] = t elseif now >= (k.skip or 0) and t[4] <= limit + 12 then new[#new + 1] = t end
+        end
+        table.sort(hit, function(a, b)
+            if (a[4] <= limit) ~= (b[4] <= limit) then return a[4] <= limit end
+            if a[6].hurtAt ~= b[6].hurtAt then return a[6].hurtAt < b[6].hurtAt end
+            return a[6].id < b[6].id
+        end)
+        table.sort(new, function(a, b) return a[4] < b[4] end)
+        if probing and now - probing.hurtAt < 6 then probing, probeFrom, probeAt = nil, nil, now end
+        local try = new[1]
+        if try and (now >= probeAt or #hit == 0 and not withBoss) then
+            probing, probeFrom = try[6], probeFrom or now
+            if now - probeFrom > 0.9 then
+                try[6].skip, probing, probeFrom, probeAt = now + 8, nil, nil, now + 3
+                try = nil
+            end
+        else
+            try, probeFrom = nil, nil
+        end
+        out[1] = try
+        for _, group in ipairs({ hit, new, list }) do
+            for _, t in ipairs(group) do
+                if not table.find(out, t) then out[#out + 1] = t end
+            end
+        end
+        return out, try ~= nil or #hit > 0
+    end
+
+    -- Ngoài biển cá không đứng chụm một chỗ: mọi con trong tầm đánh thay nhau nhận đòn chính, cả đàn tụt máu cùng lúc.
+    -- Có Terrorshark thì xen kẽ Terrorshark - cá - Terrorshark - cá, hoặc chỉ đánh nó nếu đo thấy chia đòn làm nó tụt máu chậm đi
+    local function seaPile(targets)
+        local boss, small = nil, {}
+        for _, t in ipairs(targets) do
+            if t[4] and t[6] and t[4] <= 84 then
+                if t[6].terror then boss = boss or t elseif #small < 8 then small[#small + 1] = t end
+            end
+        end
+        CombatState.seaSmall = #small
+        if #small == 0 then return nil end
+        local now = tick()
+        if not boss then
+            small.order = byTurn(small, now)
+            return small
+        end
+        if not CombatState.Split.On() then return nil end
+        -- Terrorshark vừa ăn đòn sau cùng thì tới lượt cá, cá vừa ăn thì tới lượt nó
+        local pile, order, fishAt = {}, {}, 0
+        local line, ready = byTurn(small, now, true)
+        for _, t in ipairs(small) do fishAt = math.max(fishAt, t[6].hurtAt) end
+        local fishFirst = ready and boss[6].hurtAt > fishAt
+        for i, t in ipairs(small) do
+            pile[#pile + 1], pile[#pile + 2] = boss, t
+            order[#order + 1], order[#order + 2] = fishFirst and line[i] or boss, fishFirst and boss or line[i]
+        end
+        pile.order = order
+        return pile
+    end
+
     CombatState.PileOf = function(targets)
         local lead = targets[1]
+        if CombatState.SeaFight then return getgenv().DojoMultiTarget ~= false and seaPile(targets) or nil end
         if getgenv().DojoMultiTarget == false or #targets < 2 or not lead or lead[5] or CombatState.NoReset
             or not CombatState.IsBringableMob(lead[1]) then return nil end
         local pile, at = {}, lead[2].Position
         for _, t in ipairs(targets) do
             if #pile >= 8 then break end
-            if not t[5] and t[4] and t[4] <= 60 and (t[2].Position - at).Magnitude <= 16 and CombatState.IsBringableMob(t[1]) then
+            if not t[5] and t[4] and t[4] <= 60 and (t[2].Position - at).Magnitude <= 40 and CombatState.IsBringableMob(t[1]) then
                 pile[#pile + 1] = t
             end
         end
-        return #pile >= 2 and pile or nil
+        if #pile < 2 then return nil end
+        pile.order = byTurn(pile, tick())
+        return pile
     end
 
-    -- Ghi lại thật sự có bao nhiêu con trong cụm cùng mất máu (mỗi 15 giây một dòng, tối đa 12 dòng)
-    local pileLog = { at = 0, sayAt = 0, said = 0, hp = {} }
+    -- Ghi lại thật sự có bao nhiêu con trong cụm cùng mất máu (mỗi 15 giây một dòng, tối đa 12 dòng cho mỗi loại)
+    local pileLog = {}
     local function watchPile(pile)
-        local now = tick()
-        if pileLog.said >= 12 or now - pileLog.at < 1 then return end
-        local hurt, seen, hp = 0, 0, {}
+        local now, sea = tick(), CombatState.SeaFight ~= nil
+        local L = pileLog[sea] or { at = 0, sayAt = 0, said = 0 }
+        pileLog[sea] = L
+        if now - L.at < 0.5 then return end
+        L.at = now
+        local hurt, seen, last, had = 0, 0, 0, {}
         for _, t in ipairs(pile) do
-            local h = t[1]:FindFirstChildOfClass("Humanoid")
-            if h then
-                hp[t[1]] = h.Health
-                local old = pileLog.hp[t[1]]
-                if old then
-                    seen = seen + 1
-                    if h.Health < old - 1 then hurt = hurt + 1 end
-                end
+            local k = t[6]
+            if not had[k] then
+                had[k], seen, last = true, seen + 1, math.max(last, k.hurtAt)
+                if now - k.hurtAt < 2 then hurt = hurt + 1 end
             end
         end
-        pileLog.at, pileLog.hp = now, hp
-        if seen >= 2 and now - pileLog.sayAt > 15 then
-            pileLog.sayAt, pileLog.said = now, pileLog.said + 1
-            print("[GOM]", string.format("%d/%d con trong cum cung mat mau", hurt, seen))
+        CombatState.pileHurtAt = math.max(CombatState.pileHurtAt or 0, last)
+        if hurt >= 1 and seen >= 2 and L.said < 12 and now - L.sayAt > 15 then
+            if not L.warm then L.warm = now + 3 end -- mới vào đánh: đợi vài giây rồi hãy đếm
+            if now < L.warm then return end
+            L.sayAt, L.said, L.warm = now, L.said + 1, nil
+            print("[GOM]", string.format("%d/%d con %s cung mat mau trong 2 giay", hurt, seen, sea and "quanh minh (tren bien)" or "trong cum"))
         end
     end
 
@@ -5096,15 +5236,23 @@ local function LoadAttack()
         local canEnc, encName, xorToken = prepareEncryptedHitArgs()
         local remAtk = remoteAttack
 
-        for _ = 1, burstCount do
+        for b = 1, burstCount do
             if pile then
-                spinAt = spinAt % #pile + 1
-                mainPart = pile[spinAt][2]
+                beatNo = beatNo + 1
+                local n = burstCount >= 3 and b or beatNo
+                local lead
+                if n % 2 == 1 then
+                    lead = pile.order[(burstCount >= 3 and (b - 1) // 2 or 0) % #pile + 1]
+                else
+                    spinAt = spinAt % #pile + 1
+                    lead = pile[spinAt]
+                end
+                mainPart = lead[2]
                 -- Con chính luôn đứng đầu danh sách, phòng khi server chỉ tính vài con đầu
-                hitList = { { pile[spinAt][1], mainPart } }
+                hitList = { { lead[1], mainPart } }
                 for k = 1, #hitData[2] do
-                    local e = hitData[2][(k + spinAt - 1) % #hitData[2] + 1]
-                    if e[1] ~= pile[spinAt][1] then hitList[#hitList + 1] = e end
+                    local e = hitData[2][(k + n - 1) % #hitData[2] + 1]
+                    if e[1] ~= lead[1] then hitList[#hitList + 1] = e end
                 end
             end
             pcall(RegisterAttack.FireServer, RegisterAttack, 0)
@@ -5113,6 +5261,14 @@ local function LoadAttack()
                 pcall(remAtk.FireServer, remAtk, encName, xorToken, mainPart, hitList)
             end
         end
+    end
+
+    -- Số nhịp cho lần gọi này. FPS thấp thì mỗi khung hình gửi nhiều nhịp hơn để đủ số nhịp mỗi giây (trước đây 5 FPS là chỉ gửi được 60%)
+    local function beatsFor(gap, delayCfg)
+        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 6)
+        local n = math.clamp(tonumber(getgenv().DojoAttackBurst) or 5, 1, maxCap)
+        if delayCfg <= 0 and n >= 5 then n = math.clamp(math.ceil(gap * 85), n, maxCap) end
+        return n
     end
 
     local isFiringAttack = false
@@ -5168,6 +5324,7 @@ local function LoadAttack()
         }
 
         isFiringAttack = true
+        local gap = now - lastAuraAttack
         lastAuraAttack = now
 
         local activateGap = (delayCfg <= 0.10) and 0.045 or 0.16
@@ -5177,16 +5334,14 @@ local function LoadAttack()
             pcall(tool.Activate, tool)
         end
 
-        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 6)
-        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 5, 1, maxCap)
-        fireAttackBatch(hitData, burstCount)
+        fireAttackBatch(hitData, beatsFor(gap, delayCfg))
 
         isFiringAttack = false
         return true
     end
 
     local function FastAttack()
-        if not Farming or isFiringAttack then return end
+        if not Farming or isFiringAttack or CombatState.NetStalled or not CombatState.HitReady() then return end
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not char or not hum or hum.Health <= 0 then return end
@@ -5232,6 +5387,7 @@ local function LoadAttack()
         end
 
         isFiringAttack = true
+        local gap = now - lastAttack
         lastAttack = now
 
         local activateGap = (delayCfg <= 0.10) and 0.045 or 0.16
@@ -5240,11 +5396,9 @@ local function LoadAttack()
             pcall(tool.Activate, tool)
         end
 
-        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 6)
-        local burstCount = math.clamp(tonumber(getgenv().DojoAttackBurst) or 5, 1, maxCap)
         local pile = CombatState.PileOf(targets)
         if pile then watchPile(pile) end
-        fireAttackBatch(hitData, burstCount, pile)
+        fireAttackBatch(hitData, beatsFor(gap, delayCfg), pile)
 
         isFiringAttack = false
     end
@@ -5711,7 +5865,8 @@ local function goo(mob)
             break
         end
 
-        if curHp < lastHp - 0.1 then
+        -- Cả cụm đang thay phiên nhau mất máu thì cũng là đang đánh trúng
+        if curHp < lastHp - 0.1 or now - (CombatState.pileHurtAt or -99) < 1.6 then
             lastHp = curHp
             inRangeNoDmgSec = 0
             triedQuickFix = false
@@ -11860,17 +12015,16 @@ function BoatDrive.Shark(boat, seat, stopFn)
         if CombatState.NetStalled then hitAt = now end
         if BoatDrive.Lost(boat, fromAt) then
             why = "thuyen chim"
-        elseif now - fromAt > 240 then
-            why = "qua 240 giay"
-        elseif now - hitAt > 60 then
-            why = "60 giay khong gay sat thuong"
+        elseif now - fromAt > 330 then
+            why = "qua 330 giay"
+        elseif now - hitAt > 75 then
+            why = "75 giay khong gay sat thuong"
         elseif now - stopAt > 1 then
             stopAt = now
             if type(stopFn) == "function" and stopFn() == true then why = "co viec khac" end
         end
         return why ~= nil
     end
-    CombatState.HitPerSec = tonumber(getgenv().DojoSharkRemotePerSec) or 90
     local ok, killed = pcall(fight, shark, "🦈 [Thuyền]")
     CombatState.HitPerSec = nil
     CombatState.SharkAbort = nil
@@ -12060,6 +12214,21 @@ function BoatDrive.BigNear(at)
     return false
 end
 
+-- Giữ nhân vật đứng yên ở o.HoldPosition (hoặc bám trên đầu o.FollowPart). Gọi đều mỗi nhịp, bộ bay bị ngắt thì tự bật lại
+function CombatState.Hover(o)
+    local root = HumanoidRootPart()
+    if not root or (activeMoveEnabled and activeMoveRoot == root and activeMoveOptions == o) then return end
+    local look = root.CFrame.LookVector
+    look = Vector3.new(look.X, 0, look.Z)
+    local at = o.HoldPosition or root.Position
+    module:topos(CFrame.lookAt(at, at + (look.Magnitude > 0.1 and look.Unit or Vector3.new(0, 0, -1))), o)
+    o.ResetVelocity = nil
+end
+
+function CombatState.Flat(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
 -- Rời lái để đánh / sửa vẫn là đang ở ngoài biển: giữ chế độ nhẹ (không quét kho, không dọn mạnh) tới khi xong
 function CombatState.AtSea(fn)
     local before = CombatState.seaBusy
@@ -12080,19 +12249,55 @@ function CombatState.AtSea(fn)
     return out
 end
 
+-- Đánh cá mập, piranha, Fish Crew quanh thuyền: đứng yên trên đầu cả đàn (không dính theo lưng từng con), mọi con trong tầm ăn đòn cùng lúc.
+-- Thử lần lượt các kiểu đứng tới khi có con mất máu rồi giữ kiểu đó. far: cá ra xa chỗ đứng quá chừng này mới dời, 0 = bám ngay trên đầu con gần nhất
+BoatDrive.Stances = {
+    { far = 36, high = 26 }, { far = 20, high = 22 }, { far = 0, high = 20 },
+    { far = 0, high = 14 }, { far = 0, high = 10 }, { far = 24, high = 32 },
+}
+
+-- Chọn chỗ đứng cho đàn cá: trả về con chính. F.spot = điểm đứng, chỉ dời khi chỗ khác gom được nhiều con hơn
+function BoatDrive.PickSpot(F, list, st, me, now)
+    local flat, best, bestN, bestD = CombatState.Flat, nil, 0, math.huge
+    if st.far <= 0 then
+        -- Bám một con tới khi nó chết, không đổi qua đổi lại
+        for _, a in ipairs(list) do
+            local d = flat(a.at, me) - (a.m == F.cur and 45 or 0)
+            if d < bestD then best, bestD = a, d end
+        end
+        F.spot = nil
+        return best
+    end
+    local from = F.spot or me
+    for _, a in ipairs(list) do
+        local n, d = 0, flat(a.at, from)
+        for _, b in ipairs(list) do if flat(a.at, b.at) <= st.far then n = n + 1 end end
+        if n > bestN or (n == bestN and d < bestD) then best, bestN, bestD = a, n, d end
+    end
+    if not best then return nil end
+    local under, mid, low = 0, Vector3.zero, 999
+    for _, b in ipairs(list) do
+        if flat(best.at, b.at) <= st.far then mid, low = mid + Vector3.new(b.at.X, 0, b.at.Z), math.min(low, b.at.Y) end
+        if F.spot and flat(F.spot, b.at) <= st.far then under = under + 1 end
+    end
+    if not F.spot or (under < bestN and now - (F.movedAt or 0) > 0.7) then
+        F.spot, F.movedAt = mid / bestN, now
+        F.base = low > 10 and low or 3 -- cá thì tính từ mặt nước; lính đứng trên boong tàu ma thì tính từ boong
+    end
+    return best
+end
+
 function BoatDrive.Fight(boat, seat, stopFn)
     if getgenv().DojoBoatFight == false or CombatState.NetStalled then return false end
-    local now = tick()
     local hpValue = boat:FindFirstChild("Humanoid")
     local shipHp = hpValue and hpValue:IsA("ValueBase") and tonumber(hpValue.Value) or nil
     local hum = Humanoid()
-    if not shipHp or not hum or hum.MaxHealth <= 0 then return false end
-    -- Cá con lại gần là đánh ngay, không chờ thuyền mất máu
-    if now < (BoatDrive.fightAfter or 0) or hum.Health / hum.MaxHealth < 0.5 then return false end
+    if not shipHp or not hum or hum.Health <= 0 or hum.MaxHealth <= 0 or tick() < (BoatDrive.fightAfter or 0) then return false end
 
     local enemies = Workspace:FindFirstChild("Enemies")
     if not enemies then return false end
     local count, range = 0, tonumber(getgenv().DojoBoatFightRange) or 300
+    -- Cá con lại gần là đánh ngay, không chờ thuyền mất máu
     for _, m in ipairs(enemies:GetChildren()) do
         local hrp, h = m:FindFirstChild("HumanoidRootPart"), m:FindFirstChildOfClass("Humanoid")
         if hrp and h and h.Health > 0 and BoatDrive.SmallSeaMob(m)
@@ -12113,44 +12318,24 @@ function BoatDrive.Fight(boat, seat, stopFn)
         h.Sit = false
         h:ChangeState(Enum.HumanoidStateType.Jumping)
     until tick() >= leaveBy
-    local fromAt, endAt = tick(), tick() + 75
-    local bigAt, bigNow, kills, dmgAt = 0, false, 0, tick()
+
     local function near(m)
         local hrp = m:FindFirstChild("HumanoidRootPart")
-        return BoatDrive.SmallSeaMob(m) and hrp ~= nil and seat.Parent ~= nil and (hrp.Position - seat.Position).Magnitude < range + 100
+        return hrp ~= nil and seat.Parent ~= nil and BoatDrive.SmallSeaMob(m) and (hrp.Position - seat.Position).Magnitude < range + 100
     end
-    local cur, curHp, hitAt = nil, 0, 0
-    local function over()
-        local h = Humanoid()
-        if seat.Parent and tick() - bigAt > 0.5 then
-            bigAt, bigNow = tick(), BoatDrive.BigNear(seat.Position)
-        end
-        return tick() > endAt or tick() - dmgAt > 30 or bigNow or not seat.Parent or not h or h.Health <= 0 or h.Health / h.MaxHealth < 0.35
-            or (type(stopFn) == "function" and stopFn() == true)
-    end
-    CombatState.AbortIf = function(m, mh)
-        if m == cur and mh.Health < curHp - 0.1 then dmgAt = tick() end
-        if m ~= cur or mh.Health < curHp - 0.1 then cur, curHp, hitAt = m, mh.Health, tick() end
-        if CombatState.NetStalled then hitAt, dmgAt = tick(), tick() end
-        return over() or tick() - hitAt > 8 or not near(m) -- đánh 8 giây không mất máu thì đổi con khác
-    end
-    -- Cá bơi vòng quanh thuyền rất nhanh, bay theo thường không kịp: dính thẳng vào lưng nó từng khung hình
-    local stick = RunService.Heartbeat:Connect(task.hook(true, function()
-        local hrp = cur and cur.Parent and cur:FindFirstChild("HumanoidRootPart")
-        local ch, root, h = cur and cur:FindFirstChildOfClass("Humanoid"), HumanoidRootPart(), Humanoid()
-        if not hrp or not ch or ch.Health <= 0 or not root or not h or h.Health <= 0 or h.Sit then return end
-        local at, v = hrp.Position, hrp.AssemblyLinearVelocity
-        if (at - root.Position).Magnitude > 420 then return end
-        -- Không ăn đòn thì đổi độ cao: 14 -> 20 -> 9
-        local step = math.floor(math.max(tick() - hitAt, 0) / 2) % 3
-        local high = h.Health / h.MaxHealth < 0.55 and 30 or step == 0 and 14 or step == 1 and 20 or 9
-        if v.Magnitude > 90 then v = v.Unit * 90 end
-        local y = math.max(at.Y + high, 9)
-        getgenv().__DojoSuppressWaterPadUntil = tick() + 1
-        root.AssemblyLinearVelocity = Vector3.zero
-        root.CFrame = CFrame.new(Vector3.new(at.X + v.X * 0.08, y, at.Z + v.Z * 0.08 + 1), Vector3.new(at.X, y - 2, at.Z))
-    end))
-    CombatState.HitPerSec = tonumber(getgenv().DojoFishRemotePerSec) or 240
+    local fromAt = tick()
+    local F = { stance = BoatDrive.stance or 1, lift = 0, kills = 0, most = 0, rests = 0, dmgAt = fromAt, endAt = fromAt + 75,
+        lookAt = 0, sumAt = fromAt, sum = 0, loopAt = fromAt, sec = 0, hits = 0, seen = {}, my = hum.Health, hp = {}, hum = {}, restAt = 0.5, why = "xong" }
+    local me = HumanoidRootPart()
+    local hold = {
+        HoldPosition = (me and me.Position or seat.Position) + Vector3.new(0, 26, 0), FollowOffset = Vector3.new(0, 20, 1),
+        FollowGain = 8, FollowDeadZone = 0.6, PredictionTime = 0.06, TargetVelocityCap = 90, TargetResponsiveness = 12,
+        Acceleration = 1500, Deceleration = 1800, ResetVelocity = true, KeepFacing = true,
+    }
+    local fx = getgenv().DojoShip
+    local mine = fx ~= nil and fx.LightFx ~= nil and not fx.light and getgenv().DojoSharkFx ~= true
+    if mine then pcall(fx.LightFx, true) end
+
     -- Vừa đánh thường vừa xả chiêu X, Z vào con đang đánh
     local fighting, casting = true, false
     if getgenv().DojoBoatFightSkill ~= false then
@@ -12161,9 +12346,9 @@ function BoatDrive.Fight(boat, seat, stopFn)
                 local trigger = getgenv().DojoTriggerMobileSkill
                 local char, root = LocalPlayer.Character, HumanoidRootPart()
                 local tool = char and char:FindFirstChild("Dragon Talon")
-                local hrp = cur and cur:FindFirstChild("HumanoidRootPart")
-                local h = cur and cur:FindFirstChildOfClass("Humanoid")
-                if type(trigger) == "function" and tool and root and hrp and h and h.Health > 0 and not CombatState.NetStalled
+                local hrp = F.cur and F.cur:FindFirstChild("HumanoidRootPart")
+                local h = F.cur and F.cur:FindFirstChildOfClass("Humanoid")
+                if type(trigger) == "function" and tool and root and hrp and h and h.Health > 0 and not CombatState.NetStalled and not F.rest
                     and (hrp.Position - root.Position).Magnitude < 45 then
                     for _, key in ipairs({ "X", "Z" }) do
                         if fighting and tick() >= (nextAt[key] or 0) then
@@ -12193,69 +12378,178 @@ function BoatDrive.Fight(boat, seat, stopFn)
             end
         end)
     end
+
     local ok, err = pcall(function()
+        CombatState.Hover(hold)
         LoadAttack()
         CurrentTargetFilter = near
+        CombatState.SeaFight = "fish"
         Farming = true
         CombatState.Main()
-        local misses, quietAt = 0, nil
-        -- Còn con nào quanh thuyền thì chưa lên lái
-        local function left()
-            for _, m in ipairs(enemies:GetChildren()) do
-                local h = m:FindFirstChildOfClass("Humanoid")
-                if h and h.Health > 0 and near(m) then return true end
+        while true do
+            local t, h, root = tick(), Humanoid(), HumanoidRootPart()
+            if not h or not root or h.Health <= 0 then F.why = "minh chet" break end
+            if not seat.Parent then F.why = "mat thuyen" break end
+            if t > F.endAt then F.why = "het gio" break end
+            if t - F.dmgAt > 30 then F.why = "30 giay khong gay sat thuong" break end
+            if t - F.lookAt > 0.5 then
+                F.lookAt = t
+                F.big = BoatDrive.BigNear(seat.Position)
+                if F.big then F.why = "co Terrorshark / Sea Beast gan" break end
+                if type(stopFn) == "function" and stopFn() == true then F.why = "co viec khac" break end
             end
-            return false
-        end
-        while not over() and misses < 10 do
-            local mob = GetNearestMob(near)
-            if mob then
-                quietAt = nil
-                -- Bay thấp thì đòn mới trúng; máu xuống dưới 60% mới bay cao hơn
-                local h = Humanoid()
-                CombatState.HoverSet = h and h.Health / h.MaxHealth < 0.6 and 36
-                    or math.clamp(tonumber(getgenv().DojoBoatFightHeight) or 24, 12, 45)
-                local mobHum = mob:FindFirstChildOfClass("Humanoid")
-                if goo(mob) then
-                    kills = kills + 1
-                    CombatState.fishKills = (CombatState.fishKills or 0) + 1
-                    local low = string.lower(mob.Name)
-                    -- Chỉ tính con chết thật (biến mất vì đi xa thì không tính), không tính cá mập ma / Terrorshark
-                    if low:find("shark", 1, true) and not low:find("ghost", 1, true) and not low:find("terror", 1, true)
-                        and mobHum and mobHum.Health <= 0 then CombatState.sharkKills = (CombatState.sharkKills or 0) + 1 end
-                    misses = 0
-                else
-                    misses = misses + 1
-                    CombatState.IgnoreUntil[mob] = tick() + 0.6
+            getgenv().__DojoSailAt, getgenv().__DojoSuppressWaterPadUntil = t, t + 2
+            BoatDrive.parkedAt = seat.Position
+
+            -- Mấy con quanh đây, con nào vừa mất máu
+            local list, hurt = {}, 0
+            for _, m in ipairs(enemies:GetChildren()) do
+                local mh = near(m) and m:FindFirstChildOfClass("Humanoid")
+                if mh and mh.Health > 0 then
+                    if F.hp[m] and mh.Health < F.hp[m] - 1 then hurt = hurt + 1 end
+                    F.hp[m], F.hum[m] = mh.Health, mh
+                    local hrp = m:FindFirstChild("HumanoidRootPart")
+                    list[#list + 1] = { m = m, hrp = hrp, at = hrp.Position }
                 end
+            end
+            -- Đếm con chết (nhiều con có thể chết cùng lúc). Biến mất vì bơi đi xa thì không tính
+            for m, mh in pairs(F.hum) do
+                if mh.Health <= 0 then
+                    hurt, F.kills, CombatState.fishKills = hurt + 1, F.kills + 1, (CombatState.fishKills or 0) + 1
+                    local low = string.lower(m.Name)
+                    if low:find("shark", 1, true) and not low:find("ghost", 1, true) and not low:find("terror", 1, true) then
+                        CombatState.sharkKills = (CombatState.sharkKills or 0) + 1 -- nhiệm vụ cá mập: không tính cá mập ma / Terrorshark
+                    end
+                end
+                if mh.Health <= 0 or not m.Parent then F.hum[m], F.hp[m] = nil, nil end
+            end
+            F.most = math.max(F.most, #list)
+
+            -- Máu mình: yếu thì bay thẳng lên cao hồi rồi xuống đánh tiếp, không chạy về thuyền ngồi cho nó cắn
+            local maxHp = math.max(h.MaxHealth, 1)
+            local pct, lost = h.Health / maxHp, (F.my - h.Health) / maxHp
+            F.my = h.Health
+            if F.rest then
+                F.dmgAt, F.sec, F.hits = t, 0, 0
+                -- Đủ máu, chờ quá lâu, hoặc thuyền đang bị cắn mất nhiều máu mà mình đã đỡ thì xuống đánh
+                if pct >= 0.7 or t - F.rest > 35 or (pct >= 0.5 and (tonumber(hpValue.Value) or 0) < F.ship * 0.65) then
+                    F.endAt, F.rest, F.spot = F.endAt + (t - F.rest), nil, nil
+                end
+            elseif pct < F.restAt then
+                if F.rests >= 4 then F.why = "yeu mau" break end
+                F.rest, F.rests, F.from, F.ship = t, F.rests + 1, root.Position, tonumber(hpValue.Value) or 0
+                print("[THUYEN]", string.format("Con %d%% mau -> bay len cao hoi (con %d ca)", pct * 100, #list))
+            end
+            F.restAt = 0.38
+
+            if #list == 0 then
+                F.quietAt = F.quietAt or t
+                if t - F.quietAt > (F.rest and 2 or 0.8) then F.why = "het ca" break end
             else
-                quietAt = quietAt or tick()
-                if tick() - quietAt > (left() and 3 or 0.6) then break end
+                F.quietAt = nil
+            end
+
+            -- Chỗ đứng
+            local st = BoatDrive.Stances[F.stance] or BoatDrive.Stances[1]
+            local high = (tonumber(getgenv().DojoBoatFightHeight) or st.high) + F.lift
+            local best = BoatDrive.PickSpot(F, list, st, root.Position, t)
+            F.cur = best and best.m
+            CombatState.CurrentMob = F.cur
+            if F.rest then
+                hold.HoldPosition = Vector3.new(F.from.X, 240, F.from.Z)
+            elseif best and st.far <= 0 then
+                hold.HoldPosition, hold.FollowPart, hold.FollowOffset = nil, best.hrp, Vector3.new(0, math.max(high, 9 - best.at.Y), 1)
+            elseif F.spot then
+                hold.HoldPosition = Vector3.new(F.spot.X, (F.base or 3) + high, F.spot.Z)
+            elseif not hold.HoldPosition then
+                hold.HoldPosition = Vector3.new(root.Position.X, 3 + high, root.Position.Z)
+            end
+            CombatState.Hover(hold)
+
+            -- Đang ở trên cao hồi máu: chỉ đánh trả con nào bay đuổi theo
+            local chased = false
+            if F.rest then
+                for _, a in ipairs(list) do if (a.at - root.Position).Magnitude < 84 then chased = true break end end
+            end
+            Farming = not F.rest or chased
+            CombatState.SeaRate(#list)
+            if t - (F.toolAt or 0) > 0.5 or not LocalPlayer.Character:FindFirstChildWhichIsA("Tool") then
+                F.toolAt = t
+                CombatState.Main()
+            end
+
+            -- Đếm số lần có con mất máu mỗi giây: không ăn, hoặc lâu lâu mới trúng, thì đổi kiểu đứng (gần hơn / thấp hơn) rồi giữ kiểu tốt nhất
+            local step = math.min(t - F.loopAt, 0.5)
+            F.loopAt = t
+            if hurt > 0 or CombatState.NetStalled then F.dmgAt = t end
+            if best and not casting and not F.rest and not CombatState.NetStalled and (best.at - root.Position).Magnitude <= high + 45 then
+                F.sec, F.hits = F.sec + step, F.hits + hurt
+                if F.sec >= 4 or (F.hits == 0 and F.sec >= 2) then
+                    local rate = F.hits / F.sec
+                    F.sec, F.hits = 0, 0
+                    if rate <= 0 and F.lift > 0 then
+                        F.lift, F.noLift = 0, true
+                    elseif F.good then
+                        F.weak = rate <= 0 and (F.weak or 0) + 1 or 0
+                        if F.weak >= 2 then F.good, F.weak, F.seen = nil, 0, {} end
+                    else
+                        F.seen[F.stance] = rate
+                        -- Lần đầu thử vài kiểu rồi lấy kiểu trúng dày nhất; đã có kiểu tốt từ lần trước thì dùng luôn
+                        if rate >= (BoatDrive.stance and 0.5 or 1.6) then
+                            F.good = true
+                        else
+                            local top, pick, nxt = 0, nil, F.stance
+                            for k, v in pairs(F.seen) do if v > top then top, pick = v, k end end
+                            repeat nxt = nxt % #BoatDrive.Stances + 1 until F.seen[nxt] or BoatDrive.Stances[nxt].high >= 20 or top < 0.8 -- kiểu bay sát mặt nước chỉ thử khi mấy kiểu kia không ăn
+                            if not F.seen[nxt] then
+                                F.stance = nxt
+                            else
+                                F.stance, F.good, F.seen = pick or nxt, pick ~= nil, {}
+                                if not pick and type(CombatState.RefreshAttackFn) == "function" then
+                                    task.spawn(function() pcall(CombatState.RefreshAttackFn) end)
+                                end
+                            end
+                        end
+                        F.spot = nil
+                    end
+                end
+            end
+            -- Đánh trúng mà vẫn bị cắn nhiều thì đứng cao thêm chút
+            if lost > 0.015 then F.sum = F.sum + lost end
+            if t - F.sumAt > 4 then
+                if F.sum > 0.14 and F.good and not F.noLift and not F.rest and F.lift < 12 then F.lift, F.sec, F.hits = F.lift + 6, 0, 0 end
+                F.sumAt, F.sum = t, 0
+            end
+
+            if t - (F.sayAt or 0) > 0.5 then
+                F.sayAt = t
+                SetDojoStatus(F.rest and string.format("💤 Bay lên cao hồi máu (%d%%), còn %d cá quanh thuyền...", pct * 100, #list)
+                    or string.format(CombatState.OnlySharks and "🦈 Đánh %d cá mập cùng lúc (nhiệm vụ), đã hạ %d..." or "⚔️ Đánh %d cá cùng lúc, đã hạ %d...", #list, F.kills))
             end
             task.wait(0.05)
         end
     end)
     fighting = false
-    stick:Disconnect()
     local castEnd = tick() + 1
     while casting and tick() < castEnd do task.wait(0.05) end
-    CombatState.AbortIf = nil
-    CombatState.HoverSet = nil
-    CombatState.HitPerSec = nil
+    CombatState.SeaFight, CombatState.HitPerSec = nil, nil
     Farming = false
     CurrentTargetFilter = nil
     CombatState.CurrentMob = nil
     pcall(CombatState.ReleaseBrought, true)
     K4CancelMoveTween()
+    if mine then pcall(fx.LightFx, false) end
+    if F.good then BoatDrive.stance = F.stance end
     if not ok then warn("[THUYEN] loi danh quai: " .. tostring(err)) end
-    print("[THUYEN]", string.format("Diet %d ca con trong %d giay -> len lai lai", kills, tick() - fromAt))
+    local st = BoatDrive.Stances[F.stance] or BoatDrive.Stances[1]
+    print("[THUYEN]", string.format("Ha %d ca (dong nhat %d con cung luc) trong %d giay, %s, dung %s cao %d%s -> len lai lai", F.kills, F.most, tick() - fromAt, F.why,
+        st.far > 0 and "yen tren dau ca dan" or "bam tung con", st.high + F.lift, F.rests > 0 and ", len hoi mau " .. F.rests .. " lan" or ""))
     if getgenv().DojoShip and getgenv().DojoShip.grinding then
-        getgenv().DojoShip.Log(string.format("Danh ca: thay %d, ha %d trong %d giay%s", count, kills, tick() - fromAt,
-            bigNow and " (dung vi co Terrorshark / Sea Beast gan)" or tick() > endAt and " (het gio)" or ""))
+        getgenv().DojoShip.Log(string.format("Danh ca: thay %d, ha %d trong %d giay (%s)", count, F.kills, tick() - fromAt, F.why))
     end
     if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
     -- Không hạ được con nào thì chạy một đoạn đã, tránh đứng yên cho nó cắn
-    BoatDrive.fightAfter = tick() + (kills > 0 and 1 or (getgenv().DojoShip and getgenv().DojoShip.grinding) and 5 or 12)
+    BoatDrive.fightAfter = tick() + (F.kills > 0 and 1 or (getgenv().DojoShip and getgenv().DojoShip.grinding) and 5 or 12)
     return true
 end
 
@@ -18132,16 +18426,15 @@ local RunPurpleBeltElite = nil
 end)()
 
 -- ============================================================================
--- NHIỆM VỤ ĐAI ĐỎ & DRACO V3: SĂN & ĐÁNH TERRORSHARK TỐI ƯU (NÉ CAO 290-440M LƯỢN VÒNG HỒI MÁU + ĐÁNH CAO 48M)
+-- NHIỆM VỤ ĐAI ĐỎ & DRACO V3: SĂN & ĐÁNH TERRORSHARK (ĐỨNG YÊN TRÊN ĐẦU NÓ MÀ ĐÁNH, YẾU MÁU BAY THẲNG LÊN HỒI)
 -- ============================================================================
-getgenv().DojoTerrorsharkFightHeight   = 48
-getgenv().DojoTerrorsharkCloseHeight   = 38
-getgenv().DojoTerrorsharkFightRadius   = 20
-getgenv().DojoTerrorsharkEvadeHeight   = 290
-getgenv().DojoTerrorsharkEvadeRadius   = 135
-getgenv().DojoTerrorsharkEvadeBelowPct = 0.58
-getgenv().DojoTerrorsharkResumeAtPct   = 0.82
+getgenv().DojoTerrorsharkFightHeight   = tonumber(getgenv().DojoSharkHeight) or 44 -- độ cao đứng đánh
+getgenv().DojoTerrorsharkCloseHeight   = 22   -- đánh không ăn thì hạ dần, thấp nhất tới đây
+getgenv().DojoTerrorsharkEvadeHeight   = 290  -- độ cao bay lên hồi máu
+getgenv().DojoTerrorsharkEvadeBelowPct = tonumber(getgenv().DojoSharkRestAt) or 0.40 -- máu dưới mức này thì bay lên hồi
+getgenv().DojoTerrorsharkResumeAtPct   = 0.72 -- hồi tới mức này thì xuống đánh tiếp
 getgenv().DojoTerrorsharkMaxEvadeSec   = 45
+getgenv().DojoTerrorsharkWaitGone      = tonumber(getgenv().DojoTerrorsharkWaitGone) or 9 -- nó biến mất thì đứng chờ tại chỗ mấy giây
 getgenv().DojoTerrorsharkMaxDetectDist = tonumber(getgenv().DojoTerrorsharkMaxDetectDist) or 2200
 getgenv().DojoTerrorsharkUseSkills     = (getgenv().DojoTerrorsharkUseSkills == true)
 getgenv().DojoRedBoatSpeed             = tonumber(getgenv().DojoRedBoatSpeed) or 260
@@ -18318,23 +18611,26 @@ do
         end)
     end
 
+    -- Rời ghế rồi nhấc người lên khỏi tầm cắn. Ở xa thì chỉ nhấc lên tại chỗ rồi bay tới, không nhảy cóc cả nghìn stud
     local function DismountBoatSafely(shark)
         activeSailBoat = nil
         K4CancelMoveTween()
+        local by = tick() + 1.2
         local hum = Humanoid()
-        local root = HumanoidRootPart()
-        if hum and (hum.Sit or hum.SeatPart) then
+        while hum and hum.Health > 0 and (hum.Sit or hum.SeatPart) and tick() < by do
             hum.Sit = false
             pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+            task.wait(0.05)
+            hum = Humanoid()
         end
+        local root = HumanoidRootPart()
         if root then
             local sHRP = shark and shark:FindFirstChild("HumanoidRootPart")
-            local liftPos = sHRP and (sHRP.Position + Vector3.new(18, 52, 0)) or (root.Position + Vector3.new(0, 52, 0))
-            liftPos = Vector3.new(liftPos.X, math.max(liftPos.Y, 56), liftPos.Z)
+            local at = root.Position
+            if sHRP and (sHRP.Position - at).Magnitude < 90 then at = sHRP.Position end
             root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = CFrame.new(liftPos)
+            root.CFrame = root.CFrame - root.Position + Vector3.new(at.X, math.max(root.Position.Y + 25, 40), at.Z)
         end
-        task.wait(0.12)
     end
 
     local function AimAndCastSkillAtShark(keyCode, aimPos)
@@ -18356,6 +18652,8 @@ do
         end)
     end
 
+    -- Đánh Terrorshark kiểu "treo trên đầu": đứng yên một chỗ ngay phía trên, nó bơi / nhảy quanh dưới chân cũng không nhúc nhích,
+    -- nó lặn thì đứng chờ tại chỗ. Bị cắn trúng thì nhích sang bên. Yếu máu mới bay thẳng lên hồi, đủ máu xuống đánh tiếp.
     local function FightTerrorsharkOptimized(shark, tagPrefix)
         local sharkHum = shark and shark:FindFirstChildOfClass("Humanoid")
         local sharkHRP = shark and shark:FindFirstChild("HumanoidRootPart")
@@ -18364,337 +18662,250 @@ do
         end
 
         local prefix = tostring(tagPrefix or "[Terrorshark]")
+        local function num(name, default, low, high) return math.clamp(tonumber(getgenv()[name]) or default, low, high) end
+        local topH    = num("DojoTerrorsharkFightHeight", 44, 16, 62)
+        local lowH    = math.min(num("DojoTerrorsharkCloseHeight", 22, 12, 62), topH)
+        local restAt  = num("DojoTerrorsharkEvadeBelowPct", 0.40, 0.2, 0.8)
+        local backAt  = num("DojoTerrorsharkResumeAtPct", 0.72, restAt + 0.1, 0.96)
+        local restH   = num("DojoTerrorsharkEvadeHeight", 290, 120, 600)
+        local restMax = num("DojoTerrorsharkMaxEvadeSec", 45, 15, 120)
+        local goneMax = num("DojoTerrorsharkWaitGone", 9, 2, 40)
+        local flat, SLACK = CombatState.Flat, 18 -- nó bơi quanh trong 18 stud thì mình đứng yên
+
         DismountBoatSafely(shark)
+        local fromAt = tick()
+        local F = {
+            h = math.clamp(CombatState.sharkH or topH, lowH, topH + 16), side = 0, ang = 0, at = sharkHRP.Position, base = math.clamp(sharkHRP.Position.Y, -12, 6),
+            low = sharkHum.Health, max = math.max(sharkHum.MaxHealth, sharkHum.Health, 1), hp = sharkHum.Health, dealt = 0, hitSec = 0,
+            hitAt = fromAt, winAt = fromAt, loopAt = fromAt, sec = 0, hits = 0, loops = 0, seen = {}, dry = 0, bites = 0, rests = 0, turns = 0, why = "xong",
+        }
+        local me = HumanoidRootPart()
+        local hold = {
+            HoldPosition = me and me.Position or F.at + Vector3.new(0, 50, 0),
+            FollowGain = 9, FollowDeadZone = 0.5, TargetResponsiveness = 14, Acceleration = 1500, Deceleration = 1800, ResetVelocity = true,
+        }
+        CombatState.Hover(hold)
         LoadAttack()
         PreloadBestTerrorsharkWeapon()
         EnableCombatBuffs()
+        print("[SHARK]", string.format("Danh Terrorshark: mau %d/%d, cach %d stud", F.hp, F.max, me and (me.Position - F.at).Magnitude or 0))
 
-        local startMaxHp   = math.max(sharkHum.MaxHealth, sharkHum.Health, 1)
-        local lowestHpSeen = sharkHum.Health
-        local evadeBelow   = math.clamp(tonumber(getgenv().DojoTerrorsharkEvadeBelowPct) or 0.58, 0.35, 0.80)
-        local resumeAt     = math.clamp(tonumber(getgenv().DojoTerrorsharkResumeAtPct) or 0.82, evadeBelow + 0.12, 0.96)
-        local maxEvadeSec  = math.max(tonumber(getgenv().DojoTerrorsharkMaxEvadeSec) or 45, 25)
-        local baseFightH   = math.clamp(tonumber(getgenv().DojoTerrorsharkFightHeight) or 48, 36, 68)
-        local minFightH    = math.clamp(tonumber(getgenv().DojoTerrorsharkCloseHeight) or 38, 32, baseFightH)
-        local fightRadius  = math.clamp(tonumber(getgenv().DojoTerrorsharkFightRadius) or 20, 12, 28)
-        local baseEvadeH   = math.clamp(tonumber(getgenv().DojoTerrorsharkEvadeHeight) or 290, 230, 550)
-        local evadeRadius  = math.clamp(tonumber(getgenv().DojoTerrorsharkEvadeRadius) or 135, 95, 230)
-
-        local dynamicFightH = baseFightH
-        local fightOrbitAngle = 0
-        local evadeOrbitAngle = 0
-        local lastKnownSharkPos = sharkHRP.Position
-        local missingStreamSince = nil
-
-        local evading = false
-        local evadeStartAt = 0
-        local evadeMinUntil = 0
-        local evadeLastCheckHp = 0
-        local evadeLastClimbAt = 0
-        local extraEvadeH = 0
-
-        local preferAltWeapon = false
-        local lastBossHp = sharkHum.Health
-        local lastBossDmgAt = tick()
-        local lastRecoveryAt = 0
-        local recoveryCount = 0
-
-        local lastBuffAt = tick()
-        local lastSkillAt = 0
-        local skillIdx = 1
-        local safeSkills = { Enum.KeyCode.X, Enum.KeyCode.C }
-
-        local lastLoopAt = tick()
-        local hpWindowAt = tick()
-        local hpWindowVal = nil
-        local playerDied = false
-        local lastDistToShark = 0
-
-        CombatState.CurrentMob = shark
-        CurrentTargetFilter = IsTerrorsharkOrSeaMinion
-        Farming = true
-
-        local followOpts = {
-            Speed = 250,
-            Follow = true,
-            FollowPart = sharkHRP,
-            FollowOffset = Vector3.new(fightRadius, baseFightH, 0),
-            FollowDeadZone = 0.85,
-            FollowGain = 11.5,
-            PredictionTime = 0.06,
-            TargetVelocityCap = 145,
-            TargetResponsiveness = 34,
-            Acceleration = 1100,
-            Deceleration = 1150,
-            ResetVelocity = true,
-        }
-
-        module:topos(CFrame.new(sharkHRP.Position + Vector3.new(fightRadius, baseFightH, 0)), followOpts)
-        followOpts.ResetVelocity = nil
+        local safeSkills, skillIdx, tool = { Enum.KeyCode.X, Enum.KeyCode.C }, 1, nil
+        local function refresh()
+            if type(CombatState.RefreshAttackFn) == "function" then task.spawn(function() pcall(CombatState.RefreshAttackFn) end) end
+        end
+        -- Chấm điểm độ cao: số lần nó mất máu mỗi giây lúc nổi trong tầm. Đứng cao quá thì chỉ trúng lúc nó nhảy lên -> hạ dần tới khi trúng đều
+        local function judge(hum)
+            local rate, need = F.hits / F.sec, math.min(1.7, F.loops / F.sec * 0.55)
+            F.sec, F.hits, F.loops = 0, 0, 0
+            F.dry = rate <= 0 and F.dry + 1 or 0
+            if F.dry == 2 then refresh() end
+            local now, was = F.seen[F.h] or { n = 0, avg = 0 }, F.from and F.seen[F.from]
+            if rate <= 0 and now.n >= 2 and now.avg >= need * 0.7 and F.dry <= 3 then return end -- độ cao này đang ăn tốt: chắc nó đang bất tử
+            now.n = math.min(now.n + 1, 4)
+            now.avg = now.avg + (rate - now.avg) / now.n
+            F.seen[F.h] = now
+            if was then
+                -- Vừa đổi độ cao. Lên cao thì chỉ cần không kém hẳn, xuống thấp thì phải trúng dày hơn hẳn mới đáng (thấp dễ bị cắn)
+                local up, from = F.h > F.from, F.from
+                F.from = nil
+                if up and rate < was.avg * 0.7 then F.h, F.noRaise = from, true return end
+                if not up and was.avg >= 1 and rate < was.avg * 1.2 then F.h, F.stop = from, true return end
+            end
+            if now.avg >= need then F.good = true return end
+            if now.n < 2 and now.avg > 0.9 then return end
+            if not F.stop and F.h > lowH + 1 then
+                F.from, F.h = F.h, math.max(lowH, F.h - 7)
+                return
+            end
+            -- Hết chỗ thử: lấy chỗ cao nhất mà trúng gần bằng chỗ tốt nhất
+            local top, pick = 0, nil
+            for _, s in pairs(F.seen) do top = math.max(top, s.avg) end
+            for h, s in pairs(F.seen) do
+                if top > 0 and s.avg >= top * 0.8 and (not pick or h > pick) then pick = h end
+            end
+            if pick then
+                F.h, F.good = pick, true
+            elseif F.dry >= 2 then -- độ cao nào cũng không ăn: đổi vũ khí, làm mới lệnh đánh rồi thử lại từ trên
+                F.h, F.seen, F.stop, F.dry, F.turns, tool = topH, {}, nil, 0, F.turns + 1, nil
+                if F.turns % 2 == 0 then F.alt = not F.alt end
+                pcall(hum.UnequipTools, hum)
+                refresh()
+            end
+        end
+        CombatState.SeaFight = "boss"
 
         while true do
-            if CombatState.SharkAbort and CombatState.SharkAbort(sharkHum) then break end
-            local now = tick()
-            local dt = math.clamp(now - lastLoopAt, 0.01, 0.20)
-            lastLoopAt = now
+            if CombatState.SharkAbort and CombatState.SharkAbort(sharkHum) then F.why = "dung giua chung" break end
+            local now, root, hum = tick(), HumanoidRootPart(), Humanoid()
+            if not root or not hum or hum.Health <= 0 then F.dead, F.why = true, "minh chet" break end
+            if sharkHum.Health <= 0 then F.low = 0 break end
+            getgenv().__DojoSuppressWaterPadUntil = now + 2
+            if root.Position.Y > 12 then getgenv().__DojoSailAt = now end -- khỏi phóng to mặt nước mỗi khung hình
 
-            local root = HumanoidRootPart()
-            local hum = Humanoid()
-            if not root or not hum or hum.Health <= 0 then
-                playerDied = true
-                break
-            end
-
-            if sharkHum and sharkHum.Parent then
-                if sharkHum.Health < lowestHpSeen then
-                    lowestHpSeen = sharkHum.Health
+            -- Nó còn hiện ra không
+            local pool = Workspace:FindFirstChild("Enemies")
+            sharkHRP = shark:FindFirstChild("HumanoidRootPart")
+            local here = pool ~= nil and sharkHRP ~= nil and shark:IsDescendantOf(pool)
+            if not here then
+                if not F.goneAt then
+                    F.goneAt = now
+                    print("[SHARK]", string.format("Terrorshark khong con hien ra (con %d%% mau) -> dung cho tai cho", F.low / F.max * 100))
                 end
-                if sharkHum.Health <= 0 then
+                local nearDead = F.low <= F.max * 0.1
+                if nearDead and now - F.goneAt > 1.2 then break end
+                local again = FindNearestTerrorshark(2400)
+                local againHum = again and again:FindFirstChildOfClass("Humanoid")
+                if again and againHum and not (nearDead and againHum.Health > F.max * 0.5) then
+                    shark, sharkHum, sharkHRP, here = again, againHum, again:FindFirstChild("HumanoidRootPart"), true
+                    if sharkHum.Health > F.low + F.max * 0.05 then F.low = sharkHum.Health end -- con khác, còn nhiều máu hơn
+                    F.max, F.hp = math.max(sharkHum.MaxHealth, sharkHum.Health, 1), sharkHum.Health
+                elseif not F.rest and now - F.goneAt > goneMax then
+                    F.why = "mat dau"
                     break
                 end
             end
-
-            local enemiesFolder = Workspace:FindFirstChild("Enemies")
-            if not (shark and shark.Parent and enemiesFolder and shark:IsDescendantOf(enemiesFolder)) then
-                local reacquired = FindNearestTerrorshark(2400)
-                if reacquired then
-                    shark = reacquired
-                    sharkHum = shark:FindFirstChildOfClass("Humanoid")
-                    sharkHRP = shark:FindFirstChild("HumanoidRootPart")
-                    missingStreamSince = nil
+            if here and F.goneAt then
+                print("[SHARK]", string.format("Terrorshark hien lai sau %.0f giay", now - F.goneAt))
+                F.goneAt, F.sec, F.hits, F.loops = nil, 0, 0, 0
+            end
+            local step, deep = math.min(now - F.loopAt, 0.5), false
+            F.loopAt = now
+            if here then
+                F.at = sharkHRP.Position
+                -- Thấp hẳn dưới mức nó hay bơi là đang lặn. Ở dưới đó mãi thì là nó vốn bơi sâu vậy
+                deep = F.at.Y < math.min(F.upY or -16, -3) - 12
+                if deep then
+                    F.deepAt = F.deepAt or now
+                    if now - F.deepAt > 6 then F.upY, F.deepAt, deep = F.at.Y, nil, false end
                 else
-                    -- Nếu bay cao làm Terrorshark tạm ẩn khỏi luồng Streaming, lượn nhẹ về Y=165 để nạp lại Boss
-                    missingStreamSince = missingStreamSince or now
-                    local waitStreamLim = (not evading and lowestHpSeen <= startMaxHp * 0.35) and 1.0 or 3.5
-                    if (now - missingStreamSince >= waitStreamLim) or (not sharkHum) or (sharkHum.Health <= 0) then
-                        break
-                    end
-                    Farming = false
-                    module:topos(CFrame.new(lastKnownSharkPos + Vector3.new(0, 165, 0)), { Speed = 250 })
-                    task.wait(0.08)
-                    continue
+                    F.deepAt = nil
+                    F.base = F.base + (math.clamp(F.at.Y, -20, 8) - F.base) * math.min(step * 0.5, 1)
                 end
-            else
-                missingStreamSince = nil
             end
 
-            sharkHRP = shark:FindFirstChild("HumanoidRootPart")
-            if not sharkHRP or not sharkHum or sharkHum.Health <= 0 then
-                break
-            end
-            lastKnownSharkPos = sharkHRP.Position
-
-            if hum.Sit or hum.SeatPart then
-                hum.Sit = false
-            end
-            if root.Position.Y > 25 then getgenv().__DojoSailAt = now end -- khỏi phóng to mặt nước mỗi khung hình
-
-            if now - lastBuffAt >= 3.0 then
-                lastBuffAt = now
+            if now - (F.buffAt or 0) >= 3 then
+                F.buffAt = now
                 EnableCombatBuffs()
             end
 
+            -- Máu mình
             local maxHp = math.max(hum.MaxHealth, 1)
-            local curMyHp = hum.Health
-            local hpPct = curMyHp / maxHp
-
-            if hpWindowVal == nil or (now - hpWindowAt >= 0.85) then
-                hpWindowAt = now
-                hpWindowVal = curMyHp
-            end
-            local burstShock = ((hpWindowVal - curMyHp) / maxHp >= 0.20) and (hpPct < 0.78)
-
-            -- Vào chế độ Né & Hồi máu trên cao (Y >= 295m + xoay vòng lớn bán kính 135m tốc 250) ngoài tầm đạn nước Terrorshark
-            if not evading and (hpPct < evadeBelow or burstShock) then
-                evading = true
-                evadeStartAt = now
-                evadeMinUntil = now + (burstShock and 3.5 or 2.0)
-                evadeLastCheckHp = curMyHp
-                evadeLastClimbAt = now
-                extraEvadeH = 0
-                evadeOrbitAngle = fightOrbitAngle
-                Farming = false
-
-                -- Giật vọt ngay 55 studs lên trên để cắt xoáy hút Water Pull, sau đó bay mượt tốc 250 lên quỹ đạo Y=295..445m
-                local breakVortexPos = Vector3.new(
-                    root.Position.X + math.cos(evadeOrbitAngle) * 28,
-                    math.max(root.Position.Y + 55, sharkHRP.Position.Y + 85, 95),
-                    root.Position.Z + math.sin(evadeOrbitAngle) * 28
-                )
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = CFrame.new(breakVortexPos)
-
-                local initEvadeY = math.max(baseEvadeH, 295 - sharkHRP.Position.Y)
-                local tOff = Vector3.new(
-                    math.cos(evadeOrbitAngle) * evadeRadius,
-                    initEvadeY,
-                    math.sin(evadeOrbitAngle) * evadeRadius
-                )
-                followOpts.Speed = 250
-                followOpts.Follow = true
-                followOpts.FollowPart = sharkHRP
-                followOpts.FollowOffset = tOff
-                followOpts.ResetVelocity = true
-                module:topos(CFrame.new(sharkHRP.Position + tOff), followOpts)
-                followOpts.ResetVelocity = nil
-
-            elseif evading then
-                local evadeElapsed = now - evadeStartAt
-                -- Nếu đã lên cao >= 210m mà vẫn bị rỉa máu, tự động bốc cao thêm từng nấc +50m (lên tới 445m)
-                if (root.Position.Y >= 210) and (now - evadeLastClimbAt >= 1.4) and (curMyHp < evadeLastCheckHp - 35) then
-                    extraEvadeH = math.min(extraEvadeH + 50, 150)
-                    evadeLastClimbAt = now
-                    evadeLastCheckHp = curMyHp
-                else
-                    evadeLastCheckHp = curMyHp
+            local pct, lost = hum.Health / maxHp, ((F.my or hum.Health) - hum.Health) / maxHp
+            F.my = hum.Health
+            if not F.winHp or now - F.winAt > 1 then F.winAt, F.winHp = now, pct end
+            if F.rest then
+                if (pct >= backAt or now - F.rest > restMax and pct >= math.min(restAt + 0.15, backAt)) or now - F.rest > restMax * 2.5 then
+                    F.rest, F.side, F.spot, F.winHp, F.sec, F.hits, F.loops = nil, 0, nil, nil, 0, 0, 0
+                    if F.goneAt then F.goneAt = now end -- vừa xuống lại: cho nó thời gian hiện ra
+                elseif lost > 0.004 and now - F.climbAt > 1.2 and root.Position.Y > restH * 0.7 then
+                    -- Lên cao rồi vẫn bị bắn trúng: lên thêm, dạt sang bên. Trúng lần hai thì bay vòng cho nó bắn trượt
+                    F.climbAt, F.restY, F.side, F.ang = now, math.min(F.restY + 60, restH + 180), 60, F.ang + 2
+                    F.shot = (F.shot or 0) + 1
                 end
-
-                if now >= evadeMinUntil and (hpPct >= resumeAt or (evadeElapsed >= maxEvadeSec and hpPct >= 0.72)) then
-                    evading = false
-                    dynamicFightH = baseFightH
-                    lastBossDmgAt = now
-                    hpWindowAt = now
-                    hpWindowVal = curMyHp
-                    Farming = true
-                    local fOff = Vector3.new(
-                        math.cos(fightOrbitAngle) * fightRadius,
-                        baseFightH,
-                        math.sin(fightOrbitAngle) * fightRadius
-                    )
-                    followOpts.Follow = true
-                    followOpts.FollowPart = sharkHRP
-                    followOpts.FollowOffset = fOff
-                    followOpts.ResetVelocity = true
-                    module:topos(CFrame.new(sharkHRP.Position + fOff), followOpts)
-                    followOpts.ResetVelocity = nil
+            elseif pct < restAt or (F.winHp - pct >= 0.35 and pct < 0.6) then
+                F.rest, F.restY, F.climbAt, F.side, F.rests = now, restH, now, 0, F.rests + 1
+                print("[SHARK]", string.format("Con %d%% mau -> bay thang len hoi (Terrorshark con %d%%)", pct * 100, F.low / F.max * 100))
+            elseif lost > 0.025 then
+                F.bites = F.bites + 1
+                -- Vừa ăn đòn: nhích sang chỗ khác. Bị liên tiếp thì đứng cao thêm chút, miễn là độ cao đó vẫn đánh trúng
+                if now - (F.dodgeAt or -9) > 1.5 then
+                    if F.dodgeAt and now - F.dodgeAt < 10 and F.good and not F.from and not F.noRaise and F.h < topH + 12 then
+                        F.from, F.h, F.sec, F.hits, F.loops = F.h, F.h + 5, 0, 0, 0
+                    end
+                    F.dodgeAt, F.side, F.ang, F.spot = now, 15, F.ang + 2.2, nil
                 end
             end
 
-            if evading then
-                -- Bay lượn vòng tròn lớn (bán kính 135m, tốc ~245 studs/s) ở độ cao 295..445m khiến tia nước bắn thẳng hụt 100%
-                evadeOrbitAngle = (evadeOrbitAngle + dt * 1.80) % (math.pi * 2)
-                local curEvadeY = math.max(baseEvadeH + extraEvadeH, 295 + extraEvadeH - sharkHRP.Position.Y)
-                local tOff = Vector3.new(
-                    math.cos(evadeOrbitAngle) * evadeRadius,
-                    curEvadeY,
-                    math.sin(evadeOrbitAngle) * evadeRadius
-                )
-                followOpts.Follow = true
-                followOpts.FollowPart = sharkHRP
-                followOpts.FollowOffset = tOff
-                module:topos(CFrame.new(sharkHRP.Position + tOff), followOpts)
-
-                -- Tự vệ chém rụng Piranha nếu có con bay đuổi sát lên không trung (không hạ độ cao)
-                if HasNearbyFlyingMinion() then
-                    EquipBestTerrorsharkWeapon(false)
-                    CombatState.CurrentMob = nil
-                    CurrentTargetFilter = IsNearbyFlyingMinion
-                    Farming = true
-                else
-                    Farming = false
-                    CurrentTargetFilter = nil
-                end
-
-                SetDojoStatus(string.format("%s Né cao %dm lượn vòng hồi máu | Máu: %d%% -> %d%% | Boss HP: %d",
-                    prefix, math.floor(root.Position.Y), math.floor(hpPct * 100), math.floor(resumeAt * 100), math.max(0, math.floor(sharkHum.Health))))
+            -- Chỗ đứng
+            local want = Vector3.new(F.at.X + math.cos(F.ang) * F.side, 0, F.at.Z + math.sin(F.ang) * F.side)
+            if F.rest then
+                if not F.spot or flat(F.spot, want) > 150 or F.side ~= F.restSide then F.spot, F.restSide = want, F.side end
+                local wide = (F.shot or 0) >= 2 and 110 or 0
+                hold.HoldPosition = Vector3.new(F.spot.X + math.cos(now * 1.8) * wide, F.restY, F.spot.Z + math.sin(now * 1.8) * wide)
             else
-                CombatState.CurrentMob = shark
+                if not F.spot or flat(F.spot, want) > (deep and 45 or SLACK) then F.spot = want end
+                -- Độ cao tính từ mức nó hay bơi, không nhấp nhô theo từng cú nhảy
+                local y = math.max(F.base + F.h, 16) + (here and 0 or 12)
+                if not F.y or math.abs(y - F.y) > 4 or F.yOf ~= F.h then F.y, F.yOf = y, F.h end
+                hold.HoldPosition = Vector3.new(F.spot.X, F.y, F.spot.Z)
+                -- Bị xoáy nước hút tụt xuống: gỡ lực hút, trả về chỗ đứng
+                if F.last and (F.last - hold.HoldPosition).Magnitude < 4 and flat(root.Position, F.spot) < 60 and hold.HoldPosition.Y - root.Position.Y > 18 then
+                    F.sunkAt = F.sunkAt or now
+                    if now - F.sunkAt > 0.35 then
+                        F.sunkAt = nil
+                        module.Unstick(root, hum)
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.CFrame = root.CFrame + Vector3.new(0, hold.HoldPosition.Y - root.Position.Y, 0)
+                    end
+                else
+                    F.sunkAt = nil
+                end
+            end
+            F.last = hold.HoldPosition
+            CombatState.Hover(hold)
+
+            -- Đòn đánh
+            if F.rest then
+                if now - (F.eyeAt or 0) > 0.3 then F.eyeAt, F.chased = now, HasNearbyFlyingMinion() end
+                CombatState.CurrentMob = nil
+                CurrentTargetFilter = IsNearbyFlyingMinion
+                Farming = F.chased == true
+            else
+                CombatState.CurrentMob = here and shark or nil
                 CurrentTargetFilter = IsTerrorsharkOrSeaMinion
                 Farming = true
-
-                local activeTool = EquipBestTerrorsharkWeapon(preferAltWeapon)
-
-                -- Bay xoay vòng tròn liên tục ở độ cao 48m (bán kính 20m) quanh đầu Terrorshark để vừa chém M1 vừa né tia nước
-                fightOrbitAngle = (fightOrbitAngle + dt * 3.0) % (math.pi * 2)
-                local curFightH = dynamicFightH
-
-                -- Khi Terrorshark phóng vọt lên khỏi mặt nước để táp, nhấc vọt thêm +18 studs
-                if sharkHRP.Position.Y > 14 or sharkHRP.AssemblyLinearVelocity.Y > 15 then
-                    curFightH = curFightH + 18
-                end
-                local effHeight = math.max(curFightH, 34 - sharkHRP.Position.Y)
-                local fightOffset = Vector3.new(
-                    math.cos(fightOrbitAngle) * fightRadius,
-                    effHeight,
-                    math.sin(fightOrbitAngle) * fightRadius
-                )
-
-                lastDistToShark = (root.Position - sharkHRP.Position).Magnitude
-
-                -- Phá ngay xoáy nước Water Pull nếu bị hút tụt xuống dưới Y = 30 hoặc quá gần mồm Boss (< 26 studs)
-                if lastDistToShark < 26 or root.Position.Y < 30 then
-                    local breakPullPos = sharkHRP.Position + fightOffset + Vector3.new(0, 10, 0)
-                    root.AssemblyLinearVelocity = Vector3.zero
-                    root.CFrame = CFrame.new(breakPullPos)
-                end
-
-                followOpts.Follow = true
-                followOpts.FollowPart = sharkHRP
-                followOpts.FollowOffset = fightOffset
-                module:topos(CFrame.new(sharkHRP.Position + fightOffset), followOpts)
-
-                -- Giữ độ cao đánh tối đa ở mốc 48m khi đang ăn dame; chỉ hạ nhẹ tới 38m nếu hụt tầm đánh > 2s
-                local curBossHp = sharkHum.Health
-                if curBossHp < lastBossHp - 1 then
-                    lastBossHp = curBossHp
-                    lastBossDmgAt = now
-                elseif curBossHp > lastBossHp then
-                    lastBossHp = curBossHp
-                elseif lastDistToShark <= 75 and (now - lastBossDmgAt >= 2.0) and (now - lastRecoveryAt >= 2.0) then
-                    lastRecoveryAt = now
-                    lastBossDmgAt = now
-                    recoveryCount = recoveryCount + 1
-                    if dynamicFightH > minFightH then
-                        dynamicFightH = math.max(minFightH, dynamicFightH - 5)
-                    else
-                        dynamicFightH = baseFightH
-                    end
-                    if recoveryCount % 3 == 0 then
-                        preferAltWeapon = not preferAltWeapon
-                    end
-                    Farming = false
-                    pcall(function() hum:UnequipTools() end)
-                    if type(CombatState.RefreshAttackFn) == "function" then
-                        pcall(CombatState.RefreshAttackFn)
-                    end
-                    task.wait(0.10)
-                    activeTool = EquipBestTerrorsharkWeapon(preferAltWeapon)
-                    if activeTool then pcall(function() activeTool:Activate() end) end
-                    Farming = true
-                end
-
-                if getgenv().DojoTerrorsharkUseSkills == true and hpPct >= 0.72 and lastDistToShark <= 55 and (now - lastSkillAt >= 1.8) then
-                    lastSkillAt = now
-                    local key = safeSkills[skillIdx]
-                    skillIdx = (skillIdx % #safeSkills) + 1
-                    task.spawn(AimAndCastSkillAtShark, key, sharkHRP.Position)
-                end
-
-                local weaponName = activeTool and activeTool.Name or "Weapon"
-                SetDojoStatus(string.format("%s Đánh Terrorshark [%s | Cao %dm] | Boss HP: %d | Máu: %d%%",
-                    prefix, weaponName, math.floor(effHeight), math.max(0, math.floor(curBossHp)), math.floor(hpPct * 100)))
+            end
+            CombatState.SeaRate(1 + (CombatState.seaSmall or 0))
+            if not tool or tool.Parent ~= LocalPlayer.Character or now - (F.toolAt or 0) > 1 then
+                F.toolAt = now
+                tool = EquipBestTerrorsharkWeapon(F.alt)
             end
 
+            local hp, dist = sharkHum.Health, (root.Position - F.at).Magnitude
+            if here and not F.rest then CombatState.Split.Feed(hp, CombatState.seaSmall) end
+            local struck = hp < F.hp - 1
+            if struck then
+                F.upY = F.upY and F.upY * 0.8 + F.at.Y * 0.2 or F.at.Y
+                F.dealt = F.dealt + F.hp - hp
+                if now - F.hitAt < 1.5 then F.hitSec = F.hitSec + now - F.hitAt end
+                F.hitAt = now
+            end
+            F.hp, F.low = hp, math.min(F.low, hp)
+            -- Chưa vào tầm / nó đang lặn / đang hồi máu / đang thử chia đòn cho cá: không tính
+            local sharing = (CombatState.seaSmall or 0) > 0 and not CombatState.Split.best and CombatState.Split.mode == "share"
+            if here and not F.rest and not deep and not sharing and dist <= F.h + 45 and not CombatState.NetStalled then
+                F.sec, F.hits, F.loops = F.sec + step, F.hits + (struck and 1 or 0), F.loops + 1
+                if F.sec >= 5 or (F.hits == 0 and F.sec >= 3.2) then judge(hum) end
+            end
+
+            if getgenv().DojoTerrorsharkUseSkills == true and here and not F.rest and pct >= 0.6 and dist <= 60 and now - (F.skillAt or 0) >= 1.8 then
+                F.skillAt = now
+                local key = safeSkills[skillIdx]
+                skillIdx = skillIdx % #safeSkills + 1
+                task.spawn(AimAndCastSkillAtShark, key, F.at)
+            end
+
+            if now - (F.sayAt or 0) > 0.5 then
+                F.sayAt = now
+                local boss = string.format("Boss %d (%d%%)", math.max(hp, 0), math.max(hp, 0) / F.max * 100)
+                local extra = (CombatState.seaSmall or 0) > 0 and string.format(" | đánh lan %d cá", CombatState.seaSmall) or ""
+                SetDojoStatus(F.rest and string.format("%s Bay lên cao hồi máu %d%% -> %d%% | %s", prefix, pct * 100, backAt * 100, boss)
+                    or not here and string.format("%s Terrorshark lặn mất, đứng chờ %d giây | %s", prefix, now - (F.goneAt or now), boss)
+                    or string.format("%s Đứng trên đầu đánh [%s, cao %d] | %s | Máu %d%%%s", prefix, tool and tool.Name or "?", F.h, boss, pct * 100, extra))
+            end
             task.wait(0.04)
         end
 
-        if sharkHum and sharkHum.Parent and sharkHum.Health < lowestHpSeen then
-            lowestHpSeen = sharkHum.Health
-        end
-
-        local curHumEnd = Humanoid()
-        if not curHumEnd or curHumEnd.Health <= 0 then
-            playerDied = true
-        end
-
-        local genuinelyKilled = (sharkHum and sharkHum.Parent and sharkHum.Health <= 0)
-            or (not playerDied and (not shark or not shark.Parent or not sharkHum or not sharkHum.Parent) and (lowestHpSeen <= startMaxHp * 0.55) and (lastDistToShark <= 165))
-
+        local killed = sharkHum.Health <= 0 or (not F.dead and F.goneAt ~= nil and F.low <= F.max * 0.1)
+        if F.good then CombatState.sharkH = F.from or F.h end -- con sau đứng luôn ở độ cao đã đánh trúng đều
         Farming = false
         CurrentTargetFilter = nil
-        CombatState.CurrentMob = nil
+        CombatState.CurrentMob, CombatState.SeaFight, CombatState.HitPerSec, CombatState.seaSmall = nil, nil, nil, nil
         K4CancelMoveTween()
-        return genuinelyKilled
+        print("[SHARK]", string.format("%s sau %d giay (%s): gay %d mau, luc danh trung %d mau/giay, cao %d, bi can %d lan, len hoi mau %d lan",
+            killed and "DA HA Terrorshark" or "Chua ha duoc", tick() - fromAt, killed and "xong" or F.why, F.dealt, F.dealt / math.max(F.hitSec, 1), F.h, F.bites, F.rests))
+        return killed
     end
 
     getgenv().FindOptimalTerrorshark = FindNearestTerrorshark
@@ -18705,6 +18916,11 @@ do
         local mine = ship ~= nil and ship.LightFx ~= nil and not ship.light and getgenv().DojoSharkFx ~= true
         if mine then pcall(ship.LightFx, true) end
         local ok, out = pcall(CombatState.AtSea, function() return FightTerrorsharkOptimized(shark, tag) end)
+        CombatState.SeaFight, CombatState.HitPerSec = nil, nil
+        if not ok then
+            Farming, CurrentTargetFilter, CombatState.CurrentMob = false, nil, nil
+            K4CancelMoveTween()
+        end
         if mine then pcall(ship.LightFx, false) end
         if not ok then error(out, 0) end
         return out
