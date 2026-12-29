@@ -268,6 +268,58 @@ local function moveCharacter(hrp, targetCFrame, stopCondition)
     end)
 end
 
+-- LƯỚI AN TOÀN: đang không bay, không ngồi mà rơi gần tới mặt biển thì giữ lại trên không, khỏi chết đuối
+local SeaGuard = {}
+function SeaGuard.Floor(hrp)
+    local rp = SeaGuard.params
+    if not rp or SeaGuard.char ~= LocalPlayer.Character then
+        rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.IgnoreWater = true
+        rp.FilterDescendantsInstances = { LocalPlayer.Character }
+        SeaGuard.params, SeaGuard.char = rp, LocalPlayer.Character
+    end
+    local from = hrp.Position
+    -- Mặt nước cũng là một tấm Part: bắn trúng nó thì coi như không có sàn
+    local hit = Workspace:Raycast(from, Vector3.new(0, -16, 0), rp)
+    return hit ~= nil and hit.Instance.Name ~= "WaterBase-Plane" and hit.Instance.CanCollide
+end
+
+-- Đang ở sát thân thuyền và không rơi nhanh: đang ngồi pháo / đứng trên thuyền, đừng nhấc lên
+function SeaGuard.OnBoat(hrp)
+    if math.abs(hrp.AssemblyLinearVelocity.Y) > 25 then return false end
+    if tick() < (SeaGuard.boatAt or 0) then return SeaGuard.boat end
+    SeaGuard.boatAt, SeaGuard.boat = tick() + 0.2, false
+    local boats = Workspace:FindFirstChild("Boats")
+    for _, b in ipairs(boats and boats:GetChildren() or {}) do
+        if b:IsA("Model") and flatDistance(b:GetPivot().Position, hrp.Position) < 200 then
+            for _, d in ipairs(b:GetDescendants()) do
+                if d:IsA("BasePart") and string.find(d.Name, "Seat", 1, true) and (d.Position - hrp.Position).Magnitude < 9 then
+                    SeaGuard.boat = true
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+function SeaGuard.Tick(dt)
+    if not isRunning() or Noclip.conn then return end
+    local _, hrp, hum = getCharacter()
+    if not hrp or hrp.Position.Y > 45 or hum.Sit or hum.SeatPart then return end
+    local base = hrp.AssemblyRootPart
+    if base and base ~= hrp and not base:IsDescendantOf(LocalPlayer.Character) then return end -- đang gắn vào thuyền / súng
+    if SeaGuard.Floor(hrp) or SeaGuard.OnBoat(hrp) then return end
+    if tick() - (SeaGuard.saidAt or -99) > 30 then
+        SeaGuard.saidAt = tick()
+        logWarn("Sắp rơi xuống biển -> giữ lại trên không.")
+    end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    if hrp.Position.Y < 40 then hrp.CFrame = hrp.CFrame + Vector3.new(0, math.min(90 * dt, 40 - hrp.Position.Y), 0) end
+end
+SeaGuard.conn = RunService.Heartbeat:Connect(function(dt) pcall(SeaGuard.Tick, dt) end)
+
 -- Đi xa thì bay lên cao rồi mới sang ngang và hạ xuống: bay sát mặt nước là chìm và mất máu tới chết
 local TRAVEL_HEIGHT = 150
 local function travelTo(hrp, pos, stopCondition)
@@ -2462,6 +2514,7 @@ end
 local function cleanup()
     BoatDrive.Stop()
     Noclip.Stop()
+    if SeaGuard.conn then SeaGuard.conn:Disconnect() end
     if fpsConn then fpsConn:Disconnect() end
     if BoatNav.seaConn then BoatNav.seaConn:Disconnect() end
     if BoatNav.probe then BoatNav.probe:Destroy() end
@@ -3213,6 +3266,7 @@ function Combat.Run(pick, opts)
     local yieldTo, yieldAt, yieldScan = nil, nil, 0
     local shock, shockAt, shockHp, popped, dry = false, tick(), nil, false, 0
     Combat.altWeapon = false
+    local crowd = 1
     local function updateRing(at)
         if tick() < ringAt then return end
         ringAt = tick() + 2
@@ -3221,6 +3275,7 @@ function Combat.Run(pick, opts)
             local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
             if plr == LocalPlayer or root and (root.Position - at).Magnitude < 150 then table.insert(ids, plr.UserId) end
         end
+        crowd = #ids
         if #ids < 2 then return end
         table.sort(ids)
         slotAngle = (table.find(ids, LocalPlayer.UserId) or 1) / #ids * math.pi * 2
@@ -3273,7 +3328,7 @@ function Combat.Run(pick, opts)
             v = Vector3.new(v.X, 0, v.Z)
             if v.Magnitude > 90 then v = v.Unit * 90 end
             -- Đứng ngay trên đầu nó; khi xả chiêu lệch ngang 5 studs để góc bắn xiên xuống chuẩn
-            local rOff = skillOn and 5 or 2
+            local rOff = (skillOn or crowd >= 4) and 5 or 2 -- đông acc thì tỏa rộng, M1 đỡ trúng đồng đội thay vì trúng cá
             ring = Vector3.new(math.cos(slotAngle) * rOff, 0, math.sin(slotAngle) * rOff)
             -- Có con khác bơi sát bên thì đứng dịch vào giữa đám (tối đa 5 studs) để một đòn trúng nhiều con
             local sum, count = Vector3.zero, 0
@@ -3578,7 +3633,7 @@ function SeaMobs.Clear(center)
         if current and target ~= current and not Combat.Alive(current) then killed += 1 end
         return target
     end, {
-        heights = CONFIG.UseSkills and (CONFIG.HighAttack and { CONFIG.HighAttackHeight + 8, 28, 18, 12 } or { 12, 8, 18, 25 }) or { 5, 3, 7, 9 }, -- M1: cao hơn đầu con quái chừng này studs
+        heights = CONFIG.UseSkills and (CONFIG.HighAttack and { CONFIG.HighAttackHeight + 8, 28, 18, 12 } or { 12, 8, 18, 25 }) or { 10, 7, 5, 3 }, -- bắt đầu từ xa nhất, không ăn đòn mới hạ xuống. M1: cao hơn đầu con quái chừng này studs
         close = not CONFIG.UseSkills,
         sea = true,
         minY = (CONFIG.UseSkills or #CONFIG.SkillMobs > 0) and 10 or 4, -- chỉ M1 thì phải xuống sát mới với tới
@@ -4351,6 +4406,7 @@ local function clearSea(boat)
         return seat and seat.Position or boat:GetPivot().Position
     end)
     if ok and SeaMobs.Clear(pos) then
+        takeHelm(boat) -- ngồi lại ghế lái trước, đứng chờ giữa trời là rơi xuống biển chết đuối
         Crew.Regroup(boat)
         return true
     end
