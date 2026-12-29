@@ -105,6 +105,7 @@ local CONFIG = {
         ["Gun"] = { "Z", "X" },
         ["Blox Fruit"] = { "Z", "X", "C", "V" },
     },
+    SkillMobs = { "Terrorshark" },  -- Con nào M1 không ăn máu thì dùng chiêu từ trên cao ({} = tất cả chỉ M1)
     HighAttack = true,              -- Đánh cá: súng / trái đủ chỉ số thì đứng cao bắn M1 xuống, đỡ bị cắn
     HighAttackHeight = 35,          -- Đứng cao hơn đầu cá bao nhiêu studs khi đánh từ trên cao
     UseSkills = false,              -- Đánh cá: false = chỉ đánh thường (M1), true = dùng cả chiêu
@@ -2769,9 +2770,18 @@ function Combat.Buffs()
 
 end
 
+function Combat.Press(...)
+    Combat.presses += 1
+    return Combat.Cast(...)
+end
+
 function Combat.Act(getPos, alive)
     Combat.Buffs()
     local function basic(times)
+        if Combat.skillOnly then
+            task.wait(0.1)
+            return
+        end
         for _ = 1, times do
             if not alive() then return end
             local pos = getPos()
@@ -2811,7 +2821,7 @@ function Combat.Act(getPos, alive)
                         Combat.cd[id] = tick() + 30 -- không có chiêu này: bỏ qua
                     elseif state == "hoi" then
                         Combat.cd[id] = tick() + 1.5
-                    elseif Combat.Cast(tool, key, slot, pos) then
+                    elseif Combat.Press(tool, key, slot, pos) then
                         fired += 1
                         Combat.miss[id] = 0
                         Combat.cd[id] = tick() + 4
@@ -2837,6 +2847,10 @@ function Combat.Act(getPos, alive)
         end
     end
 
+    if Combat.skillOnly then
+        task.wait(0.1) -- mọi chiêu đang hồi: đứng cao chờ, khỏi đổi vũ khí qua lại
+        return
+    end
     Combat.Equip(Combat.altWeapon and Combat.Tool("Sword") or Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
     basic(4)
 end
@@ -2905,6 +2919,7 @@ Combat.style = Combat.styles[3]
 function Combat.StyleUsable(s)
     if not s.high then return true end
     if not CONFIG.HighAttack or not Combat.Tool(s.tool) then return false end
+    if (s.tried or 0) >= 3 and s.dmg <= 0 then return false end -- đã thử mà cá không mất máu: thôi hẳn
     local ok, worth = pcall(function()
         local stats = LocalPlayer.Data.Stats
         local mine = (stats:FindFirstChild(s.stat) or stats[s.tool]).Level.Value
@@ -2912,6 +2927,17 @@ function Combat.StyleUsable(s)
     end)
     return ok and worth == true
 end
+
+-- Con này đánh bằng chiêu hay bằng M1
+function Combat.SkillMob(model)
+    local name = model and string.gsub(string.lower(model.Name), "%s", "") or ""
+    for _, key in ipairs(CONFIG.SkillMobs) do
+        if model and string.find(name, string.gsub(string.lower(key), "%s", ""), 1, true) then return true end
+    end
+    return false
+end
+Combat.skillHeights = { 40, 28, 18, 10 } -- cao hơn đầu cá; chiêu không tới thì hạ dần
+Combat.presses = 0
 
 function Combat.PickStyle()
     local best, bestRate = nil, -1
@@ -3150,6 +3176,7 @@ function Combat.Run(pick, opts)
         end
     end
     Combat.seatsOff = seats
+    Combat.skillOnly = false
     if opts.retreat then Combat.useSkills = CONFIG.LeviathanSkills else Combat.useSkills = CONFIG.UseSkills end
     Combat.Unseat()
     local cur, retreat, quietAt, result = nil, false, nil, nil
@@ -3178,6 +3205,9 @@ function Combat.Run(pick, opts)
         local r = opts.close and 4.5 or math.max(CONFIG.AttackSideOffset, 8)
         ring = Vector3.new(math.cos(angle) * r, 0, math.sin(angle) * r)
     end
+
+    local skillOn = false -- con đang đánh dùng chiêu (chỉ khi mặc định là M1)
+    local function heightOf() return (skillOn and Combat.skillHeights or opts.heights)[level] end
 
     -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
     local conn = RunService.Heartbeat:Connect(function(dt)
@@ -3235,14 +3265,14 @@ function Combat.Run(pick, opts)
             end
             at = at + v * math.clamp(dt * 0.5, 0.03, 0.08)
         end
-        local high = opts.close and Combat.style.high
-        local y = math.max((opts.close and Combat.HeadY(cur, root) or at.Y) + (high and CONFIG.HighAttackHeight or opts.heights[level]), opts.minY)
+        local high = opts.close and not skillOn and Combat.style.high
+        local y = math.max((opts.close and Combat.HeadY(cur, root) or at.Y) + (high and CONFIG.HighAttackHeight or heightOf()), opts.minY)
         if yieldTo then y = y + 60 end -- nhường: đứng chờ trên cao
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
         local near = (want - hrp.Position).Magnitude <= (opts.close and 60 or 25)
-        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close and not high and level % 2 == 0)
+        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close and not skillOn and not high and level % 2 == 0)
     end)
     Combat.conn = conn
 
@@ -3258,13 +3288,13 @@ function Combat.Run(pick, opts)
         return lost
     end
     if opts.close then
-        Combat.swings, Combat.lost, Combat.style = 0, 0, Combat.PickStyle()
+        Combat.swings, Combat.lost, Combat.presses, Combat.style = 0, 0, 0, Combat.PickStyle()
         task.spawn(function()
             Combat.SwingLoop(function()
                 if not fighting then return nil end
                 local _, hrp = getCharacter()
                 local root = cur and Combat.Root(cur)
-                return hrp ~= nil and root ~= nil and not retreat and not shock and (root.Position - hrp.Position).Magnitude < (Combat.style.high and CONFIG.HighAttackHeight + 45 or 45)
+                return hrp ~= nil and root ~= nil and not skillOn and not retreat and not shock and (root.Position - hrp.Position).Magnitude < (Combat.style.high and CONFIG.HighAttackHeight + 45 or 45)
                     and not yieldTo and not Combat.Foe(hrp.Position, 22)
             end, function()
                 local root = cur and Combat.Root(cur)
@@ -3312,7 +3342,8 @@ function Combat.Run(pick, opts)
                 local nextTarget = pick(cur)
                 if nextTarget ~= cur then
                     dry, Combat.altWeapon = 0, false
-                    cur, hp, level = nextTarget, nil, opts.close and Combat.goodLevel or 1
+                    skillOn = opts.close == true and Combat.SkillMob(nextTarget)
+                    cur, hp, level = nextTarget, nil, skillOn and (Combat.goodSkillLevel or 1) or opts.close and Combat.goodLevel or 1
                     hitAt, levelAt = tick(), tick()
                     if cur then log("Đánh: " .. cur.Name) end
                 end
@@ -3359,11 +3390,19 @@ function Combat.Run(pick, opts)
                     if nowHp and (hp == nil or lost > 0.5) then
                         if lost > 0.5 then
                             Combat.lost += lost
-                            if opts.close and not Combat.style.high then Combat.goodLevel = level end
+                            if skillOn then
+                                Combat.goodSkillLevel = level
+                            elseif opts.close and not Combat.style.high then
+                                Combat.goodLevel = level
+                            end
                         end
                         hitAt, levelAt, dry = tick(), tick(), 0
                     end
-                    if opts.close and not yieldTo then
+                    if skillOn and not yieldTo then
+                        measureAt = tick()
+                        Combat.status = string.format("%s | bấm chiêu: %d | đã gây: %d%s", target.Name, Combat.presses, Combat.lost,
+                            Combat.Stunned() and " | BỊ CHOÁNG" or "")
+                    elseif opts.close and not yieldTo then
                         local r = Combat.Root(target)
                         local style, spent = Combat.style, math.min(tick() - measureAt, 0.5)
                         measureAt = tick()
@@ -3384,10 +3423,10 @@ function Combat.Run(pick, opts)
                     end
                     hp = nowHp
                     -- Đánh không mất máu thì đổi độ cao cho vừa tầm
-                    if nowHp and tick() - levelAt > (opts.close and 2.5 or 4) then
+                    if nowHp and tick() - levelAt > (skillOn and 6 or opts.close and 2.5 or 4) then
                         level, levelAt = level % #opts.heights + 1, tick()
                         dry += 1
-                        if opts.close then
+                        if opts.close and not skillOn then
                             -- Cất vũ khí rồi cầm lại cho hết kẹt đòn; hụt 3 lần liền thì đổi võ <-> kiếm
                             if dry % 3 == 0 then Combat.altWeapon = not Combat.altWeapon and Combat.SwordWorth() end
                             pcall(function() hum:UnequipTools() end)
@@ -3399,16 +3438,18 @@ function Combat.Run(pick, opts)
                         opts.giveUp(target)
                     else
                         local root = Combat.Root(target)
-                        if root and (root.Position - hrp.Position).Magnitude > opts.heights[level] + (opts.close and 60 or 40) then
+                        if root and (root.Position - hrp.Position).Magnitude > heightOf() + (opts.close and 60 or 40) then
                             task.wait(0.1) -- còn đang bay tới
                         elseif yieldTo then
                             task.wait(0.1)
-                        elseif opts.close then
+                        elseif opts.close and not skillOn then
                             -- Đòn đánh do vòng lặp riêng lo, ở đây chỉ giữ vũ khí và Haki
                             Combat.Buffs()
                             Combat.Equip(Combat.style.tool and Combat.Tool(Combat.style.tool) or Combat.altWeapon and Combat.Tool("Sword") or Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
                             task.wait(0.1)
                         else
+                            Combat.skillOnly = skillOn
+                            if skillOn then Combat.useSkills = true end
                             Combat.Act(function()
                                 local r = Combat.Root(target)
                                 return r and r.Position
