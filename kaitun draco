@@ -11600,7 +11600,7 @@ function BoatDrive.Step(dt)
     end
     if BoatDrive.mode ~= "cframe" then
         -- Bẻ lái 12 lần/giây là đủ, không cần chạy mỗi khung hình
-        if tick() - (BoatDrive.inputAt or 0) >= 0.08 then
+        if tick() - (BoatDrive.inputAt or 0) >= ((getgenv().DojoFps or 30) < 12 and 0.14 or 0.08) then
             BoatDrive.inputAt = tick()
             BoatDrive.StepInput(boat, seat)
         end
@@ -12332,7 +12332,8 @@ local function SailBoat10000mStep(stopConditionFn, onTickStatusFn)
 
         -- Đang tìm đảo núi lửa: chạy liên tục, không dừng đánh cá / né, chỉ dừng khi cần sửa thuyền (tắt: getgenv().DojoCruise = false)
         -- Đang tìm đảo mà còn thiếu Valor: gặp sự kiện biển thì đánh luôn, đảo hiện ra là bỏ đánh đi làm đảo
-        local cruise = CombatState.Cruise and getgenv().DojoCruise ~= false and not CombatState.ValorHunt
+        -- Đai đỏ: chỉ đánh Terrorshark, cá / tàu / Sea Beast gì cũng bỏ qua, lái tiếp
+        local cruise = CombatState.TerrorOnly or (CombatState.Cruise and getgenv().DojoCruise ~= false and not CombatState.ValorHunt)
         if BoatLearn.Plain(seat) and CombatState.AtSea(function() return (not cruise and (BoatDrive.Shark(boat, seat, stopConditionFn) or BoatDrive.Rest(seat, stopConditionFn)
             or (CombatState.ValorHunt and getgenv().DojoShip and getgenv().DojoShip.HuntBig(boat, seat, stopConditionFn))
             or (getgenv().DojoShip and getgenv().DojoShip.Defend(boat, seat, stopConditionFn)) or BoatDrive.Fight(boat, seat, stopConditionFn))
@@ -18760,7 +18761,8 @@ do
                 end
             else
                 PreloadBestTerrorsharkWeapon()
-                SailBoat10000mStep(
+                CombatState.TerrorOnly = getgenv().DojoRedOnlyTerror ~= false or nil -- đánh cả thứ khác như cũ: đặt false
+                local okSail, whySail = pcall(SailBoat10000mStep,
                     function()
                         return HasDojoItem(belt.itemName) or (FindNearestTerrorshark() ~= nil)
                     end,
@@ -18773,6 +18775,8 @@ do
                         end
                     end
                 )
+                CombatState.TerrorOnly = nil
+                if not okSail then error(whySail, 0) end
             end
 
             task.wait(0.2)
@@ -37440,7 +37444,7 @@ end
         -- Quanh thuyền còn tàu địch / cá: chưa sửa. Đủ máu thì đánh cá hoặc chạy tiếp, yếu máu thì bay lên hồi trước
         local threat, me = S.Threat(seat.Position), Humanoid()
         local weak = me and me.Health / math.max(me.MaxHealth, 1) < 0.5
-        if threat and CombatState.Cruise and getgenv().DojoCruise ~= false and not CombatState.ValorHunt then
+        if threat and (CombatState.TerrorOnly or (CombatState.Cruise and getgenv().DojoCruise ~= false and not CombatState.ValorHunt)) then
             -- Không cần Valor nữa: bỏ qua mọi sự kiện biển, cứ lái đi tìm đảo, chỗ nào vắng mới dừng sửa
             if tick() - (S.threatSaid or -99) > 20 then S.threatSaid = tick() S.Log("Khong can Valor: " .. threat .. " -> bo qua, lai tiep, vang moi sua") end
             S.repairAfter = tick() + 1.5
@@ -41474,19 +41478,63 @@ function CombatState.Perk.Ken()
     end
 end
 
--- Đo FPS thật + chế độ tắt hình 3D khi lái thuyền (treo nhiều tab): getgenv().DojoNoRender = true
+-- Đo FPS thật + tắt hình 3D khi đi biển (treo nhiều tab): script lái bằng dữ liệu nên không cần hình.
+-- getgenv().DojoNoRender: để trống = tự tắt hình khi FPS dưới 15 | true = luôn tắt khi đi biển | false = không bao giờ
+-- Lúc tắt hình khóa FPS ở getgenv().DojoSailFps (20) để không tab nào giành hết CPU của tab khác
 do
-    local frames, from, off = 0, os.clock(), false
+    local frames, from, low = 0, os.clock(), 0
+    local Dark = { on = false }
+    CombatState.Dark = Dark
+    function Dark.Board()
+        if Dark.button and Dark.button.Parent then return Dark.button end
+        local gui = Instance.new("ScreenGui")
+        gui.Name, gui.ResetOnSpawn, gui.DisplayOrder = "DojoDark", false, 9998
+        local b = Instance.new("TextButton")
+        b.Size, b.Position = UDim2.new(0.34, 0, 0.1, 0), UDim2.new(0.64, 0, 0.16, 0)
+        b.BackgroundColor3, b.BackgroundTransparency = Color3.fromRGB(12, 16, 26), 0.2
+        b.TextColor3, b.TextScaled, b.Font = Color3.new(1, 1, 1), true, Enum.Font.GothamBold
+        b.Parent = gui
+        b.Activated:Connect(function()
+            Dark.show = not Dark.show -- người dùng tự chọn thì giữ tới hết phiên
+            Dark.Set(not Dark.show)
+        end)
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+        Dark.gui, Dark.button = gui, b
+        return b
+    end
+    function Dark.Set(on)
+        pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+        if on ~= Dark.on then
+            Dark.on = on
+            if type(setfpscap) == "function" then
+                if on then
+                    local ok, cap = pcall(function() return getfpscap() end)
+                    Dark.cap = ok and tonumber(cap) or 60
+                    pcall(setfpscap, math.clamp(tonumber(getgenv().DojoSailFps) or 20, 10, 60))
+                else
+                    pcall(setfpscap, Dark.cap or 60)
+                end
+            end
+            print("[FPS]", on and string.format("Tat hinh 3D luc di bien (dang %.0f FPS)", getgenv().DojoFps or 0) or "Bat lai hinh 3D")
+        end
+    end
     RunService.Heartbeat:Connect(task.hook(true, function()
         frames = frames + 1
         local now = os.clock()
         if now - from < 2 then return end
         getgenv().DojoFps = frames / (now - from)
         frames, from = 0, now
-        local want = getgenv().DojoNoRender == true and tick() - (CombatState.sailAt or -99) < 3
-        if want ~= off then
-            off = want
-            pcall(function() RunService:Set3dRenderingEnabled(not want) end)
+        local mode = getgenv().DojoNoRender
+        local sea = tick() - (CombatState.sailAt or -99) < 3 or (Dark.on and CombatState.seaBusy == true)
+        if not sea then low = 0 elseif getgenv().DojoFps < 15 then low = low + 1 elseif not Dark.on then low = math.max(low - 1, 0) end
+        local want = sea and mode ~= false and (mode == true or Dark.on or low >= 4 or Dark.wanted == true)
+        if low >= 4 then Dark.wanted = true end -- máy này yếu: lần ra biển sau tắt ngay
+        local dark = want and not Dark.show
+        if dark or Dark.on then Dark.Set(dark) end
+        if want or Dark.gui then
+            local b = Dark.Board()
+            Dark.gui.Enabled = want
+            if want then b.Text = dark and string.format("Đã tắt hình cho nhẹ máy (%.0f FPS)\nChạm để hiện hình", getgenv().DojoFps) or "Chạm để tắt hình cho nhẹ máy" end
         end
     end))
 end
@@ -41494,7 +41542,7 @@ end
 -- Thử một lần sau 40 giây lái: đo 15 giây xem dòng nào tốn nhất, rồi cho script đứng im vài giây (thuyền vẫn chạy thẳng) để so FPS
 CombatState.CostTest = function()
     local prof, wait = getgenv().__DojoProf, task.real.wait
-    if not prof or getgenv().DojoCostTest == false then return nil end -- tắt: getgenv().DojoCostTest = false
+    if not prof or getgenv().DojoCostTest ~= true then return nil end -- bật: getgenv().DojoCostTest = true
     local function sailing() return tick() - (CombatState.sailAt or -99) < 3 end
     local since = tick()
     -- Chỉ đo một lần, sau 15 giây ở biển cấp 6
