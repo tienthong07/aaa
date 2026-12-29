@@ -84,7 +84,7 @@ local CONFIG = {
     AttackInterval = 0.15,          -- Giãn cách giữa 2 đòn đánh (giây)
     MinSafeWaterY = 18,
     RetreatHealth = 0.5,            -- Máu dưới mức này thì bay lên cao, lượn vòng tròn né chiêu
-    RetreatMobs = { "Terrorshark", "Leviathan" }, -- Chỉ bay lên hồi máu khi có những con này ở gần, con khác thì đánh tới cùng
+    RetreatMobs = { "Shark", "Piranha", "Terrorshark", "Leviathan" }, -- Máu thấp gặp bầy cá cũng bay lên hồi máu, tránh bị cắn chết
     ResumeHealth = 0.8,            -- Hồi tới mức này thì xuống đánh tiếp
     RetreatHeight = 300,            -- Độ cao khi né (studs)
     RetreatRadius = 130,            -- Bán kính vòng lượn
@@ -105,8 +105,8 @@ local CONFIG = {
         ["Gun"] = { "Z", "X" },
         ["Blox Fruit"] = { "Z", "X", "C", "V" },
     },
-    SkillMobs = { "Terrorshark" },  -- Con nào M1 không ăn máu thì dùng chiêu từ trên cao ({} = tất cả chỉ M1)
-    HighAttack = true,              -- Đánh cá: súng / trái đủ chỉ số thì đứng cao bắn M1 xuống, đỡ bị cắn
+    SkillMobs = { "Shark", "Piranha", "Terrorshark" }, -- Đứng cao xả chiêu xuống quái biển ({} = tất cả chỉ M1)
+    HighAttack = false,             -- Tắt đứng cao bấm M1 bằng trái (tránh cầm Magma đứng bấm M1 không ra đòn)
     HighAttackHeight = 35,          -- Đứng cao hơn đầu cá bao nhiêu studs khi đánh từ trên cao
     UseSkills = false,              -- Đánh cá: false = chỉ đánh thường (M1), true = dùng cả chiêu
     LeviathanSkills = true,         -- Đánh Leviathan: true = dùng hết chiêu, false = chỉ M1
@@ -2560,7 +2560,25 @@ end
 local Combat = { cd = {}, miss = {}, turn = 0, said = {} }
 Combat.need = {}
 Combat.swings, Combat.lost = 0, 0
-Combat.Types = { "Melee", "Sword", "Gun", "Blox Fruit" }
+Combat.Types = { "Blox Fruit", "Melee", "Sword", "Gun" }
+Combat.StatMap = { ["Melee"] = "Melee", ["Sword"] = "Sword", ["Gun"] = "Gun", ["Blox Fruit"] = "Demon Fruit" }
+
+function Combat.KindWorth(kind)
+    local ok, worth = pcall(function()
+        local stats = LocalPlayer.Data.Stats
+        local best = 0
+        for _, sName in pairs(Combat.StatMap) do
+            local s = stats:FindFirstChild(sName)
+            local v = s and s:FindFirstChild("Level") and tonumber(s.Level.Value) or 0
+            if v > best then best = v end
+        end
+        if best <= 50 then return true end
+        local mineObj = stats:FindFirstChild(Combat.StatMap[kind] or kind)
+        local mine = mineObj and mineObj:FindFirstChild("Level") and tonumber(mineObj.Level.Value) or 0
+        return mine >= math.max(50, best * 0.2)
+    end)
+    return not ok or worth == true
+end
 
 Combat.Melees = { "karate", "kungfu", "godhuman", "superhuman", "electric", "electro", "blackleg", "darkstep", "deathstep",
     "dragonclaw", "dragonbreath", "dragontalon", "sanguine", "combat" }
@@ -2623,7 +2641,7 @@ function Combat.Mastery(tool, frame)
             best = math.max(best, tonumber(string.match(string.lower(Shop.Clean(d)), "mastery%s*:?%s*(%d+)")) or 0)
         end
     end
-    return best > 1 and best or nil
+    return best > 0 and best or nil
 end
 
 -- "co" = dùng được | "hoi" = đang hồi chiêu | "khong" = không có / chưa mở | "?" = không đọc được bảng chiêu
@@ -2733,9 +2751,11 @@ function Combat.Cast(tool, key, slot, targetPos)
     -- Đã nhiều lần không đọc được tín hiệu: bấm phím và chạm ô chiêu xen kẽ, không đứng chờ lâu
     local blind = missed >= 3
     local ok = waitStart(blind and 0.15 or 0.5)
-    if not ok and slot and Shop.Shown(slot) and (not blind or missed % 2 == 0) then
-        -- Bản mobile: chạm ô chiêu rồi chạm vào mục tiêu
-        Shop.ClickGui(slot)
+    local useBtn = slot and slot:FindFirstChild("Use")
+    useBtn = (useBtn and Shop.Shown(useBtn)) and useBtn or slot
+    if not ok and useBtn and Shop.Shown(useBtn) and (not blind or missed % 2 == 0) then
+        -- Bản mobile: chạm nút Use cạnh ô chiêu rồi chạm vào mục tiêu
+        Shop.ClickGui(useBtn)
         ok = waitStart(0.25)
         if not ok then
             x, y = Combat.AimAt(targetPos)
@@ -2797,7 +2817,8 @@ function Combat.Act(getPos, alive)
 
     for step = 1, Combat.useSkills and #Combat.Types or 0 do
         local kind = Combat.Types[(Combat.turn + step - 1) % #Combat.Types + 1]
-        local keys, tool = CONFIG.SkillKeys[kind] or {}, Combat.Tool(kind)
+        local keys = Combat.KindWorth(kind) and (CONFIG.SkillKeys[kind] or {}) or {}
+        local tool = #keys > 0 and Combat.Tool(kind) or nil
         local any = false
         for _, key in ipairs(tool and keys or {}) do
             if tick() >= (Combat.cd[tool.Name .. key] or 0) then any = true end
@@ -2886,7 +2907,7 @@ function Combat.TopOf(model, root)
     pcall(function()
         local cf, size = model:GetBoundingBox()
         local half = (math.abs(cf.RightVector.Y) * size.X + math.abs(cf.UpVector.Y) * size.Y + math.abs(cf.LookVector.Y) * size.Z) / 2
-        up = math.clamp(cf.Position.Y + half - root.Position.Y, 3, 30)
+        up = math.clamp(cf.Position.Y + half - root.Position.Y, 3, 10)
     end)
     Combat.tops[model] = { up = up, untilAt = tick() + 0.25 }
     return up
@@ -2918,7 +2939,9 @@ Combat.style = Combat.styles[3]
 -- Đánh từ trên cao chỉ đáng dùng khi có vũ khí tầm xa và chỉ số của nó đủ cao
 function Combat.StyleUsable(s)
     if not s.high then return true end
-    if not CONFIG.HighAttack or not Combat.Tool(s.tool) then return false end
+    local tool = CONFIG.HighAttack and Combat.Tool(s.tool)
+    if not tool then return false end
+    if s.tool == "Blox Fruit" and not string.find(string.lower(tool.Name), "sound", 1, true) then return false end
     if (s.tried or 0) >= 3 and s.dmg <= 0 then return false end -- đã thử mà cá không mất máu: thôi hẳn
     local ok, worth = pcall(function()
         local stats = LocalPlayer.Data.Stats
@@ -2936,7 +2959,7 @@ function Combat.SkillMob(model)
     end
     return false
 end
-Combat.skillHeights = { 40, 28, 18, 10 } -- cao hơn đầu cá; chiêu không tới thì hạ dần
+Combat.skillHeights = { 26, 18, 12, 36 } -- cao hơn đầu cá; vừa tầm chiêu Magma/Võ ngay từ phát đầu mà cá không cắn tới
 Combat.presses = 0
 
 function Combat.PickStyle()
@@ -3206,7 +3229,7 @@ function Combat.Run(pick, opts)
         ring = Vector3.new(math.cos(angle) * r, 0, math.sin(angle) * r)
     end
 
-    local skillOn = false -- con đang đánh dùng chiêu (chỉ khi mặc định là M1)
+    local skillOn, noSkills, fightFrom = false, false, tick() -- con đang đánh dùng chiêu (chỉ khi mặc định là M1)
     local function heightOf() return (skillOn and Combat.skillHeights or opts.heights)[level] end
 
     -- Bám mục tiêu từng khung hình, kể cả lúc đang chờ chiêu
@@ -3249,8 +3272,9 @@ function Combat.Run(pick, opts)
             local v = root.AssemblyLinearVelocity or Vector3.zero
             v = Vector3.new(v.X, 0, v.Z)
             if v.Magnitude > 90 then v = v.Unit * 90 end
-            -- Đứng ngay trên đầu nó; nhiều acc thì lệch nhau 2 studs cho khỏi trùng một chỗ
-            ring = Vector3.new(math.cos(slotAngle) * 2, 0, math.sin(slotAngle) * 2)
+            -- Đứng ngay trên đầu nó; khi xả chiêu lệch ngang 5 studs để góc bắn xiên xuống chuẩn
+            local rOff = skillOn and 5 or 2
+            ring = Vector3.new(math.cos(slotAngle) * rOff, 0, math.sin(slotAngle) * rOff)
             -- Có con khác bơi sát bên thì đứng dịch vào giữa đám (tối đa 5 studs) để một đòn trúng nhiều con
             local sum, count = Vector3.zero, 0
             for _, m in ipairs(pack) do
@@ -3272,7 +3296,7 @@ function Combat.Run(pick, opts)
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
         local near = (want - hrp.Position).Magnitude <= (opts.close and 60 or 25)
-        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close and not skillOn and not high and level % 2 == 0)
+        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, root.Position, opts.close and not high)
     end)
     Combat.conn = conn
 
@@ -3330,7 +3354,7 @@ function Combat.Run(pick, opts)
                         log("Thuyền sắp chìm -> xuống đánh cứu thuyền.")
                     elseif not mayRetreat() then
                         retreat, hitAt, levelAt = false, tick(), tick()
-                        log("Hết Terrorshark / Leviathan -> xuống đánh tiếp.")
+                        log("Hết quái nguy hiểm -> xuống đánh tiếp.")
                     end
                 elseif health < CONFIG.RetreatHealth and (cur or center) and mayRetreat() then
                     retreat, retreatAt, circle = true, tick(), {}
@@ -3342,7 +3366,8 @@ function Combat.Run(pick, opts)
                 local nextTarget = pick(cur)
                 if nextTarget ~= cur then
                     dry, Combat.altWeapon = 0, false
-                    skillOn = opts.close == true and Combat.SkillMob(nextTarget)
+                    skillOn = opts.close == true and not noSkills and Combat.SkillMob(nextTarget)
+                    if cur == nil then fightFrom = tick() end
                     cur, hp, level = nextTarget, nil, skillOn and (Combat.goodSkillLevel or 1) or opts.close and Combat.goodLevel or 1
                     hitAt, levelAt = tick(), tick()
                     if cur then log("Đánh: " .. cur.Name) end
@@ -3422,13 +3447,19 @@ function Combat.Run(pick, opts)
                             style.time > 0 and style.dmg / style.time or 0, style.name, Combat.Stunned() and " | BỊ CHOÁNG" or "")
                     end
                     hp = nowHp
+                    if skillOn and Combat.presses == 0 and tick() - fightFrom > 4 then
+                        skillOn, noSkills, level = false, true, 1
+                        levelAt = tick()
+                        log("Chưa có chiêu nào mở khóa dùng được -> chuyển sang đánh thường (M1).")
+                    end
                     -- Đánh không mất máu thì đổi độ cao cho vừa tầm
                     if nowHp and tick() - levelAt > (skillOn and 6 or opts.close and 2.5 or 4) then
-                        level, levelAt = level % #opts.heights + 1, tick()
+                        local hList = skillOn and Combat.skillHeights or opts.heights
+                        level, levelAt = level % #hList + 1, tick()
                         dry += 1
-                        if opts.close and not skillOn then
-                            -- Cất vũ khí rồi cầm lại cho hết kẹt đòn; hụt 3 lần liền thì đổi võ <-> kiếm
-                            if dry % 3 == 0 then Combat.altWeapon = not Combat.altWeapon and Combat.SwordWorth() end
+                        if opts.close and not skillOn and dry % 4 == 0 and not Combat.Stunned() then
+                            -- Không bị choáng mà vẫn kẹt đòn lâu mới cất vũ khí cầm lại / đổi kiếm
+                            Combat.altWeapon = not Combat.altWeapon and Combat.SwordWorth()
                             pcall(function() hum:UnequipTools() end)
                             task.wait(0.1)
                         end
@@ -3547,11 +3578,11 @@ function SeaMobs.Clear(center)
         if current and target ~= current and not Combat.Alive(current) then killed += 1 end
         return target
     end, {
-        heights = CONFIG.UseSkills and (CONFIG.HighAttack and { CONFIG.HighAttackHeight + 8, 28, 18, 12 } or { 12, 8, 18, 25 }) or { 4, 2, 7, 0 }, -- M1: cao hơn đầu con quái chừng này studs
+        heights = CONFIG.UseSkills and (CONFIG.HighAttack and { CONFIG.HighAttackHeight + 8, 28, 18, 12 } or { 12, 8, 18, 25 }) or { 5, 3, 7, 9 }, -- M1: cao hơn đầu con quái chừng này studs
         close = not CONFIG.UseSkills,
         sea = true,
-        minY = CONFIG.UseSkills and 10 or 4,
-        noDamage = 25,
+        minY = 10,
+        noDamage = 35,
         giveUp = function(m)
             SeaMobs.skip[m] = tick() + 120
             giveUps += 1
