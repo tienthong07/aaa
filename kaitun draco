@@ -11252,6 +11252,122 @@ function BoatNav.FreeWay(pos, ang)
     return bestLen >= 225 and best or nil
 end
 
+-- NÉ ROUGH SEA (vùng có sét). Vùng ở phía trước thì vòng sang bên, lỡ ở trong thì chạy ra đường ngắn nhất.
+-- Tắt: getgenv().DojoAvoidStorm = false | khoảng cách chừa ra tính từ mép vùng: getgenv().DojoStormMargin = 300
+function BoatNav.Zones(pos, ang)
+    local ship, now = getgenv().DojoShip, tick()
+    if type(ship) ~= "table" or not ship.RoughZones then return {} end
+    if now - (BoatNav.placeAt or -99) > 6 then
+        BoatNav.placeAt = now
+        pcall(ship.WatchPlace)
+    end
+    local list = {}
+    for _, z in ipairs(ship.RoughZones()) do
+        if z.r <= 5000 then list[#list + 1] = z end -- vùng phủ cả biển thì không có đường nào né
+    end
+    -- Game chỉ hiện chữ "<Rough Sea>" mà không thấy vùng đâu: coi như vừa chạm mép, tâm ở phía trước mũi
+    local rough = ship.place ~= nil and ship.place:find("rough", 1, true) ~= nil
+    if #list == 0 and rough and ship.placeAt ~= BoatNav.guessFor and now - ship.placeAt < 20 then
+        BoatNav.guessFor = ship.placeAt
+        BoatNav.guess = { x = pos.X + math.cos(ang) * 650, z = pos.Z + math.sin(ang) * 650, r = 700, at = now }
+    end
+    local g = BoatNav.guess
+    if g then
+        if #list > 0 or now - g.at > 150 then BoatNav.guess = nil else list[#list + 1] = g end
+    end
+    return list
+end
+
+-- Trả về hướng cần lái (đã né) và tình trạng: nil = không có gì phải né, "trong" = đang ở trong vùng, "vong" = đang vòng tránh
+function BoatNav.Storm(pos, ang, straight, dist)
+    if getgenv().DojoAvoidStorm == false then return straight end
+    local now = tick()
+    if BoatNav.stormAng and now - BoatNav.stormAt < 0.4 and BoatNav.stormOn then
+        if BoatNav.stormOn == "trong" then return BoatNav.stormAng, "trong" end
+        return straight + BoatNav.stormOff, "vong"
+    end
+    BoatNav.stormAt = now
+    local margin = math.clamp(tonumber(getgenv().DojoStormMargin) or 300, 100, 1500)
+    local zones = BoatNav.Zones(pos, ang)
+    local function wrap(a) return (a + math.pi) % (math.pi * 2) - math.pi end
+    local near, inside = {}, nil
+    for _, z in ipairs(zones) do
+        local dx, dz = z.x - pos.X, z.z - pos.Z
+        local d = math.sqrt(dx * dx + dz * dz)
+        if d < z.r + 60 then inside = inside or z end
+        if d < z.r + 6000 then near[#near + 1] = { dx = dx, dz = dz, d = d, r = z.r } end
+    end
+    local function say(kind, text)
+        if BoatNav.stormOn ~= kind then print("[BAO]", text) end
+        BoatNav.stormOn = kind
+        if now - (BoatNav.stormSaid or -99) > 3 then
+            BoatNav.stormSaid = now
+            SetDojoStatus(kind == "trong" and "⚡ Đang ở Rough Sea -> chạy ra khỏi vùng sét..." or "⚡ Rough Sea phía trước -> vòng tránh...")
+        end
+    end
+    if inside then
+        local best, cost = straight, math.huge
+        for i = 0, 35 do
+            local a = i / 36 * math.pi * 2
+            local ux, uz, len = math.cos(a), math.sin(a), 0
+            for _, z in ipairs(near) do
+                -- Quãng đường theo hướng a tới lúc ra khỏi vùng
+                local along, R = z.dx * ux + z.dz * uz, z.r + 120
+                local h = R * R - (z.d * z.d - along * along)
+                if h > 0 and along + math.sqrt(h) > 0 and (z.d < R or along > 0) then
+                    len = math.max(len, z.d < R and along + math.sqrt(h) or (along - math.sqrt(h) < 1500 and along + math.sqrt(h) or 0))
+                end
+            end
+            local c = len + math.abs(wrap(a - ang)) * 160 + math.abs(wrap(a - straight)) * 60
+            if BoatNav.stormOn == "trong" and BoatNav.stormAng then c = c + math.abs(wrap(a - BoatNav.stormAng)) * 120 end
+            if c < cost then best, cost = a, c end
+        end
+        say("trong", string.format("Dang o trong Rough Sea (ban kinh %d) -> chay ra", inside.r))
+        BoatNav.stormAng, BoatNav.stormOff = best, wrap(best - straight)
+        return best, "trong"
+    end
+    -- Hướng a có cắt vào vùng nào không
+    local function clear(a)
+        local ux, uz = math.cos(a), math.sin(a)
+        for _, z in ipairs(near) do
+            local along = z.dx * ux + z.dz * uz
+            local R = math.min(z.r + margin, math.max(z.d - 5, z.r + 40)) -- đang men sát mép: miễn không đi vào thêm
+            if along > 0 and along - z.r < dist and z.d * z.d - along * along < R * R then return false end
+        end
+        return true
+    end
+    if #near == 0 or clear(straight) then
+        if BoatNav.stormOn then print("[BAO]", "Da tranh xong Rough Sea") end
+        BoatNav.stormOn, BoatNav.stormSide, BoatNav.stormAng, BoatNav.stormOff = nil, nil, nil, nil
+        return straight
+    end
+    local best, cost = nil, math.huge
+    for i = 1, 68 do
+        local off = (i % 2 == 0 and 1 or -1) * math.ceil(i / 2) * math.rad(5)
+        if clear(straight + off) then
+            local c = math.abs(off) + math.abs(wrap(straight + off - ang)) * 0.2
+            -- Đang vòng bên nào thì giữ bên đó
+            if BoatNav.stormSide and (off > 0) ~= (BoatNav.stormSide > 0) then c = c + 1.2 end
+            if c < cost then best, cost = off, c end
+        end
+    end
+    if not best then return straight end
+    BoatNav.stormSide = BoatNav.stormSide or best
+    BoatNav.stormOff, BoatNav.stormAng = best, straight + best
+    say("vong", string.format("Thay Rough Sea cach %d studs -> vong %s %d do", near[1].d - near[1].r, best > 0 and "phai" or "trai", math.abs(math.deg(best))))
+    return straight + best, "vong"
+end
+
+-- Điểm cần tới nằm trong Rough Sea thì bỏ, đi điểm kế
+function BoatNav.StormAt(p)
+    if getgenv().DojoAvoidStorm == false then return false end
+    local ship = getgenv().DojoShip
+    for _, z in ipairs(type(ship) == "table" and ship.RoughZones and ship.RoughZones() or {}) do
+        if z.r <= 5000 and (z.x - p.X) ^ 2 + (z.z - p.Z) ^ 2 < (z.r + 400) ^ 2 then return true end
+    end
+    return false
+end
+
 function BoatDrive.StepInput(boat, seat)
     getgenv().__DojoSuppressWaterPadUntil = tick() + 2
     local hum = Humanoid()
@@ -11288,7 +11404,7 @@ function BoatDrive.StepInput(boat, seat)
     end
     local flat = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
     local reach = BoatNav.Rock(math.floor(target.X / BoatNav.cell + 0.5), math.floor(target.Z / BoatNav.cell + 0.5)) > 0 and 1300 or 400
-    if flat.Magnitude < reach then
+    if flat.Magnitude < reach or (flat.Magnitude < 4500 and not BoatDrive.goHome and not CombatState.FixRun and BoatNav.StormAt(target)) then
         SailPath.leg = (SailPath.leg % 4) + 1
         Reached10000mOrbit = true
         target = SailPath.Point(SailPath.leg)
@@ -11310,10 +11426,29 @@ function BoatDrive.StepInput(boat, seat)
         BoatNav.eyeFront = nil
     end
     local eye = now - (BoatNav.eyesAt or -9) < 1.5 and BoatNav.eyeFront or nil
-    local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, BoatNav.Far(pos, math.atan2(flat.Z, flat.X), flat.Magnitude))
+    local straight, storm = BoatNav.Far(pos, math.atan2(flat.Z, flat.X), flat.Magnitude), nil
+    if not (BoatNav.exitBoat == boat and BoatNav.exitIdx) then
+        local okStorm, a, kind = pcall(BoatNav.Storm, pos, ang, straight, flat.Magnitude)
+        if okStorm then
+            straight, storm = a, kind
+        elseif not BoatNav.stormErr then
+            BoatNav.stormErr = true
+            print("[BAO]", "loi: " .. tostring(a))
+        end
+        if storm ~= BoatNav.stormWas then BoatNav.stormWas, BoatNav.reactAng, BoatNav.stormPoint = storm, nil, nil end
+    end
+    local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, straight)
     local exitAng = BoatNav.Exit(boat, pos)
     local mode = exitAng and "exit" or BoatNav.Mode(pos, flat.Magnitude, reactLen)
-    local want = exitAng or mode == "plan" and BoatNav.Heading(boat, pos, target) or reactAng
+    local goal = target
+    if storm and mode == "plan" then
+        -- Tìm đường tránh đá trong lúc né bão: nhắm tới một điểm tạm theo hướng né
+        if not BoatNav.stormPoint or now - BoatNav.stormPointAt > 8 then
+            BoatNav.stormPoint, BoatNav.stormPointAt = Vector3.new(pos.X + math.cos(straight) * 1600, 0, pos.Z + math.sin(straight) * 1600), now
+        end
+        goal = BoatNav.stormPoint
+    end
+    local want = exitAng or mode == "plan" and BoatNav.Heading(boat, pos, goal) or reactAng
     -- Trong khe hẹp ở bến tây: đi chậm, xoay mũi xong mới tới
     local tight = mode == "exit" and SailPath.West() and BoatNav.exitBase ~= nil and (BoatNav.exitIdx or 9) <= 5
     local speed = 0
@@ -35362,6 +35497,13 @@ end
     for name, on in pairs({ AutoShipwright = true, DojoUpgradeSkills = true, DojoRepairBoat = true, DojoUseGalleon = false }) do
         if getgenv()[name] == nil then getgenv()[name] = on end
     end
+    -- BẢN TEST: bỏ hết phần sửa thuyền (học nghề, ván gỗ, Valor, nâng kỹ năng, gõ búa). Bật lại: getgenv().DojoBoatFix = true trước khi chạy script
+    if getgenv().DojoBoatFix ~= true then
+        getgenv().AutoShipwright, getgenv().DojoUpgradeSkills, getgenv().DojoRepairBoat = false, false, false
+        print("[THUYEN]", "Ban test: da tat phan sua thuyen")
+    else
+        getgenv().AutoShipwright, getgenv().DojoUpgradeSkills, getgenv().DojoRepairBoat = true, true, true
+    end
     local STATE_FILE, LOG_FILE = "kaitun_tho_thuyen_" .. tostring(LocalPlayer.UserId) .. ".json", "kaitun_tho_thuyen_log.txt"
     -- Nâng theo thứ tự này: Plank Scavenger (cấp nghề 5) lên III trước cho có nhiều ván, rồi Blueprint Specialist (cấp 12) lên III
     S.PLAN = {
@@ -37218,7 +37360,9 @@ end
     end
 
     -- Đang ở vùng có sét (Rough Sea) không
-    function S.Rough(at)
+    function S.RoughZones()
+        if tick() - (S.zonesAt or -9) < 0.7 then return S.zones end
+        local out = {}
         local wo = Workspace:FindFirstChild("_WorldOrigin")
         local locs = wo and wo:FindFirstChild("Locations")
         for _, p in ipairs(locs and locs:GetChildren() or {}) do
@@ -37226,8 +37370,16 @@ end
                 local mesh = p:FindFirstChildWhichIsA("SpecialMesh")
                 local wide = math.max(p.Size.X, p.Size.Z) * (mesh and math.max(mesh.Scale.X, mesh.Scale.Z, 1) or 1) / 2
                 if wide < 60 then wide = 1200 end
-                if Vector3.new(p.Position.X - at.X, 0, p.Position.Z - at.Z).Magnitude < wide + 100 then return true end
+                out[#out + 1] = { x = p.Position.X, z = p.Position.Z, r = wide }
             end
+        end
+        S.zones, S.zonesAt = out, tick()
+        return out
+    end
+
+    function S.Rough(at)
+        for _, z in ipairs(S.RoughZones()) do
+            if (z.x - at.X) ^ 2 + (z.z - at.Z) ^ 2 < (z.r + 100) ^ 2 then return true end
         end
         -- Vào vùng nào game báo tên vùng đó; quá 3 phút không báo lại thì coi như đã qua
         return S.place ~= nil and S.place:find("rough", 1, true) ~= nil and tick() - (S.placeAt or -999) < 180
