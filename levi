@@ -105,6 +105,8 @@ local CONFIG = {
         ["Gun"] = { "Z", "X" },
         ["Blox Fruit"] = { "Z", "X", "C", "V" },
     },
+    HighAttack = true,              -- Đánh cá: súng / trái đủ chỉ số thì đứng cao bắn M1 xuống, đỡ bị cắn
+    HighAttackHeight = 35,          -- Đứng cao hơn đầu cá bao nhiêu studs khi đánh từ trên cao
     UseSkills = false,              -- Đánh cá: false = chỉ đánh thường (M1), true = dùng cả chiêu
     LeviathanSkills = true,         -- Đánh Leviathan: true = dùng hết chiêu, false = chỉ M1
     WeaponCategory = "Melee",       -- Vũ khí đánh thường khi mọi chiêu đang hồi: "Melee" hoặc "Sword"
@@ -2680,7 +2682,8 @@ function Combat.AimAt(pos)
     if hrp and (pos - hrp.Position).Magnitude > 1 then
         pcall(function()
             local dir = (pos - hrp.Position).Unit
-            camera.CFrame = CFrame.lookAt(hrp.Position - dir * 14 + Vector3.new(0, 4, 0), pos)
+            local side = math.abs(dir.Y) > 0.75 and Vector3.new(7, 0, 0) or Vector3.new(0, 4, 0)
+            camera.CFrame = CFrame.lookAt(hrp.Position - dir * 14 + side, pos)
             local p, seen = camera:WorldToViewportPoint(pos)
             if seen then
                 x = math.clamp(p.X, view.X * 0.35, view.X * 0.65)
@@ -2891,17 +2894,35 @@ end
 -- ---------- ĐÁNH THƯỜNG LIÊN TỤC ----------
 -- Mỗi máy ăn một kiểu bấm khác nhau, nên thử từng kiểu rồi dùng kiểu gây nhiều máu nhất mỗi giây
 Combat.styles = {
-    { name = "nhanh", dmg = 0, time = 0 }, -- bấm liên tục mỗi khung hình
-    { name = "đều", dmg = 0, time = 0 },   -- bấm đúng nhịp đấm, phòng khi game nuốt đòn lúc bấm dồn
+    { name = "trái từ trên cao", tool = "Blox Fruit", stat = "Demon Fruit", high = true, dmg = 0, time = 0 },
+    { name = "súng từ trên cao", tool = "Gun", stat = "Gun", high = true, dmg = 0, time = 0 },
+    { name = "nhanh", dmg = 0, time = 0 }, -- đứng trên đầu, bấm liên tục mỗi khung hình
+    { name = "đều", dmg = 0, time = 0 },   -- đứng trên đầu, bấm đúng nhịp đấm, phòng khi game nuốt đòn lúc bấm dồn
 }
-Combat.style = Combat.styles[1]
+Combat.style = Combat.styles[3]
+
+-- Đánh từ trên cao chỉ đáng dùng khi có vũ khí tầm xa và chỉ số của nó đủ cao
+function Combat.StyleUsable(s)
+    if not s.high then return true end
+    if not CONFIG.HighAttack or not Combat.Tool(s.tool) then return false end
+    local ok, worth = pcall(function()
+        local stats = LocalPlayer.Data.Stats
+        local mine = (stats:FindFirstChild(s.stat) or stats[s.tool]).Level.Value
+        return mine >= 1000 and mine >= stats.Melee.Level.Value * 0.5
+    end)
+    return ok and worth == true
+end
 
 function Combat.PickStyle()
     local best, bestRate = nil, -1
     for _, s in ipairs(Combat.styles) do
-        if s.time < 5 then return s end -- kiểu nào cũng được thử ít nhất 5 giây
-        local rate = s.dmg / s.time
-        if rate > bestRate then best, bestRate = s, rate end
+        if Combat.StyleUsable(s) then
+            -- Kiểu nào cũng được thử 5 giây; đứng cao mà 3 giây không ăn máu nào thì bỏ
+            if (s.tried or 0) < ((s.high and s.dmg <= 0) and 3 or 5) then return s end
+            -- Đứng cao ít bị cắn, đỡ phải bay lên hồi máu, nên được cộng thêm điểm
+            local rate = s.dmg / math.max(s.time, 0.1) * (s.high and 1.5 or 1)
+            if rate > bestRate then best, bestRate = s, rate end
+        end
     end
     return best
 end
@@ -3214,13 +3235,14 @@ function Combat.Run(pick, opts)
             end
             at = at + v * math.clamp(dt * 0.5, 0.03, 0.08)
         end
-        local y = math.max((opts.close and Combat.HeadY(cur, root) or at.Y) + opts.heights[level], opts.minY)
+        local high = opts.close and Combat.style.high
+        local y = math.max((opts.close and Combat.HeadY(cur, root) or at.Y) + (high and CONFIG.HighAttackHeight or opts.heights[level]), opts.minY)
         if yieldTo then y = y + 60 end -- nhường: đứng chờ trên cao
         -- Còn xa thì bay trên cao, khỏi lướt qua mặt nước
         if flatDistance(at, hrp.Position) > 150 then y = math.max(y, TRAVEL_HEIGHT) end
         local want = Vector3.new(at.X + ring.X, y, at.Z + ring.Z)
         local near = (want - hrp.Position).Magnitude <= (opts.close and 60 or 25)
-        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close and level % 2 == 0)
+        Combat.StepTo(hrp, want, near and 1000 or CONFIG.PlayerMoveSpeed, dt, at, opts.close and not high and level % 2 == 0)
     end)
     Combat.conn = conn
 
@@ -3242,7 +3264,7 @@ function Combat.Run(pick, opts)
                 if not fighting then return nil end
                 local _, hrp = getCharacter()
                 local root = cur and Combat.Root(cur)
-                return hrp ~= nil and root ~= nil and not retreat and not shock and (root.Position - hrp.Position).Magnitude < 45
+                return hrp ~= nil and root ~= nil and not retreat and not shock and (root.Position - hrp.Position).Magnitude < (Combat.style.high and CONFIG.HighAttackHeight + 45 or 45)
                     and not yieldTo and not Combat.Foe(hrp.Position, 22)
             end, function()
                 local root = cur and Combat.Root(cur)
@@ -3337,7 +3359,7 @@ function Combat.Run(pick, opts)
                     if nowHp and (hp == nil or lost > 0.5) then
                         if lost > 0.5 then
                             Combat.lost += lost
-                            if opts.close then Combat.goodLevel = level end
+                            if opts.close and not Combat.style.high then Combat.goodLevel = level end
                         end
                         hitAt, levelAt, dry = tick(), tick(), 0
                     end
@@ -3346,12 +3368,14 @@ function Combat.Run(pick, opts)
                         local style, spent = Combat.style, math.min(tick() - measureAt, 0.5)
                         measureAt = tick()
                         -- Chỉ tính giờ khi đã áp sát, lúc đang bay tới thì không tính
-                        if r and (r.Position - hrp.Position).Magnitude < 45 then
+                        if r and (r.Position - hrp.Position).Magnitude < (style.high and CONFIG.HighAttackHeight + 45 or 45) then
                             style.time += spent
                             style.dmg += lost
                             style.turn = (style.turn or 0) + spent
+                            style.tried = (style.tried or 0) + spent
                             if style.turn >= 2.5 then
                                 style.turn = 0
+                                if style.time > 10 then style.time, style.dmg = style.time * 0.5, style.dmg * 0.5 end
                                 Combat.style = Combat.PickStyle()
                             end
                         end
@@ -3382,7 +3406,7 @@ function Combat.Run(pick, opts)
                         elseif opts.close then
                             -- Đòn đánh do vòng lặp riêng lo, ở đây chỉ giữ vũ khí và Haki
                             Combat.Buffs()
-                            Combat.Equip(Combat.altWeapon and Combat.Tool("Sword") or Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
+                            Combat.Equip(Combat.style.tool and Combat.Tool(Combat.style.tool) or Combat.altWeapon and Combat.Tool("Sword") or Combat.Tool(CONFIG.WeaponCategory) or Combat.Tool("Melee") or Combat.Tool("Sword"))
                             task.wait(0.1)
                         else
                             Combat.Act(function()
@@ -3482,7 +3506,7 @@ function SeaMobs.Clear(center)
         if current and target ~= current and not Combat.Alive(current) then killed += 1 end
         return target
     end, {
-        heights = CONFIG.UseSkills and { 12, 8, 18, 25 } or { 4, 2, 7, 0 }, -- M1: cao hơn đầu con quái chừng này studs
+        heights = CONFIG.UseSkills and (CONFIG.HighAttack and { CONFIG.HighAttackHeight + 8, 28, 18, 12 } or { 12, 8, 18, 25 }) or { 4, 2, 7, 0 }, -- M1: cao hơn đầu con quái chừng này studs
         close = not CONFIG.UseSkills,
         sea = true,
         minY = CONFIG.UseSkills and 10 or 4,
