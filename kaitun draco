@@ -8817,6 +8817,7 @@ local function ResetSailOrbitState()
     Reached10000mOrbit = false
     SailPath.leg = 1
     SailPath.studsPerMeter = 5.8
+    SailPath.lane, SailPath.fan, SailPath.side, SailPath.push, SailPath.sixN = nil, nil, nil, nil, nil
     BoatStallStrikes = 0
 end
 
@@ -10550,7 +10551,7 @@ end
 
 -- Cả tuyến xoay quanh Tiki một góc "turn" do BoatNav.PickRoute chọn (0 = đúng đường mặc định)
 function SailPath.Point(leg)
-    local p, t = SailPath.Base(leg), SailPath.turn or 0
+    local p, t = SailPath.Base(leg), (SailPath.turn or 0) + (SailPath.fan or 0)
     if t == 0 then return p end
     local o = getgenv().DojoBoatDealerPos.Position
     local dx, dz, c, s = p.X - o.X, p.Z - o.Z, math.cos(t), math.sin(t)
@@ -10560,7 +10561,7 @@ end
 function SailPath.Base(leg)
     local o = getgenv().DojoBoatDealerPos.Position
     local k = SailPath.studsPerMeter
-    local near = math.clamp(tonumber(getgenv().DojoSailStartMeters) or 8000, 1000, 12000) * k
+    local near = math.clamp(tonumber(getgenv().DojoSailStartMeters) or 8000, 1000, 12000) * k + (SailPath.push or 0)
     local far = near + math.clamp(tonumber(getgenv().DojoSailDepthMeters) or 2500, 300, 6000) * k
     local wide = math.clamp(tonumber(getgenv().DojoSailWidthMeters) or 5000, 500, 9000) * k
     if SailPath.capSea then
@@ -10569,6 +10570,7 @@ function SailPath.Base(leg)
         near, wide = far * 0.82, far * 0.4
     end
     if tonumber(getgenv().DojoSailSide) == -1 then wide = -wide end
+    if SailPath.side == -1 then wide = -wide end
     local out = (leg == 2 or leg == 3) and far or near
     local side = (leg == 2 or leg == 4) and wide or 0
     -- Mọi điểm đều phải nằm trong rìa biển
@@ -11420,6 +11422,7 @@ end
 -- chỉ đổi khi hướng khác thoáng hơn rõ rệt (khỏi lắc qua lắc lại). Tắt: getgenv().DojoAutoRoute = false
 function BoatNav.PickRoute(pos)
     if getgenv().DojoAutoRoute == false then SailPath.turn = nil return end
+    if (SailPath.fan or 0) ~= 0 then return end -- đã tách hướng theo nhóm
     local now = tick()
     if SailPath.leg ~= 1 or now - (BoatNav.pickAt or -9) < ((getgenv().DojoFps or 30) < 25 and 10 or 4) then return end
     local o = getgenv().DojoBoatDealerPos
@@ -11747,6 +11750,111 @@ function BoatNav.StormAt(p)
     return false
 end
 
+-- ====== RA TỚI BIỂN 6: MỖI ACC TRONG NHÓM LÁI MỘT HƯỚNG ======
+-- Ra khỏi Tiki vẫn đi chung một đường, la bàn báo biển 6 thì tách ra: 1 đi thẳng rồi vòng phải, 2 rẽ trái, 3 rẽ phải đi xa hơn, 4 rẽ trái đi xa hơn.
+-- Mỗi hướng là danh sách {xoay quanh Tiki thêm mấy độ, chạy về bên nào, bắt đầu từ chặng mấy}, chỗ đầu không hợp thì xét chỗ kế.
+-- Tắt: getgenv().DojoSeaFan = false
+SailPath.LANES = {
+    { { 0, 1 } },
+    { { 0, -1, 2 }, { 90, 1, 1 } },
+    { { 30, 1, 1 }, { -60, -1, 1 }, { 18, 1, 1 } },
+    { { -30, -1, 1 }, { 60, 1, 1 }, { -18, -1, 1 } },
+}
+
+-- Hàm của game tính một chỗ cách các đảo bao xa (số càng lớn, biển càng cấp cao). Không gọi được thì nil
+function SailPath.Danger(p)
+    if SailPath.dangerFn == nil then
+        SailPath.dangerFn = false
+        task.spawn(function()
+            pcall(function()
+                local m = ReplicatedStorage:FindFirstChild("DangerDistance")
+                local fn = m and require(m)
+                if type(fn) == "function" then SailPath.dangerFn = fn end
+            end)
+        end)
+    end
+    if not SailPath.dangerFn then return nil end
+    local ok, v = pcall(SailPath.dangerFn, CFrame.new(p.X, 10, p.Z))
+    return ok and tonumber(v) or nil
+end
+
+function SailPath.SetLane(lane)
+    local was = { SailPath.fan, SailPath.side, SailPath.push }
+    local best, bestBad = nil, math.huge
+    SailPath.push = nil
+    for _, c in ipairs(SailPath.LANES[lane] or SailPath.LANES[1]) do
+        SailPath.fan, SailPath.side = math.rad(c[1]), c[2]
+        local bad = 0
+        local o = getgenv().DojoBoatDealerPos.Position
+        for leg = 1, 4 do
+            local p = SailPath.Point(leg)
+            -- Chỗ đó phải còn là biển 6 (so với lúc vừa thấy la bàn báo biển 6) và không vòng về phía các đảo
+            local d = SailPath.sixFar and SailPath.Danger(p)
+            if d and d < SailPath.sixFar then bad = bad + 1 end
+            local heading = math.deg(math.atan2(o.X - p.X, p.Z - o.Z)) -- 0 = nam, 90 = tây, 180 = bắc
+            if heading < 0 or heading > 172 then bad = bad + 2 end
+        end
+        if bad < bestBad then best, bestBad = c, bad end
+        if bad == 0 then break end
+    end
+    SailPath.fan, SailPath.side, SailPath.push = was[1], was[2], was[3]
+    local changed = SailPath.lane ~= nil or lane ~= 1
+    SailPath.lane = lane
+    SailPath.fan, SailPath.side, SailPath.push, SailPath.laneAt, SailPath.lowN = math.rad(best[1]), best[2], nil, tick(), 0
+    if best[3] then
+        SailPath.leg = best[3]
+    elseif changed then
+        SailPath.leg = 1
+    end
+    Reached10000mOrbit = true
+    BoatNav.farOff, BoatNav.farAt = nil, nil
+    print("[THUYEN]", string.format("Bien 6: minh lai huong %d (xoay %d do, ben %s)", lane, best[1], best[2] > 0 and "phai" or "trai"))
+end
+
+-- Gọi liên tục lúc lái đi tìm đảo
+function SailPath.Fan(pos)
+    if getgenv().DojoSeaFan == false or CombatState.Cruise ~= true or SailPath.capSea or SailPath.Straight() or CombatState.FixRun or BoatDrive.goHome then return end
+    if tick() - (SailPath.fanAt or -9) < 1 then return end
+    SailPath.fanAt = tick()
+    local meet = getgenv().DojoMeet
+    if type(meet) ~= "table" or not meet.Isle or not meet.Isle.On() then return end
+    local o, sea = getgenv().DojoBoatDealerPos.Position, SailPath.Sea()
+    local out = math.sqrt((pos.X - o.X) ^ 2 + (pos.Z - o.Z) ^ 2)
+    if not SailPath.lane then
+        SailPath.Danger(pos) -- nạp sẵn hàm của game từ lúc còn ở xa
+        if sea == 6 and out > 12000 then
+            SailPath.sixN = (SailPath.sixN or 0) + 1
+            if SailPath.sixN == 1 then SailPath.sixFar = SailPath.Danger(pos) end
+        else
+            SailPath.sixN = 0
+        end
+        if SailPath.sixN < 3 and SailPath.leg == 1 and out < 31000 then return end
+    end
+    local lane = meet.Isle.Claim("lane", #SailPath.LANES)
+    if lane ~= SailPath.lane then
+        SailPath.SetLane(lane)
+        return
+    end
+    -- Hướng này mà la bàn tụt xuống dưới biển 6 một lúc: ra xa bờ thêm, vẫn thế thì bớt góc rẽ
+    if sea and sea < 6 and out > 20000 and tick() - SailPath.laneAt > 25 then
+        SailPath.lowN = SailPath.lowN + 1
+        if SailPath.lowN >= 10 then
+            SailPath.lowN, SailPath.laneAt = 0, tick()
+            if (SailPath.push or 0) < 5000 then
+                SailPath.push = (SailPath.push or 0) + 2500
+            elseif SailPath.fan ~= 0 then
+                SailPath.fan, SailPath.push = SailPath.fan * 0.5, nil
+            else
+                SailPath.leg = SailPath.leg % 4 + 1
+            end
+            BoatNav.farOff, BoatNav.farAt = nil, nil
+            print("[THUYEN]", string.format("Huong %d dang la bien %d -> ra xa them %d studs, xoay %d do", lane, sea, SailPath.push or 0, math.deg(SailPath.fan)))
+        end
+    else
+        SailPath.lowN = 0
+    end
+end
+
 function BoatDrive.StepInput(boat, seat)
     getgenv().__DojoSuppressWaterPadUntil = tick() + 2
     local hum = Humanoid()
@@ -11760,6 +11868,7 @@ function BoatDrive.StepInput(boat, seat)
     CombatState.sailAt = tick()
     getgenv().__DojoSailAt = CombatState.sailAt
     if not BoatDrive.goHome and not CombatState.FixRun then pcall(BoatNav.PickRoute, pos) end
+    pcall(SailPath.Fan, pos)
     local target = SailPath.Point(SailPath.leg)
     -- Lỡ ra quá xa (né đá, sóng đẩy): quay đầu về phía Tiki cho tới khi an toàn
     local home, lim = getgenv().DojoBoatDealerPos, SailPath.Max()
@@ -13114,7 +13223,7 @@ local function RunGreenBeltSea6(belt, displayBelt)
 end
 
 -- ============================================================================
--- GỌI CÁC ACC VÀO CHUNG MỘT SERVER ĐỂ TRADE (ĐAI CAM), DROP FRUIT (ĐAI XANH DƯƠNG) VÀ LÀM ĐẢO TIỀN SỬ
+-- GỌI CÁC ACC VÀO CHUNG MỘT SERVER ĐỂ TRADE (ĐAI CAM), DROP FRUIT (ĐAI XANH DƯƠNG) VÀ TÌM / LÀM ĐẢO TIỀN SỬ
 -- Cùng kiểu gửi / nhận với server nhóm của script Sanguine (POST /sync), khác Group nên hai script không lẫn nhau.
 -- Đổi cài đặt trước khi chạy script, ví dụ:  getgenv().DojoTeam = { Url = "https://...", Group = "nhom1" }
 -- ============================================================================
@@ -13131,6 +13240,8 @@ end
         Island = true,      -- acc nào ra đảo tiền sử thì gọi các acc khác đang cần đảo tới
         IslandMax = 4,      -- tối đa bao nhiêu acc trên một đảo (tính cả acc tìm ra đảo)
         IslandWait = 480,   -- chờ acc khác tối đa bao nhiêu giây rồi kích hoạt với số acc đang có
+        Squad = true,       -- các acc cần đảo tự gom thành nhiều nhóm IslandMax acc, mỗi nhóm một server
+        SquadPeople = 6,    -- server hẹn nhóm có nhiều nhất bao nhiêu người lạ (6 = ít hơn 7 người)
     }) do
         if cfg[k] == nil then cfg[k] = v end
     end
@@ -13351,7 +13462,7 @@ end
     end
 
     -- ---------- SANG SERVER CỦA NHÓM ----------
-    function Meet.Join(job)
+    function Meet.Join(job, mode)
         local hop = getgenv().DojoHopState
         if type(hop) ~= "table" or type(hop.Go) ~= "function" or hop.busyAt or getgenv().ManualJoiningJobId == true then return end
         Meet.joining, Meet.joiningAt = job, Meet.Now()
@@ -13360,7 +13471,7 @@ end
         print("[NHOM]", "Vao server cua nhom " .. string.sub(job, 1, 8))
         if Meet.beforeJoin then pcall(Meet.beforeJoin) end
         pcall(K4CancelMoveTween)
-        pcall(function() writefile(Meet.file, tostring(Meet.task) .. "|" .. job .. "|" .. os.time()) end)
+        pcall(function() writefile(Meet.file, (mode or tostring(Meet.task)) .. "|" .. job .. "|" .. os.time() .. (mode and "|" .. tostring(Meet.since) or "")) end)
         hop.busyAt = tick()
         local ok, why = pcall(hop.Go, job)
         hop.busyAt = nil
@@ -13596,11 +13707,14 @@ end
         if cfg.Island ~= false then Meet.Want("island") end
     end
     function Isle.End()
+        Isle.stage, Isle.next, Isle.keepUntil = nil, nil, nil
         if Meet.task == "island" then Meet.Want(nil) end
     end
     function Isle.Leave()
         local was = Isle.mine or Isle.landed or Isle.hold or Isle.bag
         Isle.mine, Isle.crew, Isle.landed, Isle.base, Isle.near, Isle.bag, Isle.hold, Isle.askedAt, Isle.lostAt, Isle.role = nil, {}, nil, nil, nil, nil, nil, nil, nil, nil
+        Isle.seat, Isle.seats, Isle.helping, Isle.roleAt, Isle.swapAt = nil, nil, nil, nil, nil
+        if Isle.stage == "sea" then Isle.stage = "go" end
         if was and Meet.task == "island" then task.spawn(function() pcall(Meet.Push) end) end
     end
 
@@ -13608,6 +13722,11 @@ end
     function Isle.Fill(ty)
         ty.isle, ty.near, ty.dist, ty.stage, ty.bag, ty.role = Isle.mine, Isle.near, Isle.dist, Isle.stage, Isle.bag, Isle.role
         ty.hold = Isle.hold and true or nil
+        if Isle.stage ~= "sea" then Isle.lane = nil end
+        if Isle.stage ~= "mag" then Isle.zone, Isle.fire = nil, nil end
+        local f = Isle.fire
+        ty.find, ty.zone, ty.lane, ty.tired = Isle.find, Isle.zone, Isle.lane, Isle.Trips() >= 5 or nil
+        ty.fire = f and { s = f.s, b = f.b, at = f.at, up = f.up, rest = f.rest } or nil
         if Isle.mine then
             ty.call = {}
             for id in pairs(Isle.crew) do ty.call[#ty.call + 1] = id end
@@ -13752,16 +13871,19 @@ end
         if n >= cfg.IslandMax - 1 or tick() - Isle.from > 150 then return end
 
         -- Gọi thêm cho đủ: ai đang ở server này trước, rồi tới acc đang cày nam châm, cuối cùng mới tới acc đang lái đi tìm
-        local free, pool = (tonumber(Players.MaxPlayers) or 12) - #Players:GetPlayers() - coming, {}
+        local free, pool, crowd = (tonumber(Players.MaxPlayers) or 12) - #Players:GetPlayers() - coming, {}, {}
+        for _, rec in pairs(Meet.Records) do
+            if live(rec) then crowd[rec.job] = (crowd[rec.job] or 0) + 1 end
+        end
         for id, rec in pairs(Meet.Records) do
             local ty = rec.ty
             if id ~= Meet.me and not Isle.crew[id] and not taken[id] and tick() - (Isle.skip[id] or -999) > 120 and live(rec)
                 and not ty.isle and not ty.hold and not ty.blocked and ty.joining == nil then
-                pool[#pool + 1] = { id = id, near = ty.near and 0 or 1, same = rec.job == Meet.job and 0 or 1, sea = ty.stage == "sea" and 1 or 0, since = tonumber(ty.since) or 0, name = ty.name }
+                pool[#pool + 1] = { id = id, near = ty.near and 0 or 1, same = rec.job == Meet.job and 0 or 1, full = rec.job ~= Meet.job and crowd[rec.job] >= cfg.IslandMax and 1 or 0, sea = ty.stage == "sea" and 1 or 0, since = tonumber(ty.since) or 0, name = ty.name }
             end
         end
         table.sort(pool, function(a, b)
-            for _, key in ipairs({ "near", "same", "sea", "since" }) do
+            for _, key in ipairs({ "near", "same", "full", "sea", "since" }) do
                 if a[key] ~= b[key] then return a[key] < b[key] end
             end
             return a.id < b.id
@@ -13795,17 +13917,21 @@ end
         end
     end
 
-    -- Các acc cùng nhóm đang ở trên đảo với mình
+    -- Các acc cùng nhóm đang còn sống trên đảo với mình
     function Isle.Mates()
         if tick() - (Isle.matesAt or -9) < 0.2 then return Isle.mates end
         local out = {}
         if Meet.task == "island" and Isle.landed then
+            local lost = tick() - Meet.okAt > 15 -- mất server nhóm giữa sự kiện: nhìn nhân vật còn trên đảo mà tính tiếp
             for id, rec in pairs(Meet.Records) do
                 local ty = rec.ty
-                if id ~= Meet.me and type(ty) == "table" and ty.task == "island" and ty.near and rec.job == Meet.job and Meet.Now() - rec.t <= 40 then
+                if id ~= Meet.me and type(ty) == "table" and ty.task == "island" and ty.near and rec.job == Meet.job and (lost or Meet.Now() - rec.t <= 40) then
                     local p = Players:GetPlayerByUserId(tonumber(id) or 0)
                     local r = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-                    if r then out[#out + 1] = { id = id, pos = r.Position, bag = ty.bag, role = ty.role } end
+                    local h = r and p.Character:FindFirstChildOfClass("Humanoid")
+                    if r and h and h.Health > 0 and (not Isle.base or flat(r.Position, Isle.base) < 1200) then
+                        out[#out + 1] = { id = id, pos = r.Position, bag = ty.bag, role = ty.role }
+                    end
                 end
             end
         end
@@ -13813,15 +13939,100 @@ end
         return out
     end
 
-    -- Chia việc theo thứ tự số acc: 1 giữ Đầu Lâu, 2 vá lỗ, 3 giữ Đầu Lâu, 4 vá lỗ. Một mình thì không chia
+    -- CHIA VIỆC SAU KHI KÍCH HOẠT: "va" = chỉ vá lỗ, "giu" = chỉ đánh Golem giữ Đầu Lâu.
+    -- 4 acc: 2 vá, 2 đánh. 3 acc: 1 vá, 2 đánh. 2 acc: mỗi acc một việc. Một mình thì làm cả hai (nil).
+    -- Nhận việc rồi thì giữ tới cuối. Có acc chết / rời đảo thì acc có số lớn nhất bên đang dư chuyển sang bên thiếu.
+    Isle.SEALERS = { 0, 1, 1, 2 }
     function Isle.Role()
-        local ids = { Meet.me }
-        for _, m in ipairs(Isle.Mates()) do ids[#ids + 1] = m.id end
-        if #ids < 2 then Isle.role = nil return nil end
-        table.sort(ids)
-        Isle.role = table.find(ids, Meet.me) % 2 == 1 and "giu" or "va"
-        print("[NHOM]", string.format("Tren dao co %d acc, minh lo: %s", #ids, Isle.role == "giu" and "giu Dau Lau, danh Golem" or "va lo phun"))
+        if tick() - (Isle.roleAt or -9) < 1 then return Isle.role end
+        Isle.roleAt = tick()
+        local all, was = { { id = Meet.me, role = Isle.role } }, Isle.role
+        for _, m in ipairs(Isle.Mates()) do all[#all + 1] = { id = m.id, role = m.role } end
+        if #all < 2 then
+            -- Mấy acc kia vừa khuất thì chờ 3 giây cho chắc rồi mới coi như còn một mình
+            Isle.swapAt = Isle.swapAt or tick()
+            if was and tick() - Isle.swapAt < 3 then return was end
+            Isle.role, Isle.seat, Isle.seats, Isle.helping, Isle.swapAt = nil, nil, nil, nil, nil
+            if was then print("[NHOM]", "Tren dao chi con minh -> lam ca hai viec") end
+            return nil
+        end
+        table.sort(all, function(a, b) return a.id < b.id end)
+        local seal = Isle.SEALERS[math.min(#all, #Isle.SEALERS)]
+        local need, have, free = { va = seal, giu = #all - seal }, { va = {}, giu = {} }, {}
+        for _, a in ipairs(all) do
+            table.insert(have[a.role] or free, a.id)
+        end
+        for _, id in ipairs(free) do
+            local side = need.giu - #have.giu >= need.va - #have.va and "giu" or "va"
+            table.insert(have[side], id)
+            if id == Meet.me then Isle.role = side end
+        end
+        local mine = Isle.role
+        local other = mine == "va" and "giu" or "va"
+        table.sort(have[mine])
+        local seat = table.find(have[mine], Meet.me)
+        if seat > need[mine] then
+            Isle.swapAt = Isle.swapAt or tick()
+            if tick() - Isle.swapAt >= 3 then
+                Isle.role, Isle.swapAt, Isle.helping = other, nil, nil
+                table.remove(have[mine], seat)
+                table.insert(have[other], Meet.me)
+                table.sort(have[other])
+                seat = table.find(have[other], Meet.me)
+            end
+        else
+            Isle.swapAt = nil
+        end
+        Isle.seat, Isle.seats, Isle.guards = seat, #have[Isle.role], #have.giu
+        if Isle.role ~= was then
+            print("[NHOM]", string.format("Tren dao co %d acc, minh lo: %s", #all, Isle.role == "giu" and "danh Golem" or "va lo phun"))
+            task.spawn(function() pcall(Meet.Push) end)
+        end
         return Isle.role
+    end
+
+    -- Việc phải làm ngay lúc này. Mỗi bên chỉ cho MỘT acc qua phụ, và chỉ khi sắp hỏng đảo:
+    -- áp suất từ 90% thì một acc đánh Golem lên vá tới khi dưới 70%; Đầu Lâu còn 40% máu mà áp suất dưới 50% thì một acc vá lỗ xuống đánh Golem
+    function Isle.Duty(pressure, relicHp, attacked, golemAlive)
+        local role = Isle.Role()
+        if not role then return nil end
+        local last = Isle.seat == Isle.seats
+        if role == "va" then
+            if Isle.helping then
+                if pressure >= 70 or not golemAlive then Isle.helping = nil end
+            elseif last and relicHp <= 40 and attacked and golemAlive and pressure < 50 then
+                Isle.helping = true
+            end
+        elseif Isle.helping then
+            if pressure < 70 then Isle.helping = nil end
+        elseif last and pressure >= 90 then
+            Isle.helping = true
+        end
+        if Isle.helping then return role == "va" and "giu" or "va" end
+        return role
+    end
+    function Isle.JobTag(note)
+        local role = Isle.role
+        if not role then return "" end
+        note = Isle.helping and "đang phụ bên kia" or note
+        return (role == "va" and "[Vá lỗ" or "[Đánh Golem") .. (note and ": " .. note .. "] " or "] ")
+    end
+
+    -- Hai acc vá lỗ chia đôi ngọn núi theo đường nối miệng núi với Đầu Lâu. Trả về: lỗ này nằm bên của acc kia
+    function Isle.Across(at, center)
+        if Isle.role ~= "va" or (Isle.seats or 1) < 2 or not Isle.base or not center then return false end
+        local side = (Isle.base.x - center.X) * (at.Z - center.Z) - (Isle.base.z - center.Z) * (at.X - center.X)
+        return (side >= 0) ~= (Isle.seat == 1)
+    end
+    -- Acc đánh Golem kia đang đánh con này rồi: còn con khác thì mình đánh con khác
+    function Isle.Fought(at, me)
+        if not Isle.role or not Isle.landed then return false end
+        local d = (at - me).Magnitude
+        for _, m in ipairs(Isle.Mates()) do
+            local dm = (at - m.pos).Magnitude
+            if m.role == "giu" and dm < 45 and (dm < d - 8 or (math.abs(dm - d) <= 8 and m.id < Meet.me)) then return true end
+        end
+        return false
     end
 
     -- Lỗ này đã có acc khác đứng vá chưa
@@ -13882,6 +14093,394 @@ end
         K4CancelMoveTween()
     end
 
+    -- ---------- GOM NHÓM TRƯỚC KHI TÌM ĐẢO ----------
+    -- Các acc đang cần đảo tự chia thành nhiều nhóm, mỗi nhóm IslandMax acc ở chung một server: acc đầu nhóm tìm server có ít hơn 7 người,
+    -- các acc còn lại vào theo job id. Acc đang lái ngoài khơi thì ở yên, acc khác vào server của nó. Tắt: getgenv().DojoTeam = { Squad = false }
+    Isle.STAGE = { mag = true, go = true, sea = true } -- mag = cày nam châm, go = sắp mua thuyền, sea = đang lái
+
+    function Isle.Grouping() return cfg.Squad ~= false and Isle.On() end
+
+    -- Vừa bắt đầu tìm đảo: chờ nối được server nhóm (tối đa vài giây) rồi hãy làm, khỏi hai acc giành một bãi hoặc tự ra khơi một mình
+    function Isle.Connect(limit)
+        if cfg.Enabled == false or cfg.Island == false then return end
+        local by = tick() + limit
+        while (Meet.task ~= "island" or tick() - Meet.okAt > 60) and tick() < by do task.wait(0.2) end
+    end
+
+    -- Các acc cùng nhóm đang ở server này (không tính mình)
+    function Isle.Team()
+        if Isle.team and tick() - Isle.teamAt < 0.5 then return Isle.team end
+        local out = {}
+        if Isle.On() then
+            for id, rec in pairs(Meet.Records) do
+                if id ~= Meet.me and rec.job == Meet.job and live(rec) and rec.ty.joining == nil and rec.ty.find == nil
+                    and (rec.ty.early or (rec.ty.stage and Isle.STAGE[rec.ty.stage])) then out[#out + 1] = rec end
+            end
+            table.sort(out, function(a, b) return a.id < b.id end)
+        end
+        Isle.team, Isle.teamAt = out, tick()
+        return out
+    end
+
+    local function tell() task.spawn(function() pcall(Meet.Push) end) end
+
+    -- Mỗi acc trong server giữ một số riêng (zone = bãi quái, lane = hướng lái). Trùng số thì acc có id nhỏ hơn được giữ
+    function Isle.Claim(key, most)
+        local mine, team, owner = Isle[key], Isle.Team(), {}
+        local function bad(k) return key == "zone" and Isle.bad ~= nil and Isle.bad[k] ~= nil and tick() - Isle.bad[k] < 600 end
+        if mine and bad(mine) then mine = nil end
+        for _, rec in ipairs(team) do
+            local k = tonumber(rec.ty[key])
+            if k and (not owner[k] or rec.id < owner[k]) then owner[k] = rec.id end
+        end
+        if mine and (not owner[mine] or Meet.me < owner[mine]) then return mine end
+        -- Mấy acc cùng phải chọn một lúc: mỗi acc lấy một chỗ trống theo thứ tự id, khỏi giẫm nhau lần nữa
+        local rank, empty = 0, {}
+        for _, rec in ipairs(team) do
+            local ty = rec.ty
+            local k, f = tonumber(ty[key]), type(ty.fire) == "table" and ty.fire or {}
+            local wants = k and owner[k] ~= rec.id
+                or not k and (key == "lane" and ty.stage == "sea" or key == "zone" and (ty.early or ty.stage == "mag") and not f.at and (tonumber(f.s) or 0) < 10)
+            if wants and rec.id < Meet.me then rank = rank + 1 end
+        end
+        local use = {}
+        for k = 1, most do
+            if not bad(k) then
+                use[#use + 1] = k
+                if not owner[k] then empty[#empty + 1] = k end
+            end
+        end
+        if not use[1] then -- bãi nào cũng từng trống: thử lại từ đầu
+            Isle.bad = nil
+            for k = 1, most do use[k] = k end
+        end
+        local pick = empty[1] and empty[rank % #empty + 1] or mine or use[#team % #use + 1] -- nhiều acc hơn số chỗ thì chung với acc khác
+        if pick ~= mine then
+            Isle[key] = pick
+            tell()
+        end
+        return pick
+    end
+
+    -- Tới bãi được chia mà mãi không thấy con quái nào: 10 phút tới đừng chọn bãi đó nữa
+    function Isle.Skip(zone)
+        Isle.bad = Isle.bad or {}
+        Isle.bad[zone] = tick()
+        Isle.zone = nil
+        tell()
+    end
+
+    -- BLAZE EMBER: TỪNG ACC MỘT. Cả server chỉ có vài con Venomous Assailant / Hydra Enforcer nên mỗi lúc một acc cày.
+    -- s, b: số Scrap Metal, Blaze Ember mình đang có. Trả về: tới lượt mình chưa, acc đang giữ lượt (hoặc sắp nhận)
+    Isle.TURN = 240 -- giữ lượt mà từng này giây không nhặt thêm được viên nào thì nhường
+    function Isle.Turn(s, b)
+        local f, now = Isle.fire, Meet.Now()
+        if not f then
+            f = { up = now }
+            Isle.fire = f
+        end
+        if b > (f.b or -1) then f.up = now end
+        f.s, f.b = s, b
+        local holder, first, other = nil, nil, nil
+        local function ahead(o, id)
+            local a, z = (tonumber(o.s) or 0) >= 10, (f.s or 0) >= 10
+            if a ~= z then return a end
+            local x, y = tonumber(o.b) or 0, f.b or 0
+            if x ~= y then return x > y end
+            return id < Meet.me
+        end
+        for _, rec in ipairs(Isle.Team()) do
+            local o = rec.ty.fire
+            if rec.ty.stage == "mag" and type(o) == "table" and (tonumber(o.b) or 0) < 15 then
+                local at = tonumber(o.at)
+                other = other or rec
+                if at then
+                    if now - (tonumber(o.up) or at) < Isle.TURN + 15 and (not holder or at < holder.ty.fire.at or (at == holder.ty.fire.at and rec.id < holder.id)) then holder = rec end
+                elseif now >= (tonumber(o.rest) or 0) and ahead(o, rec.id) then
+                    first = first or rec
+                end
+            end
+        end
+        if f.at then
+            if now - math.max(f.up, f.at) >= Isle.TURN and #Isle.Team() > 0 then
+                print("[NHOM]", "Giu luot cay Blaze Ember lau ma khong duoc vien nao -> nhuong acc khac")
+                f.at, f.rest, f.up = nil, now + 90, now
+                tell()
+                return false, holder or first
+            end
+            if not holder or f.at < holder.ty.fire.at or (f.at == holder.ty.fire.at and Meet.me < holder.id) then return true end
+            f.at = nil -- hai acc cùng nhận một lúc: acc nhận sau nhường
+            tell()
+        end
+        if holder then
+            f.free = nil
+            return false, holder
+        end
+        -- Chưa ai giữ lượt: acc đã đủ Scrap Metal trước, rồi acc có nhiều Ember hơn, rồi id nhỏ hơn. Acc đứng đầu 20 giây không nhận thì mình nhận
+        f.free = f.free or now
+        if now - f.free < 20 and (first or (now < (f.rest or 0) and other)) then return false, first or other end
+        f.at, f.up, f.rest, f.free = now, now, nil, nil
+        if #Isle.Team() > 0 then print("[NHOM]", string.format("Toi luot minh cay Blaze Ember (dang co %d/15)", b)) end
+        tell()
+        return true
+    end
+    function Isle.EndTurn()
+        local f = Isle.fire
+        if f and f.at then
+            f.at = nil
+            tell()
+        end
+    end
+
+    -- Chia nhóm. Mọi acc tính cùng một cách trên cùng dữ liệu nên ra cùng kết quả.
+    -- Trả về: "stay" ở yên | "join", job | "lead" mình đầu nhóm, đi tìm server | "wait" chờ acc đầu nhóm ; kèm nhóm của mình
+    function Isle.Plan()
+        local now, size, groups, list = Meet.Now(), cfg.IslandMax, {}, {}
+        for id, rec in pairs(Meet.Records) do
+            local ty = rec.ty
+            if type(ty) == "table" and ty.task == "island" and ty.place == Meet.place then
+                local going = ty.joining ~= nil and now - (tonumber(ty.joiningAt) or 0) <= Meet.JOIN_WINDOW
+                local find = not going and ty.find ~= nil and now - (tonumber(ty.find) or 0) <= Meet.JOIN_WINDOW
+                if going or find or (now - rec.t <= Meet.FRESH and (ty.early or (ty.stage and Isle.STAGE[ty.stage]))) then
+                    local key = going and ty.joining or find and "?" .. id or rec.job
+                    local g = groups[key]
+                    if not g then
+                        g = { key = key, job = not find and key or nil, find = find or nil, list = {}, here = 0, t = -1, ids = {}, cap = 12 }
+                        groups[key] = g
+                        list[#list + 1] = g
+                    end
+                    local here = not going and not find
+                    local anchor = here and (ty.stage == "sea" or ty.near == true or ty.hold == true or type(ty.isle) == "table")
+                    g.list[#g.list + 1] = {
+                        id = id, since = tonumber(ty.since) or 0, name = ty.name, here = here, anchor = anchor,
+                        free = here and not anchor and not ty.early and not ty.blocked and not ty.tired,
+                    }
+                    if here then
+                        g.here = g.here + 1
+                        if rec.t > g.t then g.t, g.ids, g.cap = rec.t, rec.ids or {}, tonumber(rec.cap) or 12 end
+                    end
+                end
+            end
+        end
+        local function first(a, b)
+            if a.anchor ~= b.anchor then return a.anchor == true end
+            if a.since ~= b.since then return a.since < b.since end
+            return a.id < b.id
+        end
+        -- Đông hơn IslandMax acc trong một server: phần dư thành nhóm khác, phải sang server khác
+        local i = 1
+        while i <= #list do
+            local g = list[i]
+            table.sort(g.list, first)
+            local over = nil
+            for k = #g.list, 1, -1 do
+                if #g.list <= size then break end
+                if g.list[k].free then
+                    over = over or { key = g.key .. "+", job = g.job, extra = true, list = {}, here = 0, ids = g.ids, cap = g.cap }
+                    over.list[#over.list + 1] = table.remove(g.list, k)
+                    over.here, g.here = over.here + 1, g.here - 1
+                end
+            end
+            if over then list[#list + 1] = over end
+            i = i + 1
+        end
+        local home = nil
+        for _, g in ipairs(list) do
+            local inside, ours = {}, 0
+            for _, p in ipairs(g.ids) do inside[tostring(p)] = true end
+            g.whole = true -- cả nhóm đều rảnh để dời đi
+            for _, m in ipairs(g.list) do
+                if inside[m.id] then ours = ours + 1 end
+                g.anchor = g.anchor or m.anchor
+                if not m.free then g.whole = false end
+                if m.id == Meet.me then home = g end
+                if m.free and not g.host then g.host = m.id end
+            end
+            g.n = #g.list
+            g.room = g.cap - #g.ids - (g.n - ours) -- chừa chỗ cho acc đang vào
+            g.guests = #g.ids - ours
+            g.since, g.first = g.list[1].since, g.list[1].id
+            -- Server dùng được: dưới 7 người lạ, hoặc đã có / sắp có 2 acc trở lên mà còn đủ chỗ, hoặc có acc đang ở ngoài khơi (không dời được)
+            g.good = not g.extra and (g.find or (g.here > 0 and g.room > 0 and (g.guests <= cfg.SquadPeople or g.anchor or (g.n >= 2 and g.room >= size - g.n)))) or false
+        end
+        table.sort(list, function(a, b)
+            if a.good ~= b.good then return a.good == true end
+            if a.n ~= b.n then return a.n > b.n end
+            if a.anchor ~= b.anchor then return a.anchor == true end
+            if a.since ~= b.since then return a.since < b.since end
+            if a.first ~= b.first then return a.first < b.first end
+            return a.key < b.key
+        end)
+        -- Lấp đầy từ nhóm đứng trước, lấy nhóm đứng sau cùng. Chỉ gộp nguyên nhóm, không xé nhóm đang đi chung
+        local to = {}
+        for k, g in ipairs(list) do
+            if g.n > 0 and g.n < size and (g.good or (not g.anchor and g.host)) then
+                for j = #list, k + 1, -1 do
+                    local d = list[j]
+                    if d.n > 0 and d.whole and g.n + d.n <= size and (not g.good or d.n <= g.room) then
+                        for _, m in ipairs(d.list) do to[m.id] = g end
+                        g.n, g.room = g.n + d.n, g.room - d.n
+                        g.more = true -- có acc ở server khác cần vào
+                        d.n, d.list = 0, {}
+                    end
+                end
+            end
+        end
+        local g = to[Meet.me]
+        if g then
+            if g.good and g.job and g.here > 0 then return "join", g.job, g end
+            return "wait", nil, g
+        end
+        if home and not home.good and not home.anchor and (home.more or (home.extra and home.n >= 2)) then
+            -- Cả nhóm cần server mới: acc đầu nhóm đi tìm
+            for _, m in ipairs(home.list) do
+                if m.free then return m.id == Meet.me and "lead" or "wait", nil, home end
+            end
+        end
+        return "stay", nil, home
+    end
+
+    -- Mỗi 15 phút đổi server theo nhóm tối đa 5 lần, lỡ có gì trục trặc cũng không nhảy mãi
+    function Isle.Trips(add)
+        local file, keep = "kaitun_nhom_doi_" .. Meet.me .. ".txt", {}
+        if not Isle.trips then
+            Isle.trips = {}
+            pcall(function()
+                for at in string.gmatch(readfile(file), "%d+") do table.insert(Isle.trips, tonumber(at)) end
+            end)
+        end
+        for _, at in ipairs(Isle.trips) do
+            if os.time() - at < 900 then keep[#keep + 1] = at end
+        end
+        if add then
+            keep[#keep + 1] = os.time()
+            pcall(function() writefile(file, table.concat(keep, "\n")) end)
+        end
+        Isle.trips = keep
+        return #keep
+    end
+
+    -- Lúc này bỏ việc đang làm để đổi server được không
+    function Isle.MayGo()
+        local hum, hop = Humanoid(), getgenv().DojoHopState
+        return not Isle.mine and not Isle.landed and not Isle.hold and activeSailBoat == nil and Isle.Host() == nil
+            and hum ~= nil and hum.Health > 0 and tick() >= Meet.blockedUntil and tick() >= (Isle.keepUntil or 0)
+            and type(hop) == "table" and type(hop.Go) == "function" and not hop.busyAt and getgenv().ManualJoiningJobId ~= true and Isle.Trips() < 5
+    end
+
+    -- Đầu nhóm: tìm server có ít hơn 7 người rồi vào, các acc còn lại sẽ vào theo
+    function Isle.Lead()
+        local hop, most = getgenv().DojoHopState, cfg.SquadPeople
+        local label = string.format("Tìm server dưới %d người cho nhóm đảo tiền sử", most + 1)
+        Isle.find = Meet.Now()
+        Isle.Trips(true)
+        Meet.Push()
+        print("[NHOM]", string.format("Minh dau nhom -> tim server duoi %d nguoi, cac acc khac vao sau", most + 1))
+        pcall(function() writefile(Meet.file, "squad|any|" .. os.time() .. "|" .. tostring(Meet.since)) end)
+        hop.busyAt = tick()
+        local ok, err = pcall(function()
+            pcall(K4CancelMoveTween)
+            SetDojoStatus("🔎 " .. label .. "...")
+            hop.Mark(game.JobId)
+            local list = hop.Ready(most)
+            if #list > 0 then hop.Try(list, label, 4) end
+            list = hop.List(most, nil, 6)
+            hop.Try(list, label, 6)
+            local api, few = type(getgenv().DojoPublicServers) == "function" and getgenv().DojoPublicServers(most) or nil, {}
+            for _, e in ipairs(type(api) == "table" and api or {}) do
+                if e.Players <= most then few[#few + 1] = e end
+            end
+            hop.Try(few, label, 5, true)
+        end)
+        hop.busyAt = nil
+        -- Tới được đây là chưa đổi được server
+        print("[NHOM]", "Chua tim duoc server vang cho nhom" .. (ok and "" or ": " .. tostring(err)))
+        Isle.find = nil
+        pcall(function() writefile(Meet.file, "") end)
+        Meet.blockedUntil = tick() + 45
+        Meet.Push()
+    end
+
+    -- Chạy sau mỗi lần nhận dữ liệu nhóm: xem mình nên ở lại hay sang server nào
+    function Isle.Squad()
+        if not Isle.Grouping() or tick() - Meet.okAt > 12 or not (Isle.stage and Isle.STAGE[Isle.stage]) then
+            Isle.next = nil
+            return
+        end
+        local kind, job, g = Isle.Plan()
+        local key, nx = kind .. "|" .. tostring(job), Isle.next
+        if not nx or nx.key ~= key then
+            nx = { key = key, kind = kind, since = tick() }
+            Isle.next = nx
+        end
+        nx.at, nx.n = tick(), g and g.n or 1
+        nx.boss = nil
+        for _, m in ipairs(g and g.list or {}) do
+            if not nx.boss or m.id == g.host then nx.boss = m.name end
+        end
+        if (kind ~= "join" and kind ~= "lead") or Isle.joining or tick() - nx.since < (kind == "lead" and 8 or 5) or not Isle.MayGo() then
+            nx.go = Isle.joining and nx.go or nil
+            return
+        end
+        nx.go, Isle.joining = true, true
+        task.spawn(function()
+            -- Mấy acc cùng mạng đừng đổi server cùng một lúc; hỏi lại nhóm lần cuối rồi mới đi
+            task.wait((tonumber(Meet.me) or 0) % 4 * 1.5)
+            pcall(Meet.Push)
+            local fine, again, to = pcall(Isle.Plan)
+            if fine and again == kind and to == job and Isle.MayGo() then
+                if kind == "lead" then
+                    Isle.Lead()
+                else
+                    Isle.Trips(true)
+                    pcall(Meet.Join, job, "squad")
+                end
+            end
+            nx.go, Isle.joining = nil, nil
+        end)
+    end
+
+    -- Sắp đổi server theo nhóm: đừng bắt đầu việc mới
+    function Isle.Moving()
+        local nx = Isle.next
+        return nx ~= nil and nx.go == true and Isle.Grouping()
+    end
+    -- Không có acc nào của nhóm ở đây và cũng không ai sắp vào
+    function Isle.Alone()
+        if not Isle.Grouping() then return true end
+        if #Isle.Team() > 0 then return false end
+        for id, rec in pairs(Meet.Records) do
+            local ty = rec.ty
+            if id ~= Meet.me and type(ty) == "table" and ty.task == "island" and ty.joining == Meet.job and Meet.Now() - (tonumber(ty.joiningAt) or 0) <= Meet.JOIN_WINDOW then return false end
+        end
+        local nx = Isle.next
+        return nx == nil or nx.kind ~= "stay" or (nx.n or 1) < 2
+    end
+
+    -- Có nam châm rồi, sắp mua thuyền: ghép nhóm xong đã (ra khơi rồi thì không dời đi được nữa). false = xem lại từ đầu
+    function Isle.Settle()
+        local from = tick()
+        Isle.next = nil
+        while Isle.Grouping() and tick() - from < 170 do
+            local hum, nx = Humanoid(), Isle.next
+            if Isle.Spot() then return false end
+            if not hum or hum.Health <= 0 then -- vừa chết: chờ hồi sinh rồi xem lại từ đầu
+                task.wait(1)
+                return false
+            end
+            if nx and nx.kind == "stay" and tick() - nx.since >= 3 then break end
+            if not nx and tick() - from > 15 then break end
+            CombatState.islandWait = tick()
+            SetDojoStatus(nx and nx.kind == "lead" and "👥 Mình đầu nhóm -> sắp đi tìm server dưới " .. (cfg.SquadPeople + 1) .. " người..."
+                or nx and nx.kind == "join" and "👥 Sắp vào server của nhóm..."
+                or nx and nx.kind == "wait" and string.format("👥 Đã có nam châm, chờ %s tìm server cho nhóm...", tostring(nx.boss or "acc đầu nhóm"))
+                or "👥 Đã có nam châm, đang ghép nhóm trước khi ra khơi...")
+            task.wait(0.5)
+        end
+        CombatState.islandWait = nil
+        return true
+    end
+
     -- Bao nhiêu acc trong nhóm đang cần đảo (tính cả mình)
     function Isle.Seekers()
         local n = 1
@@ -13892,20 +14491,29 @@ end
     end
     function Isle.Tag()
         if Meet.task ~= "island" then return "" end
-        return Isle.On() and string.format(" | nhóm %d acc", Isle.Seekers()) or " | chưa nối được nhóm"
+        if not Isle.On() then return " | chưa nối được nhóm" end
+        return string.format(" | nhóm %d/%d acc%s", #Isle.Team() + 1, cfg.IslandMax, Isle.lane and " | hướng " .. Isle.lane or "")
     end
     function Isle.Line()
         if Meet.task ~= "island" then return nil end
         if not Isle.On() then return "nhom dao: CHUA ket noi" end
         local host = Isle.Host()
-        return string.format("nhom dao: %d acc can dao%s", Isle.Seekers(), Isle.mine and " | minh da ra dao" or host and " | dang duoc goi" or "")
+        return string.format("nhom dao: server nay %d/%d acc, tat ca %d%s", #Isle.Team() + 1, cfg.IslandMax, Isle.Seekers(), Isle.mine and " | minh da ra dao" or host and " | dang duoc goi" or "")
     end
 
 
     if cfg.Enabled ~= false then
         -- Vừa vào server hẹn: báo có mặt ngay từ lúc tải script để acc kia chờ
         pcall(function()
-            local kind, job, at = string.match(readfile(Meet.file), "^(%a+)|([%w%-]+)|(%d+)$")
+            local kind, job, at, since = string.match(readfile(Meet.file), "^(%a+)|([%w%-]+)|(%d+)|?(%d*)$")
+            if kind == "squad" then
+                -- Vừa sang server hẹn nhóm (hoặc vừa tìm được server cho nhóm): báo có mặt, rồi làm việc như thường
+                writefile(Meet.file, "")
+                if (job == "any" or job == Meet.job) and os.time() - tonumber(at) < 400 then
+                    Meet.task, Meet.since, Meet.early = "island", tonumber(since) or os.time(), tick()
+                end
+                return
+            end
             if (kind == "trade" or kind == "drop" or kind == "island") and job == Meet.job and os.time() - tonumber(at) < 600 then
                 Meet.task, Meet.since, Meet.early = kind, os.time(), tick()
                 Meet.Isle.arrived = kind == "island"
@@ -13918,12 +14526,13 @@ end
                     local ok, err = pcall(function()
                         if Meet.task == "island" then Meet.Isle.Tick() end
                         Meet.Push()
+                        if Meet.task == "island" then Meet.Isle.Squad() end
                         Meet.Gather()
                     end)
                     if not ok then warn("[NHOM] " .. tostring(err)) end
                 end
                 -- Đang lái đi tìm đảo thì 4 giây hỏi nhóm một lần, có đảo rồi thì dày hơn
-                task.wait(Meet.task == "island" and (Meet.Isle.bag and 1 or not Meet.Isle.Busy() and 4) or 2)
+                task.wait(Meet.task == "island" and (Meet.Isle.bag and 1 or not Meet.Isle.Busy() and Meet.Isle.stage ~= "go" and 4) or 2)
             end
         end)
     end
@@ -19679,6 +20288,13 @@ CombatState.HydraSpots = {
     venomous = { CFrame.new(4638, 1098, 882), CFrame.new(4675, 1152, 996), CFrame.new(4880, 1110, 1104) },
     enforcer = { CFrame.new(4547, 1022, 334), CFrame.new(4550, 1022, 620) },
 }
+-- Bốn loài rơi Scrap Metal ở biển 3, cả nhóm chia mỗi acc một bãi. fly = độ cao bay ngang tới đó
+CombatState.ScrapZones = {
+    { name = "Jungle Pirate", key = "jungle pirate", fly = 620, spots = { CFrame.new(-12182, 352, -10515), CFrame.new(-12321, 352, -10669), CFrame.new(-11978, 372, -10450) } },
+    { name = "Forest Pirate", key = "forest pirate", fly = 620, spots = { CFrame.new(-13446, 372, -7760), CFrame.new(-13274, 352, -7770), CFrame.new(-13489, 400, -7770) } },
+    { name = "Pirate Millionaire", key = "pirate millionaire", fly = 420, spots = { CFrame.new(-233, 77, 5758), CFrame.new(-713, 119, 5712), CFrame.new(81, 64, 5725) } },
+    { name = "Pistol Billionaire", key = "pistol billionaire", fly = 420, spots = { CFrame.new(-188, 105, 6013), CFrame.new(-55, 104, 5948), CFrame.new(-723, 167, 5932), CFrame.new(-188, 105, 6337) } },
+}
 
 local function WaitCharacterReady(timeoutSec)
     local deadline = tick() + (tonumber(timeoutSec) or 15)
@@ -21412,6 +22028,8 @@ local EnsureVolcanicMagnet
         local prevInterruptFn = ShouldInterruptForBlazeEmber
         local prevCollectFn   = CollectBlazeEmbersNow
         local spottedMidPlr, spottedMidDist = nil, nil
+        -- Cày nguyên liệu nam châm: có người ở gần cũng ở lại server này, không hop
+        local FindNearbyPlayerAtCraftZone = opts.stayNear and function() return nil, nil end or FindNearbyPlayerAtCraftZone
         local lastNearPollAt  = 0
         local lastDonePollAt  = 0
         local function buildCenteredSpawns(rawSpawns, fbCF)
@@ -21575,7 +22193,11 @@ local EnsureVolcanicMagnet
                                     sIdx = 1
                                 end
                             end
-                            -- Đi hết các chỗ mà vẫn không có con nào: đổi server
+                            -- Đi hết các chỗ mà vẫn không có con nào: đổi bãi (chia theo nhóm) hoặc đổi server
+                            if opts.onEmpty and emptyTried > #spawnList and tick() - emptySince >= 40 then
+                                opts.onEmpty()
+                                break
+                            end
                             if opts.emptyHopSec and emptyTried > #spawnList and tick() - emptySince >= opts.emptyHopSec then
                                 emptySince, emptyTried = tick(), 0
                                 if type(opts.beforeHop) == "function" then opts.beforeHop() end
@@ -21648,7 +22270,37 @@ local EnsureVolcanicMagnet
     EnsureVolcanicMagnet = function(customEmberTargetOnly)
         local emberOnlyGoal = tonumber(customEmberTargetOnly)
         -- Acc khác trong nhóm vừa ra đảo ở server này: bỏ dở việc cày nam châm
-        local function called() return not emberOnlyGoal and getgenv().DojoMeet.Isle.Called() end
+        local Isle = getgenv().DojoMeet.Isle
+        local function called() return not emberOnlyGoal and Isle.Called() end
+        -- Có người ở gần vẫn ở lại cày nam châm. Muốn hop như cũ: getgenv().DojoMagnetNearHop = true
+        local stayNear = not emberOnlyGoal and getgenv().DojoMagnetNearHop ~= true
+        -- Nhóm chung server: mỗi acc một bãi Scrap Metal, còn Blaze Ember thì lần lượt từng acc
+        local SCRAP, EMBER, turnAt, turnOk = 10, 15, -9, false
+        local function myTurn()
+            if tick() - turnAt >= 1 then
+                turnAt = tick()
+                turnOk = Isle.Turn(GetMaterialCount("Scrap Metal"), GetMaterialCount("Blaze Ember")) == true
+            end
+            return turnOk
+        end
+        local function emberNow() return #Isle.Team() > 0 and GetMaterialCount("Blaze Ember") < EMBER and myTurn() end
+        local function waitTurn()
+            local placed = false
+            while true do
+                if called() or Isle.Moving() then return false end
+                local ok, who = Isle.Turn(GetMaterialCount("Scrap Metal"), GetMaterialCount("Blaze Ember"))
+                if ok then return true end
+                if not placed then
+                    placed = true
+                    GoToDragonHunter()
+                end
+                local o = who and who.ty.fire
+                SetDojoProgress("Cày Blaze Ember (Volcanic Magnet)", GetMaterialCount("Blaze Ember"), EMBER)
+                SetDojoStatus(string.format("⏳ Đủ Scrap Metal, chờ tới lượt cày Blaze Ember | %s đang cày %d/15%s",
+                    tostring(who and who.ty.name or "acc khác"), type(o) == "table" and tonumber(o.b) or 0, Isle.Tag()))
+                task.wait(1)
+            end
+        end
         if not emberOnlyGoal then
             SetDojoStatus("Đang đồng bộ kho đồ & nguyên liệu Volcanic Magnet...")
             RefreshAllBeltsUI(true)
@@ -21657,14 +22309,19 @@ local EnsureVolcanicMagnet
                 return true
             end
 
-            local scrapNeed = 10
-            if GetMaterialCount("Scrap Metal") < scrapNeed then
-                SetDojoStatus("Đang di chuyển ra giữa tâm bãi Jungle Pirate để gom quái cày 10 Scrap Metal...")
-                local scrapSpawns = GetMobSpawnCFrames({ "jungle pirate" })
+            local scrapNeed = SCRAP
+            if GetMaterialCount("Scrap Metal") < scrapNeed and not emberNow() then
+                local zones = CombatState.ScrapZones
+                local zoneId = Isle.Claim("zone", #zones)
+                local zone = zones[zoneId]
+                local title = "Cày Scrap Metal - " .. zone.name .. " (Volcanic Magnet)"
+                if #Isle.Team() > 0 then print("[NHOM]", string.format("Chia bai Scrap Metal: minh cay %s (server co %d acc)", zone.name, #Isle.Team() + 1)) end
+                SetDojoStatus("Đang bay tới bãi " .. zone.name .. " cày 10 Scrap Metal..." .. (#Isle.Team() > 0 and Isle.Tag() or ""))
+                local scrapSpawns = GetMobSpawnCFrames({ zone.key })
                 local lastScrapFreshAt = os.clock()
                 local function isScrapMob(mob)
                     local n = string.lower(tostring(mob and mob.Name or ""))
-                    return n:find("jungle pirate", 1, true) ~= nil
+                    return n:find(zone.key, 1, true) ~= nil
                 end
 
                 local function calcScrapCenterCF(spList)
@@ -21686,21 +22343,23 @@ local EnsureVolcanicMagnet
                     elseif type(spList) == "table" and #spList == 1 then
                         return spList[1]
                     end
-                    return CFrame.new(SCRAP_FARM_POS.Position + Vector3.new(0, 20, 0))
+                    return zone.spots[1]
                 end
 
                 local scrapCenterCF = calcScrapCenterCF(scrapSpawns)
 
-                -- Nếu đang ở đảo xa (Hydra / Tiki...), thử dịch chuyển qua cổng Mansion trên Floating Turtle để rút ngắn đường bay
+                -- Nếu đang ở đảo xa (Hydra / Tiki...), thử dịch chuyển qua cổng Mansion (Floating Turtle) hoặc cổng Hydra để rút ngắn đường bay
                 local rStart = HumanoidRootPart()
                 if rStart then
                     local curDist = (rStart.Position - scrapCenterCF.Position).Magnitude
-                    local portalDist = (CombatState.MansionPortal - scrapCenterCF.Position).Magnitude
+                    local portal = CombatState.MansionPortal
+                    if (HYDRA_PORTAL_1 - scrapCenterCF.Position).Magnitude < (portal - scrapCenterCF.Position).Magnitude then portal = HYDRA_PORTAL_1 end
+                    local portalDist = (portal - scrapCenterCF.Position).Magnitude
                     if curDist > 3600 and (portalDist + 1000 < curDist) then
                         local commf = CommF()
                         if commf then
                             pcall(function()
-                                commf:InvokeServer("requestEntrance", CombatState.MansionPortal)
+                                commf:InvokeServer("requestEntrance", portal)
                             end)
                             task.wait(0.45)
                         end
@@ -21713,9 +22372,9 @@ local EnsureVolcanicMagnet
                     end)
                 end)
 
-                -- Bay thẳng vào tâm bãi Jungle Pirate ở độ cao an toàn 620 trên Floating Turtle để nạp đủ cả đàn rồi gom 1 cục
-                SafeFlyTo(scrapCenterCF, 620, true, function()
-                    if called() then return true end
+                -- Bay thẳng vào tâm bãi ở độ cao an toàn để nạp đủ cả đàn rồi gom 1 cục
+                SafeFlyTo(scrapCenterCF, zone.fly, true, function()
+                    if called() or Isle.Moving() or Isle.Claim("zone", #zones) ~= zoneId then return true end
                     local r = HumanoidRootPart()
                     if not r then return false end
                     if (r.Position - scrapCenterCF.Position).Magnitude <= 55 then
@@ -21738,43 +22397,57 @@ local EnsureVolcanicMagnet
                 end)
 
                 if #scrapSpawns == 0 then
-                    scrapSpawns = GetMobSpawnCFrames({ "jungle pirate" })
+                    scrapSpawns = GetMobSpawnCFrames({ zone.key })
                     scrapCenterCF = calcScrapCenterCF(scrapSpawns)
                 end
 
                 RunZoneMobFarmWithAutoHop({
                     zoneKind      = "scrap",
-                    hopTag        = "Scrap Metal (Jungle Pirate)",
+                    hopTag        = "Scrap Metal (" .. zone.name .. ")",
+                    stayNear      = stayNear,
                     spawns        = scrapSpawns,
-                    spawnKeywords = { "jungle pirate" },
+                    spawnKeywords = { zone.key },
+                    extraSpots    = #scrapSpawns < 2 and zone.spots or nil,
+                    mobLabel      = zone.name,
+                    onEmpty       = function()
+                        print("[NHOM]", "Bai " .. zone.name .. " khong co quai -> doi bai khac")
+                        Isle.Skip(zoneId)
+                    end,
                     fallbackCF    = scrapCenterCF,
                     useSafeFly    = true,
-                    safeCruiseY   = 620,
+                    safeCruiseY   = zone.fly,
                     roamSpeed     = 240,
                     roamWaitSec   = 0.45,
                     filter        = isScrapMob,
                     isDone = function()
-                        if called() then return true end
+                        if called() or Isle.Moving() then return true end
                         local forceNow = (os.clock() - lastScrapFreshAt >= 1.6)
                         if forceNow then
                             lastScrapFreshAt = os.clock()
                         end
                         local cur = GetMaterialCount("Scrap Metal", forceNow)
-                        SetDojoProgress("Cày Scrap Metal - Jungle Pirate (Volcanic Magnet)", cur, scrapNeed)
-                        return cur >= scrapNeed
+                        SetDojoProgress(title, cur, scrapNeed)
+                        -- Đủ rồi, hoặc tới lượt mình cày Blaze Ember, hoặc trùng bãi với acc khác thì đổi bãi
+                        return cur >= scrapNeed or emberNow() or Isle.Claim("zone", #zones) ~= zoneId
                     end,
                     onKill = function()
                         lastScrapFreshAt = os.clock()
                         local cur = GetMaterialCount("Scrap Metal", true)
-                        SetDojoProgress("Cày Scrap Metal - Jungle Pirate (Volcanic Magnet)", cur, scrapNeed)
-                        SetDojoStatus(string.format("🔩 [Gom Quái + Auto Hop] Jungle Pirate -> Scrap Metal: %d/%d...", cur, scrapNeed))
+                        SetDojoProgress(title, cur, scrapNeed)
+                        SetDojoStatus(string.format("🔩 [Gom Quái] %s -> Scrap Metal: %d/%d%s", zone.name, cur, scrapNeed, #Isle.Team() > 0 and Isle.Tag() or ""))
                     end,
                 })
+                if called() then return false end
+                -- Chưa đủ mà thoát ra, cũng không phải tới lượt cày Ember: đổi bãi hoặc sắp đổi server, xem lại từ đầu
+                if GetMaterialCount("Scrap Metal", true) < scrapNeed and not emberNow() then return false end
+                Isle.zone = nil
             end
+            if GetMaterialCount("Blaze Ember") < EMBER and not myTurn() and not waitTurn() then return false end
         end
 
         if called() then return false end
-        local emberNeed = emberOnlyGoal or 15
+        local lostTurn = false
+        local emberNeed = emberOnlyGoal or EMBER
         local emberQuestTitle = emberOnlyGoal and "Cày Blaze Ember (Dragonheart & Dragonstorm)" or "Cày Blaze Ember (Volcanic Magnet)"
         local emberHopTag     = emberOnlyGoal and "Blaze Ember (Vũ khí Rồng)" or "Blaze Ember (Magnet)"
         local rfHunter = GetDragonHunterRF()
@@ -21812,6 +22485,11 @@ local EnsureVolcanicMagnet
         local lastScreenPollAt = 0
         local function CheckHunterScreenCompleted(throttled)
             if called() then hunterTaskCompleted = true end
+            if not emberOnlyGoal and not hunterTaskCompleted and tick() - turnAt >= 1.5 then
+                turnAt = tick()
+                turnOk = Isle.Turn(GetMaterialCount("Scrap Metal"), EmberFast.Count()) == true
+                if not turnOk then hunterTaskCompleted = true end
+            end
             if hunterTaskCompleted then return true end
             if throttled and (tick() - lastScreenPollAt < 0.25) then
                 return hunterTaskCompleted
@@ -22384,6 +23062,13 @@ local EnsureVolcanicMagnet
         EmberFast.Sync()
         while not EmberFast.Enough(emberNeed) do
             if called() then break end
+            if not emberOnlyGoal then
+                Isle.keepUntil = nil
+                if Isle.Moving() or not Isle.Turn(GetMaterialCount("Scrap Metal"), EmberFast.Count()) then
+                    lostTurn = true
+                    break
+                end
+            end
             WaitCharacterReady(15)
             CollectNearbyBlazeEmbers()
             local curEmber = EmberFast.Count()
@@ -22463,6 +23148,7 @@ local EnsureVolcanicMagnet
             local startEmber = EmberFast.Count()
             roundTargetEmber = math.min(emberNeed, startEmber + 3)
             questAcceptedAt = tick()
+            if not emberOnlyGoal then Isle.keepUntil = tick() + 130 end -- đang dở nhiệm vụ: xong lượt này mới đổi server theo nhóm
 
             if wantTrees then
                 SetDojoStatus("NV Phá 10 Cây -> Bay xuống rừng cây Hydra...")
@@ -22485,6 +23171,7 @@ local EnsureVolcanicMagnet
                 local hoppedOnTrees = false
 
                 local function CheckAndHopNearWhileTrees(focusPart)
+                    if stayNear then return false end
                     local nearP, nearD = FindNearbyPlayerAtCraftZone(focusPart, "hydra_tree", nil)
                     if not nearP then return false end
                     K4CancelMoveTween()
@@ -22801,7 +23488,7 @@ local EnsureVolcanicMagnet
                     end
                 end
 
-                SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái (Auto Hop Near)...")
+                SetDojoStatus("NV Hạ 3 " .. mobLabel .. " -> Đang bay tới bãi quái" .. (stayNear and "..." or " (Auto Hop Near)..."))
                 TweenTo(targetSpawns[1] or spots[1] or HYDRA_MOB_POS, 240, true, function()
                     local m = GetNearestMob(IsTargetHunterMob)
                     local r = HumanoidRootPart()
@@ -22812,12 +23499,13 @@ local EnsureVolcanicMagnet
                 RunZoneMobFarmWithAutoHop({
                     zoneKind            = "hydra_ember",
                     hopTag              = emberHopTag,
+                    stayNear            = stayNear,
                     spawns              = targetSpawns,
                     fallbackCF          = spots[1] or HYDRA_MOB_POS,
                     spawnKeywords       = mobWords,
                     extraSpots          = spots,
                     mobLabel            = mobLabel,
-                    emptyHopSec         = 25,
+                    emptyHopSec         = (emberOnlyGoal or Isle.Alone()) and 25 or nil, -- cả nhóm ở đây thì chờ quái ra lại
                     roamSpeed           = 240,
                     roamWaitSec         = 0.35,
                     filter              = IsTargetHunterMob,
@@ -22918,12 +23606,18 @@ local EnsureVolcanicMagnet
             pcall(function() conn:Disconnect() end)
         end
 
-        if called() then return false end
+        if not emberOnlyGoal then
+            Isle.keepUntil = nil
+            Isle.EndTurn() -- xong hoặc bỏ dở: acc khác vào cày
+        end
+        if called() or lostTurn then return false end
         -- 3. Về Dragon Hunter chế tạo Volcanic Magnet (Chuẩn cơ chế RF/Craft 4 tham số)
         if emberOnlyGoal then
             RefreshInventoryCardsUI(true)
             return GetMaterialCount("Blaze Ember", true) >= emberNeed
         end
+        if GetMaterialCount("Scrap Metal", true) < SCRAP then return false end -- cày Ember trước theo lượt, giờ quay lại cày Scrap Metal
+        Isle.keepUntil = tick() + 60
 
         SetDojoStatus("Đủ 15 Blaze Ember & 10 Scrap Metal -> Về Dragon Hunter chế tạo Volcanic Magnet...")
         GoToDragonHunter()
@@ -28173,7 +28867,8 @@ local RunBlackBeltVolcano = (function()
                         local clusterBonus = (not isStreamedOut and GolemActiveClusterPos and dRelic >= 52 and (gPos - GolemActiveClusterPos).Magnitude <= 14.0) and -25 or 0
                         local streamPenalty = isStreamedOut and 30 or 0
                         local looseBonus = (not isStreamedOut and GolemPin.IsLoose(mob)) and -90 or 0
-                        local metric = dRelic + (dRoot * 0.25) + stickyBonus + clusterBonus + streamPenalty + looseBonus
+                        local takenPenalty = (not isStreamedOut and getgenv().DojoMeet.Isle.Fought(gPos, root.Position)) and 70 or 0 -- acc kia đang đánh con này
+                        local metric = dRelic + (dRoot * 0.25) + stickyBonus + clusterBonus + streamPenalty + looseBonus + takenPenalty
                         local ignoreExp = CombatState.IgnoreUntil[mob]
                         if not (ignoreExp and nowTick < ignoreExp) then
                             if metric < bestMetric then
@@ -28301,6 +28996,7 @@ local RunBlackBeltVolcano = (function()
                 totalLeaking = totalLeaking + 1
                 local routeDist, directDist = EstimateVentRouteDistance(part, rootPos, volcanoCenter)
                 if getgenv().DojoMeet.Isle.Taken(part.Position, rootPos) then routeDist = routeDist + 600 end -- lỗ này đã có acc khác đứng vá
+                if getgenv().DojoMeet.Isle.Across(part.Position, volcanoCenter) then routeDist = routeDist + 250 end -- lỗ bên phần núi của acc kia
 
                 if routeDist < fallbackRouteDist then
                     fallbackPart, fallbackRock, fallbackRouteDist, fallbackDirectDist = part, rock, routeDist, directDist
@@ -29191,7 +29887,9 @@ local RunBlackBeltVolcano = (function()
         end
         LoadAttack()
         local Isle = getgenv().DojoMeet.Isle
+        Isle.stage = not teamOnly and "mag" or nil
         task.spawn(function() Isle.Begin() end)
+        Isle.Connect(6)
         local isEggMode = (type(belt) == "table" and belt.mode == "dragon_egg")
         local targetEggs = isEggMode and math.max(tonumber(belt.targetEggs) or tonumber(getgenv().TargetDragonEggs) or 4, 0) or 1
         local targetBones = isEggMode and math.max(tonumber(belt.targetBones) or tonumber(getgenv().TargetDinosaurBones) or 16, 0) or 0
@@ -29223,8 +29921,10 @@ local RunBlackBeltVolcano = (function()
         end
         local lastQuestPoll = 0
 
-        local magnetOkUntil = 0
+        local magnetOkUntil, loopAt = 0, -9
         while not IsGoalReached(false) do
+            if os.clock() - loopAt < 0.05 then task.wait(0.1) end -- vòng trước chưa kịp làm gì: nghỉ một nhịp, khỏi quay liên tục làm đứng máy
+            loopAt = os.clock()
             getgenv().VolcanoExtraHitTarget = nil
             RestoreCameraNormal()
 
@@ -29304,7 +30004,9 @@ local RunBlackBeltVolcano = (function()
                     Magnet.Reset()
                     Isle.stage = "mag"
                     if CombatState.Lean then CombatState.Lean.Split() end
-                    if not EnsureVolcanicMagnet() then
+                    local crafted = EnsureVolcanicMagnet()
+                    Isle.keepUntil = nil
+                    if not crafted then
                         task.wait(1)
                         continue
                     end
@@ -29313,7 +30015,9 @@ local RunBlackBeltVolcano = (function()
                 -- Sắp gọi thuyền mới mà thiếu Valor cho Galleon: đi kiếm trước rồi mới tìm đảo
                 local shipJob = getgenv().DojoShip
                 if not activeSailBoat and shipJob.st.galleon and getgenv().AutoShipwright == true and shipJob.fails < 3 and shipJob.ShortValor() then
+                    Isle.stage = "ship" -- đi nâng thuyền: tự hop tìm Tyrant nên lúc này không tính vào nhóm
                     shipJob.Run()
+                    Isle.stage = "mag"
                     activeSailBoat = nil
                 end
                 if shipJob.goUp or (not activeSailBoat and shipJob.ReadyUp()) then
@@ -29327,7 +30031,9 @@ local RunBlackBeltVolcano = (function()
                         local me, tiki = HumanoidRootPart(), getgenv().DojoBoatDealerPos
                         if me and tiki and (me.Position - tiki.Position).Magnitude > 6000 then ResetCharacterAndWait() end
                     end
+                    Isle.stage = "ship" -- đi nâng thuyền: tự hop tìm Tyrant nên lúc này không tính vào nhóm
                     shipJob.Run()
+                    Isle.stage = "mag"
                     activeSailBoat = nil
                     magnetOkUntil = 0
                     continue -- vừa đi nâng kỹ năng về: xem lại nam châm, đảo rồi mới ra khơi
@@ -29336,6 +30042,14 @@ local RunBlackBeltVolcano = (function()
                     RefreshVolcanoGoalUI(false)
                 else
                     SetDojoProgress(displayBelt, 0, 1)
+                end
+                -- Chưa mua thuyền: ghép nhóm xong đã, ra khơi rồi thì các acc khác phải tới server này
+                if not activeSailBoat then
+                    Isle.stage = "go"
+                    if not Isle.Settle() then
+                        task.wait(0.3)
+                        continue
+                    end
                 end
                 if Isle.Spot() then continue end
                 Isle.stage = "sea"
@@ -29377,6 +30091,7 @@ local RunBlackBeltVolcano = (function()
                 -- Thuyền chìm / chết giữa biển: bỏ thuyền cũ để vòng sau kiểm tra Valor, đủ thì cày fragment và nâng rồi mới mua thuyền
                 if okSail and (whySail == "boat_broken" or whySail == "died") then
                     activeSailBoat = nil
+                    Isle.stage = "go"
                     WaitCharacterReady(15)
                     local k = shipJob.Next()
                     if k then
@@ -29624,12 +30339,12 @@ local RunBlackBeltVolcano = (function()
                 local golemFirstBelowPct = math.clamp(tonumber(getgenv().DojoVolcanoGolemFirstBelowPct) or 65, 15, 96)
                 local highPressurePct    = math.clamp(tonumber(getgenv().DojoVolcanoHighPressurePct) or golemFirstBelowPct, 25, 96)
                 local lowPressurePct     = math.clamp(tonumber(getgenv().DojoVolcanoLowPressurePct) or 55, 10, highPressurePct)
-                -- Nhiều acc trên đảo thì chia việc: acc giữ Đầu Lâu (đánh Golem trước), acc vá lỗ (vá trước). Đầu Lâu còn trên 90% máu mới ra trứng.
+                -- Nhiều acc trên đảo thì chia hẳn việc: acc vá lỗ chỉ vá, acc đánh Golem chỉ đánh. Đầu Lâu còn trên 90% máu mới ra trứng.
                 -- Tắt chia việc: getgenv().DojoIslandRoles = false
-                if getgenv().DojoIslandRoles ~= false then
-                    local role = Isle.Role()
-                    if role == "giu" then golemFirstBelowPct, highPressurePct, lowPressurePct = 88, 88, 60
-                    elseif role == "va" then golemFirstBelowPct, highPressurePct, lowPressurePct = 25, 25, 15 end
+                local duty = { solo = { golemFirstBelowPct, highPressurePct, lowPressurePct }, giu = { 101, 101, 101 }, va = { 0, 0, -1 }, golem = false }
+                if Isle.On() and not Isle.landed and (standCF or anchorCF) then
+                    local at = (standCF or anchorCF).Position
+                    Isle.landed, Isle.base = true, { x = at.X, z = at.Z }
                 end
                 local golemChaseSpeed  = math.clamp(tonumber(getgenv().DojoVolcanoGolemMoveSpeed) or 355, 250, 380)
                 local volcanoRockSpeed = math.clamp(tonumber(getgenv().DojoVolcanoRockMoveSpeed) or 340, 250, 370)
@@ -29674,6 +30389,7 @@ local RunBlackBeltVolcano = (function()
                     return true, gh, gr, (not inEnemies)
                 end
 
+                local function Say(text) SetDojoStatus(Isle.JobTag(duty.note) .. text) end
                 while islandModel and islandModel.Parent and (isEggMode or not HasDojoItem(belt.itemName)) do
                     local nowTick = tick()
                     local dtLoop = math.clamp(nowTick - lastCombatTick, 0.008, 0.25)
@@ -29725,7 +30441,7 @@ local RunBlackBeltVolcano = (function()
                         if os.clock() - lastRewardCheckAt >= 0.80 then
                             lastRewardCheckAt = os.clock()
                             if HasQuickVolcanoRewards(islandModel, relicPos, isEggMode) then
-                                SetDojoStatus("Hoàn thành Đảo Núi Lửa! Chuyển sang nhặt phần thưởng...")
+                                Say("Hoàn thành Đảo Núi Lửa! Chuyển sang nhặt phần thưởng...")
                                 break
                             end
                         end
@@ -29740,7 +30456,7 @@ local RunBlackBeltVolcano = (function()
                                 root.CFrame = CFrame.new(root.Position.X, math.max(root.Position.Y + 55, (peakY or 190) + 32), root.Position.Z)
                             end)
                             MarkIslandIgnored(islandModel, relicPos)
-                            SetDojoStatus("Sự kiện thất bại -> Nhấc thoát dung nham, bỏ đảo cũ tìm Đảo Núi Lửa mới...")
+                            Say("Sự kiện thất bại -> Nhấc thoát dung nham, bỏ đảo cũ tìm Đảo Núi Lửa mới...")
                             break
                         end
 
@@ -29756,14 +30472,18 @@ local RunBlackBeltVolcano = (function()
                                     Farming = false
                                     K4CancelMoveTween()
                                     MarkIslandIgnored(islandModel, relicPos)
-                                    SetDojoStatus("Sự kiện thất bại (Áp suất chạm đỉnh) -> Bỏ đảo cũ tìm Đảo Núi Lửa mới...")
+                                    Say("Sự kiện thất bại (Áp suất chạm đỉnh) -> Bỏ đảo cũ tìm Đảo Núi Lửa mới...")
                                 else
-                                    SetDojoStatus("Sự kiện Núi Lửa kết thúc! Bắt đầu quét nhặt phần thưởng...")
+                                    Say("Sự kiện Núi Lửa kết thúc! Bắt đầu quét nhặt phần thưởng...")
                                 end
                                 break
                             end
                         end
 
+                        -- "va" = chỉ vá lỗ, "giu" = chỉ đánh Golem, nil = một mình thì cân bằng cả hai theo áp suất
+                        local job = nil
+                        if getgenv().DojoIslandRoles ~= false then job = Isle.Duty(pressurePct, relicHpPct, nowTick < relicUnderAttackUntil, duty.golem) end
+                        golemFirstBelowPct, highPressurePct, lowPressurePct = table.unpack(duty[job or "solo"])
                         if pressurePct < golemFirstBelowPct then
                             prioritizeLeakMode = false
                         elseif pressurePct >= highPressurePct then
@@ -29808,7 +30528,7 @@ local RunBlackBeltVolcano = (function()
                             if retryAttempt >= 18 and not sawHudEver and not (skullPrompt and skullPrompt.Parent and skullPrompt.Enabled) then
                                 deadStaleIsland = true
                                 MarkIslandIgnored(islandModel, relicPos)
-                                SetDojoStatus("Đảo Núi Lửa cũ đã kết thúc từ trước -> Bỏ qua để tìm đảo mới...")
+                                Say("Đảo Núi Lửa cũ đã kết thúc từ trước -> Bỏ qua để tìm đảo mới...")
                                 break
                             end
                             if Isle.Waiting() then
@@ -29821,7 +30541,7 @@ local RunBlackBeltVolcano = (function()
                                 continue
                             end
                             StepToBestRelicStand(retryAttempt)
-                            SetDojoStatus("Ancient Relic chưa kích hoạt -> Đang dò & nhấn giữ Touch/E...")
+                            Say("Ancient Relic chưa kích hoạt -> Đang dò & nhấn giữ Touch/E...")
                             ActivateRelicOnGround(skullObj, skullPrompt, skullClick, anchorCF, retryAttempt)
                             ReadVolcanoHudStats(true)
                         else
@@ -29881,6 +30601,30 @@ local RunBlackBeltVolcano = (function()
                             local readySkillCount = CountReadyVolcanoBreakerSkills(allowCloseForActiveLeak)
                             local hasReadyVolcanoSkill = (readySkillCount > 0)
 
+                            duty.golem, duty.note = golem ~= nil, nil
+                            local lend = getgenv().DojoIslandHelp ~= false -- hết việc của mình thì phụ bên kia, có việc là quay lại ngay
+                            if job == "va" then
+                                if leakPart ~= nil then duty.leakAt = nowTick end
+                                local idle = nowTick - (duty.leakAt or eventStart) >= 1.5
+                                -- Chiêu vá đang hồi, áp suất thấp mà Đầu Lâu mất máu (đang bị đánh, hoặc Golem đông hơn số acc đánh): xuống giữ, hồi chiêu xong là lên vá
+                                local guard = pressurePct < 45 and not hasReadyVolcanoSkill and not isCastingVolcanoSkill
+                                    and (nowTick < relicUnderAttackUntil or (relicHpPct < 100 and aliveGolemCount > (Isle.guards or 2)))
+                                if golem ~= nil and lend and (idle or guard) then
+                                    duty.note = idle and "hết lỗ, phụ Golem" or "chờ hồi chiêu, phụ Golem"
+                                    leakPart, leakRock = nil, nil
+                                else
+                                    -- Không nhìn tới Golem: hết chiêu thì đứng ngoài sườn núi chờ hồi rồi vá tiếp
+                                    golem, golemRelicDist, golemUnstreamed, golemEstPos = nil, math.huge, false, nil
+                                    activelyFightingGolem, engagedGolemMob, trackedGolemMob, golemRescueCommitUntil = false, nil, nil, 0
+                                end
+                            elseif job == "giu" and golem == nil and leakPart ~= nil then
+                                if lend and pressurePct >= 40 then
+                                    duty.note = "hết Golem, phụ vá"
+                                else
+                                    leakPart, leakRock = nil, nil -- áp suất còn thấp: trực ở Đầu Lâu chờ đợt Golem sau, lỗ để acc kia vá
+                                end
+                            end
+
                             -- Nếu đang đánh Golem mà áp suất vượt >= 85% (> 85%): khóa chặt đánh chết hẳn Golem đó rồi mới đi vá lỗ
                             local engagedAlive, engagedHum, engagedHRP, engagedUnstreamed = false, nil, nil, false
                             if activelyFightingGolem then
@@ -29919,7 +30663,7 @@ local RunBlackBeltVolcano = (function()
                             --    - Nếu Áp suất >= 82% (và Relic > 35%): bắt buộc vá 1 lỗ ngay để hạ Áp suất -15% trước rồi xuống đánh nốt Golem
                             --    - Nếu Áp suất < 82% (hoặc Relic nguy kịch <= 40%): cứu Đầu Lâu ngay khi mất máu / trong lúc chờ hồi chiêu
                             local safeToDivertForRelic = (pressurePct < 82) or (relicHpPct <= 40 and pressurePct < 94)
-                            local relicTakingDamageNow = (nowTick < relicUnderAttackUntil) and safeToDivertForRelic
+                            local relicTakingDamageNow = job ~= "va" and (nowTick < relicUnderAttackUntil) and safeToDivertForRelic
                             local relicEmergencyGolem = (golem ~= nil)
                                 and (
                                     ((not golemUnstreamed) and safeToDivertForRelic and (
@@ -29931,7 +30675,7 @@ local RunBlackBeltVolcano = (function()
                                 )
 
                             -- 3) Không đứng lơ lửng chờ hồi chiêu: khi cả [X] lẫn [C] đang Cooldown và Áp suất < 88% -> xuống dọn Golem ngay
-                            local fightGolemDuringSkillCd = (not hasReadyVolcanoSkill)
+                            local fightGolemDuringSkillCd = job ~= "va" and (not hasReadyVolcanoSkill)
                                 and (not isCastingVolcanoSkill)
                                 and (golem ~= nil or (nowTick < relicUnderAttackUntil))
                                 and (pressurePct < 88)
@@ -29960,14 +30704,15 @@ local RunBlackBeltVolcano = (function()
                                 or (golem == nil and (relicTakingDamageNow or committedGolemDescent) and anchorCF ~= nil and not isCastingVolcanoSkill)
                             )
                             local shouldPatchFirst = (leakPart ~= nil) and (not shouldFightGolemNow)
-                            local holdCraterWatch = (leakPart == nil) and (golem == nil) and (not relicTakingDamageNow) and prioritizeLeakMode and (nowTick - lastLeakSeenInPriorityAt < 2.0)
+                            local holdCraterWatch = (leakPart == nil) and (golem == nil) and (not relicTakingDamageNow)
+                                and ((job == "va" and sawHudEver) or (prioritizeLeakMode and (nowTick - lastLeakSeenInPriorityAt < 2.0)))
 
                             if inCraterMouth then
                                 Farming = false
                                 CurrentTargetFilter = nil
                                 CombatState.CurrentMob = nil
                                 getgenv().VolcanoExtraHitTarget = nil
-                                SetDojoStatus(string.format("🌋 Nhấc bay lên trên miệng dung nham | Áp suất: %d%% | Relic: %d%%",
+                                Say(string.format("🌋 Nhấc bay lên trên miệng dung nham | Áp suất: %d%% | Relic: %d%%",
                                     pressurePct, relicHpPct))
 
                             elseif shouldPatchFirst and leakPart then
@@ -30022,10 +30767,10 @@ local RunBlackBeltVolcano = (function()
 
                                     local retreatMeters = math.floor((root.Position - rockAimPos).Magnitude)
                                     if lowHpLavaBurningNow then
-                                        SetDojoStatus(string.format("🛡️ Né đốt máu Lava (%d%% HP) -> Lùi ngoài sườn núi (%dm | Áp suất: %d%%) | Relic: %d%%",
+                                        Say(string.format("🛡️ Né đốt máu Lava (%d%% HP) -> Lùi ngoài sườn núi (%dm | Áp suất: %d%%) | Relic: %d%%",
                                             math.floor(myHpPctNow * 100 + 0.5), retreatMeters, pressurePct, relicHpPct))
                                     else
-                                        SetDojoStatus(string.format("⏳ Lùi ngoài sườn núi chờ hồi chiêu (%dm | còn %d lỗ | Áp suất: %d%%) | Relic: %d%%",
+                                        Say(string.format("⏳ Lùi ngoài sườn núi chờ hồi chiêu (%dm | còn %d lỗ | Áp suất: %d%%) | Relic: %d%%",
                                             retreatMeters, activeLeakCount, pressurePct, relicHpPct))
                                     end
                                 else
@@ -30113,6 +30858,7 @@ local RunBlackBeltVolcano = (function()
                                                     end
                                                     prevRelicHpPct = liveRelicNow
                                                 end
+                                                if job == "va" then return CheckSingleVolcanoRock(boundRock or boundPart) ~= nil end -- acc vá lỗ: không bị Golem cắt ngang
                                                 PulseVolcanoGolemKillAura(relicPos)
                                                 local remGolem, remDist, remUnstreamed = FindPriorityLavaGolem(relicPos, engagedGolemMob or CombatState.CurrentMob)
                                                 if remGolem ~= nil then
@@ -30133,6 +30879,7 @@ local RunBlackBeltVolcano = (function()
                                             closeAoeCF,
                                             boundRock,
                                             function()
+                                                if job == "va" then return false end
                                                 local _, livePressNow, liveRelicNow = ReadVolcanoHudStats(false)
                                                 local canDivert = (livePressNow < 90) or ((liveRelicNow or 100) <= 40 and livePressNow < 94)
                                                 if not canDivert then
@@ -30149,11 +30896,14 @@ local RunBlackBeltVolcano = (function()
 
                                     local castNote = (lastVolcanoCastTag ~= "") and (" [" .. lastVolcanoCastTag .. "]") or ""
                                     local nearMeters = math.floor((root.Position - rockAimPos).Magnitude)
-                                    if prioritizeLeakMode then
-                                        SetDojoStatus(string.format("🔥 Áp suất %d%% -> Ưu tiên vá lỗ gần nhất (%dm | còn %d lỗ)%s | Relic: %d%%",
+                                    if job == "va" then
+                                        Say(string.format("🌋 Vá lỗ gần nhất (%dm | còn %d lỗ | Áp suất: %d%%)%s | Relic: %d%%",
+                                            nearMeters, activeLeakCount, pressurePct, castNote, relicHpPct))
+                                    elseif prioritizeLeakMode then
+                                        Say(string.format("🔥 Áp suất %d%% -> Ưu tiên vá lỗ gần nhất (%dm | còn %d lỗ)%s | Relic: %d%%",
                                             pressurePct, nearMeters, activeLeakCount, castNote, relicHpPct))
                                     else
-                                        SetDojoStatus(string.format("🌋 Đã sạch Golem -> Vá lỗ gần nhất (%dm | còn %d lỗ | Áp suất: %d%%)%s | Relic: %d%%",
+                                        Say(string.format("🌋 Đã sạch Golem -> Vá lỗ gần nhất (%dm | còn %d lỗ | Áp suất: %d%%)%s | Relic: %d%%",
                                             nearMeters, activeLeakCount, pressurePct, castNote, relicHpPct))
                                     end
                                 end
@@ -30166,11 +30916,13 @@ local RunBlackBeltVolcano = (function()
                                 CurrentTargetFilter = nil
                                 CombatState.CurrentMob = nil
                                 getgenv().VolcanoExtraHitTarget = nil
-                                SafeEquipVolcanoGolemWeapon()
+                                if job ~= "va" then SafeEquipVolcanoGolemWeapon() end
                                 -- Chờ ở ngoài sườn núi phía Đầu Lâu, không treo trên miệng hố dung nham
                                 local wf = relicPos and Vector3.new(relicPos.X - volcanoCenter.X, 0, relicPos.Z - volcanoCenter.Z) or Vector3.zero
                                 local wu = (wf.Magnitude > 1) and wf.Unit or Vector3.new(0, 0, 1)
-                                local watchPos = Vector3.new(volcanoCenter.X + wu.X * 125, volcanoCenter.Y + 80, volcanoCenter.Z + wu.Z * 125)
+                                -- Hai acc cùng vá: mỗi acc trực một bên núi
+                                if job == "va" and Isle.role == "va" and Isle.seats == 2 then wu = Isle.seat == 1 and Vector3.new(-wu.Z, 0, wu.X) or Vector3.new(wu.Z, 0, -wu.X) end
+                                local watchPos = Vector3.new(volcanoCenter.X + wu.X * 125, volcanoCenter.Y + (job == "va" and 105 or 80), volcanoCenter.Z + wu.Z * 125)
                                 MoveVolcanoSafe(CFrame.new(watchPos), volcanoCenter, peakY, volcanoRockSpeed, {
                                     Speed = volcanoRockSpeed,
                                     AllowBoostSpeed = true,
@@ -30178,8 +30930,12 @@ local RunBlackBeltVolcano = (function()
                                     Acceleration = 2600,
                                     Deceleration = 2800,
                                 })
-                                SetDojoStatus(string.format("🔥 Chờ hạ Áp suất (%d%% -> <=%d%%) | Trực đón lỗ phun tiếp theo...",
-                                    pressurePct, lowPressurePct))
+                                if job == "va" then
+                                    Say(string.format("🌋 Hết lỗ -> trực ở sườn núi chờ lỗ phun tiếp theo | Áp suất: %d%% | Relic: %d%%", pressurePct, relicHpPct))
+                                else
+                                    Say(string.format("🔥 Chờ hạ Áp suất (%d%% -> <=%d%%) | Trực đón lỗ phun tiếp theo...",
+                                        pressurePct, lowPressurePct))
+                                end
 
                             elseif (relicTakingDamageNow or committedGolemDescent) and golem == nil and anchorCF then
                                 lastIdleCheck = nowTick
@@ -30207,7 +30963,7 @@ local RunBlackBeltVolcano = (function()
                                     Acceleration = 3200,
                                     Deceleration = 3400,
                                 })
-                                SetDojoStatus(string.format("🛡️ Relic đang mất máu (%d%%) -> Bay tốc độ cao về Đầu Lâu nạp & gom Golem! | Áp suất: %d%%",
+                                Say(string.format("🛡️ Relic đang mất máu (%d%%) -> Bay tốc độ cao về Đầu Lâu nạp & gom Golem! | Áp suất: %d%%",
                                     relicHpPct, pressurePct))
 
                             elseif golem then
@@ -30251,7 +31007,7 @@ local RunBlackBeltVolcano = (function()
                                             Acceleration = 3200,
                                             Deceleration = 3400,
                                         })
-                                        SetDojoStatus(string.format("🛡️ Bay về nạp & gom %s đang ẩn xa (còn %d Golem) | Áp suất: %d%% | Relic: %d%%",
+                                        Say(string.format("🛡️ Bay về nạp & gom %s đang ẩn xa (còn %d Golem) | Áp suất: %d%% | Relic: %d%%",
                                             tostring(golem.Name), aliveGolemCount, pressurePct, relicHpPct))
                                     end
                                 elseif gHRP and gHum and gHum.Health > 0 then
@@ -30316,7 +31072,7 @@ local RunBlackBeltVolcano = (function()
                                             Acceleration = 3200,
                                             Deceleration = 3400,
                                         })
-                                        SetDojoStatus(string.format("Bay tốc độ cao tới nạp %s (còn %d Golem) | Áp suất: %d%%",
+                                        Say(string.format("Bay tốc độ cao tới nạp %s (còn %d Golem) | Áp suất: %d%%",
                                             tostring(golem.Name), aliveGolemCount, pressurePct))
                                     else
                                         pcall(function()
@@ -30435,8 +31191,8 @@ local RunBlackBeltVolcano = (function()
                                         local lavaTag = flyingAboveLava and " [Bay trên mặt Lava]" or ""
                                         local cdTag = (finishingMidwayGolem and pressurePct >= golemFirstBelowPct and leakPart ~= nil)
                                             and " [Đánh chết hẳn Golem đang dở rồi vá lỗ]"
-                                            or ((lowPressureGolemFirst and leakPart ~= nil) and string.format(" [Áp suất <%d%% -> Diệt hết Golem trước]", golemFirstBelowPct) or "")
-                                        SetDojoStatus(string.format("⚡ Đánh nhanh Lava Golem%s%s (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
+                                            or ((job == nil and lowPressureGolemFirst and leakPart ~= nil) and string.format(" [Áp suất <%d%% -> Diệt hết Golem trước]", golemFirstBelowPct) or "")
+                                        Say(string.format("⚡ Đánh nhanh Lava Golem%s%s (%d%% HP | còn %d con | Hạ: %d) | Áp suất: %d%% | Relic: %d%%",
                                             lavaTag, cdTag, gHpPct, aliveGolemCount, VolcanoKillAuraKillCount, pressurePct, relicHpPct))
                                     end
                                 end
@@ -30453,11 +31209,13 @@ local RunBlackBeltVolcano = (function()
                                 elseif anchorCF then
                                     local relicSurfY = RaycastVolcanoLavaSurfaceY(islandModel, anchorCF.Position.X, anchorCF.Position.Z, anchorCF.Position.Y + 18.0, 24.0, anchorCF.Position.Y + 16.0)
                                     local relicHoverY = math.max(anchorCF.Position.Y + 22, relicSurfY and (relicSurfY + 14.0) or -1e9)
-                                    MoveVolcanoSafe(CFrame.new(anchorCF.Position.X, relicHoverY, anchorCF.Position.Z), volcanoCenter, peakY, volcanoRockSpeed, {
+                                    -- Hai acc cùng trực thì đứng lệch nhau ra hai bên Đầu Lâu
+                                    local off = job == "giu" and (Isle.seats or 1) > 1 and (Isle.seat == 1 and 14 or -14) or 0
+                                    MoveVolcanoSafe(CFrame.new(anchorCF.Position.X + off, relicHoverY, anchorCF.Position.Z), volcanoCenter, peakY, volcanoRockSpeed, {
                                         Speed = volcanoRockSpeed,
                                         AllowBoostSpeed = true,
                                     })
-                                    SetDojoStatus(string.format("Trực chiến Relic (%ds) | Áp suất: %d%% | Relic: %d%%",
+                                    Say(string.format("Trực chiến Relic (%ds) | Áp suất: %d%% | Relic: %d%%",
                                         math.floor(nowTick - eventStart), pressurePct, relicHpPct))
                                 end
                             end
@@ -43134,6 +43892,8 @@ end
     function L.Split()
         local env = getgenv()
         if env.DojoSeaSplit == false or not L.weak or not L.sea3 then return end
+        local meet = env.DojoMeet
+        if type(meet) == "table" and meet.Isle and meet.Isle.Grouping() then return end -- nhóm 4 acc ở chung server, ra biển 6 mỗi acc một hướng
         local n = L.Mates()
         if n <= math.max(tonumber(env.DojoSeaMates) or 1, 0) then return end
         local times, file, why = {}, "kaitun_tach_" .. LocalPlayer.UserId .. ".txt", nil
