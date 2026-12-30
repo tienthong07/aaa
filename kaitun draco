@@ -75,6 +75,62 @@ local task = (function()
         while not done and clock() < by do T.wait(0.05) end
         return done and ok, res, done
     end
+    -- Các vật thuộc mấy loại này ở bên trong root. Hỏi thẳng game thì chỉ nhận về đúng loại cần, khỏi ôm cả trăm nghìn vật về rồi mới lọc
+    local ask
+    function T.list(root, ...)
+        local kinds = { ... }
+        if ask == nil then
+            -- Bản game nào không có lệnh này (hoặc trả lời khác đi) thì dùng cách cũ
+            ask = pcall(function()
+                local box = Instance.new("Folder")
+                Instance.new("Part", box)
+                Instance.new("Decal", Instance.new("Folder", box))
+                local n = #box:QueryDescendants("BasePart,Decal")
+                box:Destroy()
+                assert(n == 2)
+            end)
+        end
+        if ask then
+            local ok, out = pcall(function() return root:QueryDescendants(table.concat(kinds, ",")) end)
+            if ok and type(out) == "table" then return out end
+        end
+        local out = {}
+        for _, d in ipairs(root:GetDescendants()) do
+            for _, kind in ipairs(kinds) do
+                if d:IsA(kind) then
+                    out[#out + 1] = d
+                    break
+                end
+            end
+        end
+        return out
+    end
+    -- Đi hết mọi vật bên trong root, mỗi khung hình làm một ít. Bản đồ có hơn 200 nghìn vật: lấy cả danh sách một lượt là khựng máy và tốn mấy chục MB RAM.
+    -- fn trả về false là dừng. budget() = mỗi khung hình được làm bao nhiêu giây. Trả về true nếu đi hết
+    function T.walk(root, budget, fn)
+        local stack, at, n, from = { root:GetChildren() }, { 0 }, 1, clock()
+        while n > 0 do
+            local list, i = stack[n], at[n] + 1
+            local d = list[i]
+            if d == nil then
+                stack[n], at[n], n = nil, nil, n - 1
+            else
+                at[n], list[i] = i, false -- xong món nào thả món đó
+                if fn(d) == false then return false end
+                local kids = d:GetChildren()
+                if #kids > 0 then
+                    n = n + 1
+                    stack[n], at[n] = kids, 0
+                end
+                local spent = clock() - from
+                if spent >= 0.0004 and spent >= budget() then
+                    T.wait()
+                    from = clock()
+                end
+            end
+        end
+        return true
+    end
     T.real = real
     return T
 end)()
@@ -523,13 +579,16 @@ do
             end
         end
 
-        pcall(function()
-            for _, d in ipairs(SoundSvc:GetDescendants()) do muteNode(d) end
-            for _, d in ipairs(Workspace:GetDescendants()) do muteNode(d) end
-            for _, d in ipairs(ReplicatedStorage:GetDescendants()) do muteNode(d) end
-            local pg = plr:FindFirstChild("PlayerGui")
-            if pg then
-                for _, d in ipairs(pg:GetDescendants()) do muteNode(d) end
+        task.spawn(function()
+            for _, root in ipairs({ SoundSvc, Workspace, ReplicatedStorage, plr:FindFirstChild("PlayerGui") }) do
+                local list, from = task.list(root, "Sound", "SoundGroup"), os.clock()
+                for i = 1, #list do
+                    muteNode(list[i])
+                    if os.clock() - from > 0.002 then
+                        task.wait()
+                        from = os.clock()
+                    end
+                end
             end
         end)
         game.DescendantAdded:Connect(task.hook(false, function(inst)
@@ -856,7 +915,8 @@ do
         if not wantMute and not wantLowGfx then return end
 
         local volOk, qualOk = VirtualInputManager:ApplyEngineSettings(wantMute, wantLowGfx)
-        if wantMute then
+        -- Đã tắt được tiếng của cả game rồi thì khỏi đi khoá từng tiếng một: mấy nghìn tiếng, mỗi lần vào server là một cú khựng
+        if wantMute and not volOk then
             LockAllGameSoundsZero()
         end
 
@@ -1030,10 +1090,8 @@ do
             local utilFolder = ReplicatedStorage:FindFirstChild("Util")
             local cs = utilFolder and utilFolder:FindFirstChild("CameraShaker")
             if cs then SilenceCameraShakerModule(cs) end
-            for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-                if d:IsA("ModuleScript") then
-                    SilenceCameraShakerModule(d)
-                end
+            for _, d in ipairs(task.list(ReplicatedStorage, "ModuleScript")) do
+                SilenceCameraShakerModule(d)
             end
         end)
         if not getgenv().__DojoNoCamShakeHooked then
@@ -2202,7 +2260,7 @@ do
                 list[1] = verLabel
             elseif os.clock() - verScanAt > (verScans < 30 and 0.5 or 5) then
                 verLabel, verScanAt, verScans = nil, os.clock(), verScans + 1
-                list = pg:GetDescendants()
+                list = task.list(pg, "TextLabel")
             end
             for _, obj in ipairs(list) do
                 if obj:IsA("TextLabel") then
@@ -3005,27 +3063,48 @@ do
                 end
             end
 
-            local all = Workspace:GetDescendants()
-            local sliceStart = os.clock()
-            for i = 1, #all do
-                local inst = all[i]
-                all[i] = false -- xong món nào thả món đó, đỡ giữ 250 nghìn vật trong bộ nhớ
-                if not slimFastFX(inst) and not isProtectedGeometry(inst) then
-                    pcall(slimGeometry, inst)
-                end
+            -- Một lượt cả bản đồ: tắt hiệu ứng, bỏ bóng đổ / chất liệu. Đang tắt hình thì chỉ tắt hiệu ứng, phần trau chuốt hình để lúc bật hình mới làm
+            local function tidyBudget()
                 -- Đang lái thuyền thì dọn chậm lại, nhường khung hình
-                if os.clock() - sliceStart >= (getgenv().__DojoDark and 0.0004 or tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3 and 0.0006 or 0.0015) then
-                    task.wait()
-                    sliceStart = os.clock()
-                end
+                return getgenv().__DojoDark and 0.0004 or tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3 and 0.0006 or 0.0015
             end
+            local tidying, tidyLeft = false, false
+            local function tidy()
+                if tidying then return end
+                tidying = true
+                local ok, err = pcall(function()
+                    tidyLeft = getgenv().__DojoDark == true or not task.walk(Workspace, tidyBudget, function(inst)
+                        if getgenv().__DojoDark then return false end
+                        local fine, done = pcall(slimFastFX, inst)
+                        if fine and not done and not isProtectedGeometry(inst) then pcall(slimGeometry, inst) end
+                    end)
+                    if not tidyLeft then return end
+                    -- Hiệu ứng của game, thuyền và phụ kiện của người khác: có tắt cả va chạm nên lúc nào cũng phải dọn
+                    for _, name in ipairs({ "_WorldOrigin", "Boats", "Characters" }) do
+                        local folder = Workspace:FindFirstChild(name)
+                        if folder then task.walk(folder, tidyBudget, function(inst) pcall(slimFastFX, inst) end) end
+                    end
+                    local list, from = task.list(Workspace, "ParticleEmitter", "Trail", "Beam", "Light", "Fire", "Smoke", "Sparkles", "Highlight", "Explosion", "BillboardGui", "SurfaceGui"), os.clock()
+                    for i = 1, #list do
+                        pcall(slimFastFX, list[i])
+                        list[i] = false
+                        if os.clock() - from >= tidyBudget() then
+                            task.wait()
+                            from = os.clock()
+                        end
+                    end
+                end)
+                if not ok then warn("[FPS] loi don ban do: " .. tostring(err)) end
+                tidying = false
+            end
+            tidy()
 
             -- Mẫu hiệu ứng trong kho của game: tắt sẵn một lần, bản sao sinh ra lúc đánh khỏi phải tắt từng cái (tắt phần này: getgenv().DojoSlimTemplates = false)
             if getgenv().DojoSlimTemplates ~= false and not getgenv().__DojoTemplatesDone then
                 getgenv().__DojoTemplatesDone = true
                 task.spawn(function()
                     task.wait(10)
-                    local list, from, n = ReplicatedStorage:GetDescendants(), os.clock(), 0
+                    local list, from, n = task.list(ReplicatedStorage, "ParticleEmitter", "Trail", "Beam", "PointLight", "SpotLight"), os.clock(), 0
                     for i = 1, #list do
                         local o = list[i]
                         list[i] = false
@@ -3053,8 +3132,17 @@ do
             local FXKIND = {}
             for _, n in ipairs({ "ParticleEmitter", "Trail", "Beam", "PointLight", "SpotLight", "SurfaceLight", "Fire", "Smoke", "Sparkles", "Highlight", "Explosion" }) do FXKIND[n] = true end
             -- Đang tắt hình 3D: chỉ tắt hiệu ứng, phần trau chuốt hình ghi lại chỗ (cha của nó), bật hình lên mới làm
-            local later, laterN = {}, 0
-            env.__DojoSweep = function()
+            local later, laterN, laterAt = {}, 0, os.clock()
+            -- Chỗ nào game đã xoá thì thôi nhớ, đừng giữ xác nó trong RAM
+            local function dropGone()
+                laterN, laterAt = 0, os.clock()
+                for box in pairs(later) do
+                    if box:IsDescendantOf(Workspace) then laterN = laterN + 1 else later[box] = nil end
+                end
+            end
+            -- full: người dùng tự bật hình để xem thì mới trau chuốt cả bản đồ; hình lên tạm lúc làm đảo núi lửa thì thôi, để dành sức máy
+            env.__DojoSweep = function(full)
+                if full and tidyLeft then task.spawn(tidy) end
                 local list = later
                 later, laterN = {}, 0
                 task.spawn(function()
@@ -3127,6 +3215,7 @@ do
             local lastTikiSimGuardAt = 0
             while task.wait(0.12) do
                 local now = os.clock()
+                if laterN > 0 and now - laterAt > 60 then dropGone() end
                 if now - lastTikiSimGuardAt >= 1.2 then
                     lastTikiSimGuardAt = now
                     local myChar = plr.Character
@@ -9232,8 +9321,8 @@ local function ReadShipGuiIsZeroHp(seat)
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     if pg and now - (CombatState.shipBarScanAt or -99) > 4 then
         CombatState.shipBarScanAt = now
-        for _, obj in ipairs(pg:GetDescendants()) do
-            if obj:IsA("TextLabel") and not (StatusGui and obj:IsDescendantOf(StatusGui)) then
+        for _, obj in ipairs(task.list(pg, "TextLabel")) do
+            if not (StatusGui and obj:IsDescendantOf(StatusGui)) then
                 local res = checkLabel(obj)
                 if res ~= nil then
                     CachedShipGuiLabel = obj
@@ -10195,8 +10284,8 @@ function BoatLearn.FindSeat(boat, stopFn)
     end
     local remotes = {}
     pcall(function()
-        for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
-            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("ModuleScript") or d:IsA("UnreliableRemoteEvent") then
+        for _, d in ipairs(task.list(game:GetService("ReplicatedStorage"), "RemoteEvent", "RemoteFunction", "ModuleScript", "UnreliableRemoteEvent")) do
+            do
                 local low = string.lower(d.Name)
                 if low:find("boat", 1, true) or low:find("helm", 1, true) or low:find("steer", 1, true) or low:find("sail", 1, true)
                     or low:find("seat", 1, true) or low:find("vehicle", 1, true) then
@@ -14977,10 +15066,7 @@ local RunBlueBeltRelay = nil;
         if not best then
             -- Không thấy ghế quanh bàn: lục cả bản đồ một lần, giữ danh sách mọi ghế trong 20 giây cho cả 12 bàn dùng chung
             if not seatCache.all or tick() - seatCache.at > 20 then
-                seatCache.all, seatCache.at = {}, tick()
-                for _, obj in ipairs(Workspace:GetDescendants()) do
-                    if obj:IsA("Seat") or obj:IsA("VehicleSeat") then table.insert(seatCache.all, obj) end
-                end
+                seatCache.all, seatCache.at = task.list(Workspace, "Seat", "VehicleSeat"), tick()
             end
             for _, obj in ipairs(seatCache.all) do
                 if obj.Parent then
@@ -25149,10 +25235,8 @@ local RunBlackBeltVolcano = (function()
         local needEmergencyFullScan = (sawHud and (pressure >= 98 or relicHp <= 5) and (now - HudCache.lastFullScanAt >= 0.45))
         if pg and not failed and (needEmergencyFullScan or (not sawHud and (now - HudCache.lastFullScanAt >= (forceFresh and 0.6 or 2.2)))) then
             HudCache.lastFullScanAt = now
-            for _, obj in ipairs(pg:GetDescendants()) do
-                if obj:IsA("TextLabel") then
-                    evalHudLabel(obj, true)
-                end
+            for _, obj in ipairs(task.list(pg, "TextLabel")) do
+                evalHudLabel(obj, true)
             end
         end
 
@@ -35382,8 +35466,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 end
             end
 
-            for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
-                if desc:IsA("Model") then trackModel(desc) end
+            for _, desc in ipairs(task.list(ReplicatedStorage, "Model")) do
+                trackModel(desc)
             end
             ReplicatedStorage.DescendantAdded:Connect(task.hook(false, function(inst)
                 if inst:IsA("Model") then trackModel(inst) end
@@ -39137,8 +39221,8 @@ end
         local n = 0
         local net = S.Net()
         for _, o in ipairs(net and net:GetChildren() or {}) do S.Log("SubclassNetwork: " .. o.ClassName .. " " .. o.Name) end
-        for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
-            if o:IsA("RemoteFunction") or o:IsA("RemoteEvent") or o:IsA("ModuleScript") then
+        for _, o in ipairs(task.list(ReplicatedStorage, "RemoteFunction", "RemoteEvent", "ModuleScript")) do
+            do
                 local low = string.lower(o.Name)
                 for _, w in ipairs({ "shipwright", "subclass", "repair", "plank", "valor", "hammer", "galleon", "crewdealer", "buyboat", "spawnboat" }) do
                     if low:find(w, 1, true) then
@@ -40736,8 +40820,8 @@ end
         if type(getconnections) ~= "function" or getgenv().DojoBossMuteFx == false then return end
         local names = {}
         pcall(function()
-            for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
-                if o:IsA("RemoteEvent") or o.ClassName == "UnreliableRemoteEvent" then
+            for _, o in ipairs(task.list(ReplicatedStorage, "RemoteEvent", "UnreliableRemoteEvent")) do
+                do
                     local low = string.lower(o.Name)
                     if low:find("effect", 1, true) or low:find("vfx", 1, true) or low == "fx" or low:find("particle", 1, true) or low:find("shake", 1, true) then
                         local ok, list = pcall(getconnections, o.OnClientEvent)
@@ -41306,8 +41390,8 @@ end
         if type(getconnections) == "function" and getgenv().DojoBossMuteFx ~= false then
             if not S.fxRemotes then
                 S.fxRemotes = {}
-                for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
-                    if o:IsA("RemoteEvent") or o.ClassName == "UnreliableRemoteEvent" then
+                for _, o in ipairs(task.list(ReplicatedStorage, "RemoteEvent", "UnreliableRemoteEvent")) do
+                    do
                         local low = string.lower(o.Name)
                         if low:find("effect", 1, true) or low:find("vfx", 1, true) or low == "fx" or low:find("particle", 1, true) or low:find("shake", 1, true) then
                             S.fxRemotes[#S.fxRemotes + 1] = o
@@ -43827,11 +43911,16 @@ do
     pcall(function() RunService:Set3dRenderingEnabled(true) end)
     if getgenv().__DojoFpsCap and type(setfpscap) == "function" then pcall(setfpscap, getgenv().__DojoFpsCap) end
     pcall(function() LocalPlayer.PlayerGui.DojoDark:Destroy() end)
-    -- Giới hạn FPS đi theo sang server mới: trả lại trước khi đi
+    function Dark.Cap(on)
+        if type(setfpscap) == "function" then pcall(setfpscap, on and math.clamp(tonumber(getgenv().DojoSailFps) or 20, 10, 60) or Dark.cap or 60) end
+    end
+    -- Giới hạn FPS đi theo sang server mới: trả lại trước khi đi. Hình thì để tắt nguyên:
+    -- bật lại đúng lúc rời server là máy phải nạp cả bản đồ ra màn hình trong khi RAM đang căng nhất, dễ văng game
     pcall(function()
         LocalPlayer.OnTeleport:Connect(function(state)
-            Dark.leaving = state ~= Enum.TeleportState.Failed and os.clock() or nil
-            if Dark.leaving and Dark.on then Dark.Set(false) end
+            local failed = state == Enum.TeleportState.Failed
+            Dark.leaving = not failed and os.clock() or nil
+            if Dark.on then Dark.Cap(failed) end
         end)
     end)
     function Dark.Board()
@@ -43855,15 +43944,15 @@ do
         if on ~= Dark.on then
             Dark.on = on
             getgenv().__DojoDark = on or nil
-            if not on and type(getgenv().__DojoSweep) == "function" then pcall(getgenv().__DojoSweep) end
+            if not on and type(getgenv().__DojoSweep) == "function" then pcall(getgenv().__DojoSweep, Dark.show == true) end
             if type(setfpscap) == "function" then
                 if on then
                     local ok, cap = pcall(function() return getfpscap() end)
                     Dark.cap = ok and tonumber(cap) or 60
                     getgenv().__DojoFpsCap = Dark.cap
-                    pcall(setfpscap, math.clamp(tonumber(getgenv().DojoSailFps) or 20, 10, 60))
+                    Dark.Cap(true)
                 else
-                    pcall(setfpscap, Dark.cap or 60)
+                    Dark.Cap(false)
                     getgenv().__DojoFpsCap = nil
                 end
             end
@@ -43876,6 +43965,12 @@ do
         if now - from < 2 then return end
         getgenv().DojoFps = frames / (now - from)
         frames, from = 0, now
+        if Dark.leaving then
+            -- Đang rời server: để yên tới khi đi hẳn. 90 giây mà vẫn ở đây thì chạy tiếp như thường
+            if now - Dark.leaving < 90 then return end
+            Dark.leaving = nil
+            if Dark.on then Dark.Cap(true) end
+        end
         local mode, t = getgenv().DojoNoRender, tick()
         -- Về Tiki mua thuyền mới: Tiki là chỗ nặng nhất, máy yếu thì tắt hình luôn cả đoạn này
         local dock = (Dark.on or Dark.wanted or (CombatState.Lean ~= nil and CombatState.Lean.weak))
@@ -43886,7 +43981,7 @@ do
         local land = getgenv().DojoDarkLand ~= false and lean ~= nil and lean.weak and lean.sea3 and settled and (t - (CombatState.islandWait or -9) < 3 or not lean.OnIsland())
         local sea = t - (CombatState.sailAt or -99) < 3 or (Dark.on and CombatState.seaBusy == true) or dock or land
         if not sea then low = 0 elseif getgenv().DojoFps < 15 then low = low + 1 elseif not Dark.on then low = math.max(low - 1, 0) end
-        local want = sea and now - (Dark.leaving or -99) > 45 and mode ~= false and (mode == true or Dark.on or low >= 4 or (Dark.wanted == true and (lean == nil or lean.weak)))
+        local want = sea and mode ~= false and (mode == true or Dark.on or low >= 4 or (Dark.wanted == true and (lean == nil or lean.weak)))
         if low >= 4 and not Dark.wanted then -- máy này yếu: lần sau tắt ngay
             Dark.wanted = true
             Dark.Remember()
