@@ -383,9 +383,52 @@ do
     getgenv().KaitunLog = writeLog
     writeLog(string.format("CHẠY script | Place %s | Bản game %s | Server %s", tostring(game.PlaceId), tostring(game.PlaceVersion), tostring(game.JobId)))
 
+    -- NHỊP: 10 giây ghi một lần RAM + việc đang làm. Lần chạy sau mà nhịp cũ chưa được đóng lại thì biết game đã bị văng (hoặc bị tắt ngang), văng lúc nào, đang làm gì
+    local Beat = { file = "kaitun_nhip_" .. tostring(plr.Name) .. ".txt", hold = -1 }
+    getgenv().__KaitunBeat = Beat
+    function Beat.Mem()
+        local ok, v = pcall(function() return game:GetService("Stats"):GetTotalMemoryUsageMb() end)
+        return ok and tonumber(v) and math.floor(v) or 0
+    end
+    -- Cắt chữ mà không cắt đôi một chữ có dấu (gửi lên server nhóm sẽ lỗi)
+    function Beat.Cut(text, n)
+        text = string.gsub(tostring(text or ""), "[%c|]", " ")
+        if not utf8.len(text) then text = string.gsub(text, "[\128-\255]", "?") end
+        if #text <= n then return text end
+        while n > 0 and bit32.band(string.byte(text, n + 1), 0xC0) == 0x80 do n = n - 1 end
+        return string.sub(text, 1, n)
+    end
+    function Beat.Write(mark)
+        if type(writefile) ~= "function" then return end
+        pcall(writefile, Beat.file, string.format("%s|%d|%d|%d|%s|%s", mark, os.time(), Beat.Mem(), math.floor(gcinfo() / 1024), tostring(game.JobId), Beat.Cut(getgenv().__KaitunLastStatus or "vừa vào game", 120)))
+    end
+    pcall(function()
+        if not isfile(Beat.file) then return end
+        local mark, at, ram, vm, job, doing = string.match(readfile(Beat.file), "^(%a+)|(%d+)|(%d+)|(%d+)|([^|]*)|(.*)$")
+        local gap = mark and os.time() - tonumber(at) or 0
+        if not mark or gap > 6 * 3600 then return end
+        -- "chay" = đang chạy bình thường thì tắt ngang. "doi" = đang đổi server: quá 5 phút mới vào lại được thì cũng là văng
+        local how = mark == "chay" and not (job == tostring(game.JobId) and gap < 30) and "đang chạy" or mark == "doi" and gap > 300 and "lúc đổi server" or nil
+        if not how then return end
+        Beat.crash = { at = tonumber(at), ram = tonumber(ram), vm = tonumber(vm), how = how, doing = Beat.Cut(doing, 90) }
+        writeLog(string.format("LẦN TRƯỚC GAME BỊ VĂNG (hoặc bị tắt ngang) lúc %s, %s | RAM %s MB (script %s MB) | Đang làm: %s", os.date("%H:%M:%S", tonumber(at)), how, ram, vm, doing))
+        print("[CRASH]", string.format("Lan truoc game bi vang luc %s, %s | RAM %s MB (script %s MB) | %s", os.date("%H:%M:%S", tonumber(at)), how, ram, vm, doing))
+    end)
+    Beat.Write("chay")
+    task.spawn(function()
+        while true do
+            task.wait(10)
+            if os.clock() > Beat.hold then Beat.Write("chay") end
+        end
+    end)
+
     plr.OnTeleport:Connect(function(state)
         if state == Enum.TeleportState.Started then
             writeLog("ĐỔI SERVER | Đang làm: " .. tostring(getgenv().__KaitunLastStatus or "?"))
+            Beat.hold = os.clock() + 90
+            Beat.Write("doi")
+        elseif state == Enum.TeleportState.Failed then
+            Beat.hold = -1
         end
     end)
 
@@ -397,6 +440,8 @@ do
             if msg == "" or msg == lastMsg then return end
             lastMsg = msg
             writeLog("LỖI ROBLOX: " .. msg:gsub("%s+", " ") .. " | Đang làm: " .. tostring(getgenv().__KaitunLastStatus or "?"))
+            Beat.hold = os.clock() + 90
+            Beat.Write("loi")
         end)
     end)
 
@@ -13280,30 +13325,56 @@ end
             },
         }
         if Meet.task == "island" then Meet.Isle.Fill(rec.ty) end
+        -- Cho cửa sổ server nhóm hiện: RAM, đang làm gì, lần trước văng lúc nào
+        local beat = getgenv().__KaitunBeat
+        if type(beat) == "table" then
+            rec.ty.ram, rec.ty.doing, rec.ty.crash = beat.Mem(), beat.Cut(getgenv().__KaitunLastStatus, 90), beat.crash
+        end
         return rec
+    end
+
+    -- Gửi một lệnh, chờ tối đa 12 giây. Trên giả lập có lúc lệnh mạng treo luôn: không có giới hạn này thì cả phần nhóm đứng theo.
+    -- Trả về: xong chưa, có lỗi không, kết quả
+    function Meet.Send(rec)
+        local now, busy = tick(), 0
+        Meet.sent = Meet.sent or {}
+        for t, at in pairs(Meet.sent) do
+            if now - at > 40 then Meet.sent[t] = nil else busy = busy + 1 end
+        end
+        if busy >= 3 then return false end
+        Meet.seq = Meet.seq + 1
+        local body = Http:JSONEncode({ key = tostring(cfg.Key or ""), group = "draco_" .. tostring(cfg.Group), session = Meet.session, seq = Meet.seq, rec = rec })
+        local ticket, done, ok, res = {}, false, false, nil
+        Meet.sent[ticket] = now
+        task.spawn(function()
+            ok, res = pcall(Meet.request, { Url = Meet.url .. "/sync", Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+            done = true
+            Meet.sent[ticket] = nil
+        end)
+        while not done and tick() - now < 12 do task.wait(0.05) end
+        return done, ok, res
     end
 
     function Meet.Push()
         local rec = Meet.Record()
         Meet.Records[Meet.me] = rec
         if Meet.url ~= "" and Meet.request then
-            Meet.seq = Meet.seq + 1
-            local ok, res = pcall(Meet.request, {
-                Url = Meet.url .. "/sync", Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-                Body = Http:JSONEncode({ key = tostring(cfg.Key or ""), group = "draco_" .. tostring(cfg.Group), session = Meet.session, seq = Meet.seq, rec = rec }),
-            })
+            local done, ok, res = Meet.Send(rec)
             local good, data = pcall(function() return Http:JSONDecode(res.Body or res.body) end)
             if ok and good and type(data) == "table" and type(data.records) == "table" and tonumber(data.now) then
-                if Meet.okAt < 0 then print("[NHOM]", "Da ket noi server nhom") end
-                Meet.offset, Meet.okAt = data.now - os.time(), tick()
+                if Meet.okAt < 0 or Meet.why then print("[NHOM]", "Da ket noi server nhom") end
+                Meet.offset, Meet.okAt, Meet.why = data.now - os.time(), tick(), nil
                 for id, other in pairs(data.records) do
                     if id ~= Meet.me and type(other) == "table" and tonumber(other.t) then Meet.Records[id] = other end
                 end
                 return true
             end
+            local code = done and ok and type(res) == "table" and tonumber(res.StatusCode or res.status_code or res.Status) or nil
+            Meet.why = not done and "server nhóm không trả lời" or code == 403 and "sai hoặc thiếu Key trong loader"
+                or code and code ~= 200 and "server nhóm báo lỗi " .. code or "không mở được link server nhóm"
             if tick() - (Meet.warnAt or -99) > 30 then
                 Meet.warnAt = tick()
-                print("[NHOM]", "KHONG ket noi duoc server nhom: " .. tostring(ok and type(res) == "table" and (res.StatusCode or res.Body) or res))
+                print("[NHOM]", "KHONG ket noi duoc server nhom: " .. Meet.why .. " | " .. string.sub(tostring(ok and type(res) == "table" and (res.StatusCode or res.Body) or res), 1, 120))
             end
             return false
         end
@@ -13725,7 +13796,9 @@ end
         if Isle.stage ~= "sea" then Isle.lane = nil end
         if Isle.stage ~= "mag" then Isle.zone, Isle.fire = nil, nil end
         local f = Isle.fire
-        ty.find, ty.zone, ty.lane, ty.tired = Isle.find, Isle.zone, Isle.lane, Isle.Trips() >= 5 or nil
+        local trips, last = Isle.Trips()
+        ty.find, ty.zone, ty.lane, ty.tired = Isle.find, Isle.zone, Isle.lane, trips >= 5 or nil
+        ty.trip, ty.picked = last and last + Meet.offset or nil, Isle.picked
         ty.fire = f and { s = f.s, b = f.b, at = f.at, up = f.up, rest = f.rest } or nil
         if Isle.mine then
             ty.call = {}
@@ -13859,7 +13932,7 @@ end
             end
             local why = (rec and ty.task ~= "island" and "khong can dao nua") or (ty.blocked and not c.here and "khong vao duoc server")
                 or (not c.here and (taken[id] or ty.isle or ty.hold or (ty.joining ~= nil and ty.joining ~= Meet.job)) and "dang toi dao khac")
-                or (tick() - c.seen > (c.here and 60 or 35) and "khong tra loi") or (c.here and not c.near and tick() - c.movedAt > 150 and "khong bay toi") or nil
+                or (tick() - c.seen > (c.here and 60 or 35) and "khong tra loi") or (c.here and not c.near and tick() - (c.movedAt or c.here) > 150 and "khong bay toi") or nil
             if why then
                 Isle.crew[id], Isle.skip[id] = nil, tick()
                 print("[NHOM]", string.format("Bo acc %s: %s", tostring(ty.name or id), why))
@@ -13876,10 +13949,12 @@ end
             if live(rec) then crowd[rec.job] = (crowd[rec.job] or 0) + 1 end
         end
         for id, rec in pairs(Meet.Records) do
-            local ty = rec.ty
-            if id ~= Meet.me and not Isle.crew[id] and not taken[id] and tick() - (Isle.skip[id] or -999) > 120 and live(rec)
-                and not ty.isle and not ty.hold and not ty.blocked and ty.joining == nil then
-                pool[#pool + 1] = { id = id, near = ty.near and 0 or 1, same = rec.job == Meet.job and 0 or 1, full = rec.job ~= Meet.job and crowd[rec.job] >= cfg.IslandMax and 1 or 0, sea = ty.stage == "sea" and 1 or 0, since = tonumber(ty.since) or 0, name = ty.name }
+            local ty = type(rec.ty) == "table" and rec.ty or {}
+            -- Đang trên đường vào server này thì cũng tính, chờ nó vào
+            local inbound = ty.task == "island" and ty.place == Meet.place and ty.joining == Meet.job and now - (tonumber(ty.joiningAt) or 0) <= Meet.JOIN_WINDOW
+            if id ~= Meet.me and not Isle.crew[id] and not taken[id] and tick() - (Isle.skip[id] or -999) > 120 and (inbound or (live(rec) and ty.joining == nil))
+                and not ty.isle and not ty.hold and not ty.blocked then
+                pool[#pool + 1] = { id = id, near = ty.near and 0 or 1, same = (inbound or rec.job == Meet.job) and 0 or 1, inbound = inbound, full = rec.job ~= Meet.job and (crowd[rec.job] or 0) >= cfg.IslandMax and 1 or 0, sea = ty.stage == "sea" and 1 or 0, since = tonumber(ty.since) or 0, name = ty.name }
             end
         end
         table.sort(pool, function(a, b)
@@ -13891,10 +13966,10 @@ end
         for _, p in ipairs(pool) do
             if n >= cfg.IslandMax - 1 then break end
             if p.same == 0 or free > 0 then
-                Isle.crew[p.id] = { seen = tick(), here = p.same == 0 and tick() or nil }
+                Isle.crew[p.id] = { seen = tick(), here = p.same == 0 and not p.inbound and tick() or nil }
                 n = n + 1
                 if p.same ~= 0 then free = free - 1 end
-                print("[NHOM]", string.format("Goi %s ra dao (%s)", tostring(p.name or p.id), p.same == 0 and "cung server" or "server khac"))
+                print("[NHOM]", string.format("Goi %s ra dao (%s)", tostring(p.name or p.id), p.inbound and "dang vao server" or p.same == 0 and "cung server" or "server khac"))
             end
         end
     end
@@ -14095,7 +14170,8 @@ end
 
     -- ---------- GOM NHÓM TRƯỚC KHI TÌM ĐẢO ----------
     -- Các acc đang cần đảo tự chia thành nhiều nhóm, mỗi nhóm IslandMax acc ở chung một server: acc đầu nhóm tìm server có ít hơn 7 người,
-    -- các acc còn lại vào theo job id. Acc đang lái ngoài khơi thì ở yên, acc khác vào server của nó. Tắt: getgenv().DojoTeam = { Squad = false }
+    -- các acc còn lại vào theo job id. Acc nào cũng phải ở server dưới 7 người lạ rồi mới ra khơi, kể cả khi mới có một mình.
+    -- Từ 2 acc cùng lái thì ở yên, acc khác vào server đó. Tắt: getgenv().DojoTeam = { Squad = false }
     Isle.STAGE = { mag = true, go = true, sea = true } -- mag = cày nam châm, go = sắp mua thuyền, sea = đang lái
 
     function Isle.Grouping() return cfg.Squad ~= false and Isle.On() end
@@ -14105,6 +14181,7 @@ end
         if cfg.Enabled == false or cfg.Island == false then return end
         local by = tick() + limit
         while (Meet.task ~= "island" or tick() - Meet.okAt > 60) and tick() < by do task.wait(0.2) end
+        Isle.Quiet()
     end
 
     -- Các acc cùng nhóm đang ở server này (không tính mình)
@@ -14233,7 +14310,7 @@ end
     end
 
     -- Chia nhóm. Mọi acc tính cùng một cách trên cùng dữ liệu nên ra cùng kết quả.
-    -- Trả về: "stay" ở yên | "join", job | "lead" mình đầu nhóm, đi tìm server | "wait" chờ acc đầu nhóm ; kèm nhóm của mình
+    -- Trả về: "stay" ở yên | "join", job | "lead" mình đi tìm server dưới 7 người | "wait" chờ acc đầu nhóm ; kèm nhóm của mình
     function Isle.Plan()
         local now, size, groups, list = Meet.Now(), cfg.IslandMax, {}, {}
         for id, rec in pairs(Meet.Records) do
@@ -14245,16 +14322,20 @@ end
                     local key = going and ty.joining or find and "?" .. id or rec.job
                     local g = groups[key]
                     if not g then
-                        g = { key = key, job = not find and key or nil, find = find or nil, list = {}, here = 0, t = -1, ids = {}, cap = 12 }
+                        g = { key = key, job = not find and key or nil, find = find or nil, list = {}, here = 0, t = -1, ids = {}, cap = 12, hard = false, sea = false, picked = false }
                         groups[key] = g
                         list[#list + 1] = g
                     end
                     local here = not going and not find
-                    local anchor = here and (ty.stage == "sea" or ty.near == true or ty.hold == true or type(ty.isle) == "table")
-                    g.list[#g.list + 1] = {
-                        id = id, since = tonumber(ty.since) or 0, name = ty.name, here = here, anchor = anchor,
-                        free = here and not anchor and not ty.early and not ty.blocked and not ty.tired,
+                    -- hard: đang làm đảo, không dời được. sea: đang lái ngoài khơi
+                    local hard = here and (ty.near == true or ty.hold == true or type(ty.isle) == "table")
+                    local m = {
+                        id = id, since = tonumber(ty.since) or 0, name = ty.name, hard = hard, sea = here and ty.stage == "sea",
+                        rest = here and not hard and not ty.early and not ty.blocked and not ty.tired,
+                        calm = now - (tonumber(ty.trip) or 0) > 480, -- 8 phút rồi chưa đổi server theo nhóm
                     }
+                    g.list[#g.list + 1] = m
+                    g.hard, g.sea, g.picked = g.hard or hard, g.sea or m.sea, g.picked or (here and ty.picked == true)
                     if here then
                         g.here = g.here + 1
                         if rec.t > g.t then g.t, g.ids, g.cap = rec.t, rec.ids or {}, tonumber(rec.cap) or 12 end
@@ -14263,25 +14344,32 @@ end
             end
         end
         local function first(a, b)
-            if a.anchor ~= b.anchor then return a.anchor == true end
+            local x, y = a.hard or a.sea, b.hard or b.sea
+            if x ~= y then return x end
             if a.since ~= b.since then return a.since < b.since end
             return a.id < b.id
+        end
+        for _, g in ipairs(list) do
+            table.sort(g.list, first)
+            -- Từ 2 acc cùng lái trong một server thì ở yên. Lái một mình thì bỏ thuyền sang với nhóm khác được
+            for _, m in ipairs(g.list) do m.free = m.rest and (not m.sea or #g.list == 1) end
         end
         -- Đông hơn IslandMax acc trong một server: phần dư thành nhóm khác, phải sang server khác
         local i = 1
         while i <= #list do
-            local g = list[i]
-            table.sort(g.list, first)
-            local over = nil
+            local g, over = list[i], nil
             for k = #g.list, 1, -1 do
                 if #g.list <= size then break end
                 if g.list[k].free then
-                    over = over or { key = g.key .. "+", job = g.job, extra = true, list = {}, here = 0, ids = g.ids, cap = g.cap }
+                    over = over or { key = g.key .. "+", job = g.job, extra = true, list = {}, here = 0, ids = g.ids, cap = g.cap, hard = false, sea = false, picked = false }
                     over.list[#over.list + 1] = table.remove(g.list, k)
                     over.here, g.here = over.here + 1, g.here - 1
                 end
             end
-            if over then list[#list + 1] = over end
+            if over then
+                table.sort(over.list, first)
+                list[#list + 1] = over
+            end
             i = i + 1
         end
         local home = nil
@@ -14291,22 +14379,27 @@ end
             g.whole = true -- cả nhóm đều rảnh để dời đi
             for _, m in ipairs(g.list) do
                 if inside[m.id] then ours = ours + 1 end
-                g.anchor = g.anchor or m.anchor
                 if not m.free then g.whole = false end
                 if m.id == Meet.me then home = g end
-                if m.free and not g.host then g.host = m.id end
+                if m.free and not g.host then g.host, g.calm = m.id, m.calm end
             end
             g.n = #g.list
             g.room = g.cap - #g.ids - (g.n - ours) -- chừa chỗ cho acc đang vào
             g.guests = #g.ids - ours
             g.since, g.first = g.list[1].since, g.list[1].id
-            -- Server dùng được: dưới 7 người lạ, hoặc đã có / sắp có 2 acc trở lên mà còn đủ chỗ, hoặc có acc đang ở ngoài khơi (không dời được)
-            g.good = not g.extra and (g.find or (g.here > 0 and g.room > 0 and (g.guests <= cfg.SquadPeople or g.anchor or (g.n >= 2 and g.room >= size - g.n)))) or false
+            g.stuck = g.hard or (g.sea and g.n >= 2) -- không dời đi được nữa
+            local fits = g.room >= size - g.n -- còn đủ chỗ cho cả nhóm
+            -- Server dùng được: dưới 7 người lạ. Đã chọn rồi, đã có 2 acc hoặc đã ra khơi thì đông hơn một chút cũng được, miễn còn đủ chỗ cho cả nhóm
+            if g.extra or (g.here == 0 and not g.find) then g.good = false
+            elseif g.find then g.good = true
+            elseif g.stuck then g.good = g.room > 0
+            else g.good = fits and (g.guests <= cfg.SquadPeople or g.n >= 2 or g.picked or g.sea) end
         end
         table.sort(list, function(a, b)
-            if a.good ~= b.good then return a.good == true end
+            if a.good ~= b.good then return a.good end
             if a.n ~= b.n then return a.n > b.n end
-            if a.anchor ~= b.anchor then return a.anchor == true end
+            local x, y = a.hard or a.sea, b.hard or b.sea
+            if x ~= y then return x == a.good end -- server tốt thì acc khác tới chỗ acc đang lái; server đông thì acc chưa ra khơi đi tìm chỗ mới
             if a.since ~= b.since then return a.since < b.since end
             if a.first ~= b.first then return a.first < b.first end
             return a.key < b.key
@@ -14314,7 +14407,7 @@ end
         -- Lấp đầy từ nhóm đứng trước, lấy nhóm đứng sau cùng. Chỉ gộp nguyên nhóm, không xé nhóm đang đi chung
         local to = {}
         for k, g in ipairs(list) do
-            if g.n > 0 and g.n < size and (g.good or (not g.anchor and g.host)) then
+            if g.n > 0 and g.n < size and (g.good or (not g.stuck and g.host)) then
                 for j = #list, k + 1, -1 do
                     local d = list[j]
                     if d.n > 0 and d.whole and g.n + d.n <= size and (not g.good or d.n <= g.room) then
@@ -14331,11 +14424,12 @@ end
             if g.good and g.job and g.here > 0 then return "join", g.job, g end
             return "wait", nil, g
         end
-        if home and not home.good and not home.anchor and (home.more or (home.extra and home.n >= 2)) then
-            -- Cả nhóm cần server mới: acc đầu nhóm đi tìm
-            for _, m in ipairs(home.list) do
-                if m.free then return m.id == Meet.me and "lead" or "wait", nil, home end
-            end
+        -- Server đang ở không hợp: acc đầu nhóm đi tìm server dưới 7 người, kể cả khi mới có một mình (acc khác sẽ vào theo).
+        -- Không có acc nào sắp vào thì 8 phút mới tìm lại một lần
+        if home and home.host and not home.good and not home.stuck then
+            local need = home.more or (home.extra and home.n >= 2)
+                or (home.calm and not home.sea and (home.extra or (home.guests > cfg.SquadPeople and not home.picked)))
+            if need then return home.host == Meet.me and "lead" or "wait", nil, home end
         end
         return "stay", nil, home
     end
@@ -14357,25 +14451,26 @@ end
             pcall(function() writefile(file, table.concat(keep, "\n")) end)
         end
         Isle.trips = keep
-        return #keep
+        return #keep, keep[#keep]
     end
 
     -- Lúc này bỏ việc đang làm để đổi server được không
     function Isle.MayGo()
         local hum, hop = Humanoid(), getgenv().DojoHopState
-        return not Isle.mine and not Isle.landed and not Isle.hold and activeSailBoat == nil and Isle.Host() == nil
+        local boat = activeSailBoat ~= nil and not (Isle.stage == "sea" and #Isle.Team() == 0) -- lái một mình thì bỏ thuyền được
+        return not Isle.mine and not Isle.landed and not Isle.hold and not boat and Isle.Host() == nil
             and hum ~= nil and hum.Health > 0 and tick() >= Meet.blockedUntil and tick() >= (Isle.keepUntil or 0)
             and type(hop) == "table" and type(hop.Go) == "function" and not hop.busyAt and getgenv().ManualJoiningJobId ~= true and Isle.Trips() < 5
     end
 
-    -- Đầu nhóm: tìm server có ít hơn 7 người rồi vào, các acc còn lại sẽ vào theo
+    -- Tìm server có ít hơn 7 người rồi vào, các acc còn lại sẽ vào theo
     function Isle.Lead()
         local hop, most = getgenv().DojoHopState, cfg.SquadPeople
         local label = string.format("Tìm server dưới %d người cho nhóm đảo tiền sử", most + 1)
         Isle.find = Meet.Now()
         Isle.Trips(true)
         Meet.Push()
-        print("[NHOM]", string.format("Minh dau nhom -> tim server duoi %d nguoi, cac acc khac vao sau", most + 1))
+        print("[NHOM]", string.format("Server nay dong -> tim server duoi %d nguoi, cac acc khac vao sau", most + 1))
         pcall(function() writefile(Meet.file, "squad|any|" .. os.time() .. "|" .. tostring(Meet.since)) end)
         hop.busyAt = tick()
         local ok, err = pcall(function()
@@ -14394,11 +14489,19 @@ end
         end)
         hop.busyAt = nil
         -- Tới được đây là chưa đổi được server
-        print("[NHOM]", "Chua tim duoc server vang cho nhom" .. (ok and "" or ": " .. tostring(err)))
+        print("[NHOM]", "Chua vao duoc server vang nao" .. (ok and "" or ": " .. tostring(err)))
         Isle.find = nil
         pcall(function() writefile(Meet.file, "") end)
         Meet.blockedUntil = tick() + 45
         Meet.Push()
+    end
+
+    -- Chưa nối được server nhóm thì không ghép được với ai, nhưng vẫn tự sang server dưới 7 người rồi mới làm tiếp (8 phút tối đa một lần)
+    function Isle.Quiet()
+        if cfg.Enabled == false or cfg.Island == false or cfg.Squad == false or Meet.task ~= "island" or Isle.On() then return end
+        local _, last = Isle.Trips()
+        if #Players:GetPlayers() - 1 <= cfg.SquadPeople or os.time() - (last or 0) <= 480 or not Isle.MayGo() then return end
+        Isle.Lead()
     end
 
     -- Chạy sau mỗi lần nhận dữ liệu nhóm: xem mình nên ở lại hay sang server nào
@@ -14457,10 +14560,11 @@ end
         return nx == nil or nx.kind ~= "stay" or (nx.n or 1) < 2
     end
 
-    -- Có nam châm rồi, sắp mua thuyền: ghép nhóm xong đã (ra khơi rồi thì không dời đi được nữa). false = xem lại từ đầu
+    -- Có nam châm rồi, sắp mua thuyền: ghép nhóm xong đã. false = xem lại từ đầu
     function Isle.Settle()
         local from = tick()
         Isle.next = nil
+        Isle.Quiet()
         while Isle.Grouping() and tick() - from < 170 do
             local hum, nx = Humanoid(), Isle.next
             if Isle.Spot() then return false end
@@ -14471,7 +14575,7 @@ end
             if nx and nx.kind == "stay" and tick() - nx.since >= 3 then break end
             if not nx and tick() - from > 15 then break end
             CombatState.islandWait = tick()
-            SetDojoStatus(nx and nx.kind == "lead" and "👥 Mình đầu nhóm -> sắp đi tìm server dưới " .. (cfg.SquadPeople + 1) .. " người..."
+            SetDojoStatus(nx and nx.kind == "lead" and "👥 Server này đông -> sắp đi tìm server dưới " .. (cfg.SquadPeople + 1) .. " người..."
                 or nx and nx.kind == "join" and "👥 Sắp vào server của nhóm..."
                 or nx and nx.kind == "wait" and string.format("👥 Đã có nam châm, chờ %s tìm server cho nhóm...", tostring(nx.boss or "acc đầu nhóm"))
                 or "👥 Đã có nam châm, đang ghép nhóm trước khi ra khơi...")
@@ -14491,12 +14595,12 @@ end
     end
     function Isle.Tag()
         if Meet.task ~= "island" then return "" end
-        if not Isle.On() then return " | chưa nối được nhóm" end
+        if not Isle.On() then return " | chưa nối được nhóm: " .. tostring(Meet.why or "đang nối...") end
         return string.format(" | nhóm %d/%d acc%s", #Isle.Team() + 1, cfg.IslandMax, Isle.lane and " | hướng " .. Isle.lane or "")
     end
     function Isle.Line()
         if Meet.task ~= "island" then return nil end
-        if not Isle.On() then return "nhom dao: CHUA ket noi" end
+        if not Isle.On() then return "nhom dao: CHUA ket noi (" .. tostring(Meet.why or "dang noi") .. ")" end
         local host = Isle.Host()
         return string.format("nhom dao: server nay %d/%d acc, tat ca %d%s", #Isle.Team() + 1, cfg.IslandMax, Isle.Seekers(), Isle.mine and " | minh da ra dao" or host and " | dang duoc goi" or "")
     end
@@ -14511,6 +14615,7 @@ end
                 writefile(Meet.file, "")
                 if (job == "any" or job == Meet.job) and os.time() - tonumber(at) < 400 then
                     Meet.task, Meet.since, Meet.early = "island", tonumber(since) or os.time(), tick()
+                    Meet.Isle.picked = true -- server này do nhóm chọn
                 end
                 return
             end
@@ -14519,17 +14624,27 @@ end
                 Meet.Isle.arrived = kind == "island"
             end
         end)
+        local warned = {}
+        local function safe(step, f)
+            local ok, err = pcall(f)
+            if not ok and tick() - (warned[step] or -99) > 30 then
+                warned[step] = tick()
+                warn("[NHOM] " .. step .. ": " .. tostring(err))
+            end
+        end
         task.spawn(function()
             while true do
                 if Meet.early and tick() - Meet.early > 240 then Meet.Want(nil) end -- vào server rồi mà không làm tới bước đó
                 if Meet.task then
-                    local ok, err = pcall(function()
-                        if Meet.task == "island" then Meet.Isle.Tick() end
-                        Meet.Push()
-                        if Meet.task == "island" then Meet.Isle.Squad() end
-                        Meet.Gather()
-                    end)
-                    if not ok then warn("[NHOM] " .. tostring(err)) end
+                    -- Từng bước chạy riêng: một bước lỗi thì các bước sau vẫn chạy, không mất liên lạc với nhóm
+                    if Meet.task == "island" then safe("dao", Meet.Isle.Tick) end
+                    safe("gui", Meet.Push)
+                    if Meet.task == "island" then safe("gom", Meet.Isle.Squad) end
+                    if Meet.task then safe("hen", Meet.Gather) end
+                elseif tick() - (Meet.helloAt or -99) > 20 then
+                    -- Đang làm việc khác: 20 giây báo có mặt một lần, nhìn cửa sổ server nhóm là biết tab nào đã nối được
+                    Meet.helloAt = tick()
+                    safe("chao", Meet.Push)
                 end
                 -- Đang lái đi tìm đảo thì 4 giây hỏi nhóm một lần, có đảo rồi thì dày hơn
                 task.wait(Meet.task == "island" and (Meet.Isle.bag and 1 or not Meet.Isle.Busy() and Meet.Isle.stage ~= "go" and 4) or 2)
@@ -18843,7 +18958,7 @@ local RunPurpleBeltElite = nil
     function Hop.Wait(quiet)
         local from = tick()
         while not Hop.failed do
-            local limit = Hop.started and 35 or quiet
+            local limit = Hop.started and 75 or quiet -- máy yếu rời server rất lâu: gửi thêm lệnh nữa lúc này dễ làm văng game
             if tick() - (Hop.started or from) > limit then return "khong thay chuyen server" end
             task.wait(0.1)
         end
@@ -20487,6 +20602,7 @@ do
         local guideDataRef = nil
         local guideDataChecked = false
         local filterOk = nil
+        local burst, burstAt = 0, -99
         local seenGcTables = setmetatable({}, { __mode = "k" })
 
         local function canonicalKey(rawStr)
@@ -20766,9 +20882,7 @@ do
             local atSea = tick() - math.max(getgenv().__DojoSailAt or -99, getgenv().__DojoSeaAt or -99) < 3
             local asked = LastGcMatScanAt == 0
             -- Ở ngoài biển: có bị yêu cầu đọc mới cũng chỉ quét lại toàn bộ bộ nhớ 90 giây một lần (mỗi lần quét là một cú khựng)
-            if asked and not (atSea and firstDone) then
-                lastScanClock = -999
-            end
+            local hurry = asked and not (atSea and firstDone)
             local now = os.clock()
             local ck = canonicalKey(itemName)
             local activeM1 = (Farming == true)
@@ -20792,8 +20906,14 @@ do
                 end
                 -- Mỗi lần quét cả bộ nhớ là 0,2-0,4 giây CPU: đang đánh quái thì 5 giây một lần là đủ (có bộ lọc nhanh thì 2,5), chỉ để hiện số thì thưa hẳn
                 local minInterval = activeM1 and (forceFresh and (filterOk and 2.5 or 5) or 8) or (forceFresh and 0.45 or 8)
+                -- Không có bộ lọc thì mỗi lần quét phải lấy ra danh sách hàng trăm nghìn món: quét dồn dập làm máy ít RAM bị văng.
+                -- Mỗi phút 5 lần đầu quét nhanh (vừa nhặt / vừa craft), sau đó giãn ra. Món đã biết thì vẫn đọc số mới ngay ở trên, không cần quét
+                if now - burstAt > 60 then burstAt, burst = now, 0 end
+                if hurry then minInterval = 0.5 end
+                if not filterOk and burst >= 5 then minInterval = math.max(minInterval, activeM1 and 10 or 6) end
                 if sailing then minInterval = asked and 90 or 300 end
                 if not scanning and (now - lastScanClock >= minInterval) then
+                    burst = burst + 1
                     scanning = true
                     task.spawn(function()
                         pcall(runGcScan)
