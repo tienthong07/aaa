@@ -63,6 +63,18 @@ local task = (function()
             add(line, from, frame)
         end
     end
+    -- Chạy f nhưng chỉ chờ tối đa d giây: trên giả lập có lúc lệnh mạng treo luôn không trả về.
+    -- Trả về: xong và không lỗi?, kết quả, có trả lời không
+    function T.limit(d, f, ...)
+        local args, done, ok, res = table.pack(...), false, false, nil
+        real.spawn(function()
+            ok, res = pcall(f, table.unpack(args, 1, args.n))
+            done = true
+        end)
+        local by = clock() + d
+        while not done and clock() < by do T.wait(0.05) end
+        return done and ok, res, done
+    end
     T.real = real
     return T
 end)()
@@ -5001,7 +5013,7 @@ end
 function CombatState.StallRejoin(why)
     if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
     local hop = getgenv().DojoHopState
-    if hop and hop.started and not hop.failed and tick() - hop.started < 35 then return end -- đang chuyển server rồi
+    if hop and hop.started and not hop.failed and tick() - hop.started < 75 then return end -- đang chuyển server rồi (máy yếu rời server rất lâu)
     CombatState.rejoinAfter = tick() + 25
     CombatState.rejoinTry = (CombatState.rejoinTry or 0) + 1
     print("[MANG]", "VAO LAI SERVER: " .. why)
@@ -5010,13 +5022,40 @@ function CombatState.StallRejoin(why)
     -- Lần đầu vào lại server cũ, các lần sau đổi server khác
     if CombatState.rejoinTry > 1 and type(getgenv().DojoPublicServers) == "function" then
         local ok, list = pcall(getgenv().DojoPublicServers, 10)
+        if not (ok and type(list) == "table" and #list > 0) and hop and hop.List then ok, list = pcall(hop.List, 10, nil, 4) end
         if ok and type(list) == "table" and #list > 0 then job = list[math.random(1, #list)].JobId end
     end
+    if hop then hop.failed, hop.started = nil, nil end -- lệnh mới: mốc của lần chuyển trước không còn đúng
     local ok, err = pcall(function()
         game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, job, LocalPlayer)
     end)
     if not ok then warn("[MANG] " .. tostring(err)) end
 end
+
+-- Canh nhịp khung hình: vòng lặp của script vẫn chạy mà Heartbeat im luôn thì mọi thứ chạy theo khung hình (bay, đánh, lái) đã chết.
+-- Gặp thật trên một tab giả lập: số FPS đứng im, nhân vật đứng một chỗ, lệnh mạng treo. Chỉ có vào lại server mới hết.
+-- Đếm theo số lần vòng lặp thức dậy chứ không theo đồng hồ, nên máy đứng hình rồi chạy lại không bị nhầm
+function CombatState.BeatWatch()
+    local prof, last, quiet = getgenv().__DojoProf, nil, 0
+    while true do
+        task.wait(1)
+        if prof.frame ~= last then
+            last, quiet, CombatState.frozen = prof.frame, 0, nil
+        else
+            quiet = quiet + 1
+        end
+        if quiet >= 15 then
+            if not CombatState.frozen then
+                CombatState.frozen = tick()
+                print("[MAY]", "Khung hinh cua script dung im " .. quiet .. " giay -> vao lai server")
+                CombatState.rejoinTry = 0
+            end
+            if type(getgenv().DojoSetStatusFn) == "function" then pcall(getgenv().DojoSetStatusFn, "⚠ Khung hình của script bị đứng -> đang vào lại server...") end
+            CombatState.StallRejoin("khung hinh cua script dung im")
+        end
+    end
+end
+task.spawn(CombatState.BeatWatch)
 
 function CombatState.NetWatch(ask)
     local now = tick()
@@ -14121,24 +14160,6 @@ end
         return false
     end
 
-    -- Xếp món gần mình lên trước; món mà acc khác (đang cần) đứng gần hơn thì để cuối
-    function Isle.Order(items, key)
-        local root, mates, rank = HumanoidRootPart(), Isle.Mates(), {}
-        if not root then return items end
-        for _, it in ipairs(items) do
-            local at = it.part and it.part.Position
-            local d, theirs = at and (at - root.Position).Magnitude or 1e6, 0
-            for _, m in ipairs(mates) do
-                local want = type(m.bag) ~= "table" or (not m.bag.done and (tonumber(m.bag[key]) or 0) > 0)
-                local dm = at and (at - m.pos).Magnitude or 1e6
-                if want and (dm < d - 4 or (math.abs(dm - d) <= 4 and m.id < Meet.me)) then theirs = 1e5 break end
-            end
-            rank[it] = d + theirs
-        end
-        table.sort(items, function(a, b) return rank[a] < rank[b] end)
-        return items
-    end
-
     -- Các acc khác trên đảo còn thiếu bao nhiêu xương trong suất của họ
     function Isle.Owed()
         local n = 0
@@ -14147,6 +14168,71 @@ end
             elseif not m.bag.done then n = n + (tonumber(m.bag.b) or 0) end
         end
         return n
+    end
+
+    -- Các acc khác trên đảo còn đang cần món này ("e" = trứng, "b" = xương)
+    function Isle.Want(key)
+        local out = {}
+        for _, m in ipairs(Isle.Mates()) do
+            local bag = m.bag
+            if type(bag) ~= "table" or (not bag.done and ((tonumber(bag[key]) or 0) > 0 or (key == "b" and bag.more == true))) then
+                out[#out + 1] = { id = m.id, pos = m.pos }
+            end
+        end
+        return out
+    end
+
+    -- Chia đồ để hai acc không chạy tới cùng một món: ghép cặp acc - món gần nhau nhất trước, mỗi acc một món. Acc nào tính cũng ra như nhau.
+    -- need = false: mình có phần rồi, chỉ hỏi món dư. Trả về: các món mình được nhặt (món của mình đứng đầu), các món là phần của acc khác
+    function Isle.Split(items, key, need)
+        local root = HumanoidRootPart()
+        if not root then return {}, {} end
+        local who, all, took, given, first = Isle.Want(key), {}, {}, {}, nil
+        if need then who[#who + 1] = { id = Meet.me, pos = root.Position } end
+        for i, e in ipairs(items) do
+            for _, a in ipairs(who) do
+                all[#all + 1] = { id = a.id, e = e, i = i, d = math.floor((e.part.Position - a.pos).Magnitude / 4) }
+            end
+        end
+        table.sort(all, function(x, y)
+            if x.d ~= y.d then return x.d < y.d end
+            if x.id ~= y.id then return x.id < y.id end
+            return x.i < y.i
+        end)
+        for _, p in ipairs(all) do
+            if not took[p.e.part] and not given[p.id] then
+                took[p.e.part], given[p.id] = true, true
+                if p.id == Meet.me then first = p.e end
+            end
+        end
+        local mine, others, far = {}, {}, {}
+        for i, e in ipairs(items) do
+            far[e] = e == first and -1 or (e.part.Position - root.Position).Magnitude + i * 1e-4
+            table.insert((e == first or not took[e.part]) and mine or others, e)
+        end
+        local function near(a, b) return far[a] < far[b] end
+        table.sort(mine, near)
+        table.sort(others, near)
+        return mine, others
+    end
+
+    -- Có người khác đứng sát chỗ này không (cùng chạm vào một món thì chỉ một người được)
+    function Isle.Crowd(at, within)
+        for _, p in ipairs(Players:GetPlayers()) do
+            local r = p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+            if r and (r.Position - at).Magnitude <= within then return true end
+        end
+        return false
+    end
+
+    -- Trên đảo chỉ có acc nhóm mình (có người lạ thì trứng dư là phần của họ)
+    function Isle.Ours()
+        local n = 0
+        for _, p in ipairs(Players:GetPlayers()) do
+            local r = p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+            if r and Isle.base and flat(r.Position, Isle.base) < 1200 then n = n + 1 end
+        end
+        return n <= #Isle.Mates()
     end
 
     -- Nhặt xong. Acc làm đảo hiện ra phải ở lại tới khi các acc khác nhặt xong
@@ -16159,7 +16245,7 @@ local RunBlueBeltRelay = nil;
             if not okEnc then return nil, "JSONEncode lỗi" end
             reqOptions.Body = encoded
         end
-        local okReq, response = pcall(httpRequestFn, reqOptions)
+        local okReq, response = task.limit(12, httpRequestFn, reqOptions)
         if not okReq or type(response) ~= "table" then
             return nil, "Kết nối thất bại"
         end
@@ -18782,14 +18868,18 @@ local RunPurpleBeltElite = nil
         local rawBody = nil
 
         if hopHttpFn then
-            local okReq, res = pcall(hopHttpFn, { Url = url, Method = "GET" })
+            local okReq, res, back = task.limit(10, hopHttpFn, { Url = url, Method = "GET" })
+            if not back then
+                print("[HOP]", "Lenh lay danh sach server treo 10 giay -> bo qua")
+                return nil
+            end
             if okReq and type(res) == "table" and tonumber(res.StatusCode or res.Status or 0) == 200 then
                 rawBody = res.Body
             end
         end
 
         if (not rawBody or rawBody == "") then
-            local okGet, resGet = pcall(function()
+            local okGet, resGet = task.limit(10, function()
                 return game:HttpGet(url)
             end)
             if okGet and type(resGet) == "string" and resGet ~= "" then
@@ -29364,17 +29454,25 @@ local RunBlackBeltVolcano = (function()
         return false, nil, nil
     end
 
+    -- Tên trứng theo ngôn ngữ của máy; dòng nhặt được đồ luôn có đuôi (1x): "Obtained <Dragon Egg> (1x)", "Obteve <Ovo de Dragão> (1x)"
+    CombatState.EggNames = { "dragon egg", "ovo de drag", "huevo de drag", "trứng rồng", "œuf de dragon", "oeuf de dragon", "drachenei", "telur naga", "uovo di drago", "ejderha yumurta", "яйцо дракона", "ไข่มังกร" }
     local function CheckEggScreenFeedback()
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        local notifRoot = pg and (pg:FindFirstChild("Notifications") or pg)
+        local lines = pg and pg:FindFirstChild("Notifications")
+        local notifRoot = lines or pg
         if not notifRoot then return nil end
         for _, obj in ipairs(notifRoot:GetDescendants()) do
             if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and not (StatusGui and obj:IsDescendantOf(StatusGui)) and IsGuiTrulyVisible(obj) then
-                local low = string.lower(tostring(obj.Text or "")):gsub("<[^>]->", "")
+                local raw = string.lower(tostring(obj.Text or ""))
+                local low = raw:gsub("<[^>]->", "")
                 if low:find("attuned to the dragons", 1, true) then return "need_tether"
-                elseif low:find("does not react", 1, true) then return "no_credit"
-                elseif low:find("dragon egg", 1, true) and (low:find("obtained", 1, true) or low:find("received", 1, true) or low:find("collected", 1, true) or low:find("+", 1, true) or low:find("nhận", 1, true)) then
-                    return "obtained"
+                elseif low:find("does not react", 1, true) then return "no_credit" end
+                -- Tên món nằm trong dấu < > nên phải dò trên chữ gốc, bỏ thẻ màu đi là mất luôn tên món
+                for _, name in ipairs(CombatState.EggNames) do
+                    if raw:find(name, 1, true) and (raw:find("obtained", 1, true) or raw:find("received", 1, true) or raw:find("collected", 1, true)
+                        or raw:find("nhận", 1, true) or (lines and (raw:find("+", 1, true) or raw:match("%(%d+x%)")))) then
+                        return "obtained"
+                    end
                 end
             end
         end
@@ -29386,7 +29484,8 @@ local RunBlackBeltVolcano = (function()
         Vector3.new(0, 1.8, -2.3), Vector3.new(-2.3, 1.8, 0),
     }
 
-    local function InteractWithDragonEgg(eggItem, attemptNum)
+    -- still: hỏi lại lúc vừa bay tới nơi, trả về false thì thôi không giữ E nữa (quả này đã bị nhặt hoặc để cho acc khác)
+    local function InteractWithDragonEgg(eggItem, attemptNum, still)
         if not eggItem or not eggItem.part or not eggItem.part.Parent then return false end
         local char = LocalPlayer.Character
         if char then
@@ -29407,6 +29506,7 @@ local RunBlackBeltVolcano = (function()
         local standCF = SafeLookCFrame(standPos, Vector3.new(eggPos.X, standPos.Y, eggPos.Z))
         TweenTo(standCF, 250)
         K4CancelMoveTween()
+        if type(still) == "function" and not still() then return false end
 
         local root = HumanoidRootPart()
         if root then
@@ -29452,7 +29552,7 @@ local RunBlackBeltVolcano = (function()
 
         local holdEnd = tick() + holdSec
         local touchedMid = false
-        while tick() < holdEnd do
+        while tick() < holdEnd and eggItem.part and eggItem.part.Parent do -- trứng mất giữa chừng: thôi giữ ngay
             local rNow = HumanoidRootPart()
             if rNow then
                 rNow.AssemblyLinearVelocity = Vector3.zero
@@ -29505,7 +29605,8 @@ local RunBlackBeltVolcano = (function()
     end
 
     -- boneGoal: tổng số xương cần có trong kho, đủ là không nhặt nữa | boneMin: ít nhất phải nhặt bao nhiêu trên đảo này (nhiệm vụ Đai Đen cần 3)
-    local function CollectVolcanoRewards(islandModel, relicPos, displayBelt, wantDragonEgg, startEggCount, boneGoal, boneMin)
+    -- eggGoal: tổng số trứng cần có trong kho
+    local function CollectVolcanoRewards(islandModel, relicPos, displayBelt, wantDragonEgg, startEggCount, boneGoal, boneMin, eggGoal)
         RestoreCameraNormal()
         Farming = false
         CurrentTargetFilter = nil
@@ -29521,20 +29622,25 @@ local RunBlackBeltVolcano = (function()
         local baseEggs = tonumber(startEggCount) or GetMaterialCount("Dragon Egg", true)
         local collectedBones, gotEggThisIsland, eggRejectReason = 0, false, nil
         local Isle, SHARE = getgenv().DojoMeet.Isle, 5 -- game rải 5 xương cho mỗi người có mặt
-        local baseBones, gotBones, countAt, pickAt = GetMaterialCount("Dinosaur Bones", true), 0, tick(), -9
+        local baseBones, gotBones, countAt, touched = GetMaterialCount("Dinosaur Bones", true), 0, tick(), {}
         local needBones = math.max((tonumber(boneGoal) or 16) - baseBones, tonumber(boneMin) or 0)
-        -- gotBones: số xương nhặt được trên đảo này (chạm vào thấy biến mất là tính luôn, kho đồ thật thì vài giây đọc lại một lần)
+        -- gotBones: số xương nhặt được trên đảo này = số thật trong kho + mấy cái vừa chạm xong mà kho có thể chưa kịp ghi (2 giây).
+        -- Kho là chuẩn: xương mình chạm mà acc khác được thì phải trừ ra, không thì tưởng đã đủ suất rồi bỏ về
         local function CountBones(plus)
-            if (plus or 0) > 0 then gotBones, pickAt = gotBones + plus, tick() end
-            if tick() - countAt > 1.5 then
-                countAt = tick()
+            if (plus or 0) > 0 then gotBones, touched[#touched + 1] = gotBones + plus, tick() end
+            if tick() - countAt > 1.2 then
+                local from, recent = tick(), 0
                 local real = math.max(GetMaterialCount("Dinosaur Bones", true) - baseBones, 0)
-                -- Mới nhặt xong thì kho chưa kịp cập nhật; nghỉ tay 2 giây rồi thì tin số trong kho (xương có khi bị acc khác chạm trước)
-                gotBones = tick() - pickAt > 2 and real or math.max(gotBones, real)
+                countAt = tick()
+                for _, at in ipairs(touched) do
+                    if at > from - 2 then recent = recent + 1 end
+                end
+                gotBones = math.clamp(gotBones, real, real + recent)
             end
             Isle.bag = {
                 b = math.clamp(math.min(needBones, SHARE) - gotBones, 0, SHARE),
                 e = (wantDragonEgg and not gotEggThisIsland) and 1 or 0,
+                more = gotBones < needBones, -- đủ suất rồi nhưng vẫn nhặt thêm phần dư
             }
         end
         -- Đếm thấy đủ rồi thì hỏi lại kho thật cho chắc (kho cập nhật trễ, chờ tối đa 3 giây); hụt thì nhặt tiếp
@@ -29545,7 +29651,7 @@ local RunBlackBeltVolcano = (function()
                 local real = GetMaterialCount("Dinosaur Bones", true) - baseBones
                 if real >= needBones then return true end
                 if tick() > by then
-                    gotBones = math.max(real, 0)
+                    gotBones, touched = math.max(real, 0), {}
                     return false
                 end
                 task.wait(0.4)
@@ -29555,6 +29661,7 @@ local RunBlackBeltVolcano = (function()
         print("[NUI LUA]", string.format("Nhat thuong: con can %d xuong (dang co %d), %s", needBones, baseBones, wantDragonEgg and "can trung" or "khong can trung"))
         local eggPromptTriggered = false
         local triedEggCd, eggTries = {}, {}
+        local gotEggs, spareTries, eggWaitAt = 0, 0, nil
 
         local eggTrigConn = nil
         if wantDragonEgg then
@@ -29574,54 +29681,166 @@ local RunBlackBeltVolcano = (function()
         local scanDeadline = rewardStart + (wantDragonEgg and 35 or 25) + (#Isle.Mates() > 0 and 15 or 0)
         local yieldAt = nil
 
-        while tick() < scanDeadline do
+        local function TimeLeft()
+            local root = HumanoidRootPart()
+            if root and relicPos and (root.Position - relicPos).Magnitude > 3000 then return false end -- chết rồi hồi sinh ở xa: thôi
+            if tick() < scanDeadline then return true end
+            -- Còn trứng mà mình chưa có quả nào thì chưa đi vội
+            return wantDragonEgg and not gotEggThisIsland and not eggRejectReason and tick() - rewardStart < 90
+                and #FindDragonEggs(islandModel, relicPos, false) > 0
+        end
+
+        local function EggThere(egg)
+            local p = egg.prompt
+            if not egg.part or not egg.part.Parent then return false end
+            return p == nil or egg.score < 100 or (p.Parent ~= nil and p.Enabled == true)
+        end
+
+        -- Nhặt được thật rồi: ghi lại và báo ngay cho các acc khác, khỏi chừa phần mình nữa
+        local function TookEgg()
+            gotEggThisIsland, gotEggs, eggRejectReason = true, gotEggs + 1, nil
+            MaterialCountCache.__minDragonEggs = math.max(tonumber(MaterialCountCache.__minDragonEggs) or 0, baseEggs + gotEggs)
+            MaterialCountCache.__minDragonEggsUntil = tick() + 8.0
+            RefreshInventoryCardsUI(true)
+            SetDojoStatus("🥚 Đã nhặt thành công Dragon Egg! Tiếp tục nhặt hết Xương khủng long...")
+            print("[NUI LUA]", string.format("Nhat duoc trung (kho %d -> %d)", baseEggs, baseEggs + gotEggs))
+            CountBones()
+            if Isle.On() then task.spawn(function() pcall(getgenv().DojoMeet.Push) end) end
+        end
+
+        -- Quả nên nhặt lúc này: phần của mình trước. need = false: chỉ lấy quả dư. Trả về thêm danh sách trứng lúc đó
+        local function PickEgg(need)
+            local all, list, now = FindDragonEggs(islandModel, relicPos, true), {}, tick()
+            for _, e in ipairs(all) do
+                if e.score >= 100 then list[#list + 1] = e end -- có nút E đang bật
+            end
+            if #list == 0 and need then list = all end
+            local mine, others = Isle.Split(list, "e", need)
+            for _, e in ipairs(mine) do
+                if now >= (triedEggCd[e.obj] or 0) or (#list == 1 and (eggTries[e.obj] or 0) < 4) then
+                    eggWaitAt = nil
+                    return e, list
+                end
+            end
+            if not need or #mine > 0 or #others == 0 then return nil end
+            -- Còn toàn quả của acc khác: chừa 8 giây, họ không lấy thì mình lấy
+            eggWaitAt = eggWaitAt or now
+            if now - eggWaitAt > 8 and now >= (triedEggCd[others[1].obj] or 0) then return others[1], { others[1] } end
+            return nil
+        end
+
+        -- Bay tới giữ E rồi hỏi lại kho. Hai acc giữ E cùng lúc thì chỉ một acc được, nên trứng biến mất chưa chắc là của mình:
+        -- chỉ tính khi kho thật tăng hoặc màn hình báo nhận được. Trả về true = được, "mat" = quả đó về tay acc khác, false = chưa được
+        local function TryEgg(egg, list, spare)
+            local had, key = baseEggs + gotEggs, egg.obj
+            eggPromptTriggered = false
+            eggTries[key] = (eggTries[key] or 0) + 1
+            SetDojoStatus(spare and "🥚 Còn dư trứng không acc nào cần -> thử nhặt thêm..."
+                or string.format("🥚 Phát hiện Dragon Egg -> Đang nhặt Trứng Rồng (lần %d)...", eggTries[key]))
+            local yielded = false
+            InteractWithDragonEgg(egg, eggTries[key], function()
+                local left = {}
+                for _, e in ipairs(list) do
+                    if EggThere(e) then left[#left + 1] = e end
+                end
+                yielded = not EggThere(egg)
+                if not yielded and #left > 1 then
+                    yielded = true
+                    for _, e in ipairs((Isle.Split(left, "e", not spare))) do
+                        if e == egg then yielded = false break end
+                    end
+                end
+                return not yielded
+            end)
+            if yielded then return "mat" end
+            task.wait(0.3)
+
+            local from, fb = tick(), nil
+            repeat
+                fb = CheckEggScreenFeedback()
+                if fb == "need_tether" or fb == "no_credit" then break end
+                if (fb == "obtained" and gotEggs == 0) or GetMaterialCount("Dragon Egg", true) > had then
+                    TookEgg()
+                    return true
+                end
+                fb = nil
+                -- Trứng còn nguyên, lần giữ E vừa rồi chưa ăn: khỏi chờ, giữ lại
+                if EggThere(egg) and not eggPromptTriggered then break end
+                task.wait(0.35)
+            until tick() - from > (eggPromptTriggered and 3 or 1.2)
+
+            local there = EggThere(egg)
+            if spare then
+                triedEggCd[key] = tick() + 8
+                if fb or (there and eggPromptTriggered) then
+                    Isle.oneEgg = true
+                    pcall(function() writefile("kaitun_moi_dao_1_trung.txt", tostring(os.time())) end)
+                    print("[NUI LUA]", "Game chi cho moi acc 1 trung moi dao -> lan sau khoi thu nhat them")
+                end
+            elseif fb then
+                eggRejectReason = fb
+                triedEggCd[key] = tick() + 3.5
+            elseif there then
+                triedEggCd[key] = tick() + (eggTries[key] >= 4 and 6 or 1.1)
+            else
+                print("[NUI LUA]", "Qua trung nay acc khac nhat truoc -> tim qua khac")
+                SetDojoStatus("🥚 Quả này acc khác vừa nhặt -> tìm quả khác...")
+                return "mat"
+            end
+            return false
+        end
+
+        -- Có trứng rồi mà trong kho vẫn chưa đủ, đảo lại dư quả (acc đủ trứng đứng cùng): thử nhặt thêm, nhưng để các acc đang cần lấy trước.
+        -- Game không cho một acc lấy hai quả thì ghi nhớ, khỏi thử nữa. Trả về true = đừng rời đảo vội
+        local function SpareEgg()
+            if not gotEggThisIsland or spareTries >= 2 or baseEggs + gotEggs >= (tonumber(eggGoal) or 0) or tick() - rewardStart > 40 then return false end
+            if Isle.oneEgg == nil then
+                local ok, seen = pcall(function() return isfile("kaitun_moi_dao_1_trung.txt") end)
+                Isle.oneEgg = ok and seen == true
+            end
+            if Isle.oneEgg or not Isle.Ours() then return false end
+            local want = #Isle.Want("e")
+            if #FindDragonEggs(islandModel, relicPos, false) <= want then return false end
+            if want > 0 then return true end
+            local egg, list = PickEgg(false)
+            if not egg then return false end
+            spareTries = spareTries + 1
+            TryEgg(egg, list, true)
+            return true
+        end
+
+        while TimeLeft() do
             if wantDragonEgg and not gotEggThisIsland then
                 if GetMaterialCount("Dragon Egg", true) > baseEggs then
-                    gotEggThisIsland = true
+                    TookEgg()
                 else
-                    local eggs = Isle.Order(FindDragonEggs(islandModel, relicPos, true), "e")
-                    for _, egg in ipairs(eggs) do
-                        if gotEggThisIsland or tick() >= scanDeadline then break end
-                        if not triedEggCd[egg.obj] or tick() >= triedEggCd[egg.obj] or #eggs == 1 then
-                            eggPromptTriggered = false
-                            eggTries[egg.obj] = (eggTries[egg.obj] or 0) + 1
-                            SetDojoStatus(string.format("🥚 Phát hiện Dragon Egg -> Đang nhặt Trứng Rồng (lần %d)...", eggTries[egg.obj]))
-                            InteractWithDragonEgg(egg, eggTries[egg.obj])
-                            task.wait(0.45)
-
-                            local fb = CheckEggScreenFeedback()
-                            if fb == "need_tether" or fb == "no_credit" then
-                                eggRejectReason = fb
-                                triedEggCd[egg.obj] = tick() + 3.5
-                                if fb == "need_tether" then break end
-                            else
-                                local newEggCnt = GetMaterialCount("Dragon Egg", true)
-                                local promptGone = (egg.prompt == nil) or (not egg.prompt.Parent) or (not egg.prompt.Enabled)
-                                if newEggCnt > baseEggs or fb == "obtained" or (eggPromptTriggered and promptGone and not fb) then
-                                    gotEggThisIsland = true
-                                    MaterialCountCache.__minDragonEggs = math.max(tonumber(MaterialCountCache.__minDragonEggs) or 0, baseEggs + 1)
-                                    MaterialCountCache.__minDragonEggsUntil = tick() + 8.0
-                                    RefreshInventoryCardsUI(true)
-                                    SetDojoStatus("🥚 Đã nhặt thành công Dragon Egg! Tiếp tục nhặt hết Xương khủng long...")
-                                    break
-                                else
-                                    triedEggCd[egg.obj] = tick() + 1.1
-                                end
-                            end
-                        end
+                    -- Quả vừa định nhặt về tay acc khác thì chọn ngay quả khác
+                    for _ = 1, 3 do
+                        local egg, list = PickEgg(true)
+                        if not egg or TryEgg(egg, list) ~= "mat" then break end
                     end
                 end
             end
+            local spare = SpareEgg()
 
             if eggRejectReason == "need_tether" then break end
             CountBones()
             if (gotEggThisIsland or not wantDragonEgg) and EnoughBones() then
+                if spare then
+                    SetDojoStatus("🥚 Còn dư trứng -> chờ acc khác lấy xong phần của họ rồi thử nhặt thêm...")
+                    task.wait(0.5)
+                    continue
+                end
                 SetDojoStatus("✅ Đã đủ số trứng và xương cần -> không nhặt thêm, để phần còn lại cho acc khác")
                 task.wait(0.5)
                 break
             end
 
-            local bones = gotBones < needBones and Isle.Order(FindDinosaurBones(islandModel, relicPos), "b") or {}
+            local bones, theirs = {}, {}
+            if gotBones < needBones then
+                bones, theirs = Isle.Split(FindDinosaurBones(islandModel, relicPos), "b", true)
+                for _, b in ipairs(theirs) do bones[#bones + 1] = b end -- cái của acc khác để cuối
+            end
             if #bones > 0 then
                 for i, b in ipairs(bones) do
                     if tick() >= scanDeadline or gotBones >= needBones then break end
@@ -29631,6 +29850,7 @@ local RunBlackBeltVolcano = (function()
                         SetDojoStatus(string.format("🦴 Đang nhặt Xương khủng long (#%d)%s...",
                             collectedBones + 1, gotEggThisIsland and " [Đã có Trứng Rồng]" or ""))
                         pcall(function() b.part.CanTouch = true end)
+                        local boneAt = b.part.Position
                         TweenTo(b.part.CFrame * CFrame.new(0, 2, 0), 335)
                         K4CancelMoveTween()
 
@@ -29660,7 +29880,9 @@ local RunBlackBeltVolcano = (function()
                             SetDojoProgress(displayBelt, collectedBones, math.max(collectedBones, 3))
                         end
                         task.wait(0.2)
-                        CountBones(not (b.part and b.part.Parent and b.part.Transparency < 1) and 1 or 0)
+                        -- Biến mất lúc có người khác đứng sát thì chưa chắc là của mình: để kho trả lời
+                        local gone = not (b.part and b.part.Parent and b.part.Transparency < 1)
+                        CountBones(gone and not Isle.Crowd(boneAt, 10) and 1 or 0)
 
                         if wantDragonEgg and not gotEggThisIsland and #FindDragonEggs(islandModel, relicPos, false) > 0 then
                             break
@@ -29678,6 +29900,8 @@ local RunBlackBeltVolcano = (function()
                 if wantDragonEgg and not gotEggThisIsland then
                     if elapsed >= 12 then break end
                     task.wait(0.6)
+                elseif spare then
+                    task.wait(0.5)
                 elseif (collectedBones > 0 or gotEggThisIsland) and elapsed >= 3.5 then
                     break
                 elseif elapsed >= 8 then
@@ -29688,7 +29912,7 @@ local RunBlackBeltVolcano = (function()
             elseif #remainEggs == 0 and gotBones >= SHARE and #remainBones <= Isle.Owed() then
                 -- Chỉ còn suất của acc khác: chờ họ nhặt, 8 giây không ai nhặt thì thôi
                 yieldAt = yieldAt or tick()
-                if tick() - yieldAt > 8 then break end
+                if tick() - yieldAt > 8 and not spare then break end
                 SetDojoStatus(string.format("🦴 Đủ suất của mình (%d xương), chừa %d xương cho acc khác...", gotBones, #remainBones))
                 task.wait(0.5)
             else
@@ -31360,7 +31584,7 @@ local RunBlackBeltVolcano = (function()
                 if not eventFailedErupt and not deadStaleIsland and not respawnedFarAway and islandModel and islandModel.Parent then
                     local wantEggNow = isEggMode and (startEggCount < targetEggs)
                     pickedBones, gotEgg, rejectReason = CollectVolcanoRewards(islandModel, anchorCF and anchorCF.Position, displayBelt, wantEggNow, startEggCount,
-                        isEggMode and targetBones or (tonumber(getgenv().TargetDinosaurBones) or 16), isEggMode and 0 or 3)
+                        isEggMode and targetBones or (tonumber(getgenv().TargetDinosaurBones) or 16), isEggMode and 0 or 3, isEggMode and targetEggs or 0)
                     if pickedBones > 0 or gotEgg or sawHudEver then
                         MarkIslandIgnored(islandModel, anchorCF and anchorCF.Position)
                     end
@@ -44118,7 +44342,7 @@ end
     end
 
     -- Hàm nào của game chạy mỗi khung hình và tốn bao nhiêu ms: ngắt từng hàm ra vài giây, tự gọi lại đúng nhịp đó và bấm giờ.
-    -- Hàm chỉ để làm đẹp hình (sóng nước, mưa, tuyết, mây...) mà đang tắt hình thì ngưng luôn, bật hình lại là nối lại. Tắt cả phần này: getgenv().DojoProfile = false
+    -- MẶC ĐỊNH TẮT: có tab đo xong thì nhịp khung hình chết luôn, script đứng một chỗ. Chỉ bật khi cần tìm chỗ nặng: getgenv().DojoProfile = true
     L.LOOKS = { "wave", "weather", "raindrop", "rainfall", "raineffect", "raincontrol", "snow", "cloud", "fog", "windshake", "windline", "grass", "ambien", "firefl", "christmas", "sunray", "footstep", "nametag", "overhead" }
     function L.Unmute()
         for _, c in ipairs(L.muted or {}) do pcall(function() c:Enable() end) end
@@ -44237,7 +44461,7 @@ end
         end
     end)
 
-    -- Mỗi nửa phút đo 3 giây xem kaitun tốn bao nhiêu ms một khung hình (kèm số dòng lệnh nặng nhất); 5 phút đo hàm của game một lần
+    -- Mỗi nửa phút đo 3 giây xem kaitun tốn bao nhiêu ms một khung hình (kèm số dòng lệnh nặng nhất)
     task.spawn(function()
         local prof, sleep, slow = getgenv().__DojoProf, task.real.wait, 0
         while getgenv().__DojoShelf == shelf do
@@ -44258,7 +44482,7 @@ end
                 L.top = table.concat(list, " ", 1, math.min(#list, 2))
                 L.topAll = table.concat(list, " ", 1, math.min(#list, 6))
                 slow = L.skip and slow + 1 or 0
-                if slow >= 2 and tick() - (L.askAt or -999) > 300 and getgenv().DojoProfile ~= false then
+                if slow >= 2 and tick() - (L.askAt or -999) > 300 and getgenv().DojoProfile == true then
                     L.askAt = tick()
                     local ok, text = pcall(L.Handlers, 2)
                     if ok and text then
