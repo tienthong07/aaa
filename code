@@ -6,8 +6,8 @@ local DEFAULTS = {
     DontHopSameServer = true,
     CacheSeconds      = 60,
     HopMaxPlayers     = 5,    -- chỉ vào server có số người <= giá trị này
-    MaxPages          = 10,   -- số trang server tối đa đọc mỗi lần tìm
-    MaxAttempts       = 100,  -- số lần thử tối đa khi game chưa trả dữ liệu
+    ApiPages          = 3,    -- số trang đọc từ API Roblox (100 server/trang, ít người trước)
+    RemoteAttempts    = 5,    -- số lần thử __ServerBrowser khi API lỗi
     AutoHopNearPlayers = true,
     NearDistance      = 150,
     NearCheckEvery    = 1,
@@ -25,6 +25,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 
 local LP = Players.LocalPlayer
 while not LP do
@@ -33,6 +34,8 @@ while not LP do
 end
 
 local ENOUGH_SERVERS = 10 -- đủ số server phù hợp thì ngừng đọc trang
+local REMOTE_WAIT = 8     -- giây chờ __ServerBrowser teleport trước khi dùng cách 2
+local DIRECT_WAIT = 15    -- giây chờ TeleportService
 local LOCK_TIMEOUT = 30   -- giây; tự mở khoá nếu remote không trả lời
 
 --// STATE
@@ -40,6 +43,7 @@ local running = true
 local connections = {}
 local hopLock, hopLockAt = nil, 0
 local cachedServers, cachedAt = nil, 0
+local teleportState, teleportError = nil, nil -- nil | "started" | "failed"
 local tried = {} -- server đã thử, tránh chọn lại
 
 --// GUI
@@ -137,55 +141,114 @@ local function findCandidates(servers, maxPlayers)
     return list
 end
 
-local function getCandidates(browser, maxPlayers)
+-- Nguồn 1: API công khai của Roblox
+local function fetchFromApi(servers, maxPlayers)
+    local cursor
+    for _ = 1, env.ApiPages do
+        local url = ("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100")
+            :format(tostring(game.PlaceId))
+        if cursor then url = url .. "&cursor=" .. HttpService:UrlEncode(cursor) end
+
+        local ok, result = pcall(function()
+            return HttpService:JSONDecode(game:HttpGet(url))
+        end)
+        if not ok then return tostring(result) end
+        if type(result) ~= "table" or type(result.data) ~= "table" then
+            return "bad reply"
+        end
+
+        for _, server in ipairs(result.data) do
+            local playing = tonumber(server.playing)
+            -- bỏ server trống: thường là server sắp tắt
+            if server.id and playing and playing >= 1 then
+                servers[server.id] = { Count = playing }
+            end
+        end
+
+        cursor = result.nextPageCursor
+        if type(cursor) ~= "string" or cursor == "" then break end
+        if #findCandidates(servers, maxPlayers) >= ENOUGH_SERVERS then break end
+        task.wait(0.3)
+    end
+    return next(servers) == nil and "empty" or nil
+end
+
+-- Nguồn 2: remote của game (cách cũ)
+local function fetchFromRemote(servers)
+    local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    if not browser then return "missing" end
+
+    local problem = "empty"
+    for page = 1, env.RemoteAttempts do
+        local ok, data = pcall(function()
+            return browser:InvokeServer(page)
+        end)
+        if ok and type(data) == "table" and next(data) ~= nil then
+            for jobId, info in pairs(data) do servers[jobId] = info end
+            return nil
+        end
+        problem = ok and ("returned " .. type(data)) or tostring(data)
+        task.wait(0.1)
+    end
+    return problem
+end
+
+local function getCandidates(maxPlayers)
     if cachedServers and os.clock() - cachedAt < env.CacheSeconds then
         local list = findCandidates(cachedServers, maxPlayers)
         if #list > 0 then return list end
     end
 
-    -- Hết cache, hoặc cache không còn server phù hợp: tải lại
-    local servers, list = {}, {}
-    local pagesRead, emptyInRow = 0, 0
-    local lastProblem = "no reply"
+    local servers = {}
     tried = {}
-
-    -- Các trang đầu có thể trống hoặc lỗi, nên thử tới MaxAttempts
-    -- cho đến khi có dữ liệu; có rồi mới tính chuyện dừng sớm.
-    for page = 1, env.MaxAttempts do
-        if not running then break end
-        hopLockAt = os.clock() -- vẫn đang tìm, giữ khoá
-
-        local ok, data = pcall(function()
-            return browser:InvokeServer(page)
-        end)
-
-        if ok and type(data) == "table" and next(data) ~= nil then
-            pagesRead = pagesRead + 1
-            emptyInRow = 0
-            for jobId, info in pairs(data) do servers[jobId] = info end
-            list = findCandidates(servers, maxPlayers)
-            if #list >= ENOUGH_SERVERS or pagesRead >= env.MaxPages then break end
-        else
-            emptyInRow = emptyInRow + 1
-            if not ok then
-                lastProblem = tostring(data)
-            elseif type(data) == "table" then
-                lastProblem = "empty table"
-            else
-                lastProblem = "returned " .. tostring(data)
-            end
-            if pagesRead > 0 and emptyInRow >= 3 then break end
-            setStatus("Searching... " .. page .. "/" .. env.MaxAttempts)
+    local apiProblem = fetchFromApi(servers, maxPlayers)
+    if next(servers) == nil then
+        local remoteProblem = fetchFromRemote(servers)
+        if next(servers) == nil then
+            error(("No data | API: %s | Remote: %s"):format(tostring(apiProblem), tostring(remoteProblem)), 0)
         end
-        task.wait(0.1)
     end
 
-    if next(servers) == nil then error("No data: " .. lastProblem, 0) end
     cachedServers, cachedAt = servers, os.clock()
-    return list
+    return findCandidates(servers, maxPlayers)
 end
 
 --// HOP
+-- Chờ kết quả teleport; true nếu Roblox đã bắt đầu chuyển server
+local function waitTeleport(seconds)
+    local deadline = os.clock() + seconds
+    while running and os.clock() < deadline do
+        if teleportState then return teleportState == "started" end
+        hopLockAt = os.clock()
+        task.wait(0.2)
+    end
+    return teleportState == "started"
+end
+
+local function teleportTo(jobId)
+    -- Cách 1: nhờ game chuyển
+    teleportState, teleportError = nil, nil
+    local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    if browser then
+        setStatus("Teleporting (1/2)...")
+        task.spawn(function()
+            local ok, reply = pcall(function()
+                return browser:InvokeServer("teleport", jobId)
+            end)
+            if not ok then warn("[ServerHop] remote teleport: " .. tostring(reply)) end
+        end)
+        if waitTeleport(REMOTE_WAIT) then return end
+    end
+    if not running then return end
+
+    -- Cách 2: TeleportService
+    teleportState, teleportError = nil, nil
+    setStatus("Teleporting (2/2)...")
+    TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, LP)
+    if waitTeleport(DIRECT_WAIT) or not running then return end
+    error("Teleport failed: " .. (teleportError or "no response"), 0)
+end
+
 local function hopServer(reason)
     if hopLock and os.clock() - hopLockAt < LOCK_TIMEOUT then return end
     local lock = {}
@@ -195,17 +258,13 @@ local function hopServer(reason)
         local maxPlayers = tonumber(maxBox.Text) or env.HopMaxPlayers
         setStatus(reason .. ": searching...")
 
-        local browser = ReplicatedStorage:WaitForChild("__ServerBrowser", 10)
-        if not browser then error("No __ServerBrowser", 0) end
-
-        local list = getCandidates(browser, maxPlayers)
+        local list = getCandidates(maxPlayers)
         if #list == 0 then error("No server <= " .. maxPlayers .. " players", 0) end
         if not running or hopLock ~= lock then return end
 
         local jobId = list[math.random(#list)]
         tried[jobId] = true
-        setStatus("Teleporting...")
-        browser:InvokeServer("teleport", jobId)
+        teleportTo(jobId)
     end)
 
     if hopLock == lock then hopLock = nil end
@@ -252,11 +311,19 @@ env.ServerHopCleanup = cleanup
 connect(closeBtn.Activated, cleanup)
 connect(hopBtn.Activated, function() hopServer("GUI") end)
 
-connect(TeleportService.TeleportInitFailed, function(player, result)
-    if player == LP then
-        hopLock = nil
-        setStatus("Teleport failed: " .. tostring(result))
+connect(LP.OnTeleport, function(state)
+    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+        teleportState = "started"
+        setStatus("Joining...")
     end
+end)
+
+connect(TeleportService.TeleportInitFailed, function(player, result, message)
+    if player ~= LP then return end
+    teleportState = "failed"
+    teleportError = tostring(result) .. " " .. tostring(message or "")
+    warn("[ServerHop] " .. teleportError)
+    setStatus("Teleport failed: " .. teleportError)
 end)
 
 -- Kéo GUI: chuột và cảm ứng
