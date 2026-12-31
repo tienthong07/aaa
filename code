@@ -7,6 +7,7 @@ local DEFAULTS = {
     CacheSeconds      = 60,
     HopMaxPlayers     = 5,    -- chỉ vào server có số người <= giá trị này
     MaxPages          = 10,   -- số trang server tối đa đọc mỗi lần tìm
+    MaxAttempts       = 100,  -- số lần thử tối đa khi game chưa trả dữ liệu
     AutoHopNearPlayers = true,
     NearDistance      = 150,
     NearCheckEvery    = 1,
@@ -143,24 +144,43 @@ local function getCandidates(browser, maxPlayers)
     end
 
     -- Hết cache, hoặc cache không còn server phù hợp: tải lại
-    local servers, list, emptyInRow = {}, {}, 0
+    local servers, list = {}, {}
+    local pagesRead, emptyInRow = 0, 0
+    local lastProblem = "no reply"
     tried = {}
 
-    for page = 1, env.MaxPages do
-        local ok, data = pcall(browser.InvokeServer, browser, page)
+    -- Các trang đầu có thể trống hoặc lỗi, nên thử tới MaxAttempts
+    -- cho đến khi có dữ liệu; có rồi mới tính chuyện dừng sớm.
+    for page = 1, env.MaxAttempts do
+        if not running then break end
+        hopLockAt = os.clock() -- vẫn đang tìm, giữ khoá
+
+        local ok, data = pcall(function()
+            return browser:InvokeServer(page)
+        end)
+
         if ok and type(data) == "table" and next(data) ~= nil then
+            pagesRead = pagesRead + 1
             emptyInRow = 0
             for jobId, info in pairs(data) do servers[jobId] = info end
             list = findCandidates(servers, maxPlayers)
-            if #list >= ENOUGH_SERVERS then break end
+            if #list >= ENOUGH_SERVERS or pagesRead >= env.MaxPages then break end
         else
             emptyInRow = emptyInRow + 1
-            if emptyInRow >= 3 then break end
+            if not ok then
+                lastProblem = tostring(data)
+            elseif type(data) == "table" then
+                lastProblem = "empty table"
+            else
+                lastProblem = "returned " .. tostring(data)
+            end
+            if pagesRead > 0 and emptyInRow >= 3 then break end
+            setStatus("Searching... " .. page .. "/" .. env.MaxAttempts)
         end
         task.wait(0.1)
     end
 
-    if next(servers) == nil then error("No server data", 0) end
+    if next(servers) == nil then error("No data: " .. lastProblem, 0) end
     cachedServers, cachedAt = servers, os.clock()
     return list
 end
