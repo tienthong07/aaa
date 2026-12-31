@@ -23,8 +23,13 @@ local task = (function()
         if from and frame == P.frame then P.cost[key] = (P.cost[key] or 0) + clock() - from end
     end
     local T = setmetatable({}, { __index = real })
+    -- main: luồng chạy nhiệm vụ chính. beat: lần cuối nó còn thức dậy (ngủ có hẹn giờ thì tính tới lúc dậy)
+    function T.alive(d)
+        if T.main and coroutine.running() == T.main then T.beat = clock() + (tonumber(d) or 0) end
+    end
     function T.wait(d)
         if old() then coroutine.yield() end
+        T.alive(d)
         if P.on then
             local co = coroutine.running()
             local from = P.t0[co]
@@ -74,6 +79,33 @@ local task = (function()
         local by = clock() + d
         while not done and clock() < by do T.wait(0.05) end
         return done and ok, res, done
+    end
+    -- Hỏi server nhưng không chờ mãi: server đứng, hoặc nuốt mất câu hỏi, thì InvokeServer không bao giờ trả về, vòng lặp nào gọi nó là đứng hình luôn.
+    -- Quá giờ thì báo lỗi; chỗ gọi nào cũng nằm trong pcall nên coi như lần đó hỏng rồi làm tiếp.
+    -- heard: lần cuối server trả lời, lost: mấy câu liền không ai trả lời
+    T.lost = 0
+    function T.ask(remote, ...)
+        local args, got = table.pack(...), nil
+        local first = args[1]
+        local limit = type(first) == "string" and (first == "teleport" or string.find(first, "^Travel") ~= nil) and 45 or 15
+        real.spawn(function()
+            local out = table.pack(pcall(function() return remote:InvokeServer(table.unpack(args, 1, args.n)) end))
+            if out[1] then T.heard, T.lost = clock(), 0 end
+            got = out
+        end)
+        -- Máy khựng lâu thì chỉ tính nửa giây, để câu trả lời còn kịp tới
+        local left, last = limit, clock()
+        while not got and left > 0 do
+            T.wait()
+            local now = clock()
+            left, last = left - math.min(now - last, 0.5), now
+        end
+        if not got then
+            T.lost = T.lost + 1
+            error("server khong tra loi sau " .. limit .. " giay", 0)
+        end
+        if not got[1] then error(got[2], 0) end
+        return table.unpack(got, 2, got.n)
     end
     -- Các vật thuộc mấy loại này ở bên trong root. Hỏi thẳng game thì chỉ nhận về đúng loại cần, khỏi ôm cả trăm nghìn vật về rồi mới lọc
     local ask
@@ -2025,7 +2057,7 @@ do
         local finished = false
         task.spawn(function()
             pcall(function()
-                TeamRemote:InvokeServer(cmd, teamName)
+                task.ask(TeamRemote, cmd, teamName)
             end)
             finished = true
         end)
@@ -2467,7 +2499,7 @@ do
             if commf then
                 task.spawn(function()
                     pcall(function()
-                        commf:InvokeServer("TravelZou")
+                        task.ask(commf, "TravelZou")
                     end)
                 end)
             end
@@ -2480,7 +2512,7 @@ do
                         local subRF = net and net:FindFirstChild("RF/SubmarineWorkerSpeak")
                         if subRF then
                             for _, cmd in ipairs({ "TravelToTikiOutpost", "ReturnToSurface", "LeaveSubmergedIsland", "TravelToThirdSea" }) do
-                                pcall(function() subRF:InvokeServer(cmd) end)
+                                pcall(function() task.ask(subRF, cmd) end)
                             end
                         end
                     end)
@@ -2507,14 +2539,14 @@ do
             local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
             if browser and game.PlaceId == SEA3_MAIN_PLACE_ID and (DetectNotInMainSea3()) then
                 for page = 1, 5 do
-                    local okB, dataB = pcall(function() return browser:InvokeServer(page) end)
+                    local okB, dataB = pcall(function() return task.ask(browser, page) end)
                     if okB and type(dataB) == "table" then
                         for jobId, info in pairs(dataB) do
                             local cnt = type(info) == "table" and tonumber(info.Count) or 99
                             if type(jobId) == "string" and jobId ~= game.JobId and cnt >= 1 and cnt <= 8 then
                                 local bStart = os.clock()
                                 task.spawn(function()
-                                    pcall(function() browser:InvokeServer("teleport", jobId) end)
+                                    pcall(function() task.ask(browser, "teleport", jobId) end)
                                 end)
                                 local bEnd = os.clock() + 3.5
                                 while os.clock() < bEnd do
@@ -2536,14 +2568,14 @@ do
                 local hoppedRoot = false
                 if browser and game.PlaceId == SEA1_PLACE_ID then
                     for page = 1, 4 do
-                        local okB, dataB = pcall(function() return browser:InvokeServer(page) end)
+                        local okB, dataB = pcall(function() return task.ask(browser, page) end)
                         if okB and type(dataB) == "table" then
                             for jobId, info in pairs(dataB) do
                                 local cnt = type(info) == "table" and tonumber(info.Count) or 99
                                 if type(jobId) == "string" and jobId ~= game.JobId and cnt >= 1 and cnt <= 8 then
                                     hoppedRoot = true
                                     task.spawn(function()
-                                        pcall(function() browser:InvokeServer("teleport", jobId) end)
+                                        pcall(function() task.ask(browser, "teleport", jobId) end)
                                     end)
                                     break
                                 end
@@ -2632,7 +2664,7 @@ do
     -- Game tự cho vào phe cũ: đổi sang Hải Quân
     if plr.Team ~= nil and TeamRemote and getgenv().DojoKeepTeam ~= true and plr.Team.Name == "Pirates" then
         for _ = 1, 2 do
-            task.spawn(function() pcall(function() TeamRemote:InvokeServer("SetTeam", "Marines") end) end)
+            task.spawn(function() pcall(function() task.ask(TeamRemote, "SetTeam", "Marines") end) end)
             local by = os.clock() + 5
             while os.clock() < by and not (plr.Team and plr.Team.Name == "Marines") do task.wait(0.1) end
             if plr.Team and plr.Team.Name == "Marines" then break end
@@ -3300,7 +3332,7 @@ task.spawn(function()
             if Players.LocalPlayer and Players.LocalPlayer.Character and not Players.LocalPlayer.Character:FindFirstChild("HasBuso") then
                 if ReplicatedStorage.Remotes and ReplicatedStorage.Remotes:FindFirstChild("CommF_") then
                     pcall(function()
-                        ReplicatedStorage.Remotes.CommF_:InvokeServer("Buso")
+                        task.ask(ReplicatedStorage.Remotes.CommF_, "Buso")
                     end)
                 end
             end
@@ -4347,7 +4379,7 @@ do
         end
 
         -- Nếu LocalScript của Dragon Talon bị treo từ lúc mới spawn, tự Reset 1 lần để nạp lại đầy đủ bảng Skill Z/X/C
-        if allowReset and (tick() - lastHardSkillResetAt >= 45) then
+        if allowReset and (tick() - lastHardSkillResetAt >= 45) and (not task.state or task.state.MayDie()) then
             lastHardSkillResetAt = tick()
             local rootOld = HumanoidRootPart()
             local savedPos = rootOld and rootOld.Position or nil
@@ -4364,7 +4396,11 @@ do
             end)
             if curHum and curHum.Health > 0 then
                 pcall(function() curHum:UnequipTools() end)
-                curHum.Health = 0
+                if task.state and task.state.Die then
+                    task.state.Die(function() return respawned end)
+                else
+                    curHum.Health = 0
+                end
             end
             local waitResp = tick() + 15
             while not respawned and tick() < waitResp do
@@ -4372,7 +4408,7 @@ do
             end
             if conn then conn:Disconnect() end
 
-            local readyEnd = tick() + 15
+            local readyEnd = tick() + 30
             while tick() < readyEnd do
                 local nc = LocalPlayer.Character
                 local nh = nc and nc:FindFirstChildOfClass("Humanoid")
@@ -4387,7 +4423,7 @@ do
             task.wait(0.8)
             local commf = CommF()
             if commf and LocalPlayer.Character and not LocalPlayer.Character:FindFirstChild("HasBuso") then
-                pcall(function() commf:InvokeServer("Buso") end)
+                pcall(function() task.ask(commf, "Buso") end)
             end
             tool = EquipDragonTalon(true)
 
@@ -4395,7 +4431,7 @@ do
                 local nr = HumanoidRootPart()
                 if nr and (nr.Position - savedPos).Magnitude > 1800 and commf and savedPos.X > 3000 then
                     pcall(function()
-                        commf:InvokeServer("requestEntrance", Vector3.new(5661.5302734375, 1013.3587036132812, -334.9619140625))
+                        task.ask(commf, "requestEntrance", Vector3.new(5661.5302734375, 1013.3587036132812, -334.9619140625))
                     end)
                     task.wait(0.5)
                 end
@@ -4502,7 +4538,7 @@ task.spawn(function()
                 local commf = CommF()
                 if commf then
                     pcall(function()
-                        commf:InvokeServer("Bones", "Buy", 1, 1)
+                        task.ask(commf, "Bones", "Buy", 1, 1)
                     end)
                 end
             end
@@ -4533,11 +4569,17 @@ local CombatState = {
     HydraPortal2 = Vector3.new(5749.7861328125, 611.9736938476562, -276.2497863769531),
     MansionPortal = Vector3.new(-12471.169921875, 374.94024658203125, -7551.677734375),
 }
+task.state = CombatState -- cho các đoạn nằm phía trên dùng nhờ
 
 do
     function CombatState.NotifyStatus(msg)
         local text = tostring(msg or "")
         print("[DojoCombat]", text)
+        -- Đi chung một đường với dòng trạng thái. Ghi thẳng lên chữ thì dòng trạng thái cũ đặt lại không ăn, màn hình cứ giữ chữ này
+        if type(getgenv().DojoSetStatusFn) == "function" then
+            pcall(getgenv().DojoSetStatusFn, text)
+            return
+        end
         pcall(function()
             local pg = LocalPlayer:FindFirstChild("PlayerGui")
             local sGui = pg and pg:FindFirstChild("DojoKaitunStatus")
@@ -4863,45 +4905,27 @@ do
         K4CancelMoveTween()
         CombatState.LastResetAt = tick()
 
+        if not CombatState.MayDie() then
+            -- Đang cầm trái rồng mà kho không nhận: không reset, nạp lại cách đánh rồi đánh con khác
+            if type(CombatState.RefreshAttackFn) == "function" then pcall(CombatState.RefreshAttackFn) end
+            CombatState.Main()
+            Farming = prevFarming
+            return false
+        end
         CombatState.NotifyStatus("⚠️ Đánh quái không mất máu -> Đang Reset nhân vật...")
+        CombatState.LastResetAt = tick()
 
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         local respawned = false
-        local conn
-        conn = LocalPlayer.CharacterAdded:Connect(function()
-            respawned = true
-            if conn then conn:Disconnect() end
-        end)
-
+        local conn = LocalPlayer.CharacterAdded:Connect(function() respawned = true end)
         if hum and hum.Health > 0 then
             pcall(function() hum:UnequipTools() end)
-            hum.Health = 0
-            task.wait(0.15)
-            if char and char.Parent and hum.Parent and hum.Health > 0 then
-                pcall(function() char:BreakJoints() end)
-            end
-        else
-            respawned = true
+            CombatState.Die(function() return respawned end)
         end
-
-        local deadline = tick() + 15
-        while not respawned and tick() < deadline do
-            task.wait(0.2)
-        end
-        if conn then conn:Disconnect() end
-
-        local newChar, newHum, newRoot
-        local readyDeadline = tick() + 15
-        while tick() < readyDeadline do
-            newChar = LocalPlayer.Character
-            newHum = newChar and newChar:FindFirstChildOfClass("Humanoid")
-            newRoot = newChar and newChar:FindFirstChild("HumanoidRootPart")
-            if newChar and newHum and newRoot and newHum.Health > 0 then
-                break
-            end
-            task.wait(0.2)
-        end
+        conn:Disconnect()
+        -- Chết lâu mà không hồi sinh thì NetWatch chọn lại phe, rồi sang server khác
+        local newChar, newHum, newRoot = CombatState.WaitAlive(45)
         task.wait(1.0)
 
         if newChar then
@@ -4913,7 +4937,7 @@ do
             if not newChar:FindFirstChild("HasBuso") then
                 local commf = CommF()
                 if commf then
-                    pcall(function() commf:InvokeServer("Buso") end)
+                    pcall(function() task.ask(commf, "Buso") end)
                 end
             end
         end
@@ -4933,7 +4957,7 @@ do
                 local dMansion = (CombatState.MansionPortal - returnPos).Magnitude
                 if dHydra <= dMansion and (dHydra + 1500 < curDist) then
                     for _, pVec in ipairs({ CombatState.HydraPortal1, CombatState.HydraPortal2 }) do
-                        pcall(function() commf:InvokeServer("requestEntrance", pVec) end)
+                        pcall(function() task.ask(commf, "requestEntrance", pVec) end)
                         task.wait(0.5)
                         newRoot = HumanoidRootPart()
                         if newRoot and (newRoot.Position - returnPos).Magnitude < curDist - 1000 then
@@ -4941,7 +4965,7 @@ do
                         end
                     end
                 elseif dMansion + 1500 < curDist then
-                    pcall(function() commf:InvokeServer("requestEntrance", CombatState.MansionPortal) end)
+                    pcall(function() task.ask(commf, "requestEntrance", CombatState.MansionPortal) end)
                     task.wait(0.6)
                 end
             end
@@ -4984,7 +5008,7 @@ end
 -- Hạ xong 1 con: ghi lại sát thương mỗi giây
 function CombatState.Tune.Done(hp, sec)
     local T = CombatState.Tune
-    if T.best or hp <= 0 or sec < 0.05 then return end
+    if T.best or hp <= 0 or sec < 0.05 or (CombatState.ease or 1) < 1 then return end -- đang đánh thưa vì server chậm: đo không đúng
     local a = T.arms[T.i]
     a.hp, a.sec, a.n = (a.hp or 0) + hp, (a.sec or 0) + sec, (a.n or 0) + 1
     if a.n < T.per then return end
@@ -5045,7 +5069,11 @@ end
 -- Mỗi nhịp đánh = 3 lệnh. Còn được gửi nhịp nào ngay lúc này không (hết thì khỏi quét quái cho tốn máy)
 function CombatState.HitReady()
     local now = tick()
-    local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec or CombatState.Tune.Arm().rate) or 240, 15) / 3
+    if now < (CombatState.hitHold or 0) then -- đang chờ hàng đợi ở server vơi bớt
+        CombatState.hitTokens, CombatState.hitTokenAt = 0, now
+        return false
+    end
+    local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec or CombatState.Tune.Arm().rate) or 240, 15) / 3 * (CombatState.ease or 1)
     local cap = math.max(perSec / 4, 1)
     CombatState.hitTokens = math.min(cap, (CombatState.hitTokens or cap) + (now - (CombatState.hitTokenAt or now)) * perSec)
     CombatState.hitTokenAt = now
@@ -5099,27 +5127,211 @@ function CombatState.Split.Feed(hp, small)
     end
 end
 
--- Theo dõi server còn trả lời không. Đứng quá lâu thì vào lại server (tắt: getgenv().DojoStallRejoin = false)
-function CombatState.StallRejoin(why)
-    if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
-    local hop = getgenv().DojoHopState
-    if hop and hop.started and not hop.failed and tick() - hop.started < 75 then return end -- đang chuyển server rồi (máy yếu rời server rất lâu)
-    CombatState.rejoinAfter = tick() + 25
-    CombatState.rejoinTry = (CombatState.rejoinTry or 0) + 1
-    print("[MANG]", "VAO LAI SERVER: " .. why)
-    if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("SERVER ĐỨNG -> vào lại: " .. why) end
-    local job = game.JobId
-    -- Lần đầu vào lại server cũ, các lần sau đổi server khác
-    if CombatState.rejoinTry > 1 and type(getgenv().DojoPublicServers) == "function" then
-        local ok, list = pcall(getgenv().DojoPublicServers, 10)
-        if not (ok and type(list) == "table" and #list > 0) and hop and hop.List then ok, list = pcall(hop.List, 10, nil, 4) end
-        if ok and type(list) == "table" and #list > 0 then job = list[math.random(1, #list)].JobId end
+-- Theo dõi server còn trả lời không: 5 giây hỏi một câu. Hơn 6 giây không trả lời: ngừng đánh và hiện lên màn hình. Không trả lời lâu: sang server KHÁC
+-- (vào lại đúng server đang đứng thì lại đứng tiếp, mấy tab cứ quay về một server chết là vì vậy). Tắt: getgenv().DojoStallRejoin = false
+CombatState.Net = { ping = 0, waited = 0, dead = 0, quiet = 0, serial = 0 }
+CombatState.ease = 1 -- đang gửi đòn đánh bằng mấy phần tốc độ thường
+CombatState.Shun = { file = "kaitun_server_dung.txt" }
+
+-- Dòng báo chung, hiện đứng trước dòng trạng thái đang có (nil = bỏ đi)
+function CombatState.Note(text)
+    if CombatState.netNote == text then return end
+    CombatState.netNote = text
+    if type(getgenv().DojoSetStatusFn) == "function" then pcall(getgenv().DojoSetStatusFn) end
+end
+
+-- Server từng đứng lúc mình ở trong: 10 phút đừng quay lại (ghi ra file vì sang server khác là script chạy lại từ đầu)
+function CombatState.Shun.Has(id)
+    local S = CombatState.Shun
+    if not S.list then
+        S.list = {}
+        pcall(function()
+            for job, at in string.gmatch(readfile(S.file), "([%w%-]+)=(%d+)") do S.list[job] = tonumber(at) end
+        end)
     end
-    if hop then hop.failed, hop.started = nil, nil end -- lệnh mới: mốc của lần chuyển trước không còn đúng
-    local ok, err = pcall(function()
-        game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, job, LocalPlayer)
+    local at = S.list[tostring(id)]
+    return at ~= nil and os.time() - at < 600
+end
+function CombatState.Shun.Add(id)
+    local S, lines = CombatState.Shun, {}
+    S.Has(id)
+    S.list[tostring(id)] = os.time()
+    for job, at in pairs(S.list) do
+        if os.time() - at < 600 then lines[#lines + 1] = job .. "=" .. at end
+    end
+    pcall(function() writefile(S.file, table.concat(lines, "\n")) end)
+end
+
+-- Server (hoặc đường truyền) chậm thì gửi đòn thưa lại ngay, nhanh trở lại thì tăng dần. Nhiều acc cùng một server mà acc nào cũng
+-- gửi hết tốc lực thì server nghẹn: đánh không mất máu, chết không hồi sinh, lệnh nào cũng treo. ping = nil: server vừa ngừng trả lời
+function CombatState.Pace(ping, frames)
+    local N, was, late = CombatState.Net, CombatState.ease, 0
+    if ping then
+        -- Trễ hơn bao nhiêu giây so với lần nhanh nhất trong một phút vừa qua = đòn đánh đang xếp hàng dài chừng đó
+        N.pings = N.pings or {}
+        table.insert(N.pings, ping)
+        if #N.pings > 12 then table.remove(N.pings, 1) end
+        if frames > 4 then late = math.max(ping - math.min(table.unpack(N.pings)), ping - 2) end
+        -- Trễ chút ít thì phải hai lần liền mới tính: mạng chập chờn lúc nào cũng có lần chậm lần nhanh
+        late, N.late = late <= 0.9 and (N.late or 0) <= 0.4 and 0 or late, late
+    end
+    CombatState.ease = math.clamp(not ping and was * 0.4 or late > 2 and was * 0.5 or late > 0.9 and was * 0.75 or late > 0.4 and was * 0.92 or was + 0.1, 0.2, 1)
+    -- Nghỉ tay một chút cho hàng đợi vơi đi, khỏi phí đòn vào con đã chết
+    if late > 0.4 then CombatState.hitHold = tick() + math.min(late, 2) end
+    if CombatState.ease < was and (not ping or late > 0.9) then
+        print("[DANH]", string.format("Server cham (%s) -> danh thua lai con %d%%", ping and string.format("%.1f giay moi tra loi", ping) or "ngung tra loi", CombatState.ease * 100))
+    end
+end
+
+-- Hỏi server một câu (không chờ ở đây). Câu trả lời tới lúc nào thì báo lúc đó
+function CombatState.NetAsk()
+    local N = CombatState.Net
+    if not N.ask or CombatState.askAt then return end
+    CombatState.askAt, N.sent, N.waited, N.serial = tick(), os.clock(), 0, N.serial + 1
+    local mine = N.serial
+    task.spawn(function()
+        local done, ok, v = false, false, nil
+        task.real.spawn(function()
+            ok, v = pcall(N.ask)
+            done = true
+        end)
+        -- Đo xem bao lâu mới có câu trả lời. Máy mình khựng thì không tính là server chậm
+        local spent, frames, last = 0, 0, os.clock()
+        while not done do
+            task.wait()
+            if mine ~= N.serial then return end -- câu này đã bỏ, có câu khác thay rồi
+            local now = os.clock()
+            spent, frames, last = spent + math.min(now - last, 0.3), frames + 1, now
+        end
+        if mine ~= N.serial then return end
+        local good = ok and v ~= nil
+        if good then
+            CombatState.netSeen = true
+            if CombatState.SetSeed then CombatState.SetSeed(v) end
+        end
+        CombatState.NetBack(good and spent or nil, frames)
     end)
-    if not ok then warn("[MANG] " .. tostring(err)) end
+end
+
+-- Server vừa trả lời
+function CombatState.NetBack(ping, frames)
+    local N = CombatState.Net
+    if CombatState.NetStalled then print("[MANG]", string.format("Server tra loi lai sau %d giay", N.waited)) end
+    CombatState.askAt, CombatState.askDoneAt, CombatState.NetStalled, N.waited = nil, tick(), nil, 0
+    if not CombatState.leaving and N.dead <= 5 then CombatState.Note(nil) end
+    if ping then
+        -- Server chậm kinh niên (hơn 2,5 giây mới trả lời): đếm lại, máy mình ít khung hình quá thì không tính
+        N.ping, N.slow = ping, frames > 4 and ping > 2.5 and (N.slow or 0) + (ping > 6 and 2 or 1) or 0
+        if N.slow == 0 then CombatState.leaveTry = 0 end
+        CombatState.Pace(ping, frames)
+    end
+end
+
+-- Biết chắc server không trả lời: ngừng đánh
+function CombatState.NetBad()
+    if CombatState.NetStalled or not CombatState.askAt then return end
+    CombatState.NetStalled = true
+    CombatState.Tune.Stalled()
+    CombatState.Pace(nil)
+    print("[MANG]", "Server ngung tra loi -> tam dung danh")
+end
+
+-- Server có trả lời trong vòng sec giây không
+function CombatState.Alive(sec)
+    if not CombatState.Net.ask or not CombatState.netSeen then return true end
+    if CombatState.askDoneAt and tick() - CombatState.askDoneAt < 0.8 then return true end
+    CombatState.NetAsk()
+    local by = tick() + sec
+    while CombatState.askAt and tick() < by do task.wait(0.1) end
+    return CombatState.askAt == nil
+end
+
+-- Server trả lời mình lần cuối cách đây mấy giây (gửi kèm cho nhóm biết)
+function CombatState.NetHeard()
+    return CombatState.netSeen and not CombatState.NetStalled and CombatState.askDoneAt and math.floor(tick() - CombatState.askDoneAt) or nil
+end
+-- Từ lúc mình bị kẹt tới giờ, server này vẫn trả lời một acc khác cùng nhóm: server không hỏng, chỉ đường truyền của mình bị kẹt
+function CombatState.MatesFine()
+    local meet = getgenv().DojoMeet
+    if type(meet) ~= "table" or type(meet.Records) ~= "table" or tick() - (meet.okAt or -999) > 45 then return false end
+    local since = meet.Now() - CombatState.Net.waited
+    for id, rec in pairs(meet.Records) do
+        if id ~= meet.me and rec.job == meet.job and type(rec.ty) == "table" and tonumber(rec.ty.heard) and rec.t - rec.ty.heard > since + 3 then return true end
+    end
+    return false
+end
+
+-- Đang ở đảo tiền sử, hoặc đang trade / drop với acc khác: không tự ý bỏ đi vì mấy lỗi nhỏ
+function CombatState.Pinned()
+    local meet = getgenv().DojoMeet
+    if type(meet) ~= "table" then return false end
+    return (type(meet.Isle) == "table" and (meet.Isle.landed or meet.Isle.mine) and true) or meet.task == "trade" or meet.task == "drop"
+end
+
+-- Chờ server trả lời lại bao nhiêu giây rồi mới bỏ đi
+function CombatState.Patience()
+    if #CombatState.Loot.Held() > 0 then return 120 end -- đang cầm trái rồng, rời server là mất
+    return CombatState.Pinned() and 45 or 20
+end
+
+-- Bỏ server này. same: lỗi ở phía mình, server vẫn tốt -> vào lại chính nó để còn ở cùng nhóm (vừa vào lại mà vẫn bị thì cũng đi chỗ khác).
+-- still(): còn hỏng không, hết hỏng thì thôi khỏi đi
+function CombatState.StallRejoin(why, same, still)
+    if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
+    if CombatState.leaving and tick() - CombatState.leaving < 240 then return end
+    local hop = getgenv().DojoHopState
+    if type(hop) == "table" then
+        if hop.started and not hop.failed and tick() - hop.started < 75 then return end -- đang chuyển server rồi (máy yếu rời server rất lâu)
+        if hop.busyAt and tick() - hop.busyAt < 60 then return end -- một lượt đổi server khác đang chạy
+    end
+    local token = tick()
+    CombatState.leaving = token
+    print("[MANG]", "ROI SERVER NAY: " .. why)
+    if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("SERVER ĐỨNG -> rời đi: " .. why) end
+    task.spawn(function()
+        local ok, err = pcall(CombatState.Leave, why, same == true, still or function() return true end, hop)
+        if not ok then warn("[MANG] " .. tostring(err)) end
+        if type(hop) == "table" then hop.busyAt, hop.stop = nil, nil end
+        if CombatState.leaving == token then CombatState.leaving = nil end
+        -- Đi không được thì nghỉ lâu dần rồi mới thử lại (15, 30, 60 giây): dồn dập quá dễ văng game
+        CombatState.leaveTry = (CombatState.leaveTry or 0) + 1
+        CombatState.rejoinAfter = tick() + math.min(7.5 * 2 ^ CombatState.leaveTry, 60)
+        CombatState.Note(nil)
+    end)
+end
+
+function CombatState.Leave(why, same, still, hop)
+    local job, service = game.JobId, game:GetService("TeleportService")
+    local back = same and not CombatState.Shun.Has(job)
+    CombatState.Shun.Add(job)
+    CombatState.Note(back and "🚪 Bị kẹt -> vào lại server này" or "🚪 Server đứng -> sang server khác")
+    task.limit(8, CombatState.KeepDragon)
+    if type(hop) ~= "table" or type(hop.Try) ~= "function" then
+        -- Script chưa tải tới phần đổi server: gọi thẳng Roblox
+        if back then service:TeleportToPlaceInstance(game.PlaceId, job, LocalPlayer) else service:Teleport(game.PlaceId, LocalPlayer) end
+        task.wait(20)
+        return
+    end
+    hop.busyAt, hop.failed, hop.started, hop.why = tick(), nil, nil, {}
+    hop.stop = function() return not still() end
+    if back then
+        hop.Send("roblox", job)
+        if hop.stop() then return end
+    end
+    pcall(hop.Mark, job)
+    -- Server vắng đã biết sẵn, không có thì hỏi danh sách công khai của Roblox: cả hai đều không cần server này trả lời
+    local list = hop.Ready(8)
+    if #list == 0 and type(getgenv().DojoPublicServers) == "function" then
+        local ok, few = pcall(getgenv().DojoPublicServers, 8)
+        list = ok and type(few) == "table" and few or {}
+    end
+    hop.busyAt = tick()
+    hop.Try(list, "Server đứng", 3, true)
+    if hop.stop() then return end
+    hop.busyAt = tick()
+    hop.Send("any")
+    if hop.stop() then return end
+    hop.Send("roblox", job) -- cùng đường: vào lại server cũ
 end
 
 -- Canh nhịp khung hình: vòng lặp của script vẫn chạy mà Heartbeat im luôn thì mọi thứ chạy theo khung hình (bay, đánh, lái) đã chết.
@@ -5138,57 +5350,324 @@ function CombatState.BeatWatch()
             if not CombatState.frozen then
                 CombatState.frozen = tick()
                 print("[MAY]", "Khung hinh cua script dung im " .. quiet .. " giay -> vao lai server")
-                CombatState.rejoinTry = 0
             end
-            if type(getgenv().DojoSetStatusFn) == "function" then pcall(getgenv().DojoSetStatusFn, "⚠ Khung hình của script bị đứng -> đang vào lại server...") end
-            CombatState.StallRejoin("khung hinh cua script dung im")
+            CombatState.StallRejoin("khung hình của script đứng im", true, function() return CombatState.frozen ~= nil end)
         end
     end
 end
 task.spawn(CombatState.BeatWatch)
 
-function CombatState.NetWatch(ask)
-    local now = tick()
+-- Mỗi giây một lần
+function CombatState.NetWatch()
+    local N, now = CombatState.Net, tick()
+    -- Máy đứng hình mấy giây rồi chạy tiếp thì chỉ tính là một nhịp: đó là máy chậm, không phải server chậm
+    local step = math.clamp(now - (N.at or now), 0, 1.6)
+    N.at = now
+
+    -- 1. Server có trả lời không
     if CombatState.askAt then
-        local waited = now - CombatState.askAt
-        if waited > 6 and CombatState.netSeen and not CombatState.NetStalled then
-            CombatState.NetStalled = true
-            CombatState.Tune.Stalled()
-            print("[MANG]", "Server ngung tra loi -> tam dung danh")
-        end
-        if waited > 40 and CombatState.netSeen then
-            CombatState.StallRejoin(string.format("%d giay khong tra loi", waited))
+        N.waited = N.waited + step
+        if task.heard and task.heard > N.sent then
+            -- Lệnh khác gửi sau vẫn được trả lời: server còn sống, chỉ câu hỏi này bị lạc
+            if CombatState.NetStalled or N.waited > 8 then
+                N.serial = N.serial + 1
+                CombatState.NetBack()
+                CombatState.askDoneAt = now - 4 -- một giây nữa hỏi lại câu khác
+            end
+        else
+            local most = CombatState.Patience()
+            if N.waited > 6 and CombatState.netSeen then CombatState.NetBad() end
+            if CombatState.NetStalled then
+                if not CombatState.leaving then
+                    CombatState.Note(string.format("⚠️ Server không trả lời %ds (%s)", N.waited,
+                        getgenv().DojoStallRejoin == false and "đang chờ" or string.format("quá %ds thì rời đi", most)))
+                end
+                if N.waited > most then
+                    CombatState.StallRejoin(string.format("%d giây không trả lời", N.waited), CombatState.MatesFine(), function() return CombatState.NetStalled == true end)
+                end
+            elseif not CombatState.netSeen and N.waited > 15 then
+                -- Chưa lần nào thấy câu này được trả lời: hỏi thêm bằng lệnh kho đồ cho chắc
+                if now - (N.probeAt or -99) > 20 then
+                    N.probeAt = now
+                    task.spawn(function() pcall(task.ask, CommF(), "getInventory") end)
+                end
+                if N.waited > 60 then
+                    CombatState.StallRejoin("không trả lời từ lúc vào", false, function() return CombatState.askAt ~= nil end)
+                end
+            end
         end
     elseif now - (CombatState.askDoneAt or 0) > 5 then
-        CombatState.askAt = now
-        task.spawn(function()
-            local ok, v = pcall(ask)
-            if ok and v ~= nil then
-                CombatState.netSeen = true
-                if CombatState.SetSeed then CombatState.SetSeed(v) end
-            end
-            if CombatState.NetStalled then print("[MANG]", string.format("Server tra loi lai sau %d giay", tick() - now)) end
-            CombatState.askAt, CombatState.askDoneAt, CombatState.NetStalled = nil, tick(), nil
-        end)
+        CombatState.NetAsk()
     end
+
+    -- 2. Chết mà không hồi sinh: chọn lại phe để server tạo nhân vật mới, vẫn không được thì đi server khác
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if hum and hum.Health <= 0 then
-        CombatState.deadAt = CombatState.deadAt or now
-        if now - CombatState.deadAt > 35 then CombatState.StallRejoin("chet 35 giay khong hoi sinh") end
-    else
-        CombatState.deadAt = nil
+    if hum and hum.Health > 0 then
+        if N.dead > 5 and not CombatState.leaving then CombatState.Note(nil) end
+        N.dead, N.born, N.teamAt = 0, true, nil
+    elseif N.born then
+        N.dead = N.dead + step
+        if N.dead > 7 and not CombatState.NetStalled and not CombatState.leaving then
+            CombatState.Note(string.format("💀 Chờ hồi sinh %d giây", N.dead))
+        end
+        if N.dead > 12 and now - (N.teamAt or -99) > 9 then
+            N.teamAt = now
+            local team, commf = LocalPlayer.Team and LocalPlayer.Team.Name, CommF()
+            if commf and (team == "Marines" or team == "Pirates") then
+                print("[RESET]", string.format("Chet %d giay chua hoi sinh -> chon lai phe", N.dead))
+                task.spawn(function() pcall(task.ask, commf, "SetTeam", team) end)
+            end
+        end
+        if N.dead > 32 then
+            CombatState.StallRejoin(string.format("chết %d giây không hồi sinh", N.dead), false, function() return N.dead > 0 end)
+        end
+    end
+
+    if (N.slow or 0) >= 8 and not CombatState.Pinned() then
+        CombatState.StallRejoin(string.format("server chậm quá, %.1f giây mới trả lời", N.ping), false, function() return N.slow >= 8 end)
+    end
+
+    -- 3. Mấy lệnh liền đều không ai trả lời dù server vẫn sống
+    if (task.lost or 0) >= 4 then
+        CombatState.StallRejoin(task.lost .. " lệnh liền không được trả lời", false, function() return (task.lost or 0) >= 4 end)
+    end
+
+    -- 4. Vòng lặp chính 75 giây không thức dậy lần nào: kẹt ở một lệnh không bao giờ trả về
+    if task.main and task.beat then
+        if task.beat ~= N.beat or os.clock() < task.beat or coroutine.status(task.main) == "dead" then
+            N.beat, N.quiet = task.beat, 0
+        else
+            N.quiet = N.quiet + step
+        end
+        if N.quiet > 75 then
+            CombatState.StallRejoin("vòng lặp chính bị kẹt", true, function() return N.quiet > 0 end)
+        end
     end
 end
 
 task.spawn(function()
-    local net = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
-    local remote = net:WaitForChild("seed")
+    task.spawn(function()
+        local remote = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"):WaitForChild("seed")
+        CombatState.Net.ask = function() return remote:InvokeServer() end
+    end)
+    local told = nil
     while true do
-        pcall(CombatState.NetWatch, function() return remote:InvokeServer() end)
+        local ok, err = pcall(CombatState.NetWatch)
+        if not ok and err ~= told then
+            told = err
+            warn("[MANG] " .. tostring(err))
+        end
         task.wait(1)
     end
 end)
+
+-- Chờ có nhân vật còn sống, tối đa sec giây. Trả về nhân vật, Humanoid, HumanoidRootPart
+function CombatState.WaitAlive(sec)
+    local by = tick() + sec
+    repeat
+        local char = LocalPlayer.Character
+        local hum, root = char and char:FindFirstChildOfClass("Humanoid"), char and char:FindFirstChild("HumanoidRootPart")
+        if hum and root and hum.Health > 0 then return char, hum, root end
+        task.wait(0.2)
+    until tick() >= by
+    return nil
+end
+
+-- Hỏi trước khi tự cho chết. Server đang đứng thì chờ nó trả lời lại đã (chết lúc này là nằm luôn); trái rồng trong balo thì phải cất vào kho xong.
+-- Trả về false: đừng reset, đang cầm trái rồng mà kho không nhận
+function CombatState.MayDie()
+    while not CombatState.Alive(4) do
+        CombatState.NetBad()
+        task.wait(0.5)
+    end
+    return CombatState.KeepDragon()
+end
+
+-- ====== TRÁI RỒNG RƠI RA LÚC NHẶT TRỨNG ======
+-- Nhặt trứng rồng có lúc được kèm trái Rồng Đông / Rồng Tây. Trái còn nằm trong balo mà reset, chết hay đổi server là mất,
+-- nên phải cất vào kho xong rồi mới được reset
+CombatState.Loot = { bad = setmetatable({}, { __mode = "k" }), tried = setmetatable({}, { __mode = "k" }) }
+
+-- "Rồng Đông", "Rồng Tây", "Rồng"; nil nếu không phải trái rồng (Dragon Talon, Dragonheart, Dragonstorm... không tính)
+function CombatState.Loot.Name(item)
+    if not item or not (item:IsA("Tool") or item:IsA("Model")) then return nil end
+    local raw = item:GetAttribute("OriginalName")
+    raw = type(raw) == "string" and raw or ""
+    local low = string.lower(item.Name .. "|" .. raw)
+    if not low:find("dragon", 1, true) or low:find("egg", 1, true) then return nil end
+    if not (low:find("fruit", 1, true) or raw:find("-", 1, true) or item:FindFirstChild("EatRemote", true)) then return nil end
+    return low:find("east", 1, true) and "Rồng Đông" or low:find("west", 1, true) and "Rồng Tây" or "Rồng"
+end
+
+-- Các trái rồng đang nằm trong balo hoặc trên tay
+function CombatState.Loot.Held()
+    local out = {}
+    local function look(box)
+        for _, t in ipairs(box and box:GetChildren() or {}) do
+            if t:IsA("Tool") and CombatState.Loot.Name(t) then out[#out + 1] = t end
+        end
+    end
+    look(Backpack())
+    look(LocalPlayer.Character)
+    return out
+end
+
+function CombatState.Loot.Gone(tool)
+    return tool.Parent == nil or (tool.Parent ~= Backpack() and tool.Parent ~= LocalPlayer.Character)
+end
+
+-- Cất một trái. Trả về: cất được chưa, game trả lời gì
+function CombatState.Loot.Put(tool)
+    local gone, bridge, said = CombatState.Loot.Gone, getgenv().GameBridge, nil
+    local raw, bare = tool:GetAttribute("OriginalName"), string.gsub(tool.Name, "%s*[Ff]ruit%s*$", "")
+    if type(bridge) == "table" and type(bridge.storePhysicalFruitTool) == "function" then
+        local ok, done, why = pcall(bridge.storePhysicalFruitTool, tool)
+        if ok and done == true then return true end
+        said = why
+    end
+    -- Cách trên không được: thử hết các tên có thể có của trái này
+    local seen = {}
+    for _, key in ipairs({ type(raw) == "string" and raw or tool.Name, bare .. "-" .. bare, "Dragon-Dragon" }) do
+        if gone(tool) then return true end
+        if not seen[key] then
+            seen[key] = true
+            local ok, res = pcall(task.ask, CommF(), "StoreFruit", key, tool)
+            if ok and res ~= nil and res ~= true then said = tostring(res) end
+            local by = tick() + (ok and res == true and 2 or 0.6)
+            while not gone(tool) and tick() < by do task.wait(0.1) end
+            if gone(tool) or (ok and res == true) then return true end
+        end
+    end
+    return false, said
+end
+
+-- Hiện thông báo ở góc màn hình và ghi vào nhật ký
+function CombatState.Loot.Tell(title, text)
+    if type(getgenv().KaitunLog) == "function" then pcall(getgenv().KaitunLog, title .. ": " .. text) end
+    if CombatState.Perk then pcall(CombatState.Perk.Tell, title, text) end
+end
+
+-- Cất hết trái rồng đang cầm. Trả về true nếu không còn cầm trái nào (reset được rồi)
+function CombatState.KeepDragon()
+    local Loot, by = CombatState.Loot, tick() + 40
+    while Loot.busy and tick() < by do task.wait(0.1) end
+    local list, clean = Loot.Held(), true
+    if #list == 0 then return true end
+    Loot.busy = true
+    local ok, err = pcall(function()
+        for _, tool in ipairs(list) do
+            local name = Loot.Name(tool)
+            if Loot.bad[tool] and tick() - Loot.bad[tool] < 60 then
+                clean = false -- vừa thử rồi, kho không nhận
+            elseif not Loot.Gone(tool) then
+                CombatState.NotifyStatus("🐉 Có trái " .. name .. " -> đang cất vào kho...")
+                local hum = Humanoid()
+                local done, said = Loot.Put(tool)
+                if done and hum and hum.Health > 0 then
+                    print("[TRAI]", "Da cat " .. tool.Name .. " vao kho")
+                    CombatState.NotifyStatus("🐉 Đã cất trái " .. name .. " vào kho")
+                    Loot.Tell("Trái " .. name, "Đã cất vào kho")
+                elseif not done then
+                    clean, Loot.bad[tool] = false, tick()
+                    -- Lúc thử cất có cầm trái lên tay: bỏ xuống, kẻo đòn đánh bấm nhầm vào nó
+                    if hum and tool.Parent == LocalPlayer.Character then pcall(function() hum:UnequipTools() end) end
+                    print("[TRAI]", "Kho khong nhan " .. tool.Name .. ": " .. tostring(said))
+                    CombatState.NotifyStatus("🐉 Kho không nhận trái " .. name .. " (chắc đã có sẵn) -> giữ trong balo, không reset")
+                    Loot.Tell("Trái " .. name, "Kho không nhận (chắc đã có sẵn). Đang giữ trong balo.")
+                end
+            end
+        end
+    end)
+    Loot.busy = nil
+    if not ok then warn("[TRAI] " .. tostring(err)) end
+    return ok and clean
+end
+
+-- Trái rồng rơi dưới đất gần chỗ at nhất
+function CombatState.Loot.Ground(at, within)
+    local best, near = nil, within
+    local function look(box)
+        for _, m in ipairs(box and box:GetChildren() or {}) do
+            if (m:IsA("Tool") or m:IsA("Model")) and m ~= LocalPlayer.Character and (CombatState.Loot.tried[m] or 0) < 3 and CombatState.Loot.Name(m) then
+                local part = m:FindFirstChild("Handle") or m:FindFirstChildWhichIsA("BasePart", true)
+                local d = part and (part.Position - at).Magnitude
+                if d and d < near then best, near = { tool = m, part = part }, d end
+            end
+        end
+    end
+    look(Workspace)
+    look(Workspace:FindFirstChild("DroppedFruits"))
+    look(Workspace:FindFirstChild("Fruits"))
+    return best
+end
+
+-- Vừa nhặt được một quả trứng
+function CombatState.Loot.Egg()
+    local root = HumanoidRootPart()
+    CombatState.Loot.eggAt, CombatState.Loot.at = tick(), root and root.Position or nil
+end
+
+-- Gọi đều lúc nhặt thưởng trên đảo, sau khi đã nhặt được trứng: trái nằm dưới đất thì tới nhặt, vào balo thì cất ngay
+function CombatState.Loot.Check()
+    local Loot, me = CombatState.Loot, HumanoidRootPart()
+    if not Loot.eggAt or not me then return end
+    local near = Loot.at ~= nil and (me.Position - Loot.at).Magnitude < 1000 -- chết rồi hồi sinh ở xa thì thôi
+    local item = near and #Loot.Held() == 0 and Loot.Ground(Loot.at, 300) or nil
+    if item then
+        Loot.tried[item.tool] = (Loot.tried[item.tool] or 0) + 1
+        CombatState.NotifyStatus("🐉 Trái " .. Loot.Name(item.tool) .. " rơi dưới đất -> đang nhặt...")
+        TweenTo(CFrame.new(item.part.Position + Vector3.new(0, 2, 0)), 250)
+        K4CancelMoveTween()
+        local by = tick() + 3
+        while item.part.Parent and #Loot.Held() == 0 and tick() < by do
+            local root = HumanoidRootPart()
+            if not root then break end
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.new(item.part.Position + Vector3.new(0, 0.8, 0))
+                item.part.CanTouch = true
+                if type(firetouchinterest) == "function" then
+                    firetouchinterest(root, item.part, 0)
+                    firetouchinterest(root, item.part, 1)
+                end
+            end)
+            task.wait(0.08)
+        end
+    end
+    if #Loot.Held() > 0 then CombatState.KeepDragon() end
+end
+
+-- Nhặt trứng xong, sắp rời đảo: trái có thể tới trễ vài giây, chờ cho đủ rồi mới đi
+function CombatState.Loot.Settle()
+    local Loot = CombatState.Loot
+    if not Loot.eggAt then return end
+    repeat
+        local hum = Humanoid()
+        if not hum or hum.Health <= 0 then break end
+        Loot.Check()
+        task.wait(0.25)
+    until tick() - Loot.eggAt > 3
+    Loot.eggAt, Loot.at = nil, nil
+end
+
+-- Reset 2 lần trong 5 phút mà đánh vẫn không mất máu: hỏng ở server này, đổi server. Đang ở đảo hoặc trade / drop với nhóm thì thôi
+function CombatState.ResetTooMuch()
+    local keep = {}
+    for _, at in ipairs(CombatState.resetAts or {}) do
+        if tick() - at < 300 then keep[#keep + 1] = at end
+    end
+    keep[#keep + 1] = tick()
+    CombatState.resetAts = keep
+    local hop = getgenv().DojoHopServerSea3
+    if #keep < 3 or type(hop) ~= "function" or CombatState.Pinned() then return false end
+    CombatState.resetAts = nil
+    Farming = false
+    CombatState.NotifyStatus("⚠️ Reset 2 lần rồi mà đánh vẫn không mất máu -> đổi server...")
+    CombatState.Shun.Add(game.JobId)
+    hop("Đánh không mất máu", 8)
+    return true
+end
 
 local function LoadAttack()
     if AttackLoaded then
@@ -5205,7 +5684,7 @@ local function LoadAttack()
     local seed = nil
 
     pcall(function()
-        seed = Net:WaitForChild("seed"):InvokeServer()
+        seed = task.ask(Net:WaitForChild("seed"))
     end)
 
     local REMOTE_FOLDERS = { "Util", "Common", "Remotes", "Assets", "FX" }
@@ -5270,7 +5749,7 @@ local function LoadAttack()
         local doneSeed, freshSeed = false, nil
         task.spawn(function()
             local okS, valS = pcall(function()
-                return Net:WaitForChild("seed"):InvokeServer()
+                return task.ask(Net:WaitForChild("seed"))
             end)
             if okS and valS ~= nil then
                 freshSeed = valS
@@ -5398,7 +5877,7 @@ local function LoadAttack()
         end
         if not seed then
             pcall(function()
-                seed = Net:WaitForChild("seed"):InvokeServer()
+                seed = task.ask(Net:WaitForChild("seed"))
             end)
         end
         if not getRemoteAttack() or not seed then
@@ -5744,7 +6223,7 @@ local function BuyDragonTalon()
     local function ask()
         local ok, reply = pcall(function()
             commf = CommF() or commf
-            return commf:InvokeServer("BuyDragonTalon")
+            return task.ask(commf, "BuyDragonTalon")
         end)
         tries = tries + 1
         local text = (ok and "" or "LOI ") .. tostring(reply)
@@ -5847,7 +6326,7 @@ function CombatState.SwordTool()
     local char, commf = LocalPlayer.Character, CommF()
     if char and commf and (CombatState.swordChar ~= char or tick() - (CombatState.swordLoadAt or -99) > 60) then
         CombatState.swordChar, CombatState.swordLoadAt = char, tick()
-        pcall(function() commf:InvokeServer("LoadItem", "Dragonheart") end)
+        pcall(function() task.ask(commf, "LoadItem", "Dragonheart") end)
         local by = tick() + 1
         repeat
             sword = FindTool("Dragonheart") or FindTool("Dragon Heart")
@@ -6071,7 +6550,7 @@ local function goo(mob)
     local triedSecondFix = false
     local baseResetSec = math.max(tonumber(getgenv().DojoNoDamageResetSec) or 5.2, 4.2)
     local noDmgLimit = isSeaMob and (baseResetSec + 3.0) or math.max(baseResetSec, 5.2)
-    local killed = false
+    local killed, lagged = false, false
     local engagedAt, engagedHp = nil, 0
 
     local clusterPos, isClustered = nil, false
@@ -6213,7 +6692,7 @@ local function goo(mob)
                     end
                     if LocalPlayer.Character and not LocalPlayer.Character:FindFirstChild("HasBuso") then
                         local commf = CommF()
-                        if commf then pcall(function() commf:InvokeServer("Buso") end) end
+                        if commf then pcall(function() task.ask(commf, "Buso") end) end
                     end
                     task.wait(0.12)
                     tool = EquipBestFarmWeapon()
@@ -6248,6 +6727,19 @@ local function goo(mob)
                         task.spawn(function() pcall(CombatState.RefreshAttackFn) end)
                     end
 
+                elseif inRangeNoDmgSec >= noDmgLimit and not CombatState.Alive(3) then
+                    -- Không mất máu vì server đứng: reset lúc này là nằm chết luôn. Ngừng đánh, chờ nó trả lời lại (lâu quá thì tự rời server)
+                    CombatState.NetBad()
+                    Farming = false
+                    while CombatState.NetStalled do task.wait(0.3) end
+                    Farming, lastLoopTick, stuckTick = true, tick(), tick()
+                    inRangeNoDmgSec, triedQuickFix, triedSecondFix = 0, false, false
+
+                elseif inRangeNoDmgSec >= noDmgLimit and not lagged and CombatState.Net.ping > 1.3 then
+                    -- Server trả lời chậm: đòn đánh tới trễ, chờ thêm một lát đã
+                    lagged = true
+                    inRangeNoDmgSec = noDmgLimit - math.min(CombatState.Net.ping * 2, 6)
+
                 elseif inRangeNoDmgSec >= noDmgLimit then
                     CombatState.NoBring[mob] = true
                     CombatState.IgnoreUntil[mob] = tick() + 18.0
@@ -6261,7 +6753,7 @@ local function goo(mob)
                         end)
                     end
                     if getgenv().DojoResetOnNoDamage ~= false and (tick() - CombatState.LastResetAt >= 6.0) then
-                        CombatState.ResetAndReturn(orig or mobOrigin, isSeaMob)
+                        if not CombatState.ResetTooMuch() then CombatState.ResetAndReturn(orig or mobOrigin, isSeaMob) end
                         return false
                     end
                     break
@@ -6839,11 +7331,14 @@ do
         end
     end
 
-    local lastStatusText = ""
+    local lastStatusText, lastStatusRaw = "", ""
     local lastStatusPrintAt = 0
     local lastStatusPrefix = ""
+    -- Không đưa gì vào = vẽ lại (dòng báo chung CombatState.netNote vừa đổi)
     SetDojoStatus = function(msg)
-        local text = tostring(msg or "")
+        local text, note = msg == nil and lastStatusRaw or tostring(msg or ""), CombatState.netNote
+        lastStatusRaw = text
+        if note then text = note .. " | " .. text end
         if text == lastStatusText then return end
         lastStatusText = text
         getgenv().__KaitunLastStatus = text
@@ -7374,7 +7869,7 @@ do
                 local rem = ReplicatedStorage:FindFirstChild("Remotes")
                 local tradeRem = rem and rem:FindFirstChild("TradeFunction")
                 if tradeRem then
-                    tradeRem:InvokeServer("cancel")
+                    task.ask(tradeRem, "cancel")
                 end
             end)
 
@@ -7405,7 +7900,7 @@ do
                         local browserDone = false
                         task.spawn(function()
                             local okB, resB = pcall(function()
-                                return browser:InvokeServer("teleport", targetJobId)
+                                return task.ask(browser, "teleport", targetJobId)
                             end)
                             browserRet = okB and resB or false
                             browserDone = true
@@ -7967,7 +8462,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
         LastServerInvFetchTick = tick()
         task.spawn(function()
             local ok, inv = pcall(function()
-                return commf:InvokeServer("getInventory")
+                return task.ask(commf, "getInventory")
             end)
             if ok and type(inv) == "table" then
                 if next(inv) ~= nil then
@@ -8588,27 +9083,17 @@ end
 
 local function DojoResetAndWait()
     K4CancelMoveTween()
+    if not CombatState.MayDie() then return end
     SetDojoStatus("Lỗi nhận NV Dojo -> Đang Reset nhân vật...")
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local respawned = false
-    local conn
-    conn = LocalPlayer.CharacterAdded:Connect(function()
-        respawned = true
-        if conn then conn:Disconnect() end
-    end)
+    local conn = LocalPlayer.CharacterAdded:Connect(function() respawned = true end)
     if hum and hum.Health > 0 then
         CombatState.Die(function() return respawned end)
     end
-    local deadline = tick() + 15
-    while not respawned and tick() < deadline do
-        task.wait(0.2)
-    end
-    if conn then conn:Disconnect() end
-
-    local newChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-    newChar:WaitForChild("HumanoidRootPart", 15)
-    newChar:WaitForChild("Humanoid", 15)
+    conn:Disconnect()
+    CombatState.WaitAlive(45)
     task.wait(1.5)
 end
 
@@ -8629,7 +9114,7 @@ local function GoToDojoTrainer()
         if commf then
             for _, portalVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
                 pcall(function()
-                    commf:InvokeServer("requestEntrance", portalVec)
+                    task.ask(commf, "requestEntrance", portalVec)
                 end)
                 task.wait(0.5)
                 root = HumanoidRootPart()
@@ -8669,7 +9154,7 @@ local function InvokeDojo(command)
     local rf = GetDragonQuestRF()
     if not rf then return false, nil end
     local ok, res = pcall(function()
-        return rf:InvokeServer({
+        return task.ask(rf, {
             NPC = "Dojo Trainer",
             Command = command
         })
@@ -8841,7 +9326,7 @@ local function EnsureSubmergedIsland()
         if commf then
             local beforePos = root.Position
             pcall(function()
-                commf:InvokeServer("requestEntrance", CombatState.MansionPortal)
+                task.ask(commf, "requestEntrance", CombatState.MansionPortal)
             end)
             task.wait(0.55)
             root = HumanoidRootPart()
@@ -8881,8 +9366,8 @@ local function EnsureSubmergedIsland()
         local net = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("Net")
         local subRF = net and net:FindFirstChild("RF/SubmarineWorkerSpeak")
         if subRF then
-            subRF:InvokeServer("AskJumpToSubmergedIsland")
-            subRF:InvokeServer("TravelToSubmergedIsland")
+            task.ask(subRF, "AskJumpToSubmergedIsland")
+            task.ask(subRF, "TravelToSubmergedIsland")
         end
     end)
 
@@ -9159,7 +9644,7 @@ CombatState.dieWays = {
         local team = LocalPlayer.Team and LocalPlayer.Team.Name
         local commf = CommF()
         if commf and (team == "Pirates" or team == "Marines") then
-            task.spawn(function() pcall(function() commf:InvokeServer("SetTeam", team) end) end)
+            task.spawn(function() pcall(function() task.ask(commf, "SetTeam", team) end) end)
         end
     end },
     { "roi xuong day the gioi", 4, function(char, _, done)
@@ -9226,40 +9711,26 @@ local function ResetCharacterAndWait()
         BlacklistedBoats[LastKnownMyBoat] = true
         LastKnownMyBoat = nil
     end
-    -- Server đang đứng thì reset sẽ kẹt ở Health 0: chờ nó trả lời lại (hoặc tự vào lại server)
-    while CombatState.NetStalled do
-        SetDojoStatus("Server không trả lời -> đang chờ / vào lại server...")
-        task.wait(0.5)
-    end
-    SetDojoStatus("Đang reset nhân vật...")
+    -- Server đang đứng thì chờ nó trả lời lại (chết lúc này là nằm luôn); đang cầm trái rồng thì cất vào kho xong mới reset
+    local kept = not CombatState.MayDie()
+    if not kept then SetDojoStatus("Đang reset nhân vật...") end
 
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local respawned = false
-    local conn
-    conn = LocalPlayer.CharacterAdded:Connect(function()
-        respawned = true
-        if conn then conn:Disconnect() end
-    end)
+    local conn = LocalPlayer.CharacterAdded:Connect(function() respawned = true end)
 
-    local died = true
-    if hum and hum.Health > 0 then
+    local died = not kept
+    if died and hum and hum.Health > 0 then
         died = CombatState.Die(function() return respawned end)
     end
-
-    local deadline = tick() + (died and 15 or 0)
-    while not respawned and tick() < deadline do
-        task.wait(0.2)
-    end
-    if conn then conn:Disconnect() end
+    conn:Disconnect()
     if not died then
-        -- Game không cho chết: khỏi chờ, bay thẳng về bến mua thuyền
-        SetDojoStatus("⚠️ Không reset được -> bay thẳng về Tiki mua thuyền...")
+        -- Không reset (hoặc game không cho chết): khỏi chờ, bay thẳng về bến mua thuyền
+        SetDojoStatus(kept and "🐉 Đang giữ trái rồng kho không nhận -> không reset, bay về Tiki..." or "⚠️ Không reset được -> bay thẳng về Tiki mua thuyền...")
     end
 
-    local newChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-    newChar:WaitForChild("HumanoidRootPart", 15)
-    newChar:WaitForChild("Humanoid", 15)
+    CombatState.WaitAlive(45)
     task.wait(died and 1.2 or 0.1)
     EnsureCharacterCanTouch()
 end
@@ -10399,7 +10870,7 @@ local function BuyAndSitBoat(stopConditionFn)
             local commf = CommF()
             if commf then
                 pcall(function()
-                    commf:InvokeServer("requestEntrance", MANSION_PORTAL_FOR_TIKI)
+                    task.ask(commf, "requestEntrance", MANSION_PORTAL_FOR_TIKI)
                 end)
                 task.wait(0.6)
             end
@@ -10429,7 +10900,7 @@ local function BuyAndSitBoat(stopConditionFn)
         local commf = CommF()
         local buyAt, pickAt = tick(), nil
         if commf then
-            pcall(function() commf:InvokeServer("SetSpawnPoint") end)
+            pcall(function() task.ask(commf, "SetSpawnPoint") end)
             local w = BoatLearn.Watch()
             w.moneyBefore = BoatLearn.Money()
             local ship = getgenv().DojoShip
@@ -10445,7 +10916,7 @@ local function BuyAndSitBoat(stopConditionFn)
             buyAt = tick()
             local okBuy, reply = pcall(function()
                 if pickAt then return "Galleon" end
-                return commf:InvokeServer("BuyBoat", getgenv().DojoBoatName or "Guardian")
+                return task.ask(commf, "BuyBoat", getgenv().DojoBoatName or "Guardian")
             end)
             if ship and ship.Log and not pickAt then
                 ship.Log("Mua " .. tostring(getgenv().DojoBoatName or "Guardian") .. ": " .. tostring(okBuy) .. " " .. tostring(reply))
@@ -10504,7 +10975,7 @@ local function BuyAndSitBoat(stopConditionFn)
     if (root.Position - dealerCF.Position).Magnitude <= 650 then
         local commf = CommF()
         if commf then
-            pcall(function() commf:InvokeServer("SetSpawnPoint") end)
+            pcall(function() task.ask(commf, "SetSpawnPoint") end)
         end
     end
 
@@ -10884,6 +11355,11 @@ function BoatNav.Stamp(p)
     BoatNav.stamped[p] = { pos, now }
     -- Game gỡ rồi tạo lại cùng một khối đá khi thuyền ra/vào gần: không ghi lại lần nữa
     local spot = math.floor(pos.X) * 1000003 + math.floor(pos.Z) * 1009 + math.floor(size.X + size.Z)
+    local same = BoatNav.spotBox[spot]
+    if same then
+        BoatNav.boxOf[p] = same
+        if not same.done then same.part = p end
+    end
     if BoatNav.spots[spot] and now - BoatNav.spots[spot] < 900 then return end
     BoatNav.spots[spot] = now
     local rx, ry, rz = cf.RightVector, cf.UpVector, cf.LookVector
@@ -10892,11 +11368,17 @@ function BoatNav.Stamp(p)
     local eyy = math.abs(rx.Y) * hx + math.abs(ry.Y) * hy + math.abs(rz.Y) * hz
     local ez = math.abs(rx.Z) * hx + math.abs(ry.Z) * hy + math.abs(rz.Z) * hz
     if pos.Y - eyy > 60 or pos.Y + eyy < 2 then return end -- treo cao trên đầu hoặc chìm hẳn dưới nước
-    BoatNav.boxes[#BoatNav.boxes + 1] = {
-        pos.X, pos.Z, math.sqrt(ex * ex + ez * ez),
-        rx.X, rx.Y, rx.Z, hx, ry.X, ry.Y, ry.Z, hy, rz.X, rz.Y, rz.Z, hz,
-        math.clamp(pos.Y, 5, 60) - pos.Y,
-    }
+    local box = same
+    if not box then
+        box = {
+            pos.X, pos.Z, math.sqrt(ex * ex + ez * ez),
+            rx.X, rx.Y, rx.Z, hx, ry.X, ry.Y, ry.Z, hy, rz.X, rz.Y, rz.Z, hz,
+            math.clamp(pos.Y, 5, 60) - pos.Y,
+        }
+        BoatNav.boxes[#BoatNav.boxes + 1] = box
+        box.part = p
+        BoatNav.spotBox[spot], BoatNav.boxOf[p] = box, box
+    end
     local cs, soft = BoatNav.cell, 240
     local dy = math.clamp(pos.Y, 5, 60) - pos.Y
     for ix = math.floor((pos.X - ex - soft) / cs), math.ceil((pos.X + ex + soft) / cs) do
@@ -10916,6 +11398,8 @@ function BoatNav.Stamp(p)
         end
     end
 end
+
+BoatNav.spotBox, BoatNav.boxOf = {}, setmetatable({}, { __mode = "k" })
 
 -- Vật nhìn thấy nhưng thuyền đi xuyên được: nước, sóng, mây, sương, hiệu ứng
 function BoatNav.Soft(p)
@@ -11271,6 +11755,12 @@ function BoatNav.Block(pos, ang)
         end
     end
     BoatNav.at, BoatNav.checkAt, BoatNav.path = 0, 0, nil
+    -- Hoa tiêu né theo khoảng cách thật: ghi thêm vật cản ngay trước mũi
+    if getgenv().DojoPilot ~= false then
+        local d, reach = BoatNav.Hull().front + 25, math.min(half, 240)
+        for side = -reach, reach, 40 do BoatNav.Dot(pos.X + cx * d - cz * side, pos.Z + cz * d + cx * side) end
+        BoatNav.nearDirty, BoatNav.route = true, nil
+    end
     -- Vẫn mắc đúng chỗ cũ: lần lượt đổi kiểu thoát (lùi / tiến bẻ trái / tiến bẻ phải / lùi bẻ ngược)
     if BoatNav.trapPos and (BoatNav.trapPos - pos).Magnitude < 60 then
         BoatNav.trap = (BoatNav.trap or 0) + 1
@@ -11477,43 +11967,6 @@ function BoatNav.Heading(boat, pos, target)
 end
 
 -- Lái bằng phím như người chơi (thuyền do máy chủ mô phỏng): không bay, không xuyên tường
--- Khoảng cách từ một điểm trên mặt nước tới khối đá gần nhất (chỉ xét các khối quanh thuyền)
-function BoatNav.Buckets(list)
-    local grid = {}
-    for _, b in ipairs(list) do
-        local lim = b[3] + 90
-        for ix = math.floor((b[1] - lim) / 150), math.floor((b[1] + lim) / 150) do
-            for iz = math.floor((b[2] - lim) / 150), math.floor((b[2] + lim) / 150) do
-                local k = ix * 100003 + iz
-                local cell = grid[k]
-                if cell then cell[#cell + 1] = b else grid[k] = { b } end
-            end
-        end
-    end
-    BoatNav.grid, BoatNav.gridOf, BoatNav.gridN = grid, list, #list
-end
-
-function BoatNav.Gap(x, z)
-    local best = 999
-    -- Biển cấp 6 có hàng trăm khối đá quanh thuyền: chia ô, chỉ xét đá nằm sát điểm cần hỏi
-    if BoatNav.gridOf ~= BoatNav.near or BoatNav.gridN ~= #BoatNav.near then BoatNav.Buckets(BoatNav.near) end
-    local cell = BoatNav.grid[math.floor(x / 150) * 100003 + math.floor(z / 150)]
-    if not cell then return best end
-    for _, b in ipairs(cell) do
-        local dx, dz = x - b[1], z - b[2]
-        if dx * dx + dz * dz < (b[3] + 90) ^ 2 then
-            local dy = b[16]
-            local ax = math.abs(dx * b[4] + dy * b[5] + dz * b[6]) - b[7]
-            local ay = math.abs(dx * b[8] + dy * b[9] + dz * b[10]) - b[11]
-            local az = math.abs(dx * b[12] + dy * b[13] + dz * b[14]) - b[15]
-            ax, ay, az = ax > 0 and ax or 0, ay > 0 and ay or 0, az > 0 and az or 0
-            local d = math.sqrt(ax * ax + ay * ay + az * az)
-            if d < best then best = d end
-        end
-    end
-    return best
-end
-
 -- Thuyền to hơn Guardian (Galleon) thì chừa khoảng cách với đá nhiều hơn
 function BoatNav.Wide()
     local boat = BoatNav.boat
@@ -11845,6 +12298,7 @@ function BoatNav.Storm(pos, ang, straight, dist)
     BoatNav.stormAt = now
     local margin = math.clamp(tonumber(getgenv().DojoStormMargin) or 300, 100, 1500)
     local zones = BoatNav.Zones(pos, ang)
+    BoatNav.stormZones = zones
     local function wrap(a) return (a + math.pi) % (math.pi * 2) - math.pi end
     local near, inside = {}, nil
     for _, z in ipairs(zones) do
@@ -12029,19 +12483,1091 @@ function SailPath.Fan(pos)
     end
 end
 
+-- ====== HOA TIÊU: QUÉT ĐÁ THEO HÌNH THẬT, TÌM ĐƯỜNG TRƯỚC, NÉ THEO ĐÚNG ĐƯỜNG THUYỀN SẼ CHẠY ======
+-- 1. Mỗi khối đá được dò đường viền thật ở mực nước một lần (hộp bao to hơn đá thật, né theo hộp là vòng xa hoặc tưởng khe hẹp bịt kín).
+-- 2. Đường thẳng tới đích bị chắn thì tính đường vòng ngắn nhất trong 3.600 studs quanh thuyền, làm từ từ vài mili giây mỗi khung hình.
+-- 3. Mỗi 0,25-0,5 giây thử hơn 20 cách bẻ lái; mỗi cách tính đúng vòng cua của thuyền (tốc độ, tốc độ quay đo thật) rồi mới đi thẳng.
+-- 4. Cách được chọn còn được quét lại bằng một khối to bằng thân thuyền: chạm thứ gì chưa có trong bản đồ thì ghi vào và chọn lại.
+-- Tắt để dùng cách né cũ: getgenv().DojoPilot = false
+BoatNav.turnRate, BoatNav.lag = 0.42, 0.5 -- số tạm lúc chưa đo được, hơi thận trọng
+
+function BoatNav.Wrap(a) return (a + math.pi) % (math.pi * 2) - math.pi end
+
+-- Thân thuyền ở mực nước: từ ghế lái tới mũi, tới đuôi, nửa bề ngang. Đo một lần cho mỗi thuyền
+function BoatNav.Hull()
+    local boat, seat = BoatNav.boat, BoatDrive.seat
+    if BoatNav.hull and BoatNav.hullOf == boat then return BoatNav.hull end
+    local h = { front = 90, rear = 25, wide = 18 }
+    BoatNav.hullOf, BoatNav.hull = boat, h
+    pcall(function()
+        local look, o = seat.CFrame.LookVector, seat.Position
+        local a = math.atan2(look.Z, look.X) + (BoatLearn.fwdOf[boat] or 0)
+        local fx, fz = math.cos(a), math.sin(a)
+        -- Lượt đầu chỉ tính phần nhìn thấy; thân thuyền va chạm bằng khối trong suốt thì lượt sau tính cả
+        for try = 1, 2 do
+            local front, rear, wide = 0, 0, 0
+            for _, p in ipairs(boat:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide and (try == 2 or p.Transparency < 0.95) then
+                    local cf, s = p.CFrame, p.Size
+                    local rx, ry, rz, at = cf.RightVector, cf.UpVector, cf.LookVector, cf.Position
+                    local tall = (math.abs(rx.Y) * s.X + math.abs(ry.Y) * s.Y + math.abs(rz.Y) * s.Z) / 2
+                    -- Chỉ lấy phần thân; cột buồm và cánh buồm ở trên cao không chạm đá
+                    if at.Y - tall < o.Y + 4 and tall < 32 then
+                        local dx, dz = at.X - o.X, at.Z - o.Z
+                        local along, side = dx * fx + dz * fz, -dx * fz + dz * fx
+                        local ea = (math.abs(rx.X * fx + rx.Z * fz) * s.X + math.abs(ry.X * fx + ry.Z * fz) * s.Y + math.abs(rz.X * fx + rz.Z * fz) * s.Z) / 2
+                        local es = (math.abs(-rx.X * fz + rx.Z * fx) * s.X + math.abs(-ry.X * fz + ry.Z * fx) * s.Y + math.abs(-rz.X * fz + rz.Z * fx) * s.Z) / 2
+                        front, rear, wide = math.max(front, along + ea), math.max(rear, ea - along), math.max(wide, math.abs(side) + es)
+                    end
+                end
+            end
+            local good = front > 30 and front < 200 and wide > 8 and wide < 80
+            if good then h.front, h.rear, h.wide = math.clamp(front, 45, 140), math.clamp(rear, 10, 80), math.clamp(wide, 12, 45) end
+            if good or try == 2 then
+                print("[THUYEN]", string.format("Than thuyen: mui %d, duoi %d, nua be ngang %d (do duoc %d/%d/%d)", h.front, h.rear, h.wide, front, rear, wide))
+                break
+            end
+        end
+    end)
+    return h
+end
+
+-- ---------- ĐƯỜNG VIỀN THẬT CỦA KHỐI ĐÁ ----------
+-- Chia khối đá thành từng lát dọc theo chiều dài, mỗi mép lát bắn tia từ hai bên vào để biết đá thật bắt đầu từ đâu,
+-- ở mấy độ cao ngang thân thuyền (đá có chỗ phình chỗ lõm)
+BoatNav.LEVELS, BoatNav.FINE = { 2, 10, 19 }, { 0, 4, 8, 12, 16, 20 }
+function BoatNav.Outline(b, fine)
+    local p = fine or b.part
+    b.part = nil
+    if not p or not p.Parent then return end -- game vừa gỡ khối này: lúc nó hiện lại sẽ dò
+    b.done, b.fine = true, fine and true or b.fine
+    local cf, s = p.CFrame, p.Size
+    local rx, ry, rz = cf.RightVector, cf.UpVector, cf.LookVector
+    -- Trục nằm ngang dài nhất của khối
+    local ax, best = nil, -1
+    for _, e in ipairs({ { rx, s.X }, { ry, s.Y }, { rz, s.Z } }) do
+        local flat = math.sqrt(e[1].X * e[1].X + e[1].Z * e[1].Z) * e[2]
+        if flat > best then ax, best = e[1], flat end
+    end
+    local m = math.sqrt(ax.X * ax.X + ax.Z * ax.Z)
+    if m < 0.05 then return end
+    local c, sn = ax.X / m, ax.Z / m
+    local hu = (math.abs(rx.X * c + rx.Z * sn) * s.X + math.abs(ry.X * c + ry.Z * sn) * s.Y + math.abs(rz.X * c + rz.Z * sn) * s.Z) / 2
+    local hv = (math.abs(-rx.X * sn + rx.Z * c) * s.X + math.abs(-ry.X * sn + ry.Z * c) * s.Y + math.abs(-rz.X * sn + rz.Z * c) * s.Z) / 2
+    if hu < 8 or hu > 1500 then return end
+    local rp = BoatNav.oneRay
+    if not rp then
+        rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Include
+        BoatNav.oneRay = rp
+    end
+    rp.FilterDescendantsInstances = { p }
+    local n = fine and math.clamp(math.ceil(hu * 2 / 15), 6, 30) or math.clamp(math.ceil(hu * 2 / 34), 4, 14)
+    local levels = fine and BoatNav.FINE or BoatNav.LEVELS
+    local w, far = hu * 2 / n, hv + 12
+    local ox, oz = cf.Position.X, cf.Position.Z
+    local cutLo, cutHi, hits, full = {}, {}, 0, 0
+    for i = 0, n do
+        -- Hai lát ngoài cùng dịch vào một chút, bắn đúng mép thì tia trượt ra ngoài
+        local u = math.clamp(-hu + i * w, -hu + 2, hu - 2)
+        local lo, hi = 1e9, -1e9
+        for _, y in ipairs(levels) do
+            for side = -1, 1, 2 do
+                local fx, fz = ox + c * u - sn * far * side, oz + sn * u + c * far * side
+                local hit = Workspace:Raycast(Vector3.new(fx, y, fz), Vector3.new(sn * side * far * 2, 0, -c * side * far * 2), rp)
+                if hit then
+                    local v = -(hit.Position.X - ox) * sn + (hit.Position.Z - oz) * c
+                    if v < lo then lo = v end
+                    if v > hi then hi = v end
+                end
+            end
+        end
+        cutLo[i], cutHi[i] = lo, hi
+        if lo <= hi then
+            hits = hits + 1
+            if hi - lo > hv * 2 * 0.92 then full = full + 1 end
+        end
+    end
+    -- Không bắn trúng (khối không cho dò) hoặc đúng là hình hộp: cứ dùng hộp bao
+    if hits < 2 or full >= n then return end
+    local lo, hi = {}, {}
+    for i = 1, n do
+        lo[i], hi[i] = math.min(cutLo[i - 1], cutLo[i]) - 3, math.max(cutHi[i - 1], cutHi[i]) + 3
+    end
+    b.c, b.s, b.hu, b.w, b.lo, b.hi = c, sn, hu, w, lo, hi
+    BoatNav.outlined = (BoatNav.outlined or 0) + 1
+end
+
+-- Khoảng cách từ một điểm trên mặt nước tới khối đá
+function BoatNav.Dist(b, x, z)
+    local dx, dz, lo = x - b[1], z - b[2], b.lo
+    if lo then
+        local hi, w, best = b.hi, b.w, 1e9
+        local u, v = dx * b.c + dz * b.s + b.hu, -dx * b.s + dz * b.c
+        for i = 1, #lo do
+            local l, h = lo[i], hi[i]
+            if l <= h then
+                local u0 = (i - 1) * w
+                local du = u < u0 and u0 - u or u > u0 + w and u - u0 - w or 0
+                if du < best then
+                    local dv = v < l and l - v or v > h and v - h or 0
+                    local d = du == 0 and dv or dv == 0 and du or math.sqrt(du * du + dv * dv)
+                    if d < best then best = d end
+                end
+            end
+        end
+        return best
+    end
+    local dy = b[16]
+    local ax = math.abs(dx * b[4] + dy * b[5] + dz * b[6]) - b[7]
+    local ay = math.abs(dx * b[8] + dy * b[9] + dz * b[10]) - b[11]
+    local az = math.abs(dx * b[12] + dy * b[13] + dz * b[14]) - b[15]
+    ax, ay, az = ax > 0 and ax or 0, ay > 0 and ay or 0, az > 0 and az or 0
+    return math.sqrt(ax * ax + ay * ay + az * az)
+end
+
+-- Đá quanh thuyền chia theo ô 200 studs, mỗi ô ghi sẵn những khối cách ô đó dưới 170 studs
+BoatNav.SEE = 170
+function BoatNav.Buckets(list)
+    local grid, see = {}, BoatNav.SEE
+    for _, b in ipairs(list) do
+        local lim = b[3] + see
+        for ix = math.floor((b[1] - lim) / 200), math.floor((b[1] + lim) / 200) do
+            for iz = math.floor((b[2] - lim) / 200), math.floor((b[2] + lim) / 200) do
+                local k = ix * 100003 + iz
+                local cell = grid[k]
+                if cell then cell[#cell + 1] = b else grid[k] = { b } end
+            end
+        end
+    end
+    BoatNav.grid, BoatNav.gridOf, BoatNav.gridN = grid, list, #list
+end
+
+-- Từ một điểm tới vật cản gần nhất; xa hơn 170 studs thì trả về 170
+function BoatNav.Gap(x, z)
+    if BoatNav.gridOf ~= BoatNav.near or BoatNav.gridN ~= #BoatNav.near then BoatNav.Buckets(BoatNav.near) end
+    local best, who = BoatNav.SEE, nil
+    local cell = BoatNav.grid[math.floor(x / 200) * 100003 + math.floor(z / 200)]
+    if not cell then return best end
+    for i = 1, #cell do
+        local b = cell[i]
+        local dx, dz, lim = x - b[1], z - b[2], b[3] + best
+        if dx * dx + dz * dz < lim * lim then
+            local d = BoatNav.Dist(b, x, z)
+            if d < best then best, who = d, b end
+        end
+    end
+    return best, who
+end
+
+-- Gom đá quanh thuyền (near: để né, wide: để tìm đường vòng), dò đường viền cho những khối sắp tới gần, mỗi lượt vài khối
+BoatNav.wideList = {}
+function BoatNav.Around(pos, ang)
+    local now = tick()
+    if now - (BoatNav.nearAt or 0) < 1 and not BoatNav.nearDirty then return end
+    BoatNav.nearAt, BoatNav.nearDirty = now, nil
+    local list, wide, todo = {}, {}, {}
+    local ux, uz = math.cos(ang), math.sin(ang)
+    local function put(b, dx, dz, d2)
+        wide[#wide + 1] = b
+        -- Phía sau lưng thì chỉ cần biết trong 700 studs
+        local r = b[3]
+        if d2 < (2750 + r) ^ 2 and (dx * ux + dz * uz > -350 or d2 < (700 + r) ^ 2) then list[#list + 1] = b end
+    end
+    for _, b in ipairs(BoatNav.boxes) do
+        local dx, dz, lim = b[1] - pos.X, b[2] - pos.Z, 3900 + b[3]
+        local d2 = dx * dx + dz * dz
+        if d2 < lim * lim then
+            put(b, dx, dz, d2)
+            if b.part and not b.done and d2 < (1500 + b[3]) ^ 2 then todo[#todo + 1] = { math.sqrt(d2) - b[3], b } end
+        elseif b.part and d2 > 7000 ^ 2 then
+            b.part = nil
+        end
+    end
+    local keep = {}
+    for _, b in ipairs(BoatNav.dots) do
+        if now - b.at < 90 then
+            keep[#keep + 1] = b
+            local dx, dz = b[1] - pos.X, b[2] - pos.Z
+            local d2 = dx * dx + dz * dz
+            if d2 < 3900 ^ 2 then put(b, dx, dz, d2) end
+        else
+            BoatNav.dotAt[b.key] = nil
+        end
+    end
+    BoatNav.dots = keep
+    if #todo > 0 then
+        table.sort(todo, function(a, b) return a[1] < b[1] end)
+        for i = 1, math.min(#todo, (getgenv().DojoFps or 30) < 15 and 4 or 8) do pcall(BoatNav.Outline, todo[i][2]) end
+        BoatNav.nearDirty = #todo > 8 or nil
+    end
+    BoatNav.near, BoatNav.wideList = list, wide
+end
+
+-- Tâm thuyền chạy từ (x, z), mũi đang ở góc a0, bẻ dần sang góc a1 với bán kính cua R rồi đi thẳng.
+-- Đang cua thì mũi và đuôi văng ra ngoài thêm bulge studs. Trả về: đi được bao xa trước khi cách vật cản dưới need, chỗ hẹp nhất, khối chắn đường
+function BoatNav.Trace(x, z, a0, a1, R, len, need, bulge)
+    local turn = BoatNav.Wrap(a1 - a0)
+    local sg, arc = turn >= 0 and 1 or -1, math.abs(turn) * R
+    local s0, c0 = math.sin(a0), math.cos(a0)
+    local ex, ez = x + R * sg * (math.sin(a1) - s0), z - R * sg * (math.cos(a1) - c0)
+    local cx, cz = math.cos(a1), math.sin(a1)
+    local first = BoatNav.Gap(x, z)
+    local s, tight = 0, 999
+    while s < len do
+        local px, pz
+        if s < arc then
+            local t = a0 + sg * s / R
+            px, pz = x + R * sg * (math.sin(t) - s0), z - R * sg * (math.cos(t) - c0)
+        else
+            px, pz = ex + cx * (s - arc), ez + cz * (s - arc)
+        end
+        local g, who = BoatNav.Gap(px, pz)
+        -- Đang đứng sát đá sẵn: miễn là càng đi càng xa ra
+        local want = need + (bulge and s < arc and bulge or 0)
+        if first < want then want = math.min(want, first - 2 + s * 0.3) end
+        if g < want then return s, g, who end
+        if s > 0 and g < tight then tight = g end
+        s = s + math.max(g - want, 10)
+    end
+    return len, tight
+end
+
+-- Chỗ chật, hoặc đang tì vào đá: thử trong đầu vài kiểu nhích trong 3 giây (xoay tại chỗ, tiến, lùi, có bẻ lái hoặc không),
+-- lấy kiểu mà cả bốn góc thuyền không quệt đá. side: bên cần xoay mũi tới. tried: những kiểu đã thử ở chỗ này mà không ra được.
+-- Trả về { tiến 1 / lùi -1 / đứng 0, bẻ lái, số thứ tự kiểu }
+BoatNav.MOVES = { { 0, 1 }, { -1, 1 }, { 1, 1 }, { -1, 0 }, { 1, 0 }, { -1, -1 }, { 1, -1 } }
+function BoatNav.Wriggle(pos, ang, side, tried)
+    local hull, rate = BoatNav.Hull(), math.clamp(BoatNav.turnRate, 0.15, 1.5)
+    local mid, half, w = (hull.front - hull.rear) / 2, (hull.front + hull.rear) / 2 - 5, hull.wide - 5
+    local spots = { { half, w * 0.6 }, { half, -w * 0.6 }, { half * 0.5, w }, { half * 0.5, -w }, { -half * 0.5, w }, { -half * 0.5, -w }, { -half, w }, { -half, -w } }
+    local function room(x, z, a)
+        local c, s, low = math.cos(a), math.sin(a), 999
+        for i = 1, 8 do
+            local q = spots[i]
+            low = math.min(low, (BoatNav.Gap(x + c * q[1] - s * q[2], z + s * q[1] + c * q[2])))
+        end
+        return low
+    end
+    local x0, z0 = pos.X + math.cos(ang) * mid, pos.Z + math.sin(ang) * mid
+    local limit = math.min(room(x0, z0, ang) * 0.6, 3)
+    local best, score
+    for i, m in ipairs(BoatNav.MOVES) do
+        if not (tried and tried[i]) then
+            local x, z, a, v, free, low = x0, z0, ang, 0, 3, 0
+            for k = 1, 12 do
+                v = v + (m[1] * 35 - v) * 0.25
+                a = a + m[2] * side * rate * 0.25
+                x, z = x + math.cos(a) * v * 0.25, z + math.sin(a) * v * 0.25
+                low = room(x, z, a)
+                if low < limit then
+                    free = (k - 1) * 0.25
+                    break
+                end
+            end
+            local c = free + (m[2] > 0 and 0.8 or m[2] < 0 and -0.3 or 0) * free / 3 + math.min(low, 60) / 60
+            if not score or c > score then best, score = { m[1], m[2] * side, i }, c end
+        end
+    end
+    return best
+end
+
+-- Kẹt: nhích ra 2,6 giây theo kiểu tốt nhất; vẫn kẹt ở đó thì lần sau đổi kiểu khác
+function BoatNav.Loosen(pos, ang, want, now)
+    local jam = BoatNav.jam
+    if not jam or now - jam.at > 40 or (jam.pos - pos).Magnitude > 60 then
+        jam = { pos = pos, tried = {} }
+        BoatNav.jam = jam
+    end
+    jam.at = now
+    local side = BoatNav.Wrap(want - ang) > 0 and 1 or -1
+    local move = BoatNav.Wriggle(pos, ang, side, jam.tried)
+    if move then jam.tried[move[3]] = true else jam.tried = {} end
+    BoatDrive.move, BoatDrive.backUntil, BoatDrive.backSide = move, now + 2.6, side
+    BoatNav.route, BoatNav.searchAt = nil, nil
+end
+
+-- Sau lưng còn trống bao xa để lùi
+function BoatNav.Behind(pos, ang)
+    local hull = BoatNav.Hull()
+    local mid, half = (hull.front - hull.rear) / 2, (hull.front + hull.rear) / 2
+    local x, z = pos.X + math.cos(ang) * mid, pos.Z + math.sin(ang) * mid
+    return BoatNav.Trace(x, z, ang + math.pi, ang + math.pi, 1, 260 + half, hull.wide + 6) - half
+end
+
+-- ---------- ĐƯỜNG VÒNG (A*) ----------
+-- Lưới 73 x 73 ô, mỗi ô cs studs, tâm lưới dời về phía trước thuyền (ahead) để thấy được khe trên vách từ xa. Dò ngược từ đích (hoặc từ mép lưới phía đích) về chỗ thuyền.
+-- Ô nào cách đá chưa đủ cho thân thuyền thì cấm, gần đá thì tốn hơn. beyond(x, z): từ mép lưới tới đích còn tốn bao nhiêu.
+-- Trả về: đường đi { x, z, còn bao xa tới đích }, tổng quãng đường, hàm tra "từ ô này tới đích còn bao xa"
+function BoatNav.Search(pos, target, cs, ang, rest, beyond, squeeze)
+    local N = 36
+    local W = N * 2 + 1
+    local a = math.atan2(target.Z - pos.Z, target.X - pos.X)
+    local ahead = math.floor(cs == 50 and 28 or 8)
+    local hull, now = BoatNav.Hull(), tick()
+    local hard, soft = hull.wide + 26, hull.wide + 62
+    local sx, sz = N - math.floor(math.cos(a) * ahead + 0.5), N - math.floor(math.sin(a) * ahead + 0.5) -- ô của thuyền trong lưới
+    local bx, bz = math.floor(pos.X / cs + 0.5) - sx, math.floor(pos.Z / cs + 0.5) - sz
+    local D = table.create(W * W, 999)
+    for _, b in ipairs(BoatNav.wideList) do
+        local lim = b[3] + soft
+        local x0, x1 = math.max(math.ceil((b[1] - lim) / cs) - bx, 0), math.min(math.floor((b[1] + lim) / cs) - bx, W - 1)
+        local z0, z1 = math.max(math.ceil((b[2] - lim) / cs) - bz, 0), math.min(math.floor((b[2] + lim) / cs) - bz, W - 1)
+        for ix = x0, x1 do
+            for iz = z0, z1 do
+                local k = ix * W + iz + 1
+                local d = BoatNav.Dist(b, (ix + bx) * cs, (iz + bz) * cs)
+                if d < D[k] then D[k] = d end
+            end
+        end
+        rest()
+    end
+    -- Rough Sea: đi qua thì tốn gấp nhiều lần
+    local storm = {}
+    if getgenv().DojoAvoidStorm ~= false then
+        for _, z in ipairs(BoatNav.stormZones or {}) do
+            if (z.x - pos.X) ^ 2 + (z.z - pos.Z) ^ 2 < (z.r + N * cs * 2) ^ 2 then storm[#storm + 1] = { z.x / cs - bx, z.z / cs - bz, ((z.r + 80) / cs) ^ 2 } end
+        end
+    end
+    local map, marks, k100 = BoatNav.mapCells, BoatNav.marks, cs / 100
+    local G, from, shut = table.create(W * W, 1e9), {}, {}
+    local heapF, heapK, n = {}, {}, 0
+    local function push(f, k)
+        n = n + 1
+        local i = n
+        while i > 1 do
+            local p = i // 2
+            if heapF[p] <= f then break end
+            heapF[i], heapK[i] = heapF[p], heapK[p]
+            i = p
+        end
+        heapF[i], heapK[i] = f, k
+    end
+    local function pop()
+        local top, f, k = heapK[1], heapF[n], heapK[n]
+        heapF[n], heapK[n] = nil, nil
+        n = n - 1
+        if n > 0 then
+            local i = 1
+            while true do
+                local c = i * 2
+                if c > n then break end
+                if c < n and heapF[c + 1] < heapF[c] then c = c + 1 end
+                if heapF[c] >= f then break end
+                heapF[i], heapK[i] = heapF[c], heapK[c]
+                i = c
+            end
+            heapF[i], heapK[i] = f, k
+        end
+        return top
+    end
+    local start = sx * W + sz + 1
+    local hx, hz, turnR = ang and math.cos(ang) or 0, ang and math.sin(ang) or 0, (400 / cs) ^ 2
+    -- Mỗi ô tốn gấp mấy lần đi ngoài biển trống; nil là không đi được
+    local function weight(jx, jz, j)
+        local d = D[j]
+        local key = math.floor((jx + bx) * k100 + 0.5) * 100003 + math.floor((jz + bz) * k100 + 0.5)
+        local mul = d >= soft and 1 or d >= hard + 18 and 1.5 or d >= hard and 2.2 or squeeze and d >= hull.wide + 10 and 8 or nil
+        if mul and d > 900 and map then
+            local m = map[key] -- vách chỉ thấy trên la bàn, chưa hiện ra
+            if m then mul = m == 2 and 12 or m == 1.5 and 2.5 or mul end
+        end
+        local mark = marks[key]
+        if mark and now < mark then mul = nil end
+        if mul then
+            for i = 1, #storm do
+                local z = storm[i]
+                if (jx - z[1]) ^ 2 + (jz - z[2]) ^ 2 < z[3] then mul = mul * 5 end
+            end
+        end
+        local ox, oz = jx - sx, jz - sz
+        local o2 = ox * ox + oz * oz
+        if not mul and o2 <= 4 then mul = 12 end -- ngay chỗ đang đứng: cho thoát ra
+        if mul and ang and o2 > 0 and o2 <= turnR then
+            -- Phía sau lưng thì phải quay đầu mới tới được: tính thêm công quay
+            local c = (ox * hx + oz * hz) / math.sqrt(o2)
+            if c < 0.5 then mul = mul * (1 + (0.5 - c) * 1.2) end
+        end
+        return mul
+    end
+    local function seed(ix, iz, cost)
+        local k = ix * W + iz + 1
+        local g = cost / cs
+        if g < G[k] and weight(ix, iz, k) then
+            G[k] = g
+            push(g + math.sqrt((ix - sx) ^ 2 + (iz - sz) ^ 2), k)
+            return true
+        end
+    end
+    local tx, tz = target.X / cs - bx, target.Z / cs - bz
+    if tx > 0 and tz > 0 and tx < W - 1 and tz < W - 1 then
+        -- Đích nằm trong lưới; đích bị đá che thì lấy những ô trống gần nó nhất
+        for _, r in ipairs({ 1.5, 4, 9, 18 }) do
+            local any = false
+            for ix = math.max(math.floor(tx - r), 0), math.min(math.ceil(tx + r), W - 1) do
+                for iz = math.max(math.floor(tz - r), 0), math.min(math.ceil(tz + r), W - 1) do
+                    local d = math.sqrt((ix - tx) ^ 2 + (iz - tz) ^ 2)
+                    if d <= r and seed(ix, iz, d * cs * (r > 2 and 2 or 1)) then any = true end
+                end
+            end
+            if any then break end
+        end
+    else
+        local function edge(ix, iz)
+            local x, z = (ix + bx) * cs, (iz + bz) * cs
+            local cost
+            if beyond then cost = beyond(x, z) else cost = math.sqrt((x - target.X) ^ 2 + (z - target.Z) ^ 2) end
+            if cost then seed(ix, iz, cost) end
+        end
+        for i = 0, W - 1 do
+            edge(i, 0)
+            edge(i, W - 1)
+            edge(0, i)
+            edge(W - 1, i)
+        end
+    end
+    rest()
+    local steps = 0
+    while n > 0 do
+        local k = pop()
+        if not shut[k] then
+            shut[k] = true
+            if k == start then break end
+            steps = steps + 1
+            local ix, iz, gk = (k - 1) // W, (k - 1) % W, G[k]
+            for jx = math.max(ix - 1, 0), math.min(ix + 1, W - 1) do
+                for jz = math.max(iz - 1, 0), math.min(iz + 1, W - 1) do
+                    local j = jx * W + jz + 1
+                    if not shut[j] then
+                        local far = jx ~= ix and jz ~= iz and 1.4142 or 1
+                        if gk + far < G[j] then
+                            local mul = weight(jx, jz, j)
+                            local g = mul and gk + far * mul
+                            if g and g < G[j] then
+                                G[j], from[j] = g, k
+                                push(g + math.sqrt((jx - sx) ^ 2 + (jz - sz) ^ 2), j)
+                            end
+                        end
+                    end
+                end
+            end
+            if steps % 24 == 0 then rest() end
+        end
+    end
+    BoatNav.searchSteps = (BoatNav.searchSteps or 0) + steps
+    -- Từ một điểm bất kỳ tới đích còn bao xa: lấy ô tốt nhất trong 4 ô quanh nó
+    local function field(x, z)
+        local fx, fz, best = x / cs - bx, z / cs - bz, nil
+        for ix = math.floor(fx), math.floor(fx) + 1 do
+            for iz = math.floor(fz), math.floor(fz) + 1 do
+                if ix >= 0 and iz >= 0 and ix < W and iz < W then
+                    local k = ix * W + iz + 1
+                    if shut[k] then
+                        local c = (G[k] + math.sqrt((ix - fx) ^ 2 + (iz - fz) ^ 2)) * cs
+                        if not best or c < best then best = c end
+                    end
+                end
+            end
+        end
+        return best
+    end
+    if not shut[start] then return nil, nil, field end
+    local path, at = {}, start
+    while at do
+        path[#path + 1] = { ((at - 1) // W + bx) * cs, ((at - 1) % W + bz) * cs, G[at] * cs }
+        at = from[at]
+    end
+    path[1][1], path[1][2] = pos.X, pos.Z
+    return path, G[start] * cs, field
+end
+
+-- Trên đường này có chỗ nào hẹp không (cách đá hai bên chưa tới 45 studs tính từ mạn thuyền)
+function BoatNav.Pinch(path, from, to)
+    local need = BoatNav.Hull().wide + 45
+    for i = from, math.min(to, #path) do
+        if BoatNav.Gap(path[i][1], path[i][2]) < need then return i end
+    end
+end
+
+-- Lưới thưa trước. Phải vòng xa hơn 400 studs hoặc đi qua chỗ hẹp thì dò thêm bằng lưới dày 50 studs để thấy đúng khe vừa thân thuyền;
+-- ra khỏi lưới dày thì đoạn còn lại lấy theo lưới thưa, khỏi tưởng nhầm hết lưới là hết vách
+function BoatNav.Detour(pos, target, ang)
+    local direct = math.sqrt((target.X - pos.X) ^ 2 + (target.Z - pos.Z) ^ 2)
+    -- Mỗi khung hình chỉ dùng khoảng 1/16 thời gian của nó để tính; đá đã tới gần mà chưa có đường thì tính gấp gần gấp đôi
+    local ms = math.clamp(60 / math.max(tonumber(getgenv().DojoFps) or 30, 1), 2.5, 8)
+    local rest = BoatNav.Breather(BoatNav.hurry and ms * 1.8 or ms)
+    if not BoatNav.hurry then task.wait() end
+    local path, cost, field = BoatNav.Search(pos, target, 100, ang, rest)
+    local pinch = path and BoatNav.Pinch(path, 2, 16)
+    if not path or pinch or cost > direct + 400 then
+        local fine, c2 = BoatNav.Search(pos, target, 50, ang, rest, field)
+        if fine and (not path or c2 < cost - (pinch and -80 or 120)) then path, cost = fine, c2 end
+        if not path then path, cost = BoatNav.Search(pos, target, 50, ang, rest, field, true) end
+    end
+    return path, cost
+end
+
+-- Kéo thẳng đường vòng: bỏ những chỗ gấp khúc của lưới, đoạn nối thẳng vẫn phải cách đá ít nhất như đường gốc
+function BoatNav.Smooth(path)
+    local far, rest = BoatNav.Hull().wide + 62, BoatNav.Breather(2)
+    local gap = {}
+    for i, p in ipairs(path) do gap[i] = BoatNav.Gap(p[1], p[2]) - 4 end
+    local line, i, n = { { path[1][1], path[1][2] } }, 1, #path
+    while i < n do
+        local j, lim = i + 1, math.min(far, i > 1 and gap[i] or far, gap[i + 1])
+        for k = i + 2, n do
+            lim = math.min(lim, gap[k])
+            local dx, dz = path[k][1] - path[i][1], path[k][2] - path[i][2]
+            local d, a = math.sqrt(dx * dx + dz * dz), math.atan2(dz, dx)
+            if BoatNav.Trace(path[i][1], path[i][2], a, a, 1, d, math.max(lim, 10)) < d then break end
+            j = k
+        end
+        line[#line + 1] = { path[j][1], path[j][2] }
+        i = j
+        rest()
+    end
+    for k = 1, #line - 1 do line[k][3] = math.max(math.sqrt((line[k + 1][1] - line[k][1]) ^ 2 + (line[k + 1][2] - line[k][2]) ^ 2), 0.1) end
+    return line
+end
+
+-- Chạy thử trong đầu: từ chỗ này bám theo đường vòng với tốc độ goalV thì thuyền thật sẽ đi thế nào trong 5 giây tới
+-- (quay tối đa rate rad/giây, tăng giảm tốc từ từ). Trả về: qua được không, đi được bao xa, hướng cần lái ngay bây giờ, vài điểm trên vệt chạy
+function BoatNav.Rehearse(x, z, a, v, goalV, rate, need, half)
+    local route = BoatNav.route
+    local line, seg = route.line, route.seg or 1
+    local look, total = math.clamp(goalV * 1.1, 70, 200), math.clamp(goalV * 5, 330, 850)
+    local dt, s, first, trail, begin, step = 0.2, 0, nil, {}, BoatNav.Gap(x, z), 0
+    while s < total do
+        local p, q = line[seg], line[seg + 1]
+        local t = ((x - p[1]) * (q[1] - p[1]) + (z - p[2]) * (q[2] - p[2])) / p[3]
+        while t >= p[3] and seg < #line - 1 do
+            seg = seg + 1
+            p, q = line[seg], line[seg + 1]
+            t = ((x - p[1]) * (q[1] - p[1]) + (z - p[2]) * (q[2] - p[2])) / p[3]
+        end
+        if not first then route.seg = seg end
+        -- Điểm ngắm: trên đường, phía trước một quãng look
+        local k, left = seg, math.max(t, 0) + look
+        while left > line[k][3] and k < #line - 1 do left, k = left - line[k][3], k + 1 end
+        local f = math.min(left / line[k][3], 1)
+        local tx, tz = line[k][1] + (line[k + 1][1] - line[k][1]) * f, line[k][2] + (line[k + 1][2] - line[k][2]) * f
+        if f >= 1 and k == #line - 1 and (tx - x) ^ 2 + (tz - z) ^ 2 < 60 ^ 2 then
+            if not first then return false, 0 end -- đã đi hết đường này
+            break
+        end
+        local aim = math.atan2(tz - z, tx - x)
+        first = first or aim
+        local turn = math.clamp(BoatNav.Wrap(aim - a), -rate * dt, rate * dt)
+        a = a + turn
+        v = v < goalV and math.min(v + 55 * dt, goalV) or math.max(v - 70 * dt, goalV)
+        x, z, s, step = x + math.cos(a) * v * dt, z + math.sin(a) * v * dt, s + math.max(v, 12) * dt, step + 1
+        local want = need + math.min(half * half * math.abs(turn) / dt / (2 * math.max(v, 25)), half - 20)
+        if begin < want then want = math.min(want, begin - 2 + s * 0.3) end
+        if BoatNav.Gap(x, z) < want then return false, s, first, trail end
+        if step % 7 == 0 then trail[#trail + 1] = { x, z } end
+    end
+    trail[#trail + 1] = { x, z }
+    return true, math.max(s, total), first, trail
+end
+
+-- Đường vòng đang giữ còn đi được không
+function BoatNav.RouteOk(x, z, need, whole)
+    local r = BoatNav.route
+    if not r then return false end
+    local path, bi, bd = r.path, r.i or 1, 1e18
+    for i = r.i or 1, #path do
+        local d = (path[i][1] - x) ^ 2 + (path[i][2] - z) ^ 2
+        if d < bd then bi, bd = i, d end
+    end
+    r.i = bi
+    if bd > 900 ^ 2 then BoatNav.route = nil end -- đường của chỗ khác (thuyền mới, vừa bay về)
+    if bd > 420 ^ 2 or bi >= #path - 3 then return false end
+    for i = bi + 1, whole and #path or math.min(#path, bi + 14) do
+        if BoatNav.Gap(path[i][1], path[i][2]) < need - 8 then return false end
+    end
+    return true
+end
+
+-- Hướng nên đi để tới target: thẳng nếu trống, không thì nhắm điểm xa nhất còn nhìn thấy trên đường vòng.
+-- Trả về: hướng, trống thẳng tới đích không, sắp tới chỗ hẹp thì còn cách bao xa
+function BoatNav.Lead(x, z, target, straight, dist, ang)
+    local hull, now = BoatNav.Hull(), tick()
+    local need = hull.wide + 30
+    local look = math.min(dist, 2600)
+    local len = BoatNav.Trace(x, z, straight, straight, 1, look, need)
+    if len >= look then
+        BoatNav.route = nil
+        return straight, true
+    end
+    BoatNav.blockAt = len
+    local ok = BoatNav.RouteOk(x, z, hull.wide + 26)
+    local age = BoatNav.route and now - BoatNav.route.at or 99
+    if (not BoatNav.searching or now - BoatNav.searchAt > 12) and now - (BoatNav.searchAt or -9) > (ok and 5 or 0.8) then
+        BoatNav.searching, BoatNav.searchAt, BoatNav.hurry = true, now, not ok and len < 1300
+        task.spawn(function()
+            local fine, path, cost = pcall(BoatNav.Detour, Vector3.new(x, 0, z), target, ang)
+            if not fine then
+                if not BoatNav.searchErr then
+                    BoatNav.searchErr = true
+                    warn("[THUYEN] loi tim duong vong: " .. tostring(path))
+                end
+            elseif path and #path > 1 then
+                local old = BoatNav.route
+                -- Đường đang đi vẫn thông thì chỉ đổi khi đường mới ngắn hơn rõ, khỏi đổi qua đổi lại hai bên
+                if old and (old.gx - target.X) ^ 2 + (old.gz - target.Z) ^ 2 < 800 ^ 2 and BoatNav.RouteOk(x, z, hull.wide + 26, true) and old.path[old.i][3] < cost + 300 then
+                    old.at = tick()
+                else
+                    local smooth, line = pcall(BoatNav.Smooth, path)
+                    BoatNav.route = { path = path, line = smooth and #line > 1 and line or nil, at = tick(), cost = cost, i = 1, gx = target.X, gz = target.Z }
+                end
+            end
+            BoatNav.searching, BoatNav.searchAt = false, tick()
+        end)
+    end
+    local r = BoatNav.route
+    if not r or (not ok and age > 6) then return straight, false end
+    local path, from = r.path, r.i or 1
+    -- Điểm xa nhất trên đường vòng mà từ đây tới đó thẳng một mạch được. Dò lần lượt từ gần ra xa, khuất là dừng:
+    -- điểm xa hơn có lúc lại thấy được qua phía bên kia tảng đá, nhắm theo nó thì mũi cứ đổi trái đổi phải
+    local function sees(p)
+        local a, d = math.atan2(p[2] - z, p[1] - x), math.sqrt((p[1] - x) ^ 2 + (p[2] - z) ^ 2)
+        return d < 60 or BoatNav.Trace(x, z, a, a, 1, d, need - 6) >= d
+    end
+    local pick, hi = nil, math.min(#path, from + 18)
+    for k = from + 2, hi, 2 do
+        if not sees(path[k]) then
+            if sees(path[k - 1]) then pick = k - 1 end
+            break
+        end
+        pick = k
+    end
+    pick = pick or math.min(#path, from + 2)
+    -- Sắp vào chỗ hẹp mà chưa nhìn xuyên qua được: tới ngay trước cửa khe đã, xoay mũi theo khe rồi mới vào
+    local pinch = BoatNav.Pinch(path, from + 1, from + 18)
+    local toPinch
+    if pinch then
+        toPinch = math.sqrt((path[pinch][1] - x) ^ 2 + (path[pinch][2] - z) ^ 2)
+        if pick <= pinch + 1 and toPinch > 130 then
+            local k = pinch
+            while k > from + 1 and math.abs(path[k][1] - path[pinch][1]) + math.abs(path[k][2] - path[pinch][2]) < 90 do k = k - 1 end
+            pick = math.min(pick, k)
+        end
+    end
+    return math.atan2(path[pick][2] - z, path[pick][1] - x), false, toPinch
+end
+
+-- ---------- QUÉT BẰNG KHỐI TO BẰNG THÂN THUYỀN ----------
+function BoatNav.SweepParams()
+    local rp, now = BoatNav.sweepRp, tick()
+    if not rp or now - (BoatNav.sweepAt or -99) > 20 then
+        rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.IgnoreWater = true
+        local skip = { LocalPlayer.Character, BoatNav.boat }
+        for _, name in ipairs({ "Boats", "Characters", "Enemies", "NPCs", "SeaBeasts", "_WorldOrigin" }) do
+            skip[#skip + 1] = Workspace:FindFirstChild(name)
+        end
+        for p in pairs(BoatNav.raySkip or {}) do
+            if p.Parent then skip[#skip + 1] = p end
+        end
+        rp.FilterDescendantsInstances = skip
+        BoatNav.sweepRp, BoatNav.sweepAt = rp, now
+    end
+    return rp
+end
+
+-- Vật vừa chạm tia / khối quét: ghi vào bản đồ. Trả về true nếu là vật cản thật và bản đồ vừa thay đổi
+function BoatNav.Found(p, at, rp)
+    if p:IsA("Terrain") then
+        BoatNav.Dot(at.X, at.Z)
+        BoatNav.nearDirty = true
+        return true
+    end
+    local big = math.max(p.Size.X, p.Size.Y, p.Size.Z)
+    if (not p.CanCollide and p.Transparency >= 0.9) or BoatNav.Soft(p) or big < 10 then
+        BoatNav.raySkip = BoatNav.raySkip or setmetatable({}, { __mode = "k" })
+        BoatNav.raySkip[p] = true
+        if not pcall(function() rp:AddToFilter(p) end) then BoatNav.sweepAt, BoatNav.watchAt = -99, -99 end
+        return false, true
+    end
+    local b = BoatNav.boxOf[p]
+    if b and b.lo then
+        -- Bản đồ bảo trống mà vẫn chạm: dò lại khối này thật kỹ, vẫn sót nữa thì dùng hộp bao
+        local again = b.fine
+        b.lo, b.hi = nil, nil
+        if not again then pcall(BoatNav.Outline, b, p) end
+        return true
+    end
+    if not b and big <= 900 then
+        BoatNav.stamped[p] = nil
+        BoatNav.Stamp(p)
+        b = BoatNav.boxOf[p]
+        if b then
+            if not b.done then pcall(BoatNav.Outline, b) end
+            BoatNav.near[#BoatNav.near + 1] = b
+            return true
+        end
+    end
+    -- Khối quá lớn (cả hòn đảo) thì chỉ ghi chỗ vừa chạm
+    local n = #BoatNav.dots
+    BoatNav.Dot(at.X, at.Z)
+    if #BoatNav.dots > n then
+        BoatNav.near[#BoatNav.near + 1] = BoatNav.dots[#BoatNav.dots]
+        return true
+    end
+    return false
+end
+
+-- Đẩy một khối rộng bằng thân thuyền theo góc a. Trả về quãng trống
+function BoatNav.Sweep(x, z, a, len)
+    local hull, dx, dz = BoatNav.Hull(), math.cos(a), math.sin(a)
+    local rp = BoatNav.SweepParams()
+    len = math.min(len, 1000)
+    for _ = 1, 4 do
+        local from, hit = Vector3.new(x, 12, z), nil
+        if not BoatNav.noBlock then
+            local ok, res = pcall(function()
+                return Workspace:Blockcast(CFrame.lookAt(from, from + Vector3.new(dx, 0, dz)), Vector3.new(hull.wide * 2 + 14, 17, 4), Vector3.new(dx * len, 0, dz * len), rp)
+            end)
+            if ok then hit = res else BoatNav.noBlock = true end
+        end
+        if BoatNav.noBlock then
+            -- Không quét khối được thì bắn ba tia: giữa và hai mạn
+            for side = -1, 1 do
+                local off = side * (hull.wide + 7)
+                local got = Workspace:Raycast(Vector3.new(x - dz * off, 9, z + dx * off), Vector3.new(dx * len, 0, dz * len), rp)
+                if got and (not hit or got.Distance < hit.Distance) then hit = got end
+            end
+        end
+        if not hit then return len end
+        local new, soft = BoatNav.Found(hit.Instance, hit.Position, rp)
+        if not soft then return hit.Distance, new, hit.Instance end
+    end
+    return len
+end
+
+-- Mắt thuyền: đá trong Map.SeaScenery đã biết sẵn, tia chỉ để tìm thứ nằm ngoài thư mục đó (đảo mới, xác tàu, vách lạ)
+function BoatNav.Watch(x, z, ang)
+    local now = tick()
+    if getgenv().DojoBoatEyes == false or now - (BoatNav.eyesAt or -9) < (now - (BoatNav.strangeAt or -99) < 20 and 0.5 or 1) then return end
+    BoatNav.eyesAt = now
+    local rp = BoatNav.watchRp
+    if not rp or now - (BoatNav.watchAt or -99) > 20 then
+        rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.IgnoreWater = true
+        local skip = table.clone(BoatNav.SweepParams().FilterDescendantsInstances)
+        local map = Workspace:FindFirstChild("Map")
+        skip[#skip + 1] = map and map:FindFirstChild("SeaScenery")
+        rp.FilterDescendantsInstances = skip
+        BoatNav.watchRp, BoatNav.watchAt = rp, now
+    end
+    BoatNav.eyeShift = ((BoatNav.eyeShift or 0) + 1) % 4
+    local shift = (BoatNav.eyeShift - 1.5) * math.rad(1.5)
+    for i = -13, 13 do
+        local a = ang + shift + (math.abs(i) <= 7 and i * math.rad(6) or (i > 0 and 1 or -1) * math.rad(42 + (math.abs(i) - 7) * 14))
+        local len = math.abs(i) <= 7 and 1700 or 800
+        local hit = Workspace:Raycast(Vector3.new(x, i % 2 == 0 and 9 or 24, z), Vector3.new(math.cos(a) * len, 0, math.sin(a) * len), rp)
+        if hit and BoatNav.Found(hit.Instance, hit.Position, rp) then
+            BoatNav.strangeAt = now
+            if not BoatNav.eyeSaid then
+                BoatNav.eyeSaid = true
+                BoatNav.CompassLog("mat thuyen: thay vat can ngoai ban do: " .. hit.Instance:GetFullName())
+            end
+        end
+    end
+end
+
+-- Tổng thời gian đã giữ phím lái trong khoảng từ lúc from tới lúc upto (phải là dương, trái là âm)
+function BoatNav.KeyTime(from, upto)
+    local log, sum = BoatDrive.turnLog or {}, 0
+    for i = #log, 1, -1 do
+        local stop = math.min(i < #log and log[i + 1][1] or upto, upto)
+        if stop <= from then break end
+        if stop > log[i][1] then sum = sum + log[i][2] * (stop - math.max(log[i][1], from)) end
+    end
+    return sum
+end
+
+-- Tự học hai con số của con thuyền này trên máy này: quay nhanh bao nhiêu, và bấm lái xong bao lâu thì thấy thuyền quay
+-- (lệnh phải tới máy chủ rồi quay về). So góc mũi thật với tổng thời gian đã giữ phím lái: lùi lại đúng độ trễ thì hai đường khớp nhau.
+function BoatNav.Learn(now, ang, speed)
+    local L = BoatNav.learn
+    -- Đứng yên hoặc đang tì vào đá thì thuyền không quay tự do: số đo lúc đó không dùng được
+    if not L or now - L.t[#L.t] > 1.5 or speed < 20 then
+        BoatNav.learn = { t = { now }, a = { ang }, at = now }
+        return
+    end
+    local n = #L.t
+    if now - L.t[n] < 0.18 then return end
+    L.t[n + 1], L.a[n + 1] = now, L.a[n] + BoatNav.Wrap(ang - L.a[n])
+    n = n + 1
+    if n > 60 then
+        table.remove(L.t, 1)
+        table.remove(L.a, 1)
+        n = n - 1
+    end
+    if now - L.at < 2 or n < 25 then return end
+    L.at = now
+    local t0 = L.t[1]
+    if math.abs(BoatNav.KeyTime(t0, now)) < 0.35 and #(BoatDrive.turnLog or {}) < 3 then return end
+    local fits, best = {}, 0
+    for k = 1, 13 do
+        local late = 0.1 + (k - 1) * 0.125
+        local sx, sy, sxx, sxy, syy = 0, 0, 0, 0, 0
+        for i = 1, n do
+            local t, y = L.t[i] - late, L.a[i] - L.a[1]
+            local x = t >= t0 and BoatNav.KeyTime(t0, t) or -BoatNav.KeyTime(t, t0)
+            sx, sy, sxx, sxy, syy = sx + x, sy + y, sxx + x * x, sxy + x * y, syy + y * y
+        end
+        local vx, vy, cxy = sxx - sx * sx / n, syy - sy * sy / n, sxy - sx * sy / n
+        if vx > 0.05 * n / 25 and vy > 0.001 * n and cxy > 0 then
+            local fit = cxy * cxy / (vx * vy)
+            fits[k] = { fit, late, cxy / vx }
+            best = math.max(best, fit)
+        end
+    end
+    if best < 0.75 then return end
+    -- Giữ lái một mạch thì nhiều độ trễ đều khớp như nhau: lấy số gần với số đang dùng nhất
+    local pick, off
+    for _, f in pairs(fits) do
+        if f[1] >= best - (1 - best) * 0.15 - 0.0005 then
+            local d = math.abs(f[2] - BoatNav.lag)
+            if not off or d < off then pick, off = f, d end
+        end
+    end
+    local new = BoatNav.learned and 0.5 or 0.85 -- lần đo đầu tiên thì tin số đo hơn số tạm
+    BoatNav.lag = BoatNav.lag * (1 - new) + pick[2] * new
+    BoatNav.turnRate = math.clamp(BoatNav.turnRate * (1 - new) + pick[3] * new, 0.15, 1.5)
+    BoatNav.learned = (BoatNav.learned or 0) + 1
+end
+
+function BoatNav.Measure(ang, speed)
+    local now = tick()
+    BoatNav.Learn(now, ang, speed)
+    local cruise = BoatDrive.cruise or 150
+    if BoatDrive.gasFrom and speed > cruise + 8 and speed < 400 then
+        BoatDrive.cruise = cruise * 0.7 + speed * 0.3 -- thuyền nhanh hơn tưởng: phải biết ngay, tính vòng cua theo tốc độ này
+    elseif BoatDrive.gasFrom and now - BoatDrive.gasFrom > 5 and speed > 60 then
+        BoatDrive.cruise = cruise * 0.96 + speed * 0.04
+    end
+end
+
+-- Mũi thuyền có đang quay thật không (đo trong 1 giây vừa rồi)
+function BoatNav.Spinning(ang)
+    local now = tick()
+    if not BoatNav.spinAt or now - BoatNav.spinAt >= 1 then
+        BoatNav.spin = BoatNav.spinAng and now - BoatNav.spinAt < 2 and math.abs(BoatNav.Wrap(ang - BoatNav.spinAng)) / (now - BoatNav.spinAt) or 9
+        BoatNav.spinAt, BoatNav.spinAng = now, ang
+    end
+    return BoatNav.spin > 0.06
+end
+
+-- Ghi lại mỗi lần đổi phím lái
+function BoatNav.Steered(sign)
+    local log = BoatDrive.turnLog
+    if not log then
+        log = {}
+        BoatDrive.turnLog = log
+    end
+    BoatDrive.steerSign = sign
+    log[#log + 1] = { tick(), sign }
+    while #log > 24 do table.remove(log, 1) end
+end
+
+-- Phần quay đã bấm lái mà thuyền chưa kịp quay: lệnh phải tới máy chủ rồi thuyền mới nhúc nhích
+function BoatNav.Owed()
+    local now = tick()
+    return BoatNav.KeyTime(now - BoatNav.lag, now) * BoatNav.turnRate
+end
+
+-- Đã ra khỏi vùng đảo Tiki và vẫn đang tiến lên thì để hoa tiêu lái; 45 giây không nhích được thì trả về cách tìm đường cũ một lúc
+function BoatNav.AtSea(pos, flat)
+    local now, dealer = tick(), getgenv().DojoBoatDealerPos
+    if dealer and pos.X > dealer.Position.X - 1300 and Vector3.new(pos.X - dealer.Position.X, 0, pos.Z - dealer.Position.Z).Magnitude < 2500 then return false end
+    if not BoatNav.bestAt or BoatNav.bestLeg ~= SailPath.leg or now - (BoatNav.modeAt or 0) > 5 or flat < BoatNav.bestLeft - 300 or flat > BoatNav.bestLeft + 6000 then
+        BoatNav.bestAt, BoatNav.bestLeft, BoatNav.bestLeg = now, flat, SailPath.leg
+    end
+    BoatNav.modeAt = now
+    if now - BoatNav.bestAt > 75 then
+        BoatNav.planUntil, BoatNav.bestAt, BoatNav.bestLeft = now + 25, now, flat
+        print("[THUYEN]", string.format("Hoa tieu khong tien duoc tai (%d, %d) -> tim duong kieu cu 25 giay", pos.X, pos.Z))
+    end
+    return now >= (BoatNav.planUntil or 0)
+end
+
+-- ---------- CHỌN CÁCH BẺ LÁI ----------
+BoatNav.OFFS = { 0, 4, -4, 9, -9, 15, -15, 22, -22, 30, -30, 40, -40, 52, -52, 66, -66, 82, -82, 100, -100, 122, -122, 150, -150 }
+-- Trả về: hướng cần lái, quãng đi được, tốc độ nên giữ
+function BoatNav.Pilot(pos, ang, target, straight, dist, speed)
+    local now, hull = tick(), BoatNav.Hull()
+    -- Tính từ giữa thân thuyền chứ không phải ghế lái ở đuôi
+    local mid, half = (hull.front - hull.rear) / 2, (hull.front + hull.rear) / 2
+    local x, z = pos.X + math.cos(ang) * mid, pos.Z + math.sin(ang) * mid
+    BoatNav.Around(pos, ang)
+    pcall(BoatNav.Watch, x, z, ang)
+    if BoatNav.pilotAt and now - BoatNav.pilotAt < (BoatNav.pilotBusy and 0.2 or 0.4) then
+        return BoatNav.pilotAng, BoatNav.pilotLen, BoatNav.pilotSpeed
+    end
+    BoatNav.pilotAt = now
+    local rate = math.clamp(BoatNav.turnRate * 0.92, 0.15, 1.5)
+    -- Lệnh bấm bây giờ thì một lúc sau thuyền mới làm theo: tính từ chỗ thuyền sẽ tới lúc đó
+    local owed, late = BoatNav.Owed(), BoatNav.lag
+    local a0 = ang + owed
+    x, z = x + math.cos(ang + owed / 2) * speed * late, z + math.sin(ang + owed / 2) * speed * late
+    local lead, open, pinch = BoatNav.Lead(x, z, target, straight, dist, a0)
+    -- Thử 25 hướng quanh hướng cần đi, xuất phát từ (fx, fz) với tốc độ v. Trả về hướng tốt nhất, quãng trống, điểm (thấp là tốt)
+    local function choose(fx, fz, v, len, need)
+        local R = math.max(v, 25) / rate
+        local best, bestLen, bestCost = nil, 0, math.huge
+        for i, o in ipairs(BoatNav.OFFS) do
+            local off = math.rad(o)
+            local a = lead + off
+            local turn = math.abs(BoatNav.Wrap(a - a0))
+            local free, tight = BoatNav.Trace(fx, fz, a0, a, R, len + half, need, math.min(half * half / (2 * R), half - 20))
+            free = math.min(math.max(free - half, 0), len)
+            local cost = math.abs(off) * 1.1 + turn * 0.3 + (len - free) / len * 5
+            if tight < need + 24 then cost = cost + (need + 24 - tight) / 24 * 0.3 end
+            -- Đang lách bên nào thì giữ bên đó
+            if BoatNav.side and off ~= 0 and (off > 0) ~= (BoatNav.side > 0) then cost = cost + 0.25 end
+            if cost < bestCost then best, bestLen, bestCost = a, free, cost end
+            if i == 1 and free >= len and tight >= need + 24 then break end
+        end
+        return best, bestLen, bestCost
+    end
+    local v = math.max(speed, 40)
+    local len = math.clamp(v * 5.5, 420, 850)
+    local want, need = BoatDrive.cruise or 150, hull.wide + 16
+    local best, bestLen, slow, brk
+    -- Đang đi đường vòng: chạy thử trong đầu theo đường đó, từ nhanh tới chậm, lấy tốc độ nhanh nhất mà không quệt đá
+    local along
+    if not open and BoatNav.route and BoatNav.route.line then
+        for try = 1, 3 do
+            local trail
+            along = nil
+            for _, share in ipairs({ 1, 0.72, 0.5, 0.32 }) do
+                local ok, run, aim, marks = BoatNav.Rehearse(x, z, a0, math.max(speed, 0), want * share, rate, hull.wide + (share < 0.4 and 9 or 13), half)
+                if ok then
+                    along, best, bestLen, trail = want * share, aim, run, marks
+                    break
+                end
+            end
+            if not along then break end
+            -- Quét lại vệt chạy đó bằng khối to bằng thân thuyền
+            local px, pz, changed, run = x, z, false, 0
+            for i, p in ipairs(trail) do
+                local d = math.sqrt((p[1] - px) ^ 2 + (p[2] - pz) ^ 2)
+                if d > 15 then
+                    local reach = d + (i == #trail and half + 40 or half * 0.6)
+                    local got, new = BoatNav.Sweep(px, pz, math.atan2(p[2] - pz, p[1] - px), reach)
+                    if new then changed = true break end
+                    if got < d then
+                        along, bestLen = nil, math.max(run + got - half, 0)
+                        break
+                    end
+                    px, pz, run = p[1], p[2], run + d
+                end
+            end
+            if not changed then break end
+            along = nil
+        end
+    end
+    if along then
+        want, slow, brk = math.max(along, 45), false, 0
+    end
+    for try = 1, along and 0 or 4 do
+        local cost
+        best, bestLen, cost = choose(x, z, v, len, need)
+        slow, brk = false, 0
+        local short = bestLen < v * 1.9 + 40
+        local turned = math.abs(BoatNav.Wrap(best - lead))
+        -- Đã chọn hãm lại thì giữ cho tới khi mũi vào đúng hướng, khỏi nửa hãm nửa phóng
+        local held = now - (BoatNav.slowAt or -9) < 1.2 and turned > 0.15
+        if short or held or turned > 0.6 then
+            -- Đang nhanh thế này thì không cua kịp vào hướng cần đi: tính thử cách hãm lại rồi mới cua (vòng nhỏ hơn hẳn)
+            brk = speed > 45 and (speed * speed - 2025) / 190 or 0
+            local clear = BoatNav.Trace(x, z, a0, a0, 1, brk + half, hull.wide + 9) - half
+            brk = math.clamp(clear, 0, brk)
+            local b2, l2, c2 = choose(x + math.cos(a0) * brk, z + math.sin(a0) * brk, 45, 340, hull.wide + 10)
+            if short or c2 + (held and -0.4 or 0.45) < cost then best, bestLen, slow = b2, l2, true end
+        end
+        -- Quét lại cách vừa chọn bằng khối to bằng thân thuyền
+        local R = math.max(slow and 45 or v, 25) / rate
+        local turn = BoatNav.Wrap(best - a0)
+        local sg, arc, px, pz, run, changed = turn >= 0 and 1 or -1, math.abs(turn), x, z, 0, false
+        if slow and brk > 30 then
+            local got, new = BoatNav.Sweep(px, pz, a0, brk + half)
+            if new then changed = true end
+            if got < brk + half then bestLen = math.min(bestLen, math.max(got - half, 0)) end
+            px, pz = x + math.cos(a0) * brk, z + math.sin(a0) * brk
+        end
+        local ox, oz = px, pz
+        local parts = not changed and arc > 0.12 and math.ceil(arc / 0.5) or 0
+        for i = 1, parts do
+            local t = a0 + sg * arc * i / parts
+            local nx, nz = ox + R * sg * (math.sin(t) - math.sin(a0)), oz - R * sg * (math.cos(t) - math.cos(a0))
+            local step = math.sqrt((nx - px) ^ 2 + (nz - pz) ^ 2)
+            local got, new = BoatNav.Sweep(px, pz, math.atan2(nz - pz, nx - px), step + half)
+            if new then changed = true break end
+            if got < step then
+                bestLen, run = math.min(bestLen, math.max(run + got - half, 0)), -1
+                break
+            end
+            px, pz, run = nx, nz, run + step
+        end
+        if not changed and run >= 0 then
+            local got, new = BoatNav.Sweep(px, pz, best, math.max(bestLen - run, 0) + half + 60)
+            if new then changed = true else bestLen = math.min(bestLen, math.max(run + got - half, 0)) end
+        end
+        if not changed then break end
+    end
+    if not best then best, bestLen, slow = lead, 0, true end
+    if not along and bestLen < 40 then
+        -- Vừa chạy vừa cua kiểu nào cũng quệt đá: tìm hướng mà chỉ cần xoay mũi tại chỗ là đi thẳng ra được
+        local low
+        for _, o in ipairs(BoatNav.OFFS) do
+            local off = math.rad(o)
+            local free = BoatNav.Trace(x, z, lead + off, lead + off, 1, 300 + half, hull.wide + 8) - half
+            local cost = math.abs(off) * 0.35 + math.abs(BoatNav.Wrap(lead + off - ang)) * 0.2 - math.clamp(free, 0, 260) / 130
+            if not low or cost < low then best, low = lead + off, cost end
+        end
+    end
+    local off = BoatNav.Wrap(best - straight)
+    if math.abs(off) > 0.07 then
+        BoatNav.side, BoatNav.sideAt = BoatNav.Wrap(best - lead) ~= 0 and BoatNav.Wrap(best - lead) or off, now
+    elseif now - (BoatNav.sideAt or 0) > 5 then
+        BoatNav.side = nil
+    end
+    -- Tốc độ: đủ để còn dừng / cua kịp trong quãng trống phía trước
+    if bestLen < 420 then want = math.clamp((bestLen - 25) * 0.42, 18, want) end
+    if slow then want, BoatNav.slowAt = math.min(want, 48), now end
+    -- Sắp qua khe hẹp: chậm dần cho vòng cua nhỏ lại, vào khe cho thẳng
+    if pinch then want = math.min(want, math.clamp(35 + pinch * 0.3, 55, 400)) end
+    BoatNav.pilotBusy, BoatNav.along = not open or bestLen < len or math.abs(off) > 0.1, along
+    BoatNav.pinchAt = pinch
+    BoatNav.pilotAng, BoatNav.pilotLen, BoatNav.pilotSpeed = best, bestLen, want
+    return best, bestLen, want
+end
+
 function BoatDrive.StepInput(boat, seat)
     getgenv().__DojoSuppressWaterPadUntil = tick() + 2
     local hum = Humanoid()
     if not hum or hum.Health <= 0 or not BoatLearn.Seated(hum, seat) then
         BoatLearn.KeysUp()
         BoatDrive.stuckAt = nil
+        BoatDrive.turnLog, BoatDrive.steerSign = nil, 0
         return
     end
     local pos, now = seat.Position, tick()
     if pos.Y > -20 then BoatDrive.lastPos = pos end
     CombatState.sailAt = tick()
     getgenv().__DojoSailAt = CombatState.sailAt
-    if not BoatDrive.goHome and not CombatState.FixRun then pcall(BoatNav.PickRoute, pos) end
+    local pilot = getgenv().DojoPilot ~= false and not BoatNav.pilotErr
+    if pilot then
+        SailPath.turn = nil -- hoa tiêu tự vòng quanh đá, khỏi xoay cả tuyến (đã ra xa mà xoay tuyến là chạy ngang cả nghìn studs)
+    elseif not BoatDrive.goHome and not CombatState.FixRun then
+        pcall(BoatNav.PickRoute, pos)
+    end
     pcall(SailPath.Fan, pos)
     local target = SailPath.Point(SailPath.leg)
     -- Lỡ ra quá xa (né đá, sóng đẩy): quay đầu về phía Tiki cho tới khi an toàn
@@ -12077,19 +13603,38 @@ function BoatDrive.StepInput(boat, seat)
     BoatNav.boat = boat
     BoatNav.Scan()
     BoatNav.Compass(pos)
-    -- Còn trong lối ra đã định sẵn ở Tiki thì không cần (sát cầu cảng, dễ nhìn nhầm)
-    if not (BoatNav.exitBoat == boat and BoatNav.exitIdx) then
-        local okEyes, whyEyes = pcall(BoatNav.Eyes, pos, ang)
-        if not okEyes and not BoatNav.eyeErr then
-            BoatNav.eyeErr = true
-            BoatNav.CompassLog("mat thuyen loi: " .. tostring(whyEyes))
-        end
-    else
-        BoatNav.eyeFront = nil
+    local leaving = BoatNav.exitBoat == boat and BoatNav.exitIdx
+    local speed = 0
+    if BoatDrive.spdAt and now > BoatDrive.spdAt and now - BoatDrive.spdAt < 1 then
+        speed = Vector3.new(pos.X - BoatDrive.spdPos.X, 0, pos.Z - BoatDrive.spdPos.Z).Magnitude / (now - BoatDrive.spdAt)
+        speed = (BoatDrive.spd or speed) * 0.6 + speed * 0.4
     end
-    local eye = now - (BoatNav.eyesAt or -9) < 1.5 and BoatNav.eyeFront or nil
-    local straight, storm = BoatNav.Far(pos, math.atan2(flat.Z, flat.X), flat.Magnitude), nil
-    if not (BoatNav.exitBoat == boat and BoatNav.exitIdx) then
+    -- Tốc độ theo hướng mũi (đang trôi lùi thì là số âm)
+    local fwd = 0
+    if BoatDrive.spdAt and now > BoatDrive.spdAt and now - BoatDrive.spdAt < 1 then
+        fwd = ((pos.X - BoatDrive.spdPos.X) * math.cos(ang) + (pos.Z - BoatDrive.spdPos.Z) * math.sin(ang)) / (now - BoatDrive.spdAt)
+        fwd = (BoatDrive.fwd or fwd) * 0.5 + fwd * 0.5
+    end
+    BoatDrive.fwd = fwd
+    BoatDrive.spd, BoatDrive.spdAt, BoatDrive.spdPos = speed, now, pos
+    BoatNav.Measure(ang, speed)
+    pilot = pilot and not leaving and BoatNav.AtSea(pos, flat.Magnitude)
+    local straight, storm = math.atan2(flat.Z, flat.X), nil
+    if not pilot then
+        -- Còn trong lối ra đã định sẵn ở Tiki thì không cần (sát cầu cảng, dễ nhìn nhầm)
+        if not leaving then
+            local okEyes, whyEyes = pcall(BoatNav.Eyes, pos, ang)
+            if not okEyes and not BoatNav.eyeErr then
+                BoatNav.eyeErr = true
+                BoatNav.CompassLog("mat thuyen loi: " .. tostring(whyEyes))
+            end
+        else
+            BoatNav.eyeFront = nil
+        end
+        straight = BoatNav.Far(pos, straight, flat.Magnitude)
+    end
+    local eye = not pilot and now - (BoatNav.eyesAt or -9) < 1.5 and BoatNav.eyeFront or nil
+    if not leaving then
         local okStorm, a, kind = pcall(BoatNav.Storm, pos, ang, straight, flat.Magnitude)
         if okStorm then
             straight, storm = a, kind
@@ -12097,28 +13642,36 @@ function BoatDrive.StepInput(boat, seat)
             BoatNav.stormErr = true
             print("[BAO]", "loi: " .. tostring(a))
         end
-        if storm ~= BoatNav.stormWas then BoatNav.stormWas, BoatNav.reactAng, BoatNav.stormPoint = storm, nil, nil end
+        if storm ~= BoatNav.stormWas then BoatNav.stormWas, BoatNav.reactAng, BoatNav.stormPoint, BoatNav.route = storm, nil, nil, nil end
     end
-    local reactAng, reactLen, frontLen = BoatNav.React(pos, ang, straight)
-    local exitAng = BoatNav.Exit(boat, pos)
-    local mode = exitAng and "exit" or BoatNav.Mode(pos, flat.Magnitude, reactLen)
     local goal = target
-    if storm and mode == "plan" then
+    if storm and (not BoatNav.stormPoint or now - BoatNav.stormPointAt > (pilot and 3 or 8)) then
         -- Tìm đường tránh đá trong lúc né bão: nhắm tới một điểm tạm theo hướng né
-        if not BoatNav.stormPoint or now - BoatNav.stormPointAt > 8 then
-            BoatNav.stormPoint, BoatNav.stormPointAt = Vector3.new(pos.X + math.cos(straight) * 1600, 0, pos.Z + math.sin(straight) * 1600), now
-        end
-        goal = BoatNav.stormPoint
+        BoatNav.stormPoint, BoatNav.stormPointAt = Vector3.new(pos.X + math.cos(straight) * 1600, 0, pos.Z + math.sin(straight) * 1600), now
     end
-    local want = exitAng or mode == "plan" and BoatNav.Heading(boat, pos, goal) or reactAng
+    local want, mode, pace, frontLen, reactLen
+    local exitAng = BoatNav.Exit(boat, pos)
+    if exitAng then
+        want, mode = exitAng, "exit"
+    elseif pilot then
+        if storm then goal = BoatNav.stormPoint end
+        local okPilot, a, len, v = pcall(BoatNav.Pilot, pos, ang, goal, straight, storm and 1600 or flat.Magnitude, fwd)
+        if okPilot then
+            want, mode, reactLen, pace = a, "pilot", len, v
+        else
+            BoatNav.pilotErr = tostring(a)
+            warn("[THUYEN] hoa tieu loi -> dung cach ne cu: " .. BoatNav.pilotErr)
+        end
+    end
+    if not want then
+        local reactAng
+        reactAng, reactLen, frontLen = BoatNav.React(pos, ang, straight)
+        mode = BoatNav.Mode(pos, flat.Magnitude, reactLen)
+        if storm and mode == "plan" then goal = BoatNav.stormPoint end
+        want = mode == "plan" and BoatNav.Heading(boat, pos, goal) or reactAng
+    end
     -- Trong khe hẹp ở bến tây: đi chậm, xoay mũi xong mới tới
     local tight = mode == "exit" and SailPath.West() and BoatNav.exitBase ~= nil and (BoatNav.exitIdx or 9) <= 5
-    local speed = 0
-    if BoatDrive.spdAt and now > BoatDrive.spdAt and now - BoatDrive.spdAt < 1 then
-        speed = Vector3.new(pos.X - BoatDrive.spdPos.X, 0, pos.Z - BoatDrive.spdPos.Z).Magnitude / (now - BoatDrive.spdAt)
-        speed = (BoatDrive.spd or speed) * 0.6 + speed * 0.4
-    end
-    BoatDrive.spd, BoatDrive.spdAt, BoatDrive.spdPos = speed, now, pos
     if tight then
         BoatDrive.progAt, BoatDrive.progPos, BoatDrive.slowAt, BoatDrive.escapeUntil = now, pos, nil, nil
     end
@@ -12130,9 +13683,15 @@ function BoatDrive.StepInput(boat, seat)
     -- 12 giây mà gần như không đi được đâu: bỏ đường đang theo, chạy thẳng ra chỗ thoáng 7 giây
     if not BoatDrive.progAt or now - (BoatDrive.stepAt or 0) > 3 then
         BoatDrive.progAt, BoatDrive.progPos = now, pos
+        BoatDrive.stuckAt, BoatDrive.slowAt = nil, nil -- vừa ngừng lái để đánh / nhặt đồ: đứng yên lúc đó không phải là kẹt
     elseif now - BoatDrive.progAt >= 12 then
         local gone = Vector3.new(pos.X - BoatDrive.progPos.X, 0, pos.Z - BoatDrive.progPos.Z).Magnitude
-        if gone < 260 then
+        if mode == "pilot" then
+            if gone < 70 and speed < 25 and (reactLen or 0) < 220 then
+                BoatNav.Loosen(pos, ang, want, now)
+                print("[THUYEN]", string.format("Mac o (%d, %d), phia truoc con trong %d studs -> nhich ra tim loi khac", pos.X, pos.Z, reactLen or 0))
+            end
+        elseif gone < 260 then
             BoatDrive.escapeAng = BoatNav.FreeWay(pos, ang)
             BoatDrive.escapeUntil = now + 7
             BoatDrive.backUntil = nil
@@ -12143,9 +13702,11 @@ function BoatDrive.StepInput(boat, seat)
         BoatDrive.progAt, BoatDrive.progPos = now, pos
     end
     BoatDrive.stepAt = now
-    local escaping = BoatDrive.escapeAng ~= nil and now < (BoatDrive.escapeUntil or 0)
+    local escaping = mode ~= "pilot" and BoatDrive.escapeAng ~= nil and now < (BoatDrive.escapeUntil or 0)
     if escaping then want = BoatDrive.escapeAng end
     local diff = (want - ang + math.pi) % (math.pi * 2) - math.pi
+    -- Trừ đi phần đã bấm lái mà thuyền chưa quay xong: trả lái đúng lúc, khỏi vượt quá rồi lắc qua lắc lại
+    if mode == "pilot" then diff = BoatNav.Wrap(diff - BoatNav.Owed()) end
 
     if now - (BoatDrive.sayAt or 0) > (mode == "exit" and 3 or 15) then
         BoatDrive.sayAt = now
@@ -12153,6 +13714,8 @@ function BoatDrive.StepInput(boat, seat)
             pos.Y, tostring(math.floor(tonumber(LocalPlayer:GetAttribute("DangerLevel")) or -1)), flat.Magnitude,
             math.deg(diff), mode == "exit" and ("loi ra Tiki diem " .. BoatNav.exitIdx)
                 or mode == "react" and (BoatNav.side and "dang lach vat can" or "chay thang")
+                or mode == "pilot" and string.format("hoa tieu: %s, phia truoc trong %d, toc do %d/%d, quay %.2f, tre %.1fs, da quanh day %d", BoatNav.route and "di vong" or "thang",
+                    reactLen or 0, speed, pace or 0, BoatNav.turnRate, BoatNav.lag, #BoatNav.near)
                 or BoatNav.path and ("di vong " .. #BoatNav.path .. " diem") or BoatNav.open and "di thang" or "CHUA CO DUONG"))
     end
 
@@ -12169,6 +13732,9 @@ function BoatDrive.StepInput(boat, seat)
                 BoatNav.blocks = (BoatNav.blocks or 0) + 1
                 print("[THUYEN]", string.format("Cham da o loi ra diem %d, tai (%d, %d), lech ben (%d, %d)", BoatNav.exitIdx, pos.X, pos.Z,
                     pos.X - BoatNav.exitBase.X, pos.Z - BoatNav.exitBase.Z))
+            elseif mode == "pilot" and (reactLen or 0) < 90 then
+                -- Đá quanh thuyền đã có trong bản đồ: nhích ra rồi tính lại đường
+                BoatNav.Loosen(pos, ang, want, now)
             else
                 BoatNav.Block(pos, ang)
             end
@@ -12178,7 +13744,7 @@ function BoatDrive.StepInput(boat, seat)
         BoatDrive.stuckAt, BoatDrive.stuckPos = now, pos
     end
     -- Trượt dọc theo vách: vẫn nhích nhưng chậm hẳn dù mũi đang đúng hướng và đang ga
-    if now < (BoatDrive.backUntil or 0) + 4 or math.abs(diff) > 0.5 or not BoatDrive.slowAt then
+    if now < (BoatDrive.backUntil or 0) + 4 or math.abs(diff) > 0.5 or not BoatDrive.slowAt or (pace or 999) < 70 then
         BoatDrive.slowAt, BoatDrive.slowPos = now, pos
     elseif now - BoatDrive.slowAt >= 5 then
         local gone = Vector3.new(pos.X - BoatDrive.slowPos.X, 0, pos.Z - BoatDrive.slowPos.Z).Magnitude
@@ -12206,6 +13772,11 @@ function BoatDrive.StepInput(boat, seat)
         BoatDrive.pinAt = nil
     end
     local back = now < (BoatDrive.backUntil or 0)
+    -- Lùi mà sau lưng sắp chạm đá thì thôi
+    if not back or mode ~= "pilot" then BoatDrive.move = nil end
+    if back and mode == "pilot" and not BoatDrive.move and BoatNav.Behind(pos, ang) < 30 + math.max(-fwd, 0) * 0.8 then
+        BoatDrive.backUntil, back = now, false
+    end
     local steer = 0
     if back then
         steer = BoatDrive.backUntil - now > 2 and 0 or BoatDrive.backSide -- lùi thẳng ra trước, có chỗ rồi mới bẻ lái
@@ -12223,14 +13794,41 @@ function BoatDrive.StepInput(boat, seat)
         end
     end
     BoatDrive.steering = steer ~= 0
+    local nudge = BoatDrive.move
+    if mode == "pilot" and not back and (reactLen or 0) < 60 and math.abs(diff) > 0.3 then
+        -- Chỗ chật mà phải xoay mũi nhiều: chọn kiểu nhích không quệt đá, 0,8 giây xét lại một lần
+        if now >= (BoatDrive.nudgeUntil or 0) then
+            BoatDrive.nudge, BoatDrive.nudgeUntil = BoatNav.Wriggle(pos, ang, diff > 0 and 1 or -1), now + 0.8
+        end
+        nudge = BoatDrive.nudge
+    else
+        BoatDrive.nudgeUntil = nil
+    end
+    if nudge then steer, escapeAhead = nudge[2], false end
+    if steer ~= (BoatDrive.steerSign or 0) then BoatNav.Steered(steer) end
     -- Lệch hướng nhiều mà trước mũi có đá: xoay tại chỗ, không ga tới
-    if now - (BoatDrive.aheadAt or 0) > 0.3 then
+    if mode == "plan" and now - (BoatDrive.aheadAt or 0) > 0.3 then
         BoatDrive.aheadAt = now
         BoatDrive.ahead = BoatNav.Clear(pos.X, pos.Z, ang, 120, 480)
     end
     local gas = back or escaping or (mode == "exit") or (mode == "react" and frontLen >= 300) or (mode == "plan" and BoatDrive.ahead) or (now % 1.2) < 0.4 -- trước mũi có đá: nhấp ga để bẻ lái vòng hẹp
 
     local brake = false
+    if mode == "pilot" and not back then
+        local full = BoatDrive.cruise or 150
+        -- Tốc độ đo được luôn chậm hơn thật một nhịp: gần đủ rồi thì nhấp từng cái, giữ luôn là vọt quá
+        local tap = (now % 0.9) < 0.3
+        gas = pace >= full - 1 or fwd < pace * (pace < 80 and 0.5 or 0.85) or fwd < pace and tap
+        brake = pace < full - 1 and fwd > pace + 30
+    end
+    if nudge then
+        local go, tap = nudge[1], (now % 0.9) < 0.35
+        -- Xoay tại chỗ mà thuyền không chịu xoay thì nhấp ga cho có trớn
+        gas = go > 0 and fwd < 30 and (fwd < 10 or tap) or go == 0 and (tap and fwd < -6 or not BoatNav.Spinning(ang) and fwd < 10 and (now % 1.5) < 0.3)
+        brake = go < 0 and fwd > -30 and (fwd > -10 or tap) or go >= 0 and (fwd > 45 or tap and fwd > (go > 0 and 40 or 12))
+        back = false
+    end
+    if gas and not back and not brake then BoatDrive.gasFrom = BoatDrive.gasFrom or now else BoatDrive.gasFrom = nil end
     -- Sắp đâm vào vách trước mũi: nhả ga, còn nhanh thì đạp ngược
     if eye and not back and mode ~= "exit" and eye < 150 + BoatNav.Wide() * 2 + speed * 1.1 then
         gas = speed < 22 and eye > 130 and (now % 1.2) < 0.5
@@ -12683,6 +14281,7 @@ function BoatDrive.Rest(seat, stopFn)
             SetDojoStatus(string.format(event and "🌊 Chờ " .. event:gsub("%%", "") .. " biến mất: máu %d/%d" or "Đang hồi máu trên cao: %d/%d", h.Health, h.MaxHealth))
         end
         RunService.Heartbeat:Wait()
+        task.alive()
     end
     pcall(defend, false)
     BoatDrive.restAfter = tick() + 10
@@ -13447,6 +15046,7 @@ end
             enabled = false, need = false, eligible = false, alive = true,
             ty = {
                 task = Meet.task, since = Meet.since, place = Meet.place, name = LocalPlayer.Name, help = Meet.helping or nil,
+                heard = CombatState.NetHeard(),
                 joining = Meet.joining, joiningAt = Meet.joiningAt, blocked = tick() < Meet.blockedUntil,
                 fruits = Meet.task == "trade" and Meet.fruits or nil, maxStorage = Meet.maxStorage, auto = Meet.auto or nil,
                 jobs = Meet.task == "trade" and #Meet.jobs > 0 and Meet.jobs or nil, done = Meet.doneUid,
@@ -13665,6 +15265,14 @@ end
     function Meet.Join(job, mode)
         local hop = getgenv().DojoHopState
         if type(hop) ~= "table" or type(hop.Go) ~= "function" or hop.busyAt or getgenv().ManualJoiningJobId == true then return end
+        if CombatState.Shun.Has(job) then
+            -- Server này vừa đứng lúc mình ở trong: đừng quay lại vội
+            Meet.blockedUntil = math.max(Meet.blockedUntil, tick() + 60)
+            print("[NHOM]", "Server " .. string.sub(job, 1, 8) .. " vua dung, chua quay lai")
+            task.wait(1)
+            return
+        end
+        CombatState.KeepDragon()
         Meet.joining, Meet.joiningAt = job, Meet.Now()
         Meet.Push()
         SetDojoStatus("🚀 Đang vào server của nhóm (" .. string.sub(job, 1, 8) .. ")...")
@@ -14651,6 +16259,7 @@ end
         hop.busyAt = tick()
         local ok, err = pcall(function()
             pcall(K4CancelMoveTween)
+            CombatState.KeepDragon()
             SetDojoStatus("🔎 " .. label .. "...")
             hop.Mark(game.JobId)
             local list = hop.Ready(most)
@@ -15235,7 +16844,7 @@ local RunBlueBeltRelay = nil;
         local commf = CommF()
         if commf then
             local okInv, inv = pcall(function()
-                return commf:InvokeServer("getInventory")
+                return task.ask(commf, "getInventory")
             end)
             if okInv and type(inv) == "table" then
                 for _, item in ipairs(inv) do
@@ -15340,7 +16949,7 @@ local RunBlueBeltRelay = nil;
         local rem = ReplicatedStorage:FindFirstChild("Remotes")
         local tradeRem = rem and rem:FindFirstChild("TradeFunction")
         if tradeRem then
-            pcall(function() tradeRem:InvokeServer("cancel") end)
+            pcall(function() task.ask(tradeRem, "cancel") end)
         end
 
         K4CancelMoveTween()
@@ -15351,7 +16960,7 @@ local RunBlueBeltRelay = nil;
         SetDojoStatus(string.format("Đang rút trái '%s' ra Balo để Reset...", exactKey))
 
         pcall(function()
-            commf:InvokeServer("LoadFruit", exactKey)
+            task.ask(commf, "LoadFruit", exactKey)
         end)
 
         local deadline = tick() + 3.5
@@ -15387,26 +16996,12 @@ local RunBlueBeltRelay = nil;
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hum then return false end
 
+        CombatState.MayDie() -- server phải đang trả lời; có trái rồng trong balo thì cất trước, chỉ hủy trái trùng
         local respawned = false
-        local conn
-        conn = LocalPlayer.CharacterAdded:Connect(function()
-            respawned = true
-            if conn then conn:Disconnect() end
-        end)
-
+        local conn = LocalPlayer.CharacterAdded:Connect(function() respawned = true end)
         CombatState.Die(function() return respawned end)
-
-        local deadline = tick() + 14
-        while not respawned and tick() < deadline do
-            task.wait(0.25)
-        end
-        if conn then conn:Disconnect() end
-
-        local newChar = LocalPlayer.Character
-        if newChar then
-            newChar:WaitForChild("Humanoid", 10)
-            newChar:WaitForChild("HumanoidRootPart", 10)
-        end
+        conn:Disconnect()
+        CombatState.WaitAlive(45)
         task.wait(1.2)
 
         if account then
@@ -15430,7 +17025,7 @@ local RunBlueBeltRelay = nil;
             local commf = CommF()
             if commf then
                 pcall(function()
-                    commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC)
+                    task.ask(commf, "requestEntrance", MANSION_PORTAL_VEC)
                 end)
                 task.wait(0.8)
             end
@@ -15458,7 +17053,7 @@ local RunBlueBeltRelay = nil;
         local rem = ReplicatedStorage:FindFirstChild("Remotes")
         local tradeRem = rem and rem:FindFirstChild("TradeFunction")
         if tradeRem then
-            pcall(function() tradeRem:InvokeServer("cancel") end)
+            pcall(function() task.ask(tradeRem, "cancel") end)
         end
 
         local hum = Humanoid()
@@ -15482,7 +17077,7 @@ local RunBlueBeltRelay = nil;
         local waitClose = tick() + 3.0
         while tradeGui and tradeGui.Visible and tick() < waitClose do
             if tradeRem then
-                pcall(function() tradeRem:InvokeServer("cancel") end)
+                pcall(function() task.ask(tradeRem, "cancel") end)
             end
             if hum then hum.Sit = false end
             if root then root.CFrame = TRADE_LOBBY_POS end
@@ -16004,8 +17599,8 @@ local RunBlueBeltRelay = nil;
             for _, norm in ipairs(placedNormList) do
                 local gameName = ORIGINAL_FRUIT_NAMES[norm] or toGameFruitName(norm)
                 local short = NORM_TO_SHORT[norm] or gameName
-                pcall(function() remote:InvokeServer("removeItem", gameName) end)
-                pcall(function() remote:InvokeServer("removeItem", short .. "-" .. short) end)
+                pcall(function() task.ask(remote, "removeItem", gameName) end)
+                pcall(function() task.ask(remote, "removeItem", short .. "-" .. short) end)
                 task.wait(0.1)
             end
         end
@@ -16057,7 +17652,7 @@ local RunBlueBeltRelay = nil;
     local function triggerAcceptTrade()
         local remote = getTradeRemote()
         if remote then
-            pcall(function() remote:InvokeServer("accept") end)
+            pcall(function() task.ask(remote, "accept") end)
         end
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
         if not pg then return end
@@ -16624,7 +18219,7 @@ local RunBlueBeltRelay = nil;
         if not cf or type(codes) ~= "table" or #codes == 0 then return false end
 
         local remote = getTradeRemote()
-        if remote then pcall(function() remote:InvokeServer("cancel") end) end
+        if remote then pcall(function() task.ask(remote, "cancel") end) end
         K4CancelMoveTween()
 
         -- Nhảy trực tiếp lên lưới Beacon ngay phía trên ghế (KHÔNG bay ra TRADE_LOBBY_POS để tránh Acc 2 rời ghế)
@@ -16731,7 +18326,7 @@ local RunBlueBeltRelay = nil;
         if type(fruitNorms) ~= "table" or #fruitNorms == 0 then return false end
 
         local remote = getTradeRemote()
-        if remote then pcall(function() remote:InvokeServer("cancel") end) end
+        if remote then pcall(function() task.ask(remote, "cancel") end) end
         GameBridge.standUp()
 
         local closeDeadline = tick() + 2.0
@@ -17032,7 +18627,7 @@ local RunBlueBeltRelay = nil;
         table.insert(myPacket, CODE_END)
 
         local remote = getTradeRemote()
-        if remote then pcall(function() remote:InvokeServer("cancel") end) end
+        if remote then pcall(function() task.ask(remote, "cancel") end) end
         K4CancelMoveTween()
 
         local hum = Humanoid()
@@ -17610,7 +19205,7 @@ local RunBlueBeltRelay = nil;
         end
 
         local ok, result = pcall(function()
-            return remote:InvokeServer({
+            return task.ask(remote, {
                 Context = "Check",
                 BoxName = "ZiolesGacha",
                 SpokeNPC = "Blox Fruit Gacha"
@@ -17642,7 +19237,7 @@ local RunBlueBeltRelay = nil;
         end
 
         local ok, purchased, errInfo = pcall(function()
-            return remote:InvokeServer({
+            return task.ask(remote, {
                 Context = "Purchase",
                 BoxName = boxType
             })
@@ -17663,7 +19258,7 @@ local RunBlueBeltRelay = nil;
             if commf then
                 local snapFallback = snapshotPhysicalFruitTools()
                 local okCousin, resCousin = pcall(function()
-                    return commf:InvokeServer("Cousin", "Buy")
+                    return task.ask(commf, "Cousin", "Buy")
                 end)
                 closeFruitWindows()
                 if okCousin then
@@ -17751,7 +19346,7 @@ local RunBlueBeltRelay = nil;
             for _, key in ipairs(candidateKeys) do
                 if isToolGone() then break end
                 local ok, res = pcall(function()
-                    return commf:InvokeServer("StoreFruit", key, tool)
+                    return task.ask(commf, "StoreFruit", key, tool)
                 end)
                 closeFruitWindows()
                 if ok and (res == true or isToolGone()) then
@@ -18036,7 +19631,7 @@ local RunBlueBeltRelay = nil;
             task.spawn(function()
                 pcall(function()
                     if eatRemote:IsA("RemoteFunction") then
-                        dropRet = eatRemote:InvokeServer("Drop")
+                        dropRet = task.ask(eatRemote, "Drop")
                     elseif eatRemote:IsA("RemoteEvent") then
                         eatRemote:FireServer("Drop")
                         dropRet = true
@@ -18467,7 +20062,7 @@ local RunBlueBeltRelay = nil;
                     local snap = snapshotPhysicalFruitTools()
                     local exactKey = toGameFruitName(entry.name)
                     pcall(function()
-                        commf:InvokeServer("LoadFruit", exactKey)
+                        task.ask(commf, "LoadFruit", exactKey)
                     end)
                     local loaded = waitForNewPhysicalFruit(snap, nil, 3.5)
                     if loaded then
@@ -19065,7 +20660,7 @@ local RunPurpleBeltElite = nil
     function Hop.Call(remote, seconds, ...)
         local args, done, ok, res = table.pack(...), false, false, nil
         task.spawn(function()
-            ok, res = pcall(function() return remote:InvokeServer(table.unpack(args, 1, args.n)) end)
+            ok, res = pcall(function() return task.ask(remote, table.unpack(args, 1, args.n)) end)
             done = true
         end)
         local untilAt = tick() + seconds
@@ -19237,8 +20832,8 @@ local RunPurpleBeltElite = nil
             local answered, ok, res = false, false, nil
             task.spawn(function()
                 ok, res = pcall(function()
-                    if way == "zou" then return remote:InvokeServer("TravelZou") end
-                    return remote:InvokeServer("teleport", id)
+                    if way == "zou" then return task.ask(remote, "TravelZou") end
+                    return task.ask(remote, "teleport", id)
                 end)
                 answered = true
             end)
@@ -19305,7 +20900,7 @@ local RunPurpleBeltElite = nil
         end
         local silent = 0
         for i = 1, math.min(#order, most) do
-            if getgenv().ManualJoiningJobId == true then return end
+            if getgenv().ManualJoiningJobId == true or (Hop.stop and Hop.stop()) then return end
             local e = order[i]
             SetDojoStatus(string.format("🚀 %s: vào server %d người [%d/%d]...", label, e.Players, i, math.min(#order, most)))
             Hop.Mark(e.JobId)
@@ -19370,6 +20965,7 @@ local RunPurpleBeltElite = nil
             Farming = false
             CurrentTargetFilter = nil
             K4CancelMoveTween()
+            CombatState.KeepDragon() -- trái trong balo mà rời server là mất
             if tick() - (Hop.missAt or -999) > 300 then Hop.miss = 0 end
             local miss = Hop.miss
             local cap = tonumber(maxPlayers) or tonumber(getgenv().DojoPurpleMaxPlayers) or 6
@@ -19723,7 +21319,7 @@ local RunPurpleBeltElite = nil
         local commf = CommF()
         if not commf then return false, "error", nil, "No CommF_" end
         local ok, res = pcall(function()
-            return commf:InvokeServer("EliteHunter")
+            return task.ask(commf, "EliteHunter")
         end)
         if not ok then
             return false, "error", nil, tostring(res)
@@ -20203,7 +21799,7 @@ do
         if not char then return end
         local commf = CommF()
         if commf and not char:FindFirstChild("HasBuso") then
-            pcall(function() commf:InvokeServer("Buso") end)
+            pcall(function() task.ask(commf, "Buso") end)
         end
 
         local meleeLv, swordLv = ReadMeleeAndSwordStats()
@@ -20212,7 +21808,7 @@ do
             local heart = FindTool("Dragonheart") or FindTool("Dragon Heart")
             if not heart and commf then
                 for _, nm in ipairs({ "Dragonheart", "Dragon Heart" }) do
-                    pcall(function() commf:InvokeServer("LoadItem", nm) end)
+                    pcall(function() task.ask(commf, "LoadItem", nm) end)
                     local w = tick() + 1.0
                     while tick() < w do
                         heart = FindTool("Dragonheart") or FindTool("Dragon Heart")
@@ -20270,7 +21866,7 @@ do
             local char = LocalPlayer.Character
             if char and not char:FindFirstChild("HasBuso") then
                 local commf = CommF()
-                if commf then commf:InvokeServer("Buso") end
+                if commf then task.ask(commf, "Buso") end
             end
             local remotes = ReplicatedStorage:FindFirstChild("Remotes")
             local commE = remotes and remotes:FindFirstChild("CommE")
@@ -20814,7 +22410,7 @@ local function GoToDragonHunter()
             if commf then
                 for _, portalVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
                     pcall(function()
-                        commf:InvokeServer("requestEntrance", portalVec)
+                        task.ask(commf, "requestEntrance", portalVec)
                     end)
                     task.wait(0.5)
                     root = HumanoidRootPart()
@@ -22332,7 +23928,7 @@ local EnsureVolcanicMagnet
 
         for page = 1, 100 do
             local ok, data = pcall(function()
-                return browser:InvokeServer(page)
+                return task.ask(browser, page)
             end)
             if ok and HasAnyServerEntry(data) then
                 for jobId, v in pairs(data) do
@@ -22841,7 +24437,7 @@ local EnsureVolcanicMagnet
                         local commf = CommF()
                         if commf then
                             pcall(function()
-                                commf:InvokeServer("requestEntrance", portal)
+                                task.ask(commf, "requestEntrance", portal)
                             end)
                             task.wait(0.45)
                         end
@@ -23575,7 +25171,7 @@ local EnsureVolcanicMagnet
 
                 if rfHunter then
                     local okChk, checkRes = pcall(function()
-                        return rfHunter:InvokeServer({ Context = "Check" })
+                        return task.ask(rfHunter, { Context = "Check" })
                     end)
                     if okChk then
                         questText = select(1, ExtractHunterResponseInfo(checkRes))
@@ -23590,7 +25186,7 @@ local EnsureVolcanicMagnet
                     if not hasActiveTask or IsHunterQuestFinished(checkRes) then
                         task.wait(0.2)
                         local okReq, reqRes = pcall(function()
-                            return rfHunter:InvokeServer({ Context = "RequestQuest" })
+                            return task.ask(rfHunter, { Context = "RequestQuest" })
                         end)
                         if okReq then
                             local reqTxt = select(1, ExtractHunterResponseInfo(reqRes))
@@ -23599,7 +25195,7 @@ local EnsureVolcanicMagnet
                         if not (questText:find("tree", 1, true) or questText:find("enforcer", 1, true) or questText:find("venomous", 1, true)) then
                             task.wait(0.25)
                             local okChk2, chk2 = pcall(function()
-                                return rfHunter:InvokeServer({ Context = "Check" })
+                                return task.ask(rfHunter, { Context = "Check" })
                             end)
                             if okChk2 then
                                 local t2 = select(1, ExtractHunterResponseInfo(chk2))
@@ -24125,20 +25721,20 @@ local EnsureVolcanicMagnet
             SetDojoStatus(string.format("Đang chế tạo Volcanic Magnet qua RF/Craft (lần %d/4)...", attempt))
 
             for _, itemName in ipairs({ "VolcanicMagnet", "Volcanic Magnet" }) do
-                pcall(function() return craftRF:InvokeServer("PossibleHardcode", itemName) end)
-                local checkOk, checkResult = pcall(function() return craftRF:InvokeServer("Check", itemName) end)
+                pcall(function() return task.ask(craftRF, "PossibleHardcode", itemName) end)
+                local checkOk, checkResult = pcall(function() return task.ask(craftRF, "Check", itemName) end)
                 print("[CRAFT CHECK]", itemName, "->", checkOk, checkResult)
 
                 if (checkOk and type(checkResult) == "table") or attempt >= 2 then
                     local recipe = (type(checkResult) == "table" and checkResult.Result and checkResult.Result.Recipe) or itemName
-                    local craftOk, craftRes = pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
+                    local craftOk, craftRes = pcall(function() return task.ask(craftRF, "Craft", recipe, 1, {}) end)
                     print("[CRAFT]", recipe, "->", craftOk, craftRes)
 
                     if not craftOk or craftRes == false then
-                        pcall(function() return craftRF:InvokeServer("Craft", recipe) end)
+                        pcall(function() return task.ask(craftRF, "Craft", recipe) end)
                         local commf = CommF()
                         if commf then
-                            pcall(function() return commf:InvokeServer("CraftItem", "Craft", "Volcanic Magnet") end)
+                            pcall(function() return task.ask(commf, "CraftItem", "Craft", "Volcanic Magnet") end)
                         end
                     end
 
@@ -24183,11 +25779,11 @@ local EnsureVolcanicMagnet
             SetDojoStatus(string.format("🛠️ Đang chế tạo %s tại Dragon Hunter (lần %d/4)...", displayName, attempt))
 
             for _, keyName in ipairs(candidateKeys) do
-                pcall(function() return craftRF:InvokeServer("PossibleHardcode", keyName) end)
-                local checkOk, checkResult = pcall(function() return craftRF:InvokeServer("Check", keyName) end)
+                pcall(function() return task.ask(craftRF, "PossibleHardcode", keyName) end)
+                local checkOk, checkResult = pcall(function() return task.ask(craftRF, "Check", keyName) end)
                 if (checkOk and type(checkResult) == "table") or attempt >= 2 then
                     local recipe = (type(checkResult) == "table" and checkResult.Result and checkResult.Result.Recipe) or keyName
-                    local craftOk, craftRes = pcall(function() return craftRF:InvokeServer("Craft", recipe, 1, {}) end)
+                    local craftOk, craftRes = pcall(function() return task.ask(craftRF, "Craft", recipe, 1, {}) end)
                     print("[CRAFT WEAPON]", keyName, "->", craftOk, craftRes)
                     MaterialCountCache.__minDragonEggs = nil
                     MaterialCountCache.__minDragonEggsUntil = nil
@@ -24239,7 +25835,7 @@ local EnsureVolcanicMagnet
                 if commf then
                     SetDojoStatus("🐉 Dịch chuyển qua cổng Hydra đi cày 5 Dragon Scale...")
                     for _, pVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
-                        pcall(function() commf:InvokeServer("requestEntrance", pVec) end)
+                        pcall(function() task.ask(commf, "requestEntrance", pVec) end)
                         task.wait(0.5)
                         root = HumanoidRootPart()
                         if root and (root.Position - DRAGON_CREW_FALLBACK_1.Position).Magnitude < 2600 then break end
@@ -25458,7 +27054,7 @@ local RunBlackBeltVolcano = (function()
             local char = LocalPlayer.Character
             if char and not char:FindFirstChild("HasBuso") then
                 local commf = CommF()
-                if commf then commf:InvokeServer("Buso") end
+                if commf then task.ask(commf, "Buso") end
             end
             local remotes = ReplicatedStorage:FindFirstChild("Remotes")
             local commE = remotes and remotes:FindFirstChild("CommE")
@@ -26835,7 +28431,7 @@ local RunBlackBeltVolcano = (function()
         local commf = CommF()
         if not commf then return end
         if not char:FindFirstChild("HasBuso") then
-            pcall(function() commf:InvokeServer("Buso") end)
+            pcall(function() task.ask(commf, "Buso") end)
         end
 
         local meleeLv, swordLv = ReadVolcanoMeleeAndSwordStats()
@@ -26854,7 +28450,7 @@ local RunBlackBeltVolcano = (function()
         local invDone, invData = false, nil
         task.spawn(function()
             local okI, resI = pcall(function()
-                return commf:InvokeServer("getInventory")
+                return task.ask(commf, "getInventory")
             end)
             if okI and type(resI) == "table" then
                 invData = resI
@@ -26918,16 +28514,16 @@ local RunBlackBeltVolcano = (function()
         end
 
         if needSword and pickSwordName then
-            pcall(function() commf:InvokeServer("LoadItem", pickSwordName) end)
+            pcall(function() task.ask(commf, "LoadItem", pickSwordName) end)
             if pickSwordName == "Dragonheart" and not FindTool("Dragonheart") then
-                pcall(function() commf:InvokeServer("LoadItem", "Dragon Heart") end)
+                pcall(function() task.ask(commf, "LoadItem", "Dragon Heart") end)
             end
             task.wait(0.15)
         end
         if needGun and pickGunName then
-            pcall(function() commf:InvokeServer("LoadItem", pickGunName) end)
+            pcall(function() task.ask(commf, "LoadItem", pickGunName) end)
             if pickGunName == "Dragonstorm" and not FindTool("Dragonstorm") then
-                pcall(function() commf:InvokeServer("LoadItem", "Dragon Storm") end)
+                pcall(function() task.ask(commf, "LoadItem", "Dragon Storm") end)
             end
             task.wait(0.15)
         end
@@ -29972,6 +31568,7 @@ local RunBlackBeltVolcano = (function()
             MaterialCountCache.__minDragonEggs = math.max(tonumber(MaterialCountCache.__minDragonEggs) or 0, baseEggs + gotEggs)
             MaterialCountCache.__minDragonEggsUntil = tick() + 8.0
             RefreshInventoryCardsUI(true)
+            CombatState.Loot.Egg()
             SetDojoStatus("🥚 Đã nhặt thành công Dragon Egg! Tiếp tục nhặt hết Xương khủng long...")
             print("[NUI LUA]", string.format("Nhat duoc trung (kho %d -> %d)", baseEggs, baseEggs + gotEggs))
             CountBones()
@@ -30092,6 +31689,7 @@ local RunBlackBeltVolcano = (function()
                 end
             end
             local spare = SpareEgg()
+            pcall(CombatState.Loot.Check) -- trứng cho kèm trái Rồng Đông / Rồng Tây thì cất vào kho ngay
 
             if eggRejectReason == "need_tether" then break end
             CountBones()
@@ -30192,6 +31790,7 @@ local RunBlackBeltVolcano = (function()
         end
 
         if eggTrigConn then pcall(function() eggTrigConn:Disconnect() end) end
+        pcall(CombatState.Loot.Settle)
         Isle.Stay(60, relicPos)
         SetVolcanoLavaProtection(islandModel, false)
         RestoreCameraNormal()
@@ -32727,7 +34326,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 if commf then
                     for _, portalVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
                         pcall(function()
-                            commf:InvokeServer("requestEntrance", portalVec)
+                            task.ask(commf, "requestEntrance", portalVec)
                         end)
                         task.wait(0.5)
                         root = HumanoidRootPart()
@@ -32863,9 +34462,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 task.wait(0.45)
                             end
                             if rf then
-                                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" }) end)
+                                pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "Speak" }) end)
                                 task.wait(0.25)
-                                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "LearnTether" }) end)
+                                pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "LearnTether" }) end)
                             end
                             CloseDragonWizardGui()
                             SetWizardUiCompactMode(false)
@@ -32878,9 +34477,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         local hasRenderedChoices = (nevermindBtn ~= nil) or (dracoBtn ~= nil)
                         if hasRenderedChoices and ((sawLearned and not tetherBtn) or (sawHeader and dracoBtn and not tetherBtn)) then
                             if rf then
-                                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" }) end)
+                                pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "Speak" }) end)
                                 task.wait(0.25)
-                                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "LearnTether" }) end)
+                                pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "LearnTether" }) end)
                             end
                             CloseDragonWizardGui()
                             SetWizardUiCompactMode(false)
@@ -32895,7 +34494,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
                     if rf then
                         local speakOk, speakRes = pcall(function()
-                            return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" })
+                            return task.ask(rf, { NPC = "Dragon Wizard", Command = "Speak" })
                         end)
                         local remoteState = speakOk and InspectWizardRemoteData(speakRes) or nil
                         local learnOk, learnRes = false, nil
@@ -32904,7 +34503,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             task.wait(0.35)
                             SetDojoStatus(string.format("⚡ [Lần %d/%d] Gửi lệnh LearnTether tới Server (thử %d)...", passIndex, totalPasses, attempt))
                             learnOk, learnRes = pcall(function()
-                                return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "LearnTether" })
+                                return task.ask(rf, { NPC = "Dragon Wizard", Command = "LearnTether" })
                             end)
                         end
 
@@ -32926,9 +34525,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     ClickWizardChoice(cBtn2 or confirmBtn2)
                                     task.wait(0.45)
                                 end
-                                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" }) end)
+                                pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "Speak" }) end)
                                 task.wait(0.25)
-                                pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "LearnTether" }) end)
+                                pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "LearnTether" }) end)
                                 CloseDragonWizardGui()
                                 SetWizardUiCompactMode(false)
                                 return true
@@ -33001,7 +34600,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if newChar and not newChar:FindFirstChild("HasBuso") then
                 local commf = CommF()
                 if commf then
-                    pcall(function() commf:InvokeServer("Buso") end)
+                    pcall(function() task.ask(commf, "Buso") end)
                 end
             end
             task.wait(0.5)
@@ -33123,10 +34722,10 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     end
 
                     if not HasDracoV1Local() and rf then
-                        pcall(function() rf:InvokeServer({ NPC = "Dragon Wizard", Command = "Speak" }) end)
+                        pcall(function() task.ask(rf, { NPC = "Dragon Wizard", Command = "Speak" }) end)
                         task.wait(0.25)
                         local okRace, resRace = pcall(function()
-                            return rf:InvokeServer({ NPC = "Dragon Wizard", Command = "DragonRace" })
+                            return task.ask(rf, { NPC = "Dragon Wizard", Command = "DragonRace" })
                         end)
                         print("[DragonWizard] Command DragonRace ->", okRace, resRace)
                         if type(resRace) == "string" then
@@ -33263,9 +34862,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             for _ = 1, 3 do
                 if IsCleanToAllocate(ReadLivePlayerStats()) then break end
                 if commf then
-                    pcall(function() commf:InvokeServer("BlackbeardReward", "Refund", "1") end)
+                    pcall(function() task.ask(commf, "BlackbeardReward", "Refund", "1") end)
                     task.wait(0.25)
-                    pcall(function() commf:InvokeServer("BlackbeardReward", "Refund", "2") end)
+                    pcall(function() task.ask(commf, "BlackbeardReward", "Refund", "2") end)
                 end
                 local waitReset = tick() + 1.5
                 while tick() < waitReset and not IsCleanToAllocate(ReadLivePlayerStats()) do
@@ -33280,7 +34879,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     for _, code in ipairs(FREE_RESET_CODES) do
                         if IsCleanToAllocate(ReadLivePlayerStats()) then break end
                         SetDojoStatus("🔄 Đang thử Code Reset chỉ số: " .. code .. "...")
-                        pcall(function() redeemRF:InvokeServer(code) end)
+                        pcall(function() task.ask(redeemRF, code) end)
                         task.wait(0.7)
                     end
                 end
@@ -33306,14 +34905,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             end
             if not IsCleanToAllocate(midS) and midS.frags >= 2500 and commf then
                 SetDojoStatus("🔄 Dịch chuyển qua Castle on the Sea gặp Plokster Reset chỉ số...")
-                pcall(function() commf:InvokeServer("requestEntrance", CASTLE_PORTAL_VEC) end)
+                pcall(function() task.ask(commf, "requestEntrance", CASTLE_PORTAL_VEC) end)
                 task.wait(0.6)
                 TweenTo(PLOKSTER_SEA3_POS, 240)
                 K4CancelMoveTween()
                 task.wait(0.3)
-                pcall(function() commf:InvokeServer("BlackbeardReward", "Refund", "1") end)
+                pcall(function() task.ask(commf, "BlackbeardReward", "Refund", "1") end)
                 task.wait(0.25)
-                pcall(function() commf:InvokeServer("BlackbeardReward", "Refund", "2") end)
+                pcall(function() task.ask(commf, "BlackbeardReward", "Refund", "2") end)
                 task.wait(0.8)
             end
         end
@@ -33343,7 +34942,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 local need = math.min(step.targetLv - curLv, maxCap - curLv, s.points)
                 if need <= 0 then break end
                 pcall(function()
-                    commf:InvokeServer("AddPoint", step.remoteName, need)
+                    task.ask(commf, "AddPoint", step.remoteName, need)
                 end)
                 task.wait(0.3)
             end
@@ -33548,14 +35147,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         local commf = CommF()
         if commf and LocalPlayer.Character and not LocalPlayer.Character:FindFirstChild("HasBuso") then
-            pcall(function() commf:InvokeServer("Buso") end)
+            pcall(function() task.ask(commf, "Buso") end)
         end
 
         local heart = FindDragonheartTool()
         if not heart and commf then
             SetDojoStatus("⚔️ Đang trang bị Dragonheart từ kho ra Balo...")
             for _, nm in ipairs({ "Dragonheart", "Dragon Heart" }) do
-                pcall(function() commf:InvokeServer("LoadItem", nm) end)
+                pcall(function() task.ask(commf, "LoadItem", nm) end)
                 local w = tick() + 1.4
                 while tick() < w do
                     heart = FindDragonheartTool()
@@ -33570,7 +35169,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         if not storm and commf then
             SetDojoStatus("🔫 Đang trang bị Dragonstorm từ kho ra Balo...")
             for _, nm in ipairs({ "Dragonstorm", "Dragon Storm" }) do
-                pcall(function() commf:InvokeServer("LoadItem", nm) end)
+                pcall(function() task.ask(commf, "LoadItem", nm) end)
                 local w = tick() + 1.4
                 while tick() < w do
                     storm = FindDragonstormTool()
@@ -34183,7 +35782,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 if commf then
                     for _, portalVec in ipairs({ HYDRA_PORTAL_1, HYDRA_PORTAL_2 }) do
                         pcall(function()
-                            commf:InvokeServer("requestEntrance", portalVec)
+                            task.ask(commf, "requestEntrance", portalVec)
                         end)
                         task.wait(0.5)
                         hrp = HumanoidRootPart()
@@ -34436,7 +36035,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         local function send(args)
             local ok, result = pcall(function()
-                return remote:InvokeServer(args)
+                return task.ask(remote, args)
             end)
             print("[Draco V2]", args.Command, args.Action or "", ok, result)
             if type(result) == "table" then
@@ -34677,7 +36276,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if commf then
                 SetDojoStatus("🐢 Dịch chuyển qua cổng Mansion tới khu vực Forest Pirate...")
                 pcall(function()
-                    commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC)
+                    task.ask(commf, "requestEntrance", MANSION_PORTAL_VEC)
                 end)
                 task.wait(0.55)
             end
@@ -35777,7 +37376,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             local char = LocalPlayer.Character
             if char and not char:FindFirstChild("HasBuso") then
                 local commf = CommF()
-                if commf then pcall(function() commf:InvokeServer("Buso") end) end
+                if commf then pcall(function() task.ask(commf, "Buso") end) end
             end
 
             -- Đánh boss bằng Dragonheart; không có Dragonheart mới dùng tới vũ khí khác
@@ -35847,7 +37446,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             local teleported = false
             for _, pVec in ipairs(portals) do
                 pcall(function()
-                    commf:InvokeServer("requestEntrance", pVec)
+                    task.ask(commf, "requestEntrance", pVec)
                 end)
                 task.wait(0.35)
                 root = HumanoidRootPart()
@@ -36122,7 +37721,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             local commf = CommF()
             if not commf then return false end
             local ok, state = pcall(function()
-                return commf:InvokeServer("HornedMan")
+                return task.ask(commf, "HornedMan")
             end)
             if ok and state == 1 then
                 markRainbowHakiVerified()
@@ -36141,7 +37740,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if not commf then return "no_remote" end
 
             local okState, state = pcall(function()
-                return commf:InvokeServer("HornedMan")
+                return task.ask(commf, "HornedMan")
             end)
 
             if not okState or (state ~= 1 and type(state) ~= "string") then
@@ -36149,7 +37748,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 local root = HumanoidRootPart()
                 if not portalShortcutUnsupported and root and (root.Position - HORNED_MAN_POS.Position).Magnitude > 2400 then
                     local beforeP = root.Position
-                    pcall(function() commf:InvokeServer("requestEntrance", MANSION_PORTAL_VEC) end)
+                    pcall(function() task.ask(commf, "requestEntrance", MANSION_PORTAL_VEC) end)
                     task.wait(0.4)
                     local afterRoot = HumanoidRootPart()
                     if not afterRoot or (afterRoot.Position - beforeP).Magnitude <= 500 then
@@ -36160,7 +37759,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 K4CancelMoveTween()
                 task.wait(0.4)
                 okState, state = pcall(function()
-                    return commf:InvokeServer("HornedMan")
+                    return task.ask(commf, "HornedMan")
                 end)
             end
 
@@ -36180,7 +37779,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             local definition = getBossDefinition(state)
             local shown, before = getRainbowQuestInfo()
             local okBet = pcall(function()
-                return commf:InvokeServer("HornedMan", "Bet")
+                return task.ask(commf, "HornedMan", "Bet")
             end)
             if not okBet then
                 return "bet_failed"
@@ -36253,7 +37852,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             end
                             local commf = CommF()
                             if commf then
-                                pcall(function() commf:InvokeServer("AbandonQuest") end)
+                                pcall(function() task.ask(commf, "AbandonQuest") end)
                             end
                             task.wait(0.4)
                         end
@@ -36324,7 +37923,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                     if not arrivedAtSpawnSince then
                                         arrivedAtSpawnSince = os.clock()
                                         -- Đặt điểm hồi sinh ở đảo này: qua server khác là đứng gần boss luôn, khỏi bay lại từ đầu
-                                        task.spawn(function() pcall(function() CommF():InvokeServer("SetSpawnPoint") end) end)
+                                        task.spawn(function() pcall(function() task.ask(CommF(), "SetSpawnPoint") end) end)
                                     end
                                     SetDojoStatus(string.format("🌈 Đã tới bãi Boss %s (%d/5) | Chờ Boss nạp (%.1fs)...",
                                         definition.QuestText, definition.Index, math.max(0, spawnWaitSec - (os.clock() - arrivedAtSpawnSince))))
@@ -36586,7 +38185,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
             local function send(args)
                 local ok, result = pcall(function()
-                    return remote:InvokeServer(args)
+                    return task.ask(remote, args)
                 end)
                 print("[Draco V3]", args.Command, args.Action or "", ok, result)
                 if type(result) == "table" then
@@ -37048,7 +38647,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
             for page = 1, 100 do
                 local ok, data = pcall(function()
-                    return browser:InvokeServer(page)
+                    return task.ask(browser, page)
                 end)
                 if ok and IfTableHaveIndex(data) then
                     for jobId, v in pairs(data) do
@@ -37243,7 +38842,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if commf then
                 task.spawn(function()
                     pcall(function()
-                        commf:InvokeServer("Bones", "Buy", 1, 1)
+                        task.ask(commf, "Bones", "Buy", 1, 1)
                     end)
                 end)
             end
@@ -37397,7 +38996,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     local commf = CommF()
                     if commf and (CASTLE_PORTAL_VEC - targetCF.Position).Magnitude + 1500 < dist then
                         pcall(function()
-                            commf:InvokeServer("requestEntrance", CASTLE_PORTAL_VEC)
+                            task.ask(commf, "requestEntrance", CASTLE_PORTAL_VEC)
                         end)
                         task.wait(0.45)
                     end
@@ -38059,12 +39658,12 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if shown then
                 -- Khung đang là nhiệm vụ của Dragon Wizard / Horned Man thì để yên, chỉ đánh quái lấy tiền
                 if words:find("terrorshark", 1, true) or words:find("fire flower", 1, true) then return false end
-                pcall(function() commf:InvokeServer("AbandonQuest") end) -- còn nhiệm vụ khác thì game không cho nhận thêm
+                pcall(function() task.ask(commf, "AbandonQuest") end) -- còn nhiệm vụ khác thì game không cho nhận thêm
                 task.wait(0.4)
                 words = select(2, SoulQuestText())
             end
             local before = words
-            local ok, res = pcall(function() return commf:InvokeServer("StartQuest", SOUL_QUEST.id, SOUL_QUEST.part) end)
+            local ok, res = pcall(function() return task.ask(commf, "StartQuest", SOUL_QUEST.id, SOUL_QUEST.part) end)
             local by = tick() + 2
             repeat
                 task.wait(0.2)
@@ -38104,14 +39703,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             triedCastlePortalOnce = true
                             local commf = CommF()
                             if commf and (CASTLE_PORTAL_VEC - farmPosition.Position).Magnitude + 1500 < (root.Position - farmPosition.Position).Magnitude then
-                                pcall(function() commf:InvokeServer("requestEntrance", CASTLE_PORTAL_VEC) end)
+                                pcall(function() task.ask(commf, "requestEntrance", CASTLE_PORTAL_VEC) end)
                                 task.wait(0.45)
                             end
                         end
                         SafeFlyTo(farmPosition, 430, true)
                         root = HumanoidRootPart()
                         if root and (root.Position - farmPosition.Position).Magnitude < 300 then
-                            pcall(function() CommF():InvokeServer("SetSpawnPoint") end)
+                            pcall(function() task.ask(CommF(), "SetSpawnPoint") end)
                         end
                     elseif busySpot() then
                         HopServerFromHauntedMastery(string.format("Có người ở gần (%s - %dm)", tostring(near.Name), nearDist or 0), false)
@@ -38359,7 +39958,7 @@ end
         if use then
             local reply
             task.spawn(function()
-                local ok, v = pcall(function() return use:InvokeServer({ Action = "RequestHammer" }) end)
+                local ok, v = pcall(function() return task.ask(use, { Action = "RequestHammer" }) end)
                 reply = tostring(ok) .. " " .. tostring(v)
             end)
             wait(seconds or 3)
@@ -38801,7 +40400,7 @@ end
                 if picked then S.picked[#S.picked + 1] = { path = names, method = method, args = args } end
                 -- Chỉ gọi lại lệnh game tự gửi lúc vừa mở hội thoại (chỉ hỏi, không mua / không nhận)
                 if picked or method ~= "InvokeServer" or not left or S.calls.check then return end
-                local reply = obj:InvokeServer(unpack(args))
+                local reply = task.ask(obj, unpack(args))
                 S.Log("  tra ve: " .. (S.Plain(reply) and HttpService:JSONEncode({ reply }):sub(1, 300) or type(reply)))
                 local where, kind = S.FindCount(reply, left)
                 if where then
@@ -38836,7 +40435,7 @@ end
         task.spawn(function()
             local ok, v = pcall(function()
                 if remote:IsA("RemoteEvent") then remote:FireServer(unpack(args)) return true end
-                return remote:InvokeServer(unpack(args))
+                return task.ask(remote, unpack(args))
             end)
             out, done = ok and v or nil, true
         end)
@@ -38923,7 +40522,7 @@ end
         if not rf then return nil end
         local args, out, done = table.pack(...), nil, false
         task.spawn(function()
-            local got = table.pack(pcall(function() return rf:InvokeServer(unpack(args, 1, args.n)) end))
+            local got = table.pack(pcall(function() return task.ask(rf, unpack(args, 1, args.n)) end))
             out, done = got, true
         end)
         local by = tick() + 4
@@ -39311,7 +40910,7 @@ end
         local c = S.calls.check
         if type(c) ~= "table" then return nil end
         local ok, v = pcall(function()
-            local reply = S.Remote(c.path):InvokeServer(unpack(c.args))
+            local reply = task.ask(S.Remote(c.path), unpack(c.args))
             for _, k in ipairs(c.where) do
                 if type(reply) ~= "table" then return nil end
                 local x = reply[k]
@@ -40633,7 +42232,7 @@ end
                 if root and (root.Position - CASTLE_WOODS).Magnitude > 3500 then
                     local commf = CommF()
                     if commf then
-                        pcall(function() commf:InvokeServer("requestEntrance", CASTLE_GATE) end)
+                        pcall(function() task.ask(commf, "requestEntrance", CASTLE_GATE) end)
                         task.wait(0.8)
                     end
                 end
@@ -40770,7 +42369,7 @@ end
     -- ---------- FRAGMENT ----------
     function S.CheapFruit()
         local commf, best = CommF(), nil
-        local ok, inv = pcall(function() return commf:InvokeServer("getInventory") end)
+        local ok, inv = pcall(function() return task.ask(commf, "getInventory") end)
         for _, it in ipairs(ok and type(inv) == "table" and inv or {}) do
             if type(it) == "table" and it.Type == "Blox Fruit" and (tonumber(it.Count) or 0) > 0 then
                 local v = tonumber(it.Value) or math.huge
@@ -40787,7 +42386,7 @@ end
         if S.Chip() then return true end
         local commf = CommF()
         local function buy()
-            local ok, r = pcall(function() return commf:InvokeServer("RaidsNpc", "Select", "Ice") end)
+            local ok, r = pcall(function() return task.ask(commf, "RaidsNpc", "Select", "Ice") end)
             local by = tick() + 2.5
             while tick() < by and not S.Chip() do task.wait(0.1) end
             if not S.Chip() then S.Log("Mua chip bang: " .. tostring(ok and r)) end
@@ -40797,14 +42396,14 @@ end
         local fruit = S.CheapFruit()
         if not fruit then return false, "het_trai" end
         SetDojoStatus("🍈 Đổi trái " .. fruit.name .. " lấy chip raid băng...")
-        pcall(function() commf:InvokeServer("LoadFruit", fruit.name) end)
+        pcall(function() task.ask(commf, "LoadFruit", fruit.name) end)
         task.wait(1.5)
         if buy() then return true end
         -- Không đổi được: cất trái lại, tránh mất oan
         for _, box in ipairs({ LocalPlayer.Character, Backpack() }) do
             for _, t in ipairs(box and box:GetChildren() or {}) do
                 if t:IsA("Tool") and (t:FindFirstChild("EatRemote", true) or t.Name:find("Fruit", 1, true)) then
-                    pcall(function() commf:InvokeServer("StoreFruit", t:GetAttribute("OriginalName") or fruit.name, t) end)
+                    pcall(function() task.ask(commf, "StoreFruit", t:GetAttribute("OriginalName") or fruit.name, t) end)
                 end
             end
         end
@@ -41453,7 +43052,7 @@ end
         local home = getgenv().DojoBoatDealerPos
         local function done() return S.Frags() >= need or getgenv().DojoMeet.Isle.Called() end
         SafeFlyTo(home, 350)
-        pcall(function() CommF():InvokeServer("SetSpawnPoint") end)
+        pcall(function() task.ask(CommF(), "SetSpawnPoint") end)
         S.tyKills = S.tyKills or 0
         local spots, spot, dryJar = GetMobSpawnCFrames(S.TIKI), 0, 0
         while not done() do
@@ -42459,7 +44058,7 @@ end
 
     function S.AskGalleon(before, at, seconds)
         local commf = CommF()
-        local ok, reply = pcall(function() return commf:InvokeServer("BuyBoat", "Galleon") end)
+        local ok, reply = pcall(function() return task.ask(commf, "BuyBoat", "Galleon") end)
         local by, boat = tick() + (seconds or 3.5), nil
         repeat
             task.wait(0.25)
@@ -42756,7 +44355,7 @@ end
         local function call(remote, ...)
             local args, out, done = table.pack(...), nil, false
             task.spawn(function()
-                local ok, v = pcall(function() return remote:InvokeServer(table.unpack(args, 1, args.n)) end)
+                local ok, v = pcall(function() return task.ask(remote, table.unpack(args, 1, args.n)) end)
                 out, done = ok and v or nil, true
             end)
             local by = tick() + 4
@@ -43471,7 +45070,7 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 300
 
         for page = 1, 100 do
             local ok, data = pcall(function()
-                return browser:InvokeServer(page)
+                return task.ask(browser, page)
             end)
             if ok and HasAnyServerEntry(data) then
                 for jobId, v in pairs(data) do
@@ -43647,7 +45246,7 @@ getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 300
                 local commf = CommF()
                 if commf and (CASTLE_PORTAL_FOR_TALON - targetCF.Position).Magnitude + 1500 < dist then
                     pcall(function()
-                        commf:InvokeServer("requestEntrance", CASTLE_PORTAL_FOR_TALON)
+                        task.ask(commf, "requestEntrance", CASTLE_PORTAL_FOR_TALON)
                     end)
                     task.wait(0.45)
                 end
@@ -43862,7 +45461,7 @@ function CombatState.Perk.Ask(...)
     local args, commf, done, ok, res = table.pack(...), CommF(), false, false, "khong tra loi"
     if not commf then return false, "khong thay CommF_" end
     task.spawn(function()
-        local o, r = pcall(function() return commf:InvokeServer(table.unpack(args, 1, args.n)) end)
+        local o, r = pcall(function() return task.ask(commf, table.unpack(args, 1, args.n)) end)
         ok, res, done = o, r, true
     end)
     local by = tick() + 8
@@ -45477,7 +47076,9 @@ local function proo()
     return true, mas(HasDragonTalon())
 end
 
+task.main, task.beat = coroutine.running(), os.clock()
 local ok, err = pcall(proo)
+task.main = nil
 if not ok then
     SetDojoStatus("LỖI: " .. tostring(err))
     warn("[Kaitun Error]", err)
