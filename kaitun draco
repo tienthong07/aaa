@@ -2183,6 +2183,7 @@ do
             overlay.ChildAdded:Connect(function(ch)
                 if ch and ch.Name == "ErrorPrompt" then
                     lastEarlyTpFailAt = os.clock()
+                    getgenv().__DojoTpPopAt = tick()
                     totalEarlyTpFails = totalEarlyTpFails + 1
                     task.delay(0.12, DismissEarlyTeleportErrorPopup)
                 end
@@ -13672,7 +13673,7 @@ end
         pcall(K4CancelMoveTween)
         pcall(function() writefile(Meet.file, (mode or tostring(Meet.task)) .. "|" .. job .. "|" .. os.time() .. (mode and "|" .. tostring(Meet.since) or "")) end)
         hop.busyAt = tick()
-        local ok, why = pcall(hop.Go, job)
+        local ok, why = pcall(hop.Go, job, nil, true)
         hop.busyAt = nil
         -- Tới được đây là chưa vào được
         Meet.joining, Meet.joiningAt = nil, nil
@@ -18951,17 +18952,20 @@ local RunPurpleBeltElite = nil
 
     local function fetchPublicServersViaRobloxApi(maxPlayersCap)
         local url = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100", tostring(game.PlaceId))
-        local rawBody = nil
+        local rawBody, st = nil, getgenv().DojoHopState or {}
+        -- Nhiều tab chung một mạng hỏi dồn thì Roblox chặn tạm: nghỉ 40 giây rồi mới hỏi lại
+        if tick() < (st.apiAfter or 0) then return nil end
+        st.apiWhy = nil
 
         if hopHttpFn then
             local okReq, res, back = task.limit(10, hopHttpFn, { Url = url, Method = "GET" })
             if not back then
                 print("[HOP]", "Lenh lay danh sach server treo 10 giay -> bo qua")
+                st.apiWhy, st.apiAfter = "không trả lời", tick() + 40
                 return nil
             end
-            if okReq and type(res) == "table" and tonumber(res.StatusCode or res.Status or 0) == 200 then
-                rawBody = res.Body
-            end
+            local code = okReq and type(res) == "table" and tonumber(res.StatusCode or res.Status or 0) or 0
+            if code == 200 then rawBody = res.Body else st.apiWhy = "lỗi " .. code end
         end
 
         if (not rawBody or rawBody == "") then
@@ -18973,16 +18977,17 @@ local RunPurpleBeltElite = nil
             end
         end
 
-        if not rawBody or rawBody == "" then
-            return nil
+        local okDec, decoded = false, nil
+        if rawBody and rawBody ~= "" then
+            okDec, decoded = pcall(function()
+                return HttpService:JSONDecode(rawBody)
+            end)
         end
-
-        local okDec, decoded = pcall(function()
-            return HttpService:JSONDecode(rawBody)
-        end)
         if not okDec or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+            st.apiWhy, st.apiAfter = st.apiWhy or "không trả lời", tick() + 40
             return nil
         end
+        st.apiWhy = nil
 
         local cap = tonumber(maxPlayersCap) or 8
         local preferred, backup = {}, {}
@@ -19001,14 +19006,25 @@ local RunPurpleBeltElite = nil
             end
         end
 
-        return (#preferred > 0) and preferred or backup
+        return (#preferred > 0) and preferred or backup, backup
     end
     getgenv().DojoPublicServers = fetchPublicServersViaRobloxApi
 
     -- ====== ĐỔI SERVER (dùng chung cho mọi nhiệm vụ) ======
     -- Mỗi lần chỉ gửi 1 lệnh, chờ biết kết quả rồi mới thử server khác; server không trả lời cũng không bị treo.
-    local Hop = { file = "kaitun_server_da_vao.txt", tried = {}, busyAt = nil }
+    -- miss: số lượt liền chưa đi được | mute: mỗi cách gửi lệnh đã im mấy lần liền | why: lượt này hỏng vì những gì
+    local Hop = { file = "kaitun_server_da_vao.txt", tried = {}, busyAt = nil, miss = 0, why = {}, mute = { game = 0, roblox = 0 } }
     getgenv().DojoHopState = Hop
+
+    -- Lý do hỏng -> chữ hiện trên màn hình
+    Hop.WORDS = {
+        Unauthorized = "đã đóng", GameEnded = "đã đóng", GameNotFound = "đã đóng", Failure = "vào hỏng", Failed = "vào hỏng",
+        GameFull = "đầy", Flooded = "đổi dồn dập", IsTeleporting = "kẹt lệnh trước",
+        ["bi tu choi"] = "game từ chối", ["khong thay chuyen server"] = "im không chuyển",
+        ["khong gui duoc"] = "không gửi được", ["bi chan"] = "executor chặn",
+    }
+    -- Những lý do cho biết cách gửi lệnh không chạy, chứ không phải server kia hỏng
+    Hop.QUIET = { ["bi tu choi"] = true, ["khong thay chuyen server"] = true, ["khong gui duoc"] = true, ["bi chan"] = true }
 
     -- Nhớ server đã vào trong 30 phút (ghi ra file) để không quay lại server vừa rời
     function Hop.Load()
@@ -19023,8 +19039,10 @@ local RunPurpleBeltElite = nil
         end)
     end
 
-    function Hop.Mark(id)
-        Hop.tried[id] = os.time()
+    -- left: chỉ tránh server này chừng đó giây (server đầy, lệnh hỏng thì lát nữa vẫn vào được)
+    function Hop.Mark(id, left)
+        Hop.Load()
+        Hop.tried[id] = os.time() - 1800 + math.min(left or 1800, 1800)
         local lines = {}
         for k, at in pairs(Hop.tried) do
             if os.time() - at < 1800 then lines[#lines + 1] = k .. "=" .. at end
@@ -19035,6 +19053,12 @@ local RunPurpleBeltElite = nil
     function Hop.Usable(id)
         Hop.Load()
         return id ~= game.JobId and not (Hop.tried[id] and os.time() - Hop.tried[id] < 1800)
+    end
+
+    -- Đang có lượt đổi server chạy không. Quá 5 phút là lượt đó đã chết giữa chừng: bỏ đi cho lượt mới chạy
+    function Hop.Busy()
+        if Hop.busyAt and tick() - Hop.busyAt > 300 then Hop.busyAt = nil end
+        return Hop.busyAt ~= nil
     end
 
     -- Gọi remote có giới hạn thời gian. Trả về: xong chưa, kết quả
@@ -19049,45 +19073,85 @@ local RunPurpleBeltElite = nil
         return done and ok, res
     end
 
-    -- Danh sách server trong game: hỏi 6 trang một lượt, tối đa ~9 giây. need = đủ chừng này server vắng là trả về ngay
+    -- Đọc một dòng của danh sách: mã server, số người, cập nhật cách đây bao nhiêu giây (không ghi thì nil).
+    -- Game có đổi cách ghi (tên cột khác, mã server nằm trong ruột) thì vẫn nhận ra
+    Hop.JOB = "^%x%x%x%x%x%x%x%x%-%x+%-%x+%-%x+%-%x+$"
+    function Hop.Read(key, info)
+        if type(info) ~= "table" then return nil end
+        local id = type(key) == "string" and string.match(key, Hop.JOB) or nil
+        local n, age = tonumber(info.Count), nil
+        for k, v in pairs(info) do
+            local name = string.lower(tostring(k))
+            if not id and type(v) == "string" then id = string.match(v, Hop.JOB) end
+            if not n and not string.find(name, "max", 1, true)
+                and (string.find(name, "count", 1, true) or string.find(name, "player", 1, true) or string.find(name, "playing", 1, true)) then
+                n = type(v) == "table" and #v or tonumber(v)
+            end
+            local at = type(v) == "number" and v or nil
+            if at and at > 1.6e9 and at < 5e9 then age = math.max(os.time() - at, 0) end
+        end
+        return id or (type(key) == "string" and key or nil), n or 99, age
+    end
+
+    -- Danh sách server trong game: hỏi 6 trang một lượt, tối đa ~11 giây. need = đủ chừng này server vắng là trả về ngay
     function Hop.List(cap, region, need)
         need = need or 12
         local fresh = {}
         local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
         local good, backup, seen = {}, {}, {}
-        if not browser or CombatState.NetStalled then return good, backup end
-        local endAt, page = tick() + 9, 1
-        while page <= 60 and #good < need and tick() < endAt do
-            local left, answered = 6, 0
-            for p = page, page + 5 do
-                task.spawn(function()
-                    local ok, data = Hop.Call(browser, 3, p)
-                    if ok then answered = answered + 1 end
-                    if ok and type(data) == "table" then
-                        for id, info in pairs(data) do
-                            if type(id) == "string" and type(info) == "table" and not seen[id] and Hop.Usable(id) then
-                                seen[id] = true
-                                local n = tonumber(info.Count) or 99
-                                local e = { JobId = id, Players = n, Region = tostring(info.Region or ""), at = tick() }
-                                if n >= 1 and n <= 10 then
-                                    fresh[#fresh + 1] = e
-                                    Hop.known = fresh
+        Hop.listWhy = nil
+        if not browser or CombatState.NetStalled then
+            Hop.listWhy = browser and "server không trả lời" or "không có"
+            return good, backup
+        end
+        local endAt, rows, answered, top = tick() + 11, 0, 0, 16
+        -- Bắt đầu ở trang ngẫu nhiên: mấy tab cùng tìm một lúc thì không đổ xô vào cùng một server
+        local first = math.random(0, 7)
+        for turn = 0, 15 do
+            local block = (first + turn) % 16
+            if #good >= need or tick() >= endAt or top == 0 then break end
+            if block < top then
+                local left, got, back = 6, 0, 0
+                for p = block * 6 + 1, block * 6 + 6 do
+                    task.spawn(function()
+                        local ok, data = Hop.Call(browser, 8, p)
+                        if ok then answered, back = answered + 1, back + 1 end
+                        if ok and type(data) == "table" then
+                            for key, info in pairs(data) do
+                                local id, n, age = Hop.Read(key, info)
+                                if id then got = got + 1 end
+                                if id and not Hop.sample then
+                                    -- In ra một dòng mẫu để biết game đang ghi danh sách kiểu gì
+                                    local t = {}
+                                    for k, v in pairs(info) do t[#t + 1] = tostring(k) .. "=" .. string.sub(tostring(v), 1, 24) end
+                                    Hop.sample = table.concat(t, ", ")
+                                    print("[HOP]", "Mau danh sach: " .. string.sub(id, 1, 8) .. " -> " .. Hop.sample)
                                 end
-                                if n >= 1 and n <= cap and (not region or region == "" or tostring(info.Region or "") == region) then
-                                    good[#good + 1] = e
-                                elseif n >= 1 and n <= 10 then
-                                    backup[#backup + 1] = e
+                                if id and not seen[id] and Hop.Usable(id) then
+                                    seen[id] = true
+                                    local e = { JobId = id, Players = n, Region = tostring(info.Region or ""), at = tick(), old = age ~= nil and age > 300 }
+                                    if n >= 1 and n <= 10 then
+                                        fresh[#fresh + 1] = e
+                                        Hop.known = fresh
+                                    end
+                                    if n >= 1 and n <= cap and (not region or region == "" or e.Region == region) then
+                                        good[#good + 1] = e
+                                    elseif n >= 1 and n <= 10 then
+                                        backup[#backup + 1] = e
+                                    end
                                 end
                             end
                         end
-                    end
-                    left = left - 1
-                end)
+                        left = left - 1
+                    end)
+                end
+                while left > 0 and #good < need and tick() < endAt do task.wait(0.05) end
+                rows = rows + got
+                if left <= 0 and back == 0 then break end -- không trang nào trả lời
+                if left <= 0 and got == 0 and back == 6 then top = block end -- hết danh sách ở đây
             end
-            while left > 0 and #good < need and tick() < endAt do task.wait(0.05) end
-            if answered == 0 and #good == 0 then break end
-            page = page + 6
         end
+        if rows == 0 then Hop.listWhy = answered > 0 and "trống" or "không trả lời" end
         return good, backup
     end
 
@@ -19104,101 +19168,199 @@ local RunPurpleBeltElite = nil
     end
 
     -- Gọi liên tục lúc farm chỗ hay phải né người: tìm sẵn server vắng ở phía sau, có người tới là đi ngay
-    function Hop.Warm()
+    function Hop.Warm(cap)
         if getgenv().DojoHopWarm == false or Hop.warming or Hop.busyAt or tick() - (Hop.warmAt or -99) < 60 then return end
         Hop.warming, Hop.warmAt = true, tick()
         task.spawn(function()
-            pcall(Hop.List, math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2), nil, 8)
+            pcall(Hop.List, cap or math.max(tonumber(getgenv().HopMaxPlayers) or 5, 2), nil, 8)
             Hop.warming = nil
         end)
     end
 
     pcall(function()
         LocalPlayer.OnTeleport:Connect(function(state)
-            if state == Enum.TeleportState.Failed then
-                Hop.failed = Hop.failed or "Failed"
+            local name = string.match(tostring(state), "(%a+)$") or ""
+            pcall(function() name = state.Name end)
+            if name == "Failed" then
+                Hop.softAt = tick() -- lý do cụ thể tới sau một nhịp, qua TeleportInitFailed
             else
                 if not Hop.started and Hop.busyAt then print("[HOP]", string.format("Bat dau chuyen server sau %.1f giay", tick() - Hop.busyAt)) end
                 Hop.started = Hop.started or tick()
+                Hop.state, Hop.stateAt, Hop.softAt = name, tick(), nil
             end
         end)
     end)
 
-    TeleportService.TeleportInitFailed:Connect(function(player, result, message)
+    TeleportService.TeleportInitFailed:Connect(function(player, result, message, _, options)
         if player and player ~= LocalPlayer then return end
-        Hop.failed = tostring(result and result.Name or message or "Failed")
         dismissTeleportErrorPopup()
+        local to
+        pcall(function() to = options.ServerInstanceId end)
+        -- Tin hỏng của lệnh trước tới trễ: không tính cho lệnh đang chờ
+        if type(to) == "string" and to ~= "" and Hop.aim and to ~= Hop.aim then return end
+        Hop.failed = tostring(result and result.Name or message or "Failed")
     end)
 
     -- Chờ kết quả một lệnh: vào được thì script dừng tại đây, không được thì trả về lý do
     function Hop.Wait(quiet)
         local from = tick()
-        while not Hop.failed do
-            local limit = Hop.started and 75 or quiet -- máy yếu rời server rất lâu: gửi thêm lệnh nữa lúc này dễ làm văng game
-            if tick() - (Hop.started or from) > limit then return "khong thay chuyen server" end
+        while true do
+            local now, pop = tick(), getgenv().__DojoTpPopAt
+            if Hop.failed then return Hop.failed end
+            if Hop.softAt and now - Hop.softAt > 1 then return "Failed" end
+            -- Bảng lỗi hiện lên mà không có tin báo hỏng nào kèm theo
+            if pop and pop > math.max(Hop.sentAt or from, Hop.stateAt or 0) and now - pop > 1.5 then return "Failed" end
+            if Hop.started then
+                -- Máy yếu rời server rất lâu, gửi thêm lệnh nữa lúc này dễ làm văng game: đã rời thật thì chờ tới 75 giây.
+                -- Mới xin mà 40 giây không nhúc nhích thì lệnh đó đã chết
+                if now - Hop.stateAt > (Hop.state == "InProgress" and 75 or 40) then
+                    Hop.started = nil
+                    pcall(function() TeleportService:TeleportCancel() end)
+                    return "khong thay chuyen server"
+                end
+            elseif now - from > quiet then
+                return "khong thay chuyen server"
+            end
             task.wait(0.1)
         end
-        return Hop.failed
     end
 
-    function Hop.Go(id, direct)
-        Hop.failed, Hop.started = nil, nil
+    -- Gửi một lệnh. game: nhờ server của game chuyển | roblox: tự gọi Roblox | any: Roblox xếp vào server bất kỳ | zou: lệnh sang biển 3 của game
+    function Hop.Send(way, id)
+        Hop.failed, Hop.started, Hop.state, Hop.stateAt, Hop.softAt = nil, nil, nil, nil, nil
+        Hop.aim, Hop.sentAt = id, tick()
         dismissTeleportErrorPopup()
-        local browser = not direct and ReplicatedStorage:FindFirstChild("__ServerBrowser") or nil
-        if browser and not CombatState.NetStalled then
+        if way == "game" or way == "zou" then
+            local remote = way == "zou" and CommF() or nil
+            if way == "game" then remote = ReplicatedStorage:FindFirstChild("__ServerBrowser") end
+            if not remote or CombatState.NetStalled then return "khong gui duoc" end
             local answered, ok, res = false, false, nil
             task.spawn(function()
-                ok, res = pcall(function() return browser:InvokeServer("teleport", id) end)
+                ok, res = pcall(function()
+                    if way == "zou" then return remote:InvokeServer("TravelZou") end
+                    return remote:InvokeServer("teleport", id)
+                end)
                 answered = true
             end)
-            local by = tick() + 5
+            local by = tick() + 8
             while not answered and not Hop.started and not Hop.failed and tick() < by do task.wait(0.05) end
-            if not Hop.started and not Hop.failed and (not answered or not ok or res == false) then return "bi tu choi" end
-        else
-            local ok, err = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, id, LocalPlayer) end)
-            if not ok then return tostring(err) end
+            if answered and (not ok or res == false) and not Hop.started and not Hop.failed then return "bi tu choi" end
+            if answered and type(res) == "string" then print("[HOP]", "Game tra loi: " .. string.sub(res, 1, 80)) end
+            return Hop.Wait(5)
         end
-        return Hop.Wait(6)
+        local ok, err = pcall(function()
+            if way == "roblox" then
+                TeleportService:TeleportToPlaceInstance(game.PlaceId, id, LocalPlayer)
+            else
+                TeleportService:Teleport(game.PlaceId, LocalPlayer)
+            end
+        end)
+        if not ok then
+            print("[HOP]", "Lenh bi chan: " .. string.sub(tostring(err), 1, 100))
+            return "bi chan"
+        end
+        return Hop.Wait(7)
+    end
+
+    -- Vào một server. Cách gửi lệnh này không phản ứng thì thử luôn cách kia với chính server đó.
+    -- direct: gọi thẳng Roblox trước | sure: biết chắc server còn sống (server của nhóm), hỏng cách này vẫn thử cách kia
+    function Hop.Go(id, direct, sure)
+        local ways = { "game", "roblox" }
+        if direct or Hop.mute.game >= 2 then ways = { "roblox", "game" } end
+        if Hop.mute[ways[1]] >= 2 and Hop.mute[ways[2]] < 2 then ways = { ways[2], ways[1] } end
+        local why
+        for _, way in ipairs(ways) do
+            why = Hop.Send(way, id)
+            if why == "IsTeleporting" then
+                -- Lệnh trước còn đang chạy: chờ nó xong, không gửi chồng. Nó đứng im luôn thì hủy
+                Hop.failed, Hop.softAt = nil, nil
+                local by = tick() + 15
+                while tick() < by and not Hop.failed do task.wait(0.2) end
+                if not Hop.failed then pcall(function() TeleportService:TeleportCancel() end) end
+                task.wait(0.3)
+                return why
+            end
+            local quiet = Hop.QUIET[why] == true
+            -- Tự gọi mà bị báo không có quyền: có thể do cách gọi chứ không phải server đã đóng
+            local denied = way == "roblox" and why == "Unauthorized"
+            Hop.mute[way] = (quiet or denied) and Hop.mute[way] + 1 or 0
+            if why == "GameFull" or why == "Flooded" or not (quiet or denied or sure) then break end
+        end
+        return why
     end
 
     function Hop.Try(pool, label, most, direct)
-        for i = #pool, 2, -1 do
-            local j = math.random(1, i)
-            pool[i], pool[j] = pool[j], pool[i]
+        if not pool.sorted then
+            for i = #pool, 2, -1 do
+                local j = math.random(1, i)
+                pool[i], pool[j] = pool[j], pool[i]
+            end
+        end
+        -- Server lâu rồi không cập nhật (dễ là đã đóng) để sau cùng
+        local order = {}
+        for _, late in ipairs({ false, true }) do
+            for _, e in ipairs(pool) do
+                if (e.old == true) == late then order[#order + 1] = e end
+            end
         end
         local silent = 0
-        for i = 1, math.min(#pool, most) do
-            if getgenv().ManualJoiningJobId then return end
-            local e = pool[i]
-            SetDojoStatus(string.format("🚀 %s: vào server %d người [%d/%d]...", label, e.Players, i, math.min(#pool, most)))
+        for i = 1, math.min(#order, most) do
+            if getgenv().ManualJoiningJobId == true then return end
+            local e = order[i]
+            SetDojoStatus(string.format("🚀 %s: vào server %d người [%d/%d]...", label, e.Players, i, math.min(#order, most)))
             Hop.Mark(e.JobId)
             local why = Hop.Go(e.JobId, direct)
             print("[HOP]", string.format("%s | %s nguoi | %s", string.sub(e.JobId, 1, 8), e.Players, why))
+            Hop.why[why] = (Hop.why[why] or 0) + 1
             dismissTeleportErrorPopup()
-            if why == "IsTeleporting" then
-                task.wait(6) -- lệnh trước còn đang chạy: chờ nó xong, không gửi chồng
-            elseif why == "Flooded" then
-                task.wait(10)
-            elseif why == "bi tu choi" or why == "khong thay chuyen server" then
-                -- 3 server liền không phản ứng gì: cách này đang không dùng được
+            if why == "Flooded" or why == "IsTeleporting" then
+                Hop.Mark(e.JobId, 60)
+                if why == "Flooded" then task.wait(8) end
+            elseif Hop.QUIET[why] then
+                -- 2 server liền không phản ứng gì, cả hai cách gửi: lúc này không vào thẳng server nào được
+                Hop.Mark(e.JobId, 120)
                 silent = silent + 1
-                if silent >= 3 then return end
-                task.wait(0.15)
+                if silent >= 2 then return end
             else
+                if why == "GameFull" then Hop.Mark(e.JobId, 120) end
                 silent = 0
-                task.wait(0.3)
             end
+            task.wait(0.2)
         end
     end
 
-    -- strict: chỉ vào server đúng số người yêu cầu, không vào tạm server đông hơn
+    -- Đường cuối: để Roblox xếp vào một server bất kỳ của biển này
+    function Hop.Any(label)
+        for _, way in ipairs({ "any", "zou" }) do
+            SetDojoStatus("🎲 " .. label .. ": chuyển sang server bất kỳ...")
+            local why = Hop.Send(way, nil)
+            print("[HOP]", "Server bat ky (" .. way .. "): " .. tostring(why))
+            Hop.why[why] = (Hop.why[why] or 0) + 1
+            task.wait(0.5)
+        end
+    end
+
+    -- Vì sao lượt vừa rồi chưa đi được
+    function Hop.Say()
+        local sum, list = {}, {}
+        for why, n in pairs(Hop.why) do
+            local word = Hop.WORDS[why] or why
+            sum[word] = (sum[word] or 0) + n
+        end
+        for word, n in pairs(sum) do list[#list + 1] = n .. " " .. word end
+        table.sort(list)
+        return (#list > 0 and table.concat(list, ", ") or "không thấy server nào đủ vắng")
+            .. (Hop.listWhy and " | danh sách game " .. Hop.listWhy or "") .. (Hop.apiWhy and " | Roblox " .. Hop.apiWhy or "")
+    end
+
+    -- strict: ưu tiên hẳn server đúng số người yêu cầu; cả lượt không vào được cái nào thì lượt sau mới nới ra
     local function HopServerForElite(reason, maxPlayers, forcedRegion, strict)
         if getgenv().DojoPurpleAutoHop == false then
             SetDojoStatus("Chờ Elite mới spawn (" .. tostring(reason or "") .. ")...")
             task.wait(5)
             return false
         end
-        if Hop.busyAt or getgenv().ManualJoiningJobId then
+        if Hop.Busy() or getgenv().ManualJoiningJobId == true then
             task.wait(0.5)
             return false
         end
@@ -19208,40 +19370,58 @@ local RunPurpleBeltElite = nil
             Farming = false
             CurrentTargetFilter = nil
             K4CancelMoveTween()
+            if tick() - (Hop.missAt or -999) > 300 then Hop.miss = 0 end
+            local miss = Hop.miss
             local cap = tonumber(maxPlayers) or tonumber(getgenv().DojoPurpleMaxPlayers) or 6
+            if miss >= 2 then cap = math.max(cap, math.min(cap + (miss - 1) * 2, 9)) end -- nhiều lượt không được: nới dần số người
             local label = tostring(reason or "Hop")
-            print("[HOP]", "Bat dau: " .. label)
+            Hop.why = {}
+            print("[HOP]", string.format("Bat dau: %s | toi da %d nguoi | luot %d", label, cap, miss + 1))
             Hop.Mark(game.JobId)
 
             -- Cách 1: danh sách server của game
             SetDojoStatus("🔎 " .. label .. ": đang tìm server vắng...")
             -- Có sẵn server vắng tìm từ trước thì vào luôn, khỏi mất vài giây tìm
-            local good, backup = Hop.Ready(cap, forcedRegion)
+            local good, spare = Hop.Ready(cap, forcedRegion)
             if #good > 0 then
                 print("[HOP]", string.format("Co san %d server vang", #good))
                 Hop.Try(good, label, 4)
-                if getgenv().ManualJoiningJobId then return end
+                if getgenv().ManualJoiningJobId == true then return end
+                SetDojoStatus("🔎 " .. label .. ": đang tìm server vắng...")
             end
-            good, backup = Hop.List(cap, forcedRegion, 5)
-            print("[HOP]", string.format("Danh sach trong game: %d vang, %d du phong", #good, #backup))
-            Hop.Try((#good > 0 or strict) and good or backup, label, 6)
+            good, spare = Hop.List(cap, forcedRegion, 5)
+            print("[HOP]", string.format("Danh sach trong game: %d vang, %d du phong%s", #good, #spare, Hop.listWhy and " | " .. Hop.listWhy or ""))
+            Hop.Try(good, label, 5)
 
-            -- Cách 2: danh sách công khai của Roblox, vào thẳng
-            local api = fetchPublicServersViaRobloxApi(cap)
-            if strict and type(api) == "table" then
-                local few = {}
-                for _, e in ipairs(api) do if e.Players <= cap then few[#few + 1] = e end end
-                api = few
+            -- Cách 2: danh sách công khai của Roblox
+            local api, few = fetchPublicServersViaRobloxApi(cap), {}
+            for _, e in ipairs(type(api) == "table" and api or {}) do
+                if e.Players <= cap then few[#few + 1] = e elseif e.Players <= 10 then spare[#spare + 1] = e end
             end
-            print("[HOP]", string.format("Danh sach Roblox: %d server", type(api) == "table" and #api or 0))
-            if type(api) == "table" and #api > 0 then
-                Hop.Try(api, label, 5, true)
+            print("[HOP]", string.format("Danh sach Roblox: %d vang%s", #few, Hop.apiWhy and " | " .. Hop.apiWhy or ""))
+            Hop.Try(few, label, 5, Hop.mute.game > 0)
+
+            -- Cách 3: không có server nào đúng số người, hoặc vào cái nào cũng hỏng -> server đông hơn, ít người nhất trước
+            if (not strict or miss >= 1) and #spare > 0 then
+                for _, e in ipairs(spare) do e.rank = e.Players + math.random() end
+                table.sort(spare, function(a, b) return a.rank < b.rank end)
+                spare.sorted = true
+                Hop.Try(spare, label, 5)
             end
-            SetDojoStatus("⏳ Chưa vào được server nào -> 2 giây nữa tìm lại...")
+
+            -- Cách 4: không vào thẳng server nào được, hoặc đã 3 lượt không đi được -> server bất kỳ
+            if miss >= 2 or (Hop.mute.game >= 2 and Hop.mute.roblox >= 2) then Hop.Any(label) end
+
+            Hop.miss, Hop.missAt = miss + 1, tick()
+            local said = Hop.Say()
+            print("[HOP]", "Luot " .. (miss + 1) .. " chua di duoc: " .. said)
+            if type(getgenv().KaitunLog) == "function" then pcall(getgenv().KaitunLog, "ĐỔI SERVER lượt " .. (miss + 1) .. " chưa được: " .. said) end
+            SetDojoStatus(string.format("⏳ Lượt %d chưa đổi được server: %s", miss + 1, said))
             task.wait(2)
         end)
         if not ok then
             warn("[HOP] loi: " .. tostring(err))
+            SetDojoStatus("⚠ Lỗi lúc đổi server: " .. string.sub(tostring(err), 1, 120))
             task.wait(2)
         end
         Hop.busyAt = nil
@@ -35500,7 +35680,8 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     local hum = model:FindFirstChildOfClass("Humanoid")
                     if root and root:IsA("BasePart") and (not hum or hum.Health > 0) and root.Position.Magnitude > 10 then
                         local d = expectedPos and (root.Position - expectedPos).Magnitude or 0
-                        if d < bestDist then
+                        -- Cách bãi quá xa là mẫu quái game để sẵn, không phải boss đã ra
+                        if d < bestDist and d < 6000 then
                             bestDist = d
                             bestModel = model
                             bestRoot = root
@@ -35585,11 +35766,12 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
         local function questStillMatches(definition)
             local visible, title = getRainbowQuestInfo()
-            if visible then
-                return questTextMatchesDefinition(title, definition)
-            end
+            local known = visible and getBossDefinition(title) or nil
+            if known then return known == definition end
+            -- Khung nhiệm vụ không hiện, hoặc hiện tiếng khác nên không đọc ra tên boss: tin vào nhiệm vụ server vừa giao
             return pendingRainbowDefinition == definition
         end
+        local pushed = 0 -- đã bay thêm mấy lượt tới chỗ boss đang được cất
 
         local function equipRainbowWeapon()
             local char = LocalPlayer.Character
@@ -35777,14 +35959,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             K4CancelMoveTween()
 
             while true do
-                local qVis, qTitle = getRainbowQuestInfo()
-                if qVis then
-                    if not questTextMatchesDefinition(qTitle, definition) then
-                        break
-                    end
-                elseif pendingRainbowDefinition ~= definition then
-                    break
-                end
+                if not questStillMatches(definition) then break end
 
                 local hum, root = Humanoid(), HumanoidRootPart()
                 if not hum or not root or hum.Health <= 0 then
@@ -35889,6 +36064,11 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             CombatState.CurrentMob = nil
             getgenv().VolcanoExtraHitTarget = nil
             K4CancelMoveTween()
+            -- Boss không còn: hỏi lại Horned Man xem tới con nào, đừng đứng chờ con vừa hạ
+            if not findLiveRainbowEnemy(definition.Names) then
+                pendingRainbowDefinition = nil
+                task.wait(0.8)
+            end
         end
 
         local function hopServerForRainbow(reason)
@@ -35991,10 +36171,14 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             end
 
             if type(state) ~= "string" then
+                SetDojoStatus("🌈 Horned Man chưa giao nhiệm vụ (" .. tostring(okState) .. ", " .. tostring(state) .. ") -> hỏi lại...")
+                print("[RAINBOW]", "Horned Man tra loi: " .. tostring(okState) .. " / " .. tostring(state))
+                task.wait(2)
                 return "invalid"
             end
 
             local definition = getBossDefinition(state)
+            local shown, before = getRainbowQuestInfo()
             local okBet = pcall(function()
                 return commf:InvokeServer("HornedMan", "Bet")
             end)
@@ -36005,12 +36189,19 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
             if definition then
                 pendingRainbowDefinition = definition
             end
-            task.wait(0.35)
-
-            local vis, title = getRainbowQuestInfo()
-            local guiDef = vis and getBossDefinition(title) or nil
+            -- Chờ khung nhiệm vụ đổi sang boss này (tối đa 2 giây)
+            local vis, title, guiDef
+            local by = os.clock() + 2
+            repeat
+                task.wait(0.2)
+                vis, title = getRainbowQuestInfo()
+                guiDef = vis and getBossDefinition(title) or nil
+            until guiDef or (vis and title ~= "" and not (shown and title == before)) or os.clock() >= by
             if guiDef then
                 pendingRainbowDefinition = guiDef
+            elseif vis and shown and title == before then
+                pendingRainbowDefinition = nil -- vẫn là nhiệm vụ cũ: chưa nhận được
+                return "busy"
             end
 
             local activeDef = pendingRainbowDefinition or definition
@@ -36080,13 +36271,9 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                         )
 
                         local boss = findLiveRainbowEnemy(definition.Names)
+                        local cap = math.max(tonumber(getgenv().RainbowHopMaxPlayers) or 4, 1)
                         if boss then
                             fightRainbowBoss(definition, boss)
-                            if questStillMatches(definition) then
-                                pendingRainbowDefinition = definition
-                            else
-                                pendingRainbowDefinition = nil
-                            end
                         else
                             local storedBoss, storedRoot = findReplicatedBoss(definition)
                             local targetPos = (storedBoss and storedRoot) and storedRoot.Position or definition.Spawn.Position
@@ -36101,7 +36288,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             local extraVertical = definition.VerticalApproach and 4.5 or 0
                             local waitBudget = math.max(spawnWaitSec, (startDist / speed) + 8.0 + extraVertical)
                             local deadline = os.clock() + waitBudget
-                            local arrivedAtSpawnSince = nil
+                            local arrivedAtSpawnSince, met = nil, false
 
                             local stepFlight = createBossFlightStepper(definition)
                             stepFlight(targetPos)
@@ -36114,14 +36301,12 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
                                 boss = findLiveRainbowEnemy(definition.Names)
                                 if boss then
-                                    fightRainbowBoss(definition, boss)
-                                    if questStillMatches(definition) then
-                                        pendingRainbowDefinition = definition
-                                    else
-                                        pendingRainbowDefinition = nil
-                                    end
+                                    met = true
                                     break
                                 end
+                                -- Tìm sẵn server vắng trong lúc bay: tới nơi không có boss là đi ngay
+                                local ready = getgenv().DojoHopState
+                                if ready and ready.Warm then ready.Warm(cap) end
 
                                 local curStored, curStoredRoot = findReplicatedBoss(definition)
                                 if curStored and curStoredRoot then
@@ -36136,7 +36321,11 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
 
                                 local distNow = (curRoot.Position - targetPos).Magnitude
                                 if distNow <= 42 then
-                                    arrivedAtSpawnSince = arrivedAtSpawnSince or os.clock()
+                                    if not arrivedAtSpawnSince then
+                                        arrivedAtSpawnSince = os.clock()
+                                        -- Đặt điểm hồi sinh ở đảo này: qua server khác là đứng gần boss luôn, khỏi bay lại từ đầu
+                                        task.spawn(function() pcall(function() CommF():InvokeServer("SetSpawnPoint") end) end)
+                                    end
                                     SetDojoStatus(string.format("🌈 Đã tới bãi Boss %s (%d/5) | Chờ Boss nạp (%.1fs)...",
                                         definition.QuestText, definition.Index, math.max(0, spawnWaitSec - (os.clock() - arrivedAtSpawnSince))))
                                     if os.clock() - arrivedAtSpawnSince >= spawnWaitSec then
@@ -36151,23 +36340,23 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                                 task.wait(0.15)
                             until os.clock() >= deadline
 
-                            if pendingRainbowDefinition == definition or questStillMatches(definition) then
-                                local finalLive = findLiveRainbowEnemy(definition.Names)
-                                if finalLive then
-                                    fightRainbowBoss(definition, finalLive)
-                                    if not questStillMatches(definition) then
-                                        pendingRainbowDefinition = nil
-                                    end
-                                else
-                                    local curRoot = HumanoidRootPart()
-                                    local finalStored, finalStoredRoot = findReplicatedBoss(definition)
-                                    -- Chỉ bay tiếp nếu Boss trong ReplicatedStorage nằm cách xa trên 90m chưa bay tới; nếu đã đứng tại chỗ mà chưa spawn thì Hop ngay!
-                                    if finalStored and finalStoredRoot and curRoot and (curRoot.Position - finalStoredRoot.Position).Magnitude > 90 and questStillMatches(definition) then
-                                        stepFlight(finalStoredRoot.Position)
-                                    else
-                                        K4CancelMoveTween()
-                                        hopServerForRainbow(string.format("Boss %s (%d/5) chưa spawn", definition.QuestText, definition.Index))
-                                    end
+                            boss = questStillMatches(definition) and findLiveRainbowEnemy(definition.Names) or nil
+                            if boss then
+                                pushed = 0
+                                fightRainbowBoss(definition, boss)
+                            elseif not met and questStillMatches(definition) then
+                                local curRoot = HumanoidRootPart()
+                                local curHum = Humanoid()
+                                local finalStored, finalStoredRoot = findReplicatedBoss(definition)
+                                local aim = finalStored and finalStoredRoot and finalStoredRoot.Position or definition.Spawn.Position
+                                -- Hết giờ mà còn cách bãi trên 90m (máy chậm): bay tiếp 1 lượt nữa; đã tới nơi mà chưa có boss thì Hop ngay!
+                                if curRoot and (curRoot.Position - aim).Magnitude > 90 and pushed < 1 then
+                                    pushed = pushed + 1
+                                    stepFlight(aim)
+                                elseif curRoot and curHum and curHum.Health > 0 then
+                                    pushed = 0
+                                    K4CancelMoveTween()
+                                    hopServerForRainbow(string.format("Boss %s (%d/5) chưa spawn", definition.QuestText, definition.Index))
                                 end
                             end
                         end
@@ -36792,7 +36981,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
     getgenv().CacheSeconds               = tonumber(getgenv().CacheSeconds) or 60
     getgenv().HopMaxPlayers              = tonumber(getgenv().HopMaxPlayers) or 5
     getgenv().AutoHopNearPlayers         = (getgenv().AutoHopNearPlayers == nil) and true or getgenv().AutoHopNearPlayers
-    getgenv().NearDistance               = tonumber(getgenv().NearDistance) or 180
+    getgenv().NearDistance               = tonumber(getgenv().NearDistance) or 300
     getgenv().NearCheckEvery             = tonumber(getgenv().NearCheckEvery) or 0.5
     getgenv().AutoHopCooldown            = tonumber(getgenv().AutoHopCooldown) or 8
 
@@ -36907,7 +37096,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                 return nil, nil
             end
 
-            local nearLimit = math.max(tonumber(getgenv().NearDistance) or 180, 60)
+            local nearLimit = math.max(tonumber(getgenv().NearDistance) or 300, 60)
             local bestPlr, bestDist = nil, math.huge
 
             for _, p in ipairs(Players:GetPlayers()) do
@@ -37920,6 +38109,10 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                             end
                         end
                         SafeFlyTo(farmPosition, 430, true)
+                        root = HumanoidRootPart()
+                        if root and (root.Position - farmPosition.Position).Magnitude < 300 then
+                            pcall(function() CommF():InvokeServer("SetSpawnPoint") end)
+                        end
                     elseif busySpot() then
                         HopServerFromHauntedMastery(string.format("Có người ở gần (%s - %dm)", tostring(near.Name), nearDist or 0), false)
                         nearAt = nil
@@ -43210,7 +43403,7 @@ end
 -- CHẠY CHÍNH (CÓ AUTO HOP SERVER KHI CÓ NGƯỜI Ở GẦN LÚC CÀY DRAGON TALON)
 ---------------------------------------------------------------------
 getgenv().TalonAutoHopNearPlayers = (getgenv().TalonAutoHopNearPlayers == nil) and true or getgenv().TalonAutoHopNearPlayers
-getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 150
+getgenv().TalonNearDistance       = tonumber(getgenv().TalonNearDistance) or 300
 
 ;(function()
     local CASTLE_PORTAL_FOR_TALON = Vector3.new(-5085.23681640625, 316.5072021484375, -3156.202880859375)
