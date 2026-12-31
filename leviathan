@@ -6196,7 +6196,24 @@ function CombatState.SwordTool()
 end
 
 -- Cầm vũ khí đánh tay: sau bước reset chỉ số là kiếm, trước đó (hoặc đang luyện Dragon Talon tới 500) là Dragon Talon
+-- Thuyền trưởng đánh cá mập, piranha, Terrorshark: luôn cầm melee (Dragon Talon, không có thì melee đang mang)
+function CombatState.SeaTool()
+    if not CombatState.SeaMelee or not CombatState.SeaFight then return nil end
+    local char, hum = LocalPlayer.Character, Humanoid()
+    if not char or not hum or hum.Health <= 0 then return nil end
+    for _, box in ipairs({ char, LocalPlayer:FindFirstChild("Backpack") or char }) do
+        for _, t in ipairs(box:GetChildren()) do
+            if t:IsA("Tool") and t.ToolTip == "Melee" then
+                if t.Parent ~= char then pcall(hum.EquipTool, hum, t) end
+                return t
+            end
+        end
+    end
+    return nil
+end
 function CombatState.Main()
+    local fist = CombatState.SeaTool()
+    if fist then return fist end
     if CombatState.SwordMode() then
         local talon = HasDragonTalon()
         if not talon or (tonumber(mas(talon)) or 0) >= 500 then
@@ -14105,7 +14122,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
                 task.wait(0.1)
                 local trigger = getgenv().DojoTriggerMobileSkill
                 local char, root = LocalPlayer.Character, HumanoidRootPart()
-                local tool = char and char:FindFirstChild("Dragon Talon")
+                local tool = char and (char:FindFirstChild("Dragon Talon") or CombatState.SeaTool())
                 local hrp = F.cur and F.cur:FindFirstChild("HumanoidRootPart")
                 local h = F.cur and F.cur:FindFirstChildOfClass("Humanoid")
                 if type(trigger) == "function" and tool and root and hrp and h and h.Health > 0 and not CombatState.NetStalled and not F.rest
@@ -17142,6 +17159,8 @@ do
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not char or not hum or hum.Health <= 0 then return nil end
+        local fist = CombatState.SeaTool()
+        if fist then return fist end
 
         local meleeLv, swordLv = ReadMeleeAndSwordStats()
         local wantSword = (swordLv > meleeLv + 300)
@@ -21738,6 +21757,16 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
         local cam = Workspace.CurrentCamera
         if cam then cam.CameraType = Enum.CameraType.Custom end
     end
+    -- Chỗ bấm trên màn hình: giữa màn hình, đúng chỗ quái đang đứng
+    function StormAim.point()
+        local cam = Workspace.CurrentCamera
+        local v = cam and cam.ViewportSize
+        local x, y = 640, 360
+        if v and v.X > 0 then x, y = math.floor(v.X * 0.5 + 0.5), math.floor(v.Y * 0.5 + 0.5) end
+        -- Đang giữ thì đừng gửi thêm gì, kẻo game hiểu là kéo màn hình rồi ngắt bắn
+        if not stormMouseHeld then pcall(function() VirtualInputManager:SendMouseMoveEvent(x, y, game) end) end
+        return x, y
+    end
     -- Chỗ đứng bắn: chếch bên quái, thoáng, không vướng nhà / đá. Đứng ngay trên đầu thì bắn hay trượt
     function StormAim.spot(part)
         local now = tick()
@@ -23009,8 +23038,93 @@ end)()
         return nil
     end
 
+    -- Cấp thật của từng kỹ năng theo dữ liệu nghề server gửi về (nâng bằng tay / bằng hội thoại thì file của script không biết)
+    function S.ReadTiers(data)
+        local function norm(v) return (string.lower(tostring(v)):gsub("[^%w]", "")) end
+        local found = {}
+        for _, k in ipairs(S.PLAN) do
+            local want, best, seen = norm(k.name), 0, {}
+            local function put(n)
+                n = tonumber(n)
+                if n and n >= 1 and n <= 3 and n % 1 == 0 then best = math.max(best, n) end
+            end
+            local function walk(v, depth)
+                if type(v) ~= "table" or depth > 8 or seen[v] then return end
+                seen[v] = true
+                local same = 0
+                for key, x in pairs(v) do
+                    local name = type(key) == "string" and norm(key) or ""
+                    if name:sub(-#want) == want then
+                        if x == true then put(1) else put(x) end
+                        if type(x) == "table" then
+                            for f, y in pairs(x) do
+                                local low = norm(f)
+                                if low == "level" or low == "tier" or low == "rank" or low == "points" or low == "point" or low == "value" or low == "count" then put(y) end
+                            end
+                        end
+                    elseif name:sub(1, -2):sub(-#want) == want and x and x ~= 0 then
+                        put(name:sub(-1)) -- dạng PlankScavenger3 = true
+                    end
+                    if type(x) == "string" then
+                        local low = norm(x)
+                        if low:sub(-#want) == want then same = same + 1
+                        elseif type(key) == "number" and low:sub(1, -2):sub(-#want) == want then put(low:sub(-1)) end
+                    end
+                    walk(x, depth + 1)
+                end
+                -- Danh sách ghi lặp lại tên kỹ năng mỗi lần nâng
+                put(math.min(same, 3))
+            end
+            walk(data, 0)
+            found[k.key] = best
+        end
+        return found
+    end
 
+    -- Cấp từng kỹ năng theo server. Trả về bảng cấp, và true nếu chắc chắn (kỹ năng không có tên trong hồ sơ là chưa nâng)
+    function S.Tiers()
+        local mine, all, out = S.Card()
+        if not out then return nil end
+        local list = mine and mine.Branches
+        if type(list) ~= "table" then return S.ReadTiers({ table.unpack(out, 1, out.n) }), false end
+        local found, strange = {}, false
+        for name, v in pairs(list) do
+            local id = string.lower(tostring(name)):match("([^/]+)$") or ""
+            local rank = tonumber(type(v) == "table" and v.Rank or v) or (v == true and 1) or 0
+            local known = id == "base" or id == "maxhp" or id == "nostun"
+            for _, k in ipairs(S.PLAN) do
+                for _, own in ipairs(k.ids) do
+                    if id == string.lower(own) then known, found[k.key] = true, math.max(found[k.key] or 0, math.clamp(rank, 0, 3)) end
+                end
+            end
+            strange = strange or not known
+        end
+        for _, k in ipairs(S.PLAN) do found[k.key] = found[k.key] or 0 end
+        return found, not strange
+    end
 
+    -- So cấp kỹ năng trong file của script với server. Đọc chắc chắn thì theo hẳn server, không thì chỉ nhận cấp cao hơn
+    function S.SyncTiers()
+        if S.syncing or not S.st.owned then return end
+        S.syncing, S.syncAt = true, tick()
+        pcall(function()
+            local found, certain = S.Tiers()
+            if not found then return end
+            for _, k in ipairs(S.PLAN) do
+                local mine, real = tonumber(S.st[k.key]) or 0, found[k.key] or 0
+                if real > mine or (certain and real < mine and not (S.sure and S.sure[k.key])) then
+                    S.Log(string.format("Server ghi %s cap %d (script tuong %d) -> theo server", k.name, real, mine))
+                    S.st[k.key] = real
+                    S.Save()
+                end
+            end
+            if not S.tierDumped then
+                S.tierDumped = true
+                S.Log(string.format("Ky nang: Plank %s, Blueprint %s%s", tostring(S.st.ps), tostring(S.st.bp), certain and " (server)" or ""))
+            end
+        end)
+        S.syncing = false
+    end
 
     -- Tên kỹ năng dùng trong lệnh: lấy theo dữ liệu game, không có thì bỏ dấu cách
     -- Trả về danh sách mã có thể đúng, mã chắc nhất đứng đầu
@@ -23415,6 +23529,31 @@ end)()
         end
     end
 
+    -- Tên các hàm trong bộ điều khiển của game, để biết đường gọi thẳng
+    function S.DumpControllers()
+        if S.ctlDumped then return end
+        S.ctlDumped = true
+        for _, path in ipairs({ { "DialogueController" }, { "Controllers", "SubclassController" } }) do
+            pcall(function()
+                local m = ReplicatedStorage
+                for _, n in ipairs(path) do m = m and m:FindFirstChild(n) end
+                local t, names = require(m), {}
+                for _, box in ipairs({ t, type(getmetatable(t)) == "table" and getmetatable(t).__index or false }) do
+                    for k, v in pairs(type(box) == "table" and box or {}) do
+                        if type(v) == "function" and #names < 40 then
+                            local ok, list = pcall(function() return getconstants(v) end)
+                            local words = {}
+                            for _, c in pairs(ok and type(list) == "table" and list or {}) do
+                                if type(c) == "string" and #words < 8 then words[#words + 1] = c:sub(1, 30) end
+                            end
+                            names[#names + 1] = tostring(k) .. "(" .. table.concat(words, " ") .. ")"
+                        end
+                    end
+                end
+                S.Log("Ham cua " .. path[#path] .. ": " .. table.concat(names, "; "):sub(1, 1500))
+            end)
+        end
+    end
 
     -- Nói chuyện tới hết câu, tự chọn câu trả lời. Trả về toàn bộ lời thoại
     function S.Converse(goal)
@@ -23508,6 +23647,26 @@ end)()
         S.Cover(true)
     end
 
+    -- In tên các remote liên quan để lần sau gọi thẳng
+    function S.DumpRemotes()
+        if S.dumped then return end
+        S.dumped = true
+        local n = 0
+        local net = S.Net()
+        for _, o in ipairs(net and net:GetChildren() or {}) do S.Log("SubclassNetwork: " .. o.ClassName .. " " .. o.Name) end
+        for _, o in ipairs(task.list(ReplicatedStorage, "RemoteFunction", "RemoteEvent", "ModuleScript")) do
+            do
+                local low = string.lower(o.Name)
+                for _, w in ipairs({ "shipwright", "subclass", "repair", "plank", "valor", "hammer", "galleon", "crewdealer", "buyboat", "spawnboat" }) do
+                    if low:find(w, 1, true) then
+                        n = n + 1
+                        if n <= 40 then S.Log("Remote: " .. o.ClassName .. " " .. o:GetFullName()) end
+                        break
+                    end
+                end
+            end
+        end
+    end
 
     -- ---------- SỬA THUYỀN ----------
     -- Thanh "Ship 2492/2497" trên màn hình
@@ -24814,124 +24973,10 @@ end)()
         if S.Planks(true) < S.PlankNeed() then S.GoPlanks(stopFn) end
     end
 
-    -- ---------- FRAGMENT ----------
-    function S.CheapFruit()
-        local commf, best = CommF(), nil
-        local ok, inv = pcall(function() return task.ask(commf, "getInventory") end)
-        for _, it in ipairs(ok and type(inv) == "table" and inv or {}) do
-            if type(it) == "table" and it.Type == "Blox Fruit" and (tonumber(it.Count) or 0) > 0 then
-                local v = tonumber(it.Value) or math.huge
-                if v < (tonumber(getgenv().DojoRaidFruitMax) or 2000000) and (not best or v < best.v) then best = { name = tostring(it.Name), v = v } end
-            end
-        end
-        return best
-    end
 
-    function S.Chip() return FindTool("Special Microchip") end
 
-    -- Mua chip raid băng: thử bằng tiền trước, không được thì đổi trái rẻ nhất dưới 2 triệu
-    function S.GetChip()
-        if S.Chip() then return true end
-        local commf = CommF()
-        local function buy()
-            local ok, r = pcall(function() return task.ask(commf, "RaidsNpc", "Select", "Ice") end)
-            local by = tick() + 2.5
-            while tick() < by and not S.Chip() do task.wait(0.1) end
-            if not S.Chip() then S.Log("Mua chip bang: " .. tostring(ok and r)) end
-            return S.Chip() ~= nil
-        end
-        if buy() then return true end
-        local fruit = S.CheapFruit()
-        if not fruit then return false, "het_trai" end
-        SetDojoStatus("🍈 Đổi trái " .. fruit.name .. " lấy chip raid băng...")
-        pcall(function() task.ask(commf, "LoadFruit", fruit.name) end)
-        task.wait(1.5)
-        if buy() then return true end
-        -- Không đổi được: cất trái lại, tránh mất oan
-        for _, box in ipairs({ LocalPlayer.Character, Backpack() }) do
-            for _, t in ipairs(box and box:GetChildren() or {}) do
-                if t:IsA("Tool") and (t:FindFirstChild("EatRemote", true) or t.Name:find("Fruit", 1, true)) then
-                    pcall(function() task.ask(commf, "StoreFruit", t:GetAttribute("OriginalName") or fruit.name, t) end)
-                end
-            end
-        end
-        return false, "khong_doi_duoc"
-    end
 
-    function S.RaidIslands()
-        local w = Workspace:FindFirstChild("_WorldOrigin")
-        local locs, root, out = w and w:FindFirstChild("Locations"), HumanoidRootPart(), {}
-        for _, l in ipairs(locs and root and locs:GetChildren() or {}) do
-            local n = tonumber(l.Name:match("^Island (%d)$"))
-            if n and l:IsA("BasePart") and (l.Position - root.Position).Magnitude < 4500 then out[#out + 1] = { n = n, at = l.Position } end
-        end
-        table.sort(out, function(a, b) return a.n > b.n end)
-        return out
-    end
 
-    function S.IceRaid()
-        local before = S.Frags()
-        SetDojoStatus("❄️ Đang tới Castle on the Sea mở raid băng...")
-        SafeFlyTo(CFrame.new(-5017, 318, -2826), 450)
-        local det, by = nil, tick() + 8
-        repeat
-            local castle = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Boat Castle")
-            local summon = castle and castle:FindFirstChild("RaidSummon2")
-            det = summon and summon:FindFirstChildWhichIsA("ClickDetector", true)
-            if not det then task.wait(0.4) end
-        until det or tick() > by
-        if not det then S.Log("Khong thay nut mo raid") return false end
-        if det.Parent and det.Parent:IsA("BasePart") then TweenTo(det.Parent.CFrame * CFrame.new(0, 4, 5), 200) end
-        local chip, hum = S.Chip(), Humanoid()
-        if chip and hum then pcall(function() hum:EquipTool(chip) end) end
-        task.wait(0.4)
-        by = tick() + 40
-        while #S.RaidIslands() == 0 and tick() < by do
-            if fireclickdetector then pcall(fireclickdetector, det) end
-            local w = tick() + 8
-            while #S.RaidIslands() == 0 and tick() < w do task.wait(0.3) end
-        end
-        if #S.RaidIslands() == 0 then S.Log("Bam nut ma raid khong bat dau") return false end
-
-        LoadAttack()
-        local endAt, goneAt, top = tick() + 900, nil, 0
-        local function filter(m)
-            local r, h = HumanoidRootPart(), m:FindFirstChild("HumanoidRootPart")
-            return r ~= nil and h ~= nil and (h.Position - r.Position).Magnitude < 1200
-        end
-        CurrentTargetFilter = filter
-        while tick() < endAt do
-            local h = Humanoid()
-            if not h or h.Health <= 0 then break end
-            local isl = S.RaidIslands()
-            if #isl == 0 then
-                goneAt = goneAt or tick()
-                if tick() - goneAt > 6 then break end
-                task.wait(0.4)
-            else
-                goneAt = nil
-                top = math.max(top, isl[1].n)
-                SetDojoStatus(string.format("❄️ Raid băng: đảo %d/5, fragment %d...", isl[1].n, S.Frags()))
-                CombatState.Main()
-                local mob = GetNearestMob(filter)
-                if mob then
-                    Farming = true
-                    goo(mob)
-                else
-                    Farming = false
-                    TweenTo(CFrame.new(isl[1].at + Vector3.new(0, 60, 0)), 250, true)
-                    task.wait(0.3)
-                end
-            end
-            task.wait(0.05)
-        end
-        Farming, CurrentTargetFilter = false, nil
-        K4CancelMoveTween()
-        task.wait(3)
-        S.Log(string.format("Raid bang: toi dao %d, fragment %d -> %d", top, before, S.Frags()))
-        if not Humanoid() or Humanoid().Health <= 0 then WaitCharacterReady(20) end
-        return S.Frags() > before
-    end
 
     -- Tyrant of the Skies: hạ 300 quái Tiki cho 4 mắt tượng sáng đỏ, đập hết chum quanh tượng 3 lượt, boss ra (1.500 fragment mỗi lần)
     S.TIKI = { "isle outlaw", "island boy", "sun-kissed warrior", "isle champion", "serpent hunter", "skull slayer" }
@@ -25435,107 +25480,37 @@ end)()
         return lit, all
     end
 
-    -- Server cần có sẵn mấy mắt: 2 (tìm 12 server không thấy thì hạ xuống 1, 20 server thì thôi, farm tại chỗ)
-    function S.EyesWanted(hops)
-        local want = math.clamp(tonumber(getgenv().DojoTyrantEyes) or 2, 1, 4)
-        if hops >= 20 then return 0 end
-        return hops >= 12 and math.max(want - 1, 1) or want
-    end
 
-    -- Server này ít mắt quá thì đổi server. Trả về true nếu đã thử đổi (mà vẫn còn ở đây)
-    function S.SeekEyes(need)
-        if getgenv().DojoTyrantHop == false or S.Boss() then return false end
-        -- Vừa hạ boss ở server này: mắt về 0, đổi server ngay. Không đếm mắt vì tượng còn sáng thêm một lúc, đếm sẽ nhầm là đủ mắt
-        local won = S.tyWon == true
-        if not won and tick() < (S.hopAfter or 0) then return false end
-        -- Đã tự farm ở đây được kha khá thì ở lại làm cho xong
-        if not won and (S.tyKills or 0) >= 60 then return false end
-        local st = S.HuntState()
-        local lit, all = 0, 4
-        if not won then lit, all = S.CountEyes() end
-        if S.Boss() then return false end
-        if all < 4 then
-            S.Log("Khong dem duoc mat tuong (" .. all .. "/4) -> o lai server nay")
-            S.hopAfter = tick() + 300
-            return false
-        end
-        local want = S.EyesWanted(st.hops)
-        if not won and lit >= want then
-            S.Log(string.format("Server co %d/4 mat (da doi %d lan) -> o lai", lit, st.hops))
-            S.HuntSave(0, need)
-            S.hopAfter = tick() + 600
-            return false
-        end
-        S.HuntSave(st.hops + 1, need)
-        S.Log(string.format("Server chi co %d/4 mat, can %d -> doi server lan %d", lit, want, st.hops + 1))
-        local Hop = getgenv().DojoHopState
-        if type(Hop) ~= "table" or type(Hop.List) ~= "function" or Hop.busyAt or getgenv().ManualJoiningJobId then
-            S.hopAfter = tick() + 60
-            return false
-        end
-        Hop.busyAt = tick()
-        local ok, err = pcall(function()
-            K4CancelMoveTween()
-            Hop.Mark(game.JobId)
-            SetDojoStatus(string.format("🔎 Mắt %d/4, tìm server có sẵn %d mắt (lần %d)...", lit, want, st.hops + 1))
-            -- Server đông người thì mắt sáng nhanh hơn: ưu tiên 6-11 người
-            local good, backup = Hop.List(11)
-            local busy, rest = {}, backup
-            for _, e in ipairs(good) do
-                if e.Players >= 6 then busy[#busy + 1] = e else rest[#rest + 1] = e end
-            end
-            local label = string.format("Tìm mắt Tyrant (%d/4)", lit)
-            Hop.Try(#busy > 0 and busy or rest, label, 6)
-            local api = type(getgenv().DojoPublicServers) == "function" and getgenv().DojoPublicServers(11)
-            if type(api) == "table" and #api > 0 then Hop.Try(api, label, 4, true) end
-        end)
-        Hop.busyAt = nil
-        if not ok then S.Log("Loi doi server: " .. tostring(err)) end
-        -- Không đổi được: farm tại đây 3 phút rồi thử lại
-        S.hopAfter = tick() + 180
-        return true
-    end
 
     function S.Tyrant(need)
         local home = getgenv().DojoBoatDealerPos
-        local function done() return S.Frags() >= need or getgenv().DojoMeet.Isle.Called() end
+        local function done() return S.Frags() >= need or S.CalledOut() end
         SafeFlyTo(home, 350)
         pcall(function() task.ask(CommF(), "SetSpawnPoint") end)
         S.tyKills = S.tyKills or 0
         local spots, spot, dryJar = GetMobSpawnCFrames(S.TIKI), 0, 0
         while not done() do
-            S.SeekEyes(need)
             local lit, all = S.Eyes()
+            if all < 4 and tick() - (S.eyeTry or -999) > 300 and not GetNearestMob(S.IsTyrant) then
+                -- Chưa thấy đủ 4 mắt tượng vì đứng xa: bay lại gần cho máy tải rồi đếm lại
+                S.eyeTry = tick()
+                lit, all = S.CountEyes()
+            end
             local ready = (all >= 4 and lit >= all) or (all < 4 and S.tyKills >= 300)
             if GetNearestMob(S.IsTyrant) then
                 SetDojoStatus(string.format("🦅 Đánh Tyrant of the Skies (fragment %d/%d)...", S.Frags(), need))
                 local f0 = S.Frags()
                 S.FightTyrant()
                 task.wait(3)
-                local me = Humanoid()
-                local killed = S.Frags() > f0 or (not S.Boss() and me ~= nil and me.Health > 0)
                 S.tyKills, dryJar, S.hopAfter = 0, 0, 0
                 S.Log(string.format("Xong mot tran Tyrant, fragment %d -> %d", f0, S.Frags()))
-                if killed and not done() and getgenv().DojoTyrantHop ~= false then
-                    S.HuntSave(0, need)
-                    S.tyWon = true
-                    for i = 1, 3 do
-                        S.Log("Da ha Tyrant, con thieu fragment -> doi server (lan " .. i .. ")")
-                        S.SeekEyes(need)
-                        task.wait(3)
-                    end
-                    -- 3 lượt vẫn chưa đi được: farm tạm rồi thử lại sau
-                    S.tyWon, S.hopAfter = nil, tick() + 60
-                end
             elseif ready and dryJar < 3 then
                 if not S.BreakJars(240) then dryJar = dryJar + 1 end
             else
                 if ready then
-                    -- Đập chum 3 lần không ra boss (server này có thể không có chum đập được): đổi server
-                    S.Log("Khong goi duoc boss o server nay -> doi server")
-                    dryJar, S.tyKills, S.hopAfter = 0, 0, 0
-                    S.HuntSave(S.HuntState().hops, need)
-                    if type(getgenv().DojoHopServerSea3) == "function" then getgenv().DojoHopServerSea3("Tyrant of the Skies", 8) end
+                    -- Đập chum 3 lần không ra boss: farm thêm một lượt quái rồi thử lại, không đổi server
+                    S.Log("Dap chum 3 lan chua ra Tyrant -> farm them quai roi thu lai")
+                    dryJar, S.tyKills = 0, 0
                 end
                 local untilAt = tick() + 60
                 SetDojoStatus(string.format("🗿 Farm quái Tiki gọi Tyrant (mắt %d/%d, đã giết %d/300, fragment %d/%d)...", lit, math.max(all, 4), S.tyKills, S.Frags(), need))
@@ -25561,22 +25536,11 @@ end)()
         return true
     end
 
-    -- Raid băng trước; hết trái dưới 2 triệu (hoặc raid hỏng 2 lần liền) thì đánh Tyrant of the Skies
+    -- Thiếu fragment: farm quái Tiki gọi Tyrant of the Skies ngay tại server này, không đổi server đi tìm
     function S.NeedFrags(need)
-        local bad = S.HuntState().need > 0 and 2 or 0
         while S.Frags() < need do
-            if getgenv().DojoMeet.Isle.Called() then return false end
-            SetDojoStatus(string.format("💠 Thiếu fragment (%d/%d)...", S.Frags(), need))
-            local ok, why = false, nil
-            if bad < 2 then ok, why = S.GetChip() end
-            if ok then
-                local fine, won = pcall(S.IceRaid)
-                if not fine then S.Log("Loi raid: " .. tostring(won)) end
-                bad = (fine and won) and 0 or bad + 1
-            else
-                S.Log("Khong raid duoc (" .. tostring(why or "raid loi") .. ") -> danh Tyrant of the Skies")
-                S.Tyrant(need)
-            end
+            if S.CalledOut() then return false end
+            S.Tyrant(need)
             task.wait(0.5)
         end
         return true
@@ -26060,7 +26024,7 @@ end)()
     -- Nhóm vừa ra được đảo núi lửa và gọi mình tới
     function S.CalledOut()
         local meet = getgenv().DojoMeet
-        return type(meet) == "table" and type(meet.Isle) == "table" and meet.Isle.Called() == true
+        return (S.callOff ~= nil and S.callOff() == true) or (type(meet) == "table" and type(meet.Isle) == "table" and meet.Isle.Called() == true)
     end
 
     -- hunt = true: gặp gì đánh nấy để lấy Valor (Terrorshark, tàu ma, Sea Beast, tàu cướp, cá mập, piranha)
@@ -26405,13 +26369,122 @@ end)()
         return false
     end
 
+    -- ---------- VỪA TÌM ĐẢO TIỀN SỬ VỪA CÀY VALOR ----------
+    -- Mặc định tắt: nâng xong 2 kỹ năng rồi mới đi tìm đảo, trên đường chỉ đánh cá mập và piranha. Bật: getgenv().DojoValorAlong = true
+    function S.Along()
+        return getgenv().DojoValorAlong == true
+    end
+
+
+    -- Số Valor đang có; không đọc được thì tính theo thông báo cộng Valor
+    function S.ValorNow(fresh)
+        if fresh or tick() - (S.valorAt or -99) > 20 then
+            local v, got = S.Valor(), S.valorGot or 0
+            if v then
+                -- Số trong kho có thể đứng yên lúc đang chạy: cộng thêm phần game đã báo từ lần đọc gốc
+                if not S.v0 or got < S.g0 then S.v0, S.g0 = v, got end
+                v = math.min(5000, math.max(v, S.v0 + got - S.g0))
+            end
+            S.valorAt, S.valorNow = tick(), v
+        end
+        return S.valorNow or S.valorGot or 0
+    end
 
 
 
 
+    -- Đi biển bằng Guardian, sự kiện nào xuất hiện cũng đánh (cá mập, piranha, Fish Crew, Terrorshark, Sea Beast, tàu thường, tàu ma)
+    -- để lấy Valor; thuyền mất máu thì sửa để lên cấp nghề. Về khi đủ Valor cho các cấp còn lại của kỹ năng này và đủ cấp nghề
+    function S.HuntValor(k, tier, valor, level)
+        local goal = 0
+        for t = tier, 3 do goal = goal + k.cost[t][2] end
+        goal = math.min(goal, 4900) -- game giữ tối đa 5.000
+        S.levelNow = level
+        local askAt, r0 = tick() + 45, S.repairs
+        local function lowLevel() return S.levelNow ~= nil and S.levelNow < k.level end
+        local title = valor < goal and string.format("Cày Valor %s %d", k.name, tier) or string.format("Sửa thuyền lên cấp nghề %d", k.level)
+        S.Sea(40, title, function()
+            if lowLevel() and tick() >= askAt then
+                askAt = tick() + 45
+                task.spawn(function() S.levelNow = S.SubLevel() or S.levelNow end)
+            end
+            local enough = (S.valorNow or 0) >= goal
+            S.needXp = enough and lowLevel() -- chỉ còn thiếu cấp nghề mà hết ván thì mới cần bỏ chuyến về phá cây
+            return enough and not lowLevel()
+        end, true)
+        local now = S.Valor() or 0
+        S.noValor = (now > valor or S.repairs > r0 or (S.levelNow or 0) > (level or 0) or S.CalledOut()) and 0 or (S.noValor or 0) + 1
+        if S.noValor >= 3 then
+            S.Log("Ba chuyen lien khong them Valor, cung khong sua duoc lan nao -> bo qua, di san Leviathan")
+            S.fails = 99
+        end
+    end
 
-
-
+    function S.Upgrade()
+        local k = S.Next()
+        S.goal = k
+        local tier = (tonumber(S.st[k.key]) or 0) + 1
+        local cost = k.cost[tier]
+        local valor = S.Valor() and S.ValorNow(true)
+        if S.Along() and (valor or S.valorGot or 0) < cost[2] and (valor or S.asked) then
+            S.later = true
+            S.Log(string.format("%s %d can %d Valor, dang co %s -> vua tim dao tien su vua cay Valor", k.name, tier, cost[2], tostring(valor)))
+            return
+        end
+        local level = S.SubLevel()
+        -- Thiếu Valor hoặc thiếu cấp nghề: đi biển trước (đánh sự kiện cũng ra fragment), đủ rồi mới lo fragment
+        if valor and (valor < cost[2] or (level and level < k.level)) and not S.Along() then return S.HuntValor(k, tier, valor, level) end
+        if S.NeedFrags(cost[1]) == false then return end
+        local f0 = S.Frags()
+        local said = S.Talk("upgrade")
+        local paid = f0 - S.Frags()
+        if said == "upgraded_max" then return end
+        if paid >= cost[1] * 0.8 and paid <= cost[1] * 1.2 then
+            S.st[k.key] = tier
+            S.Save()
+            -- Valor vừa bị trừ: đọc lại từ đầu
+            S.v0, S.valorAt = nil, nil
+            task.wait(2)
+            S.Remember("up", k.key, tier)
+            S.upRounds, S.fails = 0, 0
+            S.Log("DA LEN " .. string.upper(k.name) .. " " .. tier)
+            return
+        end
+        if said == "no_npc" or said == "no_dialogue" then S.fails = S.fails + 1 return end
+        if not S.HasMenu(said) and (S.Has(said, "shark") or S.Has(said, "quest")) then
+            S.Log("Thay con giao nhiem vu -> chua co nghe, hoc lai tu dau")
+            S.st.owned, S.st.quest, S.st.sharks = false, false, 0
+            S.Save()
+            return
+        end
+        if S.Has(said, "max") and S.Has(said, k.word) then S.st[k.key] = 3 S.Save() return end
+        if S.Along() then
+            -- Thầy chưa cho nâng (thiếu cấp nghề hoặc Valor): đi tìm đảo tiếp, 15 phút sau mới hỏi lại
+            S.later, S.asked, S.upAfter, S.v0 = true, true, tick() + 900, nil
+            S.Log("Thay chua cho nang " .. k.name .. " " .. tier .. " -> di tim dao tiep, lat hoi lai")
+            return
+        end
+        if level and level >= k.level and valor and valor >= cost[2] then
+            -- Đủ cấp nghề, Valor, fragment mà vẫn chưa nâng được: không phải thiếu kinh nghiệm, thử lại vài lần rồi thôi
+            S.fails = S.fails + 1
+            S.Log(string.format("Du dieu kien ma chua nang duoc %s %d (lan %d): %s", k.name, tier, S.fails, tostring(said):sub(1, 120)))
+            task.wait(3)
+            return
+        end
+        -- Chưa đủ cấp nghề: kiếm kinh nghiệm bằng cách sửa thuyền
+        local r0 = S.repairs
+        if S.Planks(true) < 3 then S.FillPlanks() end
+        -- Vừa sửa thuyền lấy kinh nghiệm vừa gom Valor
+        S.Sea(30, valor and string.format("Sửa thuyền lên cấp nghề (%s cần cấp %d)", k.name, k.level) or string.format("Kiếm Valor + cấp nghề (%s %d)", k.name, tier),
+            function() return valor == nil and S.valorGot >= cost[2] end, true)
+        if valor == nil and S.valorGot > 0 then S.dry = -1 end
+        S.upRounds = (S.upRounds or 0) + 1
+        if S.repairs == r0 then S.dry = (S.dry or 0) + 1 else S.dry = 0 end
+        if S.dry >= 5 then
+            S.Log("Nam chuyen lien khong sua duoc lan nao -> bo qua, di san Leviathan")
+            S.fails = 99
+        end
+    end
 
     -- ---------- THUYỀN GALLEON: CHỈ DÙNG KHI ĐI TÌM ĐẢO NÚI LỬA ----------
     -- Các chuyến khác (cày Valor, nhiệm vụ, đai...) vẫn đi Guardian. Crew Dealer ở Tiki: mỗi chiếc 300 Valor + 15 Wooden Plank, 6.100 máu,
@@ -26422,13 +26495,71 @@ end)()
         return getgenv().AutoShipwright == true and getgenv().DojoUseGalleon ~= false and tick() >= (S.galOffUntil or 0)
     end
 
+    -- Không đủ Valor cho một chiếc Galleon
+    function S.ShortValor()
+        if not S.WantGalleon() or tick() < (S.valorOff or 0) then return false end
+        return (S.Valor() or S.valorGot or 0) < S.GAL.valor
+    end
+
+    -- Đánh sự kiện biển tới khi đủ cho 2 chiếc (đổi: getgenv().DojoValorGoal), đỡ phải chạy đi chạy lại
+    function S.EarnValor()
+        local goal = math.max(tonumber(getgenv().DojoValorGoal) or 600, S.GAL.valor)
+        local had = S.Valor() or S.valorGot or 0
+        S.Log(string.format("Thieu Valor craft Galleon (%d/%d) -> di danh su kien bien toi %d", had, S.GAL.valor, goal))
+        S.Sea(30, string.format("Kiếm Valor craft Galleon (%d/%d)", had, goal), function()
+            return (S.valorNow or S.valorGot or 0) >= goal
+        end, true)
+        S.galDry = ((S.Valor() or S.valorGot or 0) > had or S.CalledOut()) and 0 or (S.galDry or 0) + 1
+        if S.galDry >= 2 then
+            S.Log("Hai chuyen lien Valor khong tang -> 30 phut nua moi thu lai, tam di Guardian")
+            S.galDry, S.valorOff = 0, tick() + 1800
+        end
+    end
+
+    -- Chuyến tìm đảo sắp tới còn thiếu gì để đi Galleon: "crew" / "van" / "valor". nil = đủ, hoặc chuyến này đành đi Guardian
+    function S.Short()
+        if not S.WantGalleon() then return nil end
+        if not S.st.crew then return S.CanCrew() and "crew" or nil end
+        -- Hỏi lại mỗi vòng lặp: kho mới đọc trong 20 giây thì dùng luôn, khỏi hỏi server liên tục
+        local n = tick() - (S.plankAt or -99) < 20 and S.plankN or S.Planks(true)
+        if n < S.PlankNeed() and tick() >= (S.plankAfter or 0) then return "van" end
+        if n < S.GAL.planks then return nil end
+        return S.ShortValor() and "valor" or nil
+    end
+
+    function S.Supply(what)
+        if what == "crew" then
+            S.GetCrew()
+        elseif what == "van" then
+            S.GoPlanks()
+        elseif what == "valor" then
+            S.EarnValor()
+        end
+    end
 
 
+    -- Lần đầu học xong nghề: phá cây cho đầy 99 ván rồi mới nâng kỹ năng (sau đó còn dưới 15 ván mới đi nhặt lại)
+    function S.NeedFill()
+        return S.st.owned and not S.st.full and not S.fillTried
+    end
 
+    function S.FirstFill()
+        local goal = math.clamp(tonumber(getgenv().DojoPlankGoal) or 99, 5, 99)
+        SetDojoProgress("Cày ván gỗ sửa thuyền", math.min(S.Planks(true), goal), goal)
+        S.busyPlank = true
+        local ok, err = pcall(S.FillPlanks)
+        S.busyPlank, S.fillTried = false, not S.CalledOut()
+        if not ok then S.Log("Loi nhat van: " .. tostring(err)) end
+        if S.Planks(true) >= goal - 9 then S.st.full = true S.Save() end
+    end
 
-
-
-
+    -- Việc phải làm trước nhiệm vụ chính: "nghe" = học nghề, 99 ván, nâng 2 kỹ năng | "crew" / "van" / "valor" = chuẩn bị Galleon | nil = xong.
+    -- trip: sắp ra khơi tìm đảo núi lửa. Chỉ lúc đó mới lo tới Galleon
+    function S.Todo(trip)
+        if S.CalledOut() then S.later = true return nil end -- nhóm gọi ra đảo
+        if not S.skip and (not S.st.owned or S.NeedFill() or (S.Next() and not S.later)) then return "nghe" end
+        return trip == true and S.Short() or nil
+    end
 
 
     -- Tạm đổi các hàm nói chuyện sang Crew Dealer rồi trả lại như cũ
@@ -26445,27 +26576,381 @@ end)()
 
 
 
+    -- ---------- TẠO CREW (cần cho Galleon) ----------
+    -- Tên crew: getgenv().DojoCrewName = "..." (để trống thì tự đặt). Tắt: getgenv().DojoMakeCrew = false
+    -- true = đã có crew, false = chắc chắn chưa có, nil = không đọc được
+    function S.InCrew()
+        local d = LocalPlayer:FindFirstChild("Data")
+        local known
+        local function judge(name, v)
+            if not string.lower(name):find("crew", 1, true) then return end
+            local t = tostring(v)
+            local low = string.lower(t)
+            local has = v ~= nil and v ~= false and v ~= 0 and low ~= "" and low ~= "none" and low ~= "nil" and low ~= "0" and low ~= "false"
+            if S.crewData ~= name .. t then
+                S.crewData = name .. t
+                S.Log("Du lieu crew: " .. name .. " = " .. t)
+            end
+            -- Số (số chỗ, thứ hạng...) không nói lên là đã có crew
+            local plain = string.lower(name):gsub("[^%a]", "")
+            if type(v) == "number" and plain ~= "crew" and plain ~= "crewid" then return end
+            known = known or has
+        end
+        for _, box in ipairs({ LocalPlayer, d }) do
+            for k, v in pairs(box:GetAttributes()) do judge(k, v) end
+        end
+        for _, v in ipairs(d and d:GetDescendants() or {}) do
+            if v:IsA("ValueBase") then judge(v.Name, v.Value) end
+        end
+        return known
+    end
 
+    function S.CrewName()
+        local own = getgenv().DojoCrewName
+        if type(own) == "string" and #own >= 3 and not S.crewNameBad then return own end
+        local a = { "Blue", "Silver", "Storm", "Ocean", "Golden", "Iron", "Coral", "Lucky", "Northern", "Misty" }
+        local b = { "Anchor", "Voyage", "Lantern", "Compass", "Harbor", "Sail", "Tide", "Comet", "Falcon", "Reef" }
+        return string.format("%s %s %d", a[math.random(#a)], b[math.random(#b)], math.random(100, 999))
+    end
 
+    -- Những thứ trên màn hình liên quan tới crew
+    function S.CrewGui()
+        local open, box, create, inside = {}, nil, nil, false
+        for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+            if o:IsA("GuiObject") and not (StatusGui and o:IsDescendantOf(StatusGui)) then
+                local path = string.lower(o:GetFullName())
+                local mine = path:find("crew", 1, true) ~= nil
+                local t = (o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox")) and S.Text(o) or ""
+                local shown = S.Shown(o)
+                if o:IsA("TextBox") and (mine or t:find("crew", 1, true) or string.lower(tostring(o.PlaceholderText)):find("crew", 1, true)) then
+                    local hint = string.lower(o.Name .. " " .. tostring(o.PlaceholderText))
+                    -- Ô nhập ảnh / ô mời người không phải ô tên
+                    if not hint:find("icon", 1, true) and not hint:find("image", 1, true) and not hint:find("logo", 1, true)
+                        and not hint:find("invite", 1, true) and not hint:find("player", 1, true) and not hint:find("search", 1, true) and (shown or not box) then
+                        box = o
+                    end
+                end
+                if shown and mine and (t == "invite" or t == "kick" or t:find("abandon", 1, true) or t:find("disband", 1, true) or t:find("leave crew", 1, true)) then inside = true end
+                local btn = o:IsA("GuiButton") and o or t ~= "" and o:FindFirstAncestorWhichIsA("GuiButton") or nil
+                if btn then
+                    if (t:find("create", 1, true) or string.lower(o.Name):find("create", 1, true)) and (mine or t:find("crew", 1, true)) then
+                        if shown or not create then create = btn end
+                    elseif shown and (string.lower(o.Name):find("crew", 1, true) or t:find("crew", 1, true) or string.lower(o.Parent.Name):find("crew", 1, true)) then
+                        local bad = false
+                        for _, w in ipairs({ "leave", "abandon", "disband", "kick", "invite", "delete", "slot", "close" }) do
+                            if t:find(w, 1, true) or string.lower(o.Name):find(w, 1, true) then bad = true end
+                        end
+                        if not bad and not table.find(open, btn) then open[#open + 1] = btn end
+                    end
+                end
+            end
+        end
+        return { open = open, box = box, create = create, inside = inside }
+    end
 
+    function S.DumpCrew()
+        if S.crewDumped then return end
+        S.crewDumped = true
+        local n = 0
+        for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+            local path = o:GetFullName()
+            if string.lower(path):find("crew", 1, true) and n < 50 then
+                n = n + 1
+                local ok, t = pcall(function() return o.Text end)
+                S.Log("Crew UI: " .. o.ClassName .. " " .. path .. (ok and " = " .. tostring(t):sub(1, 50) or ""))
+            end
+        end
+        for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+            if (o:IsA("RemoteFunction") or o:IsA("RemoteEvent") or o:IsA("ModuleScript")) and string.lower(o.Name):find("crew", 1, true) and n < 70 then
+                n = n + 1
+                S.Log("Crew remote: " .. o.ClassName .. " " .. o:GetFullName())
+            end
+        end
+        if n == 0 then S.Log("Khong thay giao dien crew nao") end
+    end
 
+    -- Bấm các nút của game để tạo crew, phải đang ở phe Hải Tặc. Trả về true nếu đã có crew
+    function S.MakeCrew()
+        if S.st.crew then return true end
+        if not S.crewDenied and S.InCrew() then return S.CrewDone("du lieu") end
+        if S.Side() ~= "Pirates" then
+            S.Log("Dang o phe " .. tostring(S.Side()) .. ": chi Hai Tac moi tao duoc crew")
+            return false
+        end
+        SetDojoStatus("🏴‍☠️ Đang tạo Crew...")
+        local money = BoatLearn.Money()
+        S.Cover(false)
+        local made, menu, said, notes = false, false, false, 0
+        -- Game báo kết quả bằng chữ trên màn hình: "Crew successfully created." / "You're already in a Crew."
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local conn = pg and pg.DescendantAdded:Connect(task.hook(false, function(d)
+            if not d:IsA("TextLabel") then return end
+            task.delay(0.2, function()
+                if not d.Parent or (StatusGui and d:IsDescendantOf(StatusGui)) then return end
+                local t = string.lower(tostring(d.Text)) -- chữ của game nằm trong dấu < >: đọc nguyên, S.Text sẽ xoá mất
+                if #t > 160 or not t:find("crew", 1, true) then return end
+                notes = notes + 1
+                if notes <= 8 then S.Log("Thong bao: " .. t) end
+                if t:find("successfully created", 1, true) or t:find("already in a crew", 1, true) then said = true end
+            end)
+        end))
+        local function press(word)
+            for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+                if (o:IsA("TextLabel") or o:IsA("TextButton")) and S.Text(o) == word and S.Shown(o) then
+                    S.Press(o:IsA("GuiButton") and o or o:FindFirstAncestorWhichIsA("GuiButton") or o, 1)
+                    return true
+                end
+            end
+            return false
+        end
+        local function won(ui) return said or ui.inside or (not S.crewDenied and S.InCrew() == true) end
+        local ok, err = pcall(function()
+            local ui = S.CrewGui()
+            local function openMenu()
+                for try = 1, 2 do
+                    for _, btn in ipairs(ui.open) do
+                        S.Press(btn, try)
+                        task.wait(1.2)
+                        local now = S.CrewGui()
+                        if now.inside or (now.box and S.Shown(now.box)) or (now.create and S.Shown(now.create)) then ui = now return true end
+                    end
+                end
+                return false
+            end
+            if not (ui.inside or ui.box and S.Shown(ui.box)) and not openMenu() then
+                -- Nút crew nằm trong bảng Menu
+                menu = press("menu")
+                if menu then
+                    task.wait(1.2)
+                    ui = S.CrewGui()
+                    openMenu()
+                end
+            end
+            if ui.inside then made = true return end
+            -- Có màn hình "Create" riêng rồi mới tới ô nhập tên
+            if ui.create and S.Shown(ui.create) and not (ui.box and S.Shown(ui.box)) then
+                S.Press(ui.create, 1)
+                task.wait(1.2)
+                ui = S.CrewGui()
+            end
+            for try = 1, 3 do
+                if not ui.box or not ui.create then break end
+                local name = S.CrewName()
+                pcall(function() ui.box:CaptureFocus() end)
+                task.wait(0.15)
+                ui.box.Text = name
+                task.wait(0.15)
+                pcall(function() ui.box:ReleaseFocus(true) end)
+                task.wait(0.3)
+                if ui.box.Text ~= name then ui.box.Text = name end
+                S.Log("Tao crew ten: " .. name)
+                S.Press(ui.create, try)
+                -- Máy yếu server trả lời chậm: chờ tối đa 5 giây
+                local now, by = nil, tick() + 5
+                repeat
+                    task.wait(1)
+                    now = S.CrewGui()
+                until won(now) or tick() > by
+                if won(now) then made = true break end
+                -- Hộp xác nhận
+                for _, o in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+                    if o:IsA("TextButton") and S.Shown(o) then
+                        local t, path = S.Text(o), string.lower(o:GetFullName())
+                        if (t == "yes" or t == "confirm") and (path:find("crew", 1, true) or path:find("confirm", 1, true)) then
+                            S.Press(o, 1)
+                            task.wait(2.5)
+                            break
+                        end
+                    end
+                end
+                now = S.CrewGui()
+                if won(now) then made = true break end
+                S.crewNameBad = true -- tên bị trùng / bị chặn: lần sau tự đặt tên khác
+                if now.box and now.create then ui = now end
+            end
+        end)
+        if conn then conn:Disconnect() end
+        if menu then pcall(press, "close") end
+        S.Cover(true)
+        if not ok then S.Log("Loi tao crew: " .. tostring(err)) end
+        local after = BoatLearn.Money()
+        if money and after and after < money then S.Log(string.format("Tao crew ton %d Beli", money - after)) end
+        if made or said then return S.CrewDone("vua tao") end
+        pcall(S.DumpCrew)
+        S.Log("Chua tao duoc crew")
+        return false
+    end
 
     -- ---------- ĐỔI PHE ĐỂ TẠO CREW ----------
     -- Hải Quân không tạo được crew: đổi sang Hải Tặc, tạo crew, đổi về lại Hải Quân rồi mới craft thuyền.
     -- Trước khi đổi phe thì ghi dấu ra file: lỡ phải vào lại game giữa chừng, script biết là đang tạo dở chứ không về Hải Quân ngay
     local CREW_FILE = "kaitun_tao_crew_" .. tostring(LocalPlayer.UserId) .. ".txt"
+    function S.CrewMark(on)
+        getgenv().__KaitunCrewRun = on == true or nil
+        pcall(function() writefile(CREW_FILE, on and tostring(os.time()) or "") end)
+        local cfg = getgenv().Config
+        if not on and getgenv().DojoKeepTeam ~= true and type(cfg) == "table" then cfg.TEAM = "Marines" end
+    end
+
+    function S.Side() return LocalPlayer.Team and LocalPlayer.Team.Name or nil end
+
+    -- Đổi phe rồi chờ nhân vật sinh lại. Vừa đánh nhau xong thì game chưa cho đổi: thử lại vài lần
+    function S.SetSide(name)
+        if S.Side() == name then return true end
+        local label = name == "Pirates" and "🏴‍☠️ Đổi sang Hải Tặc để tạo crew..." or "⚓ Tạo crew xong -> đổi về Hải Quân..."
+        for try = 1, 5 do
+            SetDojoStatus(label .. (try > 1 and " (lần " .. try .. ")" or ""))
+            K4CancelMoveTween()
+            -- Đổi phe là nhân vật sinh lại: chờ server trả lời, cất trái rồng đang cầm vào kho đã
+            if CombatState.MayDie() then
+                local commf = CommF()
+                if commf then pcall(function() task.ask(commf, "SetTeam", name) end) end
+            end
+            local by = tick() + 5
+            while S.Side() ~= name and tick() < by do task.wait(0.2) end
+            if S.Side() == name then break end
+            S.Log("Doi sang phe " .. name .. " chua duoc (lan " .. try .. "), dang o phe " .. tostring(S.Side()))
+            task.wait(5)
+        end
+        if S.Side() ~= name then return false end
+        S.Log("Da doi sang phe " .. name)
+        activeSailBoat = nil
+        task.wait(1.5)
+        WaitCharacterReady(25)
+        task.wait(1)
+        return true
+    end
+
+    function S.CanCrew()
+        return getgenv().DojoMakeCrew ~= false and (S.crewTries or 0) < 3 and tick() >= (S.crewAfter or 0)
+    end
+
+    -- Game có lúc không hiện phần crew khi vừa đổi từ Hải Quân sang: vào lại đúng server này (30 phút tối đa một lần), dấu trong file giữ phe Hải Tặc
+    function S.CrewRejoin()
+        if os.time() - (tonumber(S.st.crewRejoin) or 0) < 1800 then return end
+        local lean, hop = CombatState.Lean, getgenv().DojoHopState
+        if not (getgenv().__KaitunQueued == true or (lean and lean.Returns())) then
+            S.Log("Khong chac script tu chay lai sau khi vao lai game -> khong vao lai de tao crew")
+            return
+        end
+        S.st.crewRejoin = os.time()
+        S.Save()
+        S.CrewMark(true)
+        SetDojoStatus("🔁 Chưa thấy phần tạo crew -> vào lại server này với phe Hải Tặc...")
+        S.Log("Vao lai server de hien phan tao crew")
+        pcall(CombatState.KeepDragon)
+        task.wait(1.5)
+        if type(hop) == "table" and type(hop.Send) == "function" then
+            hop.busyAt = tick()
+            for _ = 1, 2 do pcall(hop.Send, "roblox", game.JobId) task.wait(6) end
+            hop.busyAt = nil
+        else
+            pcall(function() game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
+            task.wait(25)
+        end
+        S.Log("Khong vao lai duoc server")
+    end
+
+    -- Có crew để craft Galleon: chưa có thì sang Hải Tặc tạo, xong (hay hỏng) cũng về lại Hải Quân. Trả về true nếu đã có crew
+    function S.GetCrew()
+        if S.st.crew and not getgenv().__KaitunCrewRun then return true end
+        SetDojoProgress("Tạo crew để craft Galleon", 0, 1)
+        local made = S.st.crew == true or (not S.crewDenied and S.InCrew() == true and S.CrewDone("du lieu"))
+        if not made then
+            S.crewTries = (S.crewTries or 0) + 1
+            S.CrewMark(true)
+            local ok, err = pcall(function()
+                if not S.SetSide("Pirates") then return end
+                for _ = 1, 2 do
+                    made = S.MakeCrew() == true
+                    if made then break end
+                    task.wait(3)
+                end
+                if not made then S.CrewRejoin() end -- đi được là hết đoạn này, script chạy lại từ đầu ở phe Hải Tặc
+            end)
+            if not ok then S.Log("Loi tao crew: " .. tostring(err)) end
+        end
+        S.CrewMark(false)
+        if getgenv().DojoKeepTeam ~= true and S.Side() == "Pirates" then
+            if not S.SetSide("Marines") then S.Log("Chua doi ve duoc Hai Quan, lat thu lai") end
+            if made then S.InCrew() end -- ghi vào nhật ký xem về Hải Quân rồi game còn ghi crew không
+        end
+        if not made then
+            S.crewAfter = tick() + 1800
+            S.Log("Chua tao duoc crew -> chuyen nay di Guardian, 30 phut nua thu lai")
+        end
+        return made
+    end
+
+    function S.CrewDone(why)
+        S.st.crew, S.noCrew = true, nil
+        S.Save()
+        S.Log("DA CO CREW (" .. why .. ")")
+        SetDojoStatus("✅ Đã có Crew")
+        return true
+    end
 
 
 
 
 
 
-
-
-
-
-
-
+    -- Chạy trước đai đen và trước khi đi đảo tiền sử. Không học được thì bỏ qua, không chặn nhiệm vụ chính.
+    -- trip = true: sắp ra khơi tìm đảo núi lửa, lo luôn crew + Valor + ván để craft Galleon
+    function S.Run(trip)
+        if getgenv().AutoShipwright ~= true or S.running or (S.skip and not trip) then return end
+        S.running, S.later = true, nil
+        local from = tick()
+        local ok, err = pcall(function()
+            if not S.skip then
+                S.DumpRemotes()
+                S.DumpControllers()
+                local st = S.HuntState()
+                if st.need > 0 and S.Frags() < st.need then
+                    S.Log(string.format("Tiep tuc tim server co mat Tyrant (da doi %d lan, fragment %d/%d)", st.hops, S.Frags(), st.need))
+                    S.Tyrant(st.need)
+                end
+                S.Detect()
+                S.SyncTiers()
+            end
+            while true do
+                local job = S.Todo(trip)
+                if not job then break end
+                if job ~= "nghe" then
+                    SetDojoProgress("Chuẩn bị thuyền Galleon (crew, 300 Valor, 15 ván)", (S.st.crew and 1 or 0) + (S.ShortValor() and 0 or 1) + (S.Planks(false) >= S.GAL.planks and 1 or 0), 3)
+                    S.Supply(job)
+                elseif S.fails >= 3 then
+                    S.skip, S.skipAt = true, tick()
+                else
+                    -- Học nghề -> 99 ván -> nâng 2 kỹ năng lên III
+                    SetDojoProgress("Nghề sửa thuyền (học, 99 ván, kỹ năng III)", (S.st.owned and 1 or 0) + (S.st.full and 1 or 0)
+                        + math.min(tonumber(S.st.ps) or 0, 3) + math.min(tonumber(S.st.bp) or 0, 3), 8)
+                    if not S.st.owned then S.Learn()
+                    elseif S.NeedFill() then S.FirstFill()
+                    else S.Upgrade() end
+                end
+                task.wait(0.3)
+            end
+        end)
+        S.running, S.grinding, S.needXp, CombatState.ValorHunt, CombatState.OnlySharks = false, false, nil, nil, nil
+        SailPath.Cap(nil)
+        if not ok then
+            S.Log("Loi: " .. tostring(err))
+            if trip then S.tripOff = tick() + 600 else S.skip, S.skipAt = true, tick() end
+        end
+        -- Vừa vào đã ra ngay mấy lần liền mà vẫn báo còn việc: nghỉ 10 phút, khỏi quay vòng mãi không ra khơi
+        S.quick = trip and tick() - from < 3 and (S.quick or 0) + 1 or 0
+        if S.quick >= 4 then S.tripOff, S.quick = tick() + 600, 0 end
+        if S.skip then
+            S.Log("Chua xong nghe sua thuyen -> di san Leviathan truoc")
+            SetDojoStatus("⚠️ Chưa xong nghề sửa thuyền -> đi săn Leviathan trước, lát thử lại")
+            if not trip then task.wait(1.5) end
+        elseif S.later then
+            SetDojoStatus(S.CalledOut() and "🌋 Nhóm gọi ra đảo -> đi đảo trước, xong quay lại làm tiếp phần sửa thuyền" or "⚔️ Thiếu Valor / cấp nghề -> vừa tìm đảo tiền sử vừa cày")
+        elseif ok and not trip then
+            SetDojoStatus("✅ Xong nghề sửa thuyền -> đi săn Leviathan")
+        end
+    end
 end)()
 
 -- ============================================================================
@@ -27087,7 +27572,7 @@ end)()
         return type(ty) == "table" and ty.task == "levi" and type(ty.lv) == "table" and ty.lv or nil
     end
     function V.Fill(ty)
-        local lv = { st = V.stage, spy = V.spy, near = V.near, d = V.dist, hp = V.hp, done = V.st.done == 1 or nil, quit = V.lamp and V.lamp.quit or nil }
+        local lv = { st = V.stage, spy = V.spy, near = V.near, d = V.dist, hp = V.hp, done = V.st.done == 1 or nil, poor = V.Poor() ~= nil or nil, quit = V.lamp and V.lamp.quit or nil }
         if V.cap then
             local _, seat = V.MyBoat()
             lv.cap, lv.gun, lv.go, lv.hunt, lv.bad, lv.cold, lv.call = true, V.gun, V.going, V.hunt, V.bad, V.cold or nil, {}
@@ -27150,7 +27635,7 @@ end)()
                 local lv = V.Of(rec) or {}
                 local r = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
                 local close = r ~= nil and helm ~= nil and flat(r.Position, helm.Position) < 170 and r.Position.Y < 260
-                out[#out + 1] = { id = id, name = p.Name, near = close or (lv.near == true and now - rec.t < 8), hp = tonumber(lv.hp) or 100, spy = tonumber(lv.spy) }
+                out[#out + 1] = { id = id, name = p.Name, near = close or (lv.near == true and now - rec.t < 8), hp = tonumber(lv.hp) or 100, spy = tonumber(lv.spy), poor = lv.poor == true }
             end
         end
         table.sort(out, function(a, b) return a.id < b.id end)
@@ -28026,6 +28511,10 @@ end)()
                 task.wait(0.5)
             else
                 misses = 0
+                if V.Mend(boat, seat, o.stop) then
+                    bestAt, lastAt, by = tick(), tick(), math.max(by, tick() + 60)
+                    continue
+                end
                 V.Keep(boat, seat)
                 local d = flat(seat.Position, to)
                 if d <= o.near then return "toi" end
@@ -28137,6 +28626,8 @@ end)()
 
     -- ---------- THUYỀN TRƯỞNG: GOM NGƯỜI, RA KHƠI ----------
     function V.AnyWeapon()
+        local fist = CombatState.SeaTool()
+        if fist then return fist end
         local char, hum = LocalPlayer.Character, Humanoid()
         local melee, gun, sword = CombatState.Arsenal(false)
         local tool = sword or melee or gun
@@ -28233,6 +28724,23 @@ end)()
                 return
             end
             V.waitFrom = nil
+            -- Chưa nghe đủ các acc báo mức spy: chờ vài giây cho biết đội có đủ fragment không rồi mới mua thuyền
+            local heard = V.spy ~= nil and V.spy >= 5
+            local silent = 0
+            for _, c in ipairs(list) do
+                if c.spy == 5 then heard = true end
+                if c.spy == nil then silent = silent + 1 end
+            end
+            heard = heard or silent == 0
+            V.askFrom = V.askFrom or tick()
+            if not heard and tick() - V.askFrom < 25 and cfg.LeviWaitSpy ~= false then
+                V.ToDock()
+                V.Say("hỏi mức spy của thuyền viên")
+                task.wait(0.5)
+                return
+            end
+            V.spyHeard, V.askFrom = true, nil
+            if tick() >= (V.fragOff or 0) and V.WaitSpy() then return end -- vòng sau đi cày fragment
             if not V.BuyBoat(function() return V.World() ~= nil end) then return end
         end
         local ok, n, list = V.CanSail()
@@ -28242,7 +28750,7 @@ end)()
             return V.Cruise()
         end
         local boat, seat = V.TakeHelm(function() return V.World() ~= nil end)
-        if boat and V.Fish(boat, seat, function() return V.World() ~= nil end) then return end
+        if boat and (V.Fish(boat, seat, function() return V.World() ~= nil end) or V.Mend(boat, seat, function() return V.World() ~= nil end)) then return end
         V.Say(string.format("chờ người lên thuyền %d/%d (tối đa %d) | spy đủ: %d acc", n, math.max(math.min(cfg.LeviNeed, #list + 1), math.min(cfg.LeviNeed, 5)), cfg.LeviNeed, V.SpyDone(list)))
         task.wait(0.5)
     end
@@ -28271,7 +28779,7 @@ end)()
                 V.waitUp, V.lagFrom, V.goOnTill = nil, nil, tick() + 90
             else
                 if BoatDrive.conn then BoatDrive.Stop() end
-                if not V.Fish(boat, helm, function() return V.World() ~= nil end) then
+                if not V.Fish(boat, helm, function() return V.World() ~= nil end) and not V.Mend(boat, helm, function() return V.World() ~= nil end) then
                     V.Say(string.format("dừng chờ thuyền viên đuổi kịp: %d/%d người trên thuyền", n, #list + 1))
                     task.wait(0.5)
                 end
@@ -28339,7 +28847,7 @@ end)()
             local boat, seat = V.TakeHelm(gone)
             if boat then
                 if BoatDrive.conn then BoatDrive.Stop() end
-                if BoatDrive.Fight(boat, seat, gone) then return end
+                if BoatDrive.Fight(boat, seat, gone) or V.Mend(boat, seat, gone) then return end
             end
             V.Say(string.format("🧊 đã tới đảo băng, chờ đủ người mới gọi Leviathan: %d/%d%s", n, math.max(math.min(cfg.LeviNeed, #list + 1), math.min(cfg.LeviNeed, 5)), #list + 1 > n and string.format(" (%d acc đang bay tới)", #list + 1 - n) or ""))
             task.wait(0.5)
@@ -28437,7 +28945,8 @@ end)()
         if not hum or hum.Health <= 0 then return end
         if not back then
             if V.Alive() then
-                V.TakeHelm(function() return V.Heart() ~= nil end)
+                local boat, seat = V.TakeHelm(function() return V.Heart() ~= nil end)
+                if boat then V.Mend(boat, seat, function() return V.Heart() ~= nil end, true) end
                 V.helmAt = tick() -- lên không được cũng thôi, đánh tiếp
                 task.wait(1)
                 return
@@ -28579,6 +29088,7 @@ end)()
             V.path = V.Route(seat.Position)
             V.Log(string.format("Da moc duoc tim sau %d giay -> keo ve Hydra, tu (%d, %d) qua %d diem", V.hookFrom and tick() - V.hookFrom or 0, seat.Position.X, seat.Position.Z, #V.path))
         end
+        if V.Mend(boat, seat, lost, true) then return end
         V.Keep(boat, seat)
         local left = flat(seat.Position, V.path[1] or V.FALL)
         for i = 2, #V.path do left = left + flat(V.path[i - 1], V.path[i]) end
@@ -28637,7 +29147,7 @@ end)()
         if BoatDrive.conn then BoatDrive.Stop() end
         activeSailBoat = nil
         if V.boat then BlacklistedBoats[V.boat] = true end -- bỏ thuyền cũ ở lại đây, về Tiki mua chiếc mới
-        for _, k in ipairs({ "going", "ran", "out", "docked", "hookFrom", "linedAt", "path", "gunOff", "around", "iceFrom", "fightFrom", "waitFrom", "total", "boat", "fall", "noGun", "frozenBy", "talkAt", "fullAt", "hunt", "goneAt", "lookFrom", "settled", "tightAt", "waitUp", "lagFrom", "goOnTill" }) do V[k] = nil end
+        for _, k in ipairs({ "going", "ran", "out", "docked", "hookFrom", "linedAt", "path", "gunOff", "around", "iceFrom", "fightFrom", "waitFrom", "total", "boat", "fall", "noGun", "frozenBy", "talkAt", "fullAt", "hunt", "goneAt", "lookFrom", "settled", "tightAt", "waitUp", "lagFrom", "goOnTill", "spyHeard", "askFrom" }) do V[k] = nil end
         V.shots = 0
         if ok then V.crew, V.n, V.coldSkip = {}, 0, tick() + 900 end
         local root = HumanoidRootPart()
@@ -28654,6 +29164,85 @@ end)()
             if id ~= Meet.me and lv and lv.cap and rec.job == Meet.job and Meet.Now() - rec.t <= 40 and type(lv.call) == "table" and #lv.call > 0 then return true end
         end
         return false
+    end
+    -- Còn việc phải làm trước khi ra khơi không: học nghề, 99 ván, 2 kỹ năng. Đang có thuyền hoặc đang săn dở thì để sau
+    function V.NeedPrep()
+        if not V.fix or V.out or V.ran or V.going or V.World() ~= nil or V.MyBoat() then return false end
+        if S.skip then
+            -- Lần trước học / nâng hỏng: đi săn đã, 20 phút sau thử lại, tối đa 3 lần
+            S.skipAt = S.skipAt or tick()
+            if tick() - S.skipAt > 1200 and (S.skips or 0) < 3 then
+                S.skip, S.skipAt, S.fails, S.noValor, S.learnRounds, S.skips = nil, nil, 0, 0, 0, (S.skips or 0) + 1
+            end
+        end
+        S.later = nil
+        if S.Todo() ~= nil then return true end
+        if S.st.owned ~= true or tick() < math.max(S.plankAfter or 0, V.woodAt or 0) then return false end
+        V.woodAt = tick() + 20
+        return S.Planks(false) < env.DojoPlankMin and S.Planks(true) < env.DojoPlankMin
+    end
+    function V.Prep()
+        V.stage = "nghe"
+        if cfg.LeviGather ~= true then V.settled = true end -- nhận thuyền viên ngay, để họ biết mình đang bận mà tranh thủ cày fragment
+        V.Free()
+        V.Let()
+        env.DojoBoatName = "Guardian" -- đi săn cá, cày Valor thì dùng thuyền thường, Beast Hunter để dành cho Leviathan
+        local job = S.Todo()
+        V.Log(job and "Lo nghe sua thuyen truoc khi ra khoi" or string.format("Con %d van -> pha cay cho day 99", S.Planks(false)))
+        local ok, err = pcall(function()
+            if job then S.Run() end
+            if not S.skip and S.st.owned and S.Planks(true) < env.DojoPlankMin then S.GoPlanks() end
+        end)
+        if not ok then
+            V.Log("Loi khi lo nghe sua thuyen: " .. tostring(err))
+            S.skip, S.skipAt = true, tick()
+        end
+        Farming, CurrentTargetFilter, activeSailBoat = false, nil, nil
+        K4CancelMoveTween()
+        V.stage, V.waitFrom = "gom", nil
+        SetDojoProgress("Thuyền trưởng săn Leviathan", 0, 1)
+        task.wait(0.5)
+    end
+    -- Cả đội chưa ai mua đủ spy mà ai cũng thiếu fragment: ra khơi cũng không tìm thấy, ở lại Tiki cày Tyrant đã. Tắt: LeviWaitSpy = false
+    function V.WaitSpy()
+        if cfg.LeviWaitSpy == false or env.DojoAutoSpy == false or V.out or V.ran or V.going or V.spy == 5 or V.World() ~= nil or V.MyBoat() then return false end
+        if not V.spyHeard then return false end
+        local poor = 0
+        for _, c in ipairs(V.CrewHere()) do
+            if c.spy == 5 or c.spy == -1 or (c.spy and not c.poor) then return false end
+            if c.poor then poor = poor + 1 end
+        end
+        return poor > 0
+    end
+    function V.HelpFrags()
+        V.Log("Chua acc nao du fragment mua spy -> ca doi farm quai Tiki goi Tyrant")
+        V.stage = "cho spy"
+        V.Let()
+        S.callOff = function() return not V.WaitSpy() end
+        local ok, err = pcall(S.Tyrant, 999999)
+        S.callOff = nil
+        Farming, CurrentTargetFilter = false, nil
+        K4CancelMoveTween()
+        V.stage, V.waitFrom, V.spyHeard = "gom", nil, nil
+        if not ok then
+            V.Log("Loi farm Tyrant: " .. tostring(err))
+            V.fragOff = tick() + 60
+        end
+    end
+    -- Thuyền còn dưới 50% máu thì dừng lại gõ búa sửa. Trả về true nếu vừa rời lái
+    function V.Mend(boat, seat, stop, calm)
+        if not V.fix or not S.st.owned or tick() < (V.mendAt or 0) then return false end
+        V.mendAt = tick() + 1
+        if calm and S.Threat(seat.Position) then return false end -- đang kéo tim mà có địch bám: chạy tiếp, đừng dừng lại đánh
+        local ok, did = pcall(S.OnBoat, boat, seat, stop)
+        CombatState.FixRun, BoatDrive.lostBoat = nil, nil
+        if not ok then
+            V.Log("Loi sua thuyen: " .. tostring(did))
+            V.mendAt = tick() + 30
+            return false
+        end
+        if did and V.fall then V.fall.at = tick() end
+        return did == true
     end
     function V.CapStep()
         local _, _, root = WaitCharacterReady(20)
@@ -28687,19 +29276,26 @@ end)()
     end
     function V.RunCaptain()
         V.cap, V.capName, V.capId = true, LocalPlayer.Name, Meet.me
-        env.DojoUseGalleon, env.DojoUpgradeSkills, env.DojoPlankMin, env.DojoAutoSaber = false, false, 0, false
-        env.AutoTradeBones = false
-        V.Log("Acc thuyen truong: chi san Leviathan")
+        -- Học Shipwright, đủ 99 ván, nâng 2 kỹ năng lên III rồi mới đi săn. Tắt: LeviShip = false trong DojoTeam
+        V.fix = cfg.LeviShip ~= false
+        env.DojoUseGalleon, env.DojoAutoSaber, env.AutoTradeBones, env.DojoTyrantHop = false, false, false, false
+        env.AutoShipwright, env.DojoUpgradeSkills, env.DojoRepairBoat = V.fix, V.fix, V.fix
+        env.DojoRepairAt = tonumber(cfg.LeviRepairAt) or 0.5   -- thuyền còn từ mức này trở xuống thì sửa
+        env.DojoPlankMin = tonumber(cfg.LeviPlankMin) or 40    -- trước mỗi chuyến còn ít hơn số này thì phá cây cho đầy 99
+        CombatState.SeaMelee = true
+        V.Log("Acc thuyen truong: san Leviathan" .. (V.fix and ", tu lo nghe sua thuyen" or ""))
+        SetDojoProgress("Thuyền trưởng săn Leviathan", 0, 1)
         V.Say("acc thuyền trưởng, đang chuẩn bị")
         WaitCharacterReady(40)
         pcall(LoadAttack)
         if not HasDragonTalon() then CombatState.Main = V.AnyWeapon end
-        -- Có sẵn nghề Shipwright và còn ván thì dọc đường vẫn tự sửa thuyền
-        pcall(function() if S.Card() and S.Job() == "shipwright" then S.st.owned = true end end)
+        pcall(WaitInventoryReady, 20)
         Meet.Want("levi")
         Meet.early = nil
         V.Hear()
         while V.On() do
+            if V.NeedPrep() then V.Prep() end
+            if tick() >= (V.fragOff or 0) and V.WaitSpy() then V.HelpFrags() end
             local ok, err = pcall(CombatState.AtSea, V.CapStep)
             if not ok then
                 V.Log("Loi: " .. tostring(err))
@@ -28806,7 +29402,7 @@ end)()
             else
                 V.ToDock()
             end
-            V.Say("chờ thuyền trưởng " .. who .. " mua thuyền")
+            V.Say(lv.st == "nghe" and "chờ thuyền trưởng " .. who .. " lo nghề sửa thuyền và ván gỗ" or lv.st == "cho spy" and "chờ có acc đủ fragment mua spy" or "chờ thuyền trưởng " .. who .. " mua thuyền")
             task.wait(0.5)
             return
         end
@@ -28906,6 +29502,34 @@ end)()
         V.ToDock()
         task.wait(1)
     end
+    -- Thiếu fragment mua spy: tranh thủ lúc thuyền trưởng còn học nghề / cày ván thì farm quái Tiki gọi Tyrant, thuyền trưởng xong là ngừng
+    function V.Poor()
+        if V.cap or env.DojoAutoSpy == false or not V.spy or V.spy >= 5 then return nil end
+        local need = (5 - math.max(V.spy, 0)) * V.SPY
+        return S.Frags() < need and need or nil
+    end
+    function V.FragGoal()
+        local cap = V.capRec
+        local lv = cap and cap.job == Meet.job and V.Of(cap)
+        if not lv or (lv.st ~= "nghe" and lv.st ~= "cho spy") or V.World() ~= nil then return nil end
+        return V.Poor()
+    end
+    function V.EarnFrags(need)
+        V.Log(string.format("Thieu fragment mua spy (%d/%d) -> farm quai Tiki goi Tyrant trong luc cho", S.Frags(), need))
+        V.stage = "cho thuyen"
+        V.Let()
+        S.callOff = function() return V.FragGoal() == nil end
+        local ok, err = pcall(S.Tyrant, need)
+        S.callOff = nil
+        Farming, CurrentTargetFilter = false, nil
+        K4CancelMoveTween()
+        V.spyAt = 0
+        SetDojoProgress("Săn Leviathan mở cổng Draco", 0, 3)
+        if not ok then
+            V.Log("Loi farm Tyrant: " .. tostring(err))
+            V.fragOff = tick() + 120
+        end
+    end
     function V.CrewStep()
         local _, _, root = WaitCharacterReady(20)
         if not root then return end
@@ -28935,7 +29559,7 @@ end)()
         end
         V.Log("Acc thuyen vien: di theo thuyen truong")
         env.DojoUseGalleon, env.DojoUpgradeSkills, env.DojoPlankMin, env.DojoAutoSaber = false, false, 0, false
-        env.AutoTradeBones = false
+        env.AutoTradeBones, env.DojoTyrantHop = false, false
         V.Say("acc thuyền viên, đang chuẩn bị")
         if not HasDragonTalon() then CombatState.Main = V.AnyWeapon end
         if (V.st.miss or 0) >= 2 then V.st.miss = 1 end -- chạy lại script: cho thêm một chuyến nữa
@@ -28960,6 +29584,8 @@ end)()
                 task.wait(5)
                 continue
             end
+            local need = tick() >= (V.fragOff or 0) and V.FragGoal()
+            if need then V.EarnFrags(need) end
             local ok, err = pcall(CombatState.AtSea, V.CrewStep)
             if not ok then
                 V.Log("Loi: " .. tostring(err))
