@@ -1,246 +1,292 @@
-repeat task.wait() until game:IsLoaded() and game.Players.LocalPlayer
+if not game:IsLoaded() then game.Loaded:Wait() end
 
-if getgenv().DontHopSameServer == nil then getgenv().DontHopSameServer = true end
-if getgenv().CacheSeconds == nil then getgenv().CacheSeconds = 60 end
-if getgenv().HopMaxPlayers == nil then getgenv().HopMaxPlayers = 5 end
-
-if getgenv().AutoHopNearPlayers == nil then getgenv().AutoHopNearPlayers = true end
-if getgenv().NearDistance == nil then getgenv().NearDistance = 150 end
-if getgenv().NearCheckEvery == nil then getgenv().NearCheckEvery = 1 end
-if getgenv().AutoHopCooldown == nil then getgenv().AutoHopCooldown = 10 end
-
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local CoreGui = game:GetService("CoreGui")
-
-local LP = Players.LocalPlayer
-
-local ServerBrowser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
-if not ServerBrowser then
-    warn("[ServerHop] Không có __ServerBrowser")
+--// CONFIG (đặt getgenv() trước khi chạy script để ghi đè)
+local env = getgenv()
+local DEFAULTS = {
+    DontHopSameServer = true,
+    CacheSeconds      = 60,
+    HopMaxPlayers     = 5,    -- chỉ vào server có số người <= giá trị này
+    MaxPages          = 10,   -- số trang server tối đa đọc mỗi lần tìm
+    AutoHopNearPlayers = true,
+    NearDistance      = 150,
+    NearCheckEvery    = 1,
+    AutoHopCooldown   = 10,
+}
+for key, value in pairs(DEFAULTS) do
+    if env[key] == nil then env[key] = value end
 end
 
-local LastServersDataPulled, CachedServers
+-- Chạy lại script: dọn GUI, vòng lặp và connection của bản cũ
+if env.ServerHopCleanup then pcall(env.ServerHopCleanup) end
 
-function IfTableHaveIndex(j)
-    if type(j) ~= "table" then return false end
-    for _ in j do
-        return true
+--// SERVICES
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+
+local LP = Players.LocalPlayer
+while not LP do
+    task.wait()
+    LP = Players.LocalPlayer
+end
+
+local ENOUGH_SERVERS = 10 -- đủ số server phù hợp thì ngừng đọc trang
+local LOCK_TIMEOUT = 30   -- giây; tự mở khoá nếu remote không trả lời
+
+--// STATE
+local running = true
+local connections = {}
+local hopLock, hopLockAt = nil, 0
+local cachedServers, cachedAt = nil, 0
+local tried = {} -- server đã thử, tránh chọn lại
+
+--// GUI
+local function create(class, props, parent)
+    local obj = Instance.new(class)
+    for key, value in pairs(props) do obj[key] = value end
+    obj.Parent = parent
+    return obj
+end
+
+local function corner(parent, radius)
+    create("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local WHITE = Color3.new(1, 1, 1)
+
+local gui = create("ScreenGui", { Name = "ServerHop", ResetOnSpawn = false })
+
+local main = create("Frame", {
+    Size = UDim2.new(0, 190, 0, 140),
+    Position = UDim2.new(0, 20, 0.5, -70),
+    BackgroundColor3 = Color3.fromRGB(25, 25, 25),
+    Active = true,
+}, gui)
+corner(main, 10)
+
+create("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 25),
+    Position = UDim2.new(0, 10, 0, 5),
+    BackgroundTransparency = 1,
+    Text = "Server Hop",
+    TextColor3 = WHITE,
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, main)
+
+local closeBtn = create("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20),
+    Position = UDim2.new(1, -28, 0, 7),
+    Text = "X",
+    BackgroundColor3 = Color3.fromRGB(50, 50, 50),
+    TextColor3 = WHITE,
+}, main)
+corner(closeBtn, 6)
+
+local status = create("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 25),
+    Position = UDim2.new(0, 10, 0, 32),
+    BackgroundTransparency = 1,
+    Text = "Ready",
+    TextColor3 = Color3.fromRGB(200, 200, 200),
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, main)
+
+local maxBox = create("TextBox", {
+    Size = UDim2.new(1, -20, 0, 25),
+    Position = UDim2.new(0, 10, 0, 62),
+    PlaceholderText = "Max Players",
+    Text = tostring(env.HopMaxPlayers),
+    ClearTextOnFocus = false,
+    BackgroundColor3 = Color3.fromRGB(40, 40, 40),
+    TextColor3 = WHITE,
+}, main)
+corner(maxBox, 6)
+
+local hopBtn = create("TextButton", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.new(0, 10, 0, 98),
+    Text = "HOP",
+    BackgroundColor3 = Color3.fromRGB(60, 120, 255),
+    TextColor3 = WHITE,
+}, main)
+corner(hopBtn, 6)
+
+local function setStatus(text)
+    status.Text = tostring(text)
+end
+
+--// SERVER LIST
+local function findCandidates(servers, maxPlayers)
+    local list = {}
+    for jobId, info in pairs(servers) do
+        local count = type(info) == "table" and tonumber(info.Count)
+        if count
+            and count <= maxPlayers
+            and not tried[jobId]
+            and not (env.DontHopSameServer and jobId == game.JobId)
+        then
+            table.insert(list, jobId)
+        end
+    end
+    return list
+end
+
+local function getCandidates(browser, maxPlayers)
+    if cachedServers and os.clock() - cachedAt < env.CacheSeconds then
+        local list = findCandidates(cachedServers, maxPlayers)
+        if #list > 0 then return list end
+    end
+
+    -- Hết cache, hoặc cache không còn server phù hợp: tải lại
+    local servers, list, emptyInRow = {}, {}, 0
+    tried = {}
+
+    for page = 1, env.MaxPages do
+        local ok, data = pcall(browser.InvokeServer, browser, page)
+        if ok and type(data) == "table" and next(data) ~= nil then
+            emptyInRow = 0
+            for jobId, info in pairs(data) do servers[jobId] = info end
+            list = findCandidates(servers, maxPlayers)
+            if #list >= ENOUGH_SERVERS then break end
+        else
+            emptyInRow = emptyInRow + 1
+            if emptyInRow >= 3 then break end
+        end
+        task.wait(0.1)
+    end
+
+    if next(servers) == nil then error("No server data", 0) end
+    cachedServers, cachedAt = servers, os.clock()
+    return list
+end
+
+--// HOP
+local function hopServer(reason)
+    if hopLock and os.clock() - hopLockAt < LOCK_TIMEOUT then return end
+    local lock = {}
+    hopLock, hopLockAt = lock, os.clock()
+
+    local ok, err = pcall(function()
+        local maxPlayers = tonumber(maxBox.Text) or env.HopMaxPlayers
+        setStatus(reason .. ": searching...")
+
+        local browser = ReplicatedStorage:WaitForChild("__ServerBrowser", 10)
+        if not browser then error("No __ServerBrowser", 0) end
+
+        local list = getCandidates(browser, maxPlayers)
+        if #list == 0 then error("No server <= " .. maxPlayers .. " players", 0) end
+        if not running or hopLock ~= lock then return end
+
+        local jobId = list[math.random(#list)]
+        tried[jobId] = true
+        setStatus("Teleporting...")
+        browser:InvokeServer("teleport", jobId)
+    end)
+
+    if hopLock == lock then hopLock = nil end
+    if not ok then
+        warn("[ServerHop] " .. tostring(err))
+        setStatus(err)
+    end
+end
+
+--// NEAR PLAYER CHECK
+local function getRoot(player)
+    local character = player.Character
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function isPlayerNear()
+    local myRoot = getRoot(LP)
+    if not myRoot then return false end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LP then
+            local root = getRoot(player)
+            if root and (root.Position - myRoot.Position).Magnitude <= env.NearDistance then
+                return true
+            end
+        end
     end
     return false
 end
 
-function GetServers()
-    if LastServersDataPulled and CachedServers then
-        if os.time() - LastServersDataPulled < (getgenv().CacheSeconds or 60) then
-            return CachedServers
-        end
-    end
-
-    local Browser = ReplicatedStorage:WaitForChild("__ServerBrowser")
-
-    for i = 1, 100 do
-        local ok, data = pcall(function()
-            return Browser:InvokeServer(i)
-        end)
-
-        if ok and IfTableHaveIndex(data) then
-            LastServersDataPulled = os.time()
-            CachedServers = data
-            return data
-        end
-    end
-
-    return nil
+--// EVENTS
+local function connect(signal, callback)
+    table.insert(connections, signal:Connect(callback))
 end
 
-function HopServer(reason, max)
-    max = tonumber(max) or 11
-
-    local success, err = pcall(function()
-        local Servers = GetServers()
-        if not Servers then error("No server data") end
-
-        local ArrayServers = {}
-        for jobId, v in Servers do
-            table.insert(ArrayServers, {
-                JobId = jobId,
-                Players = tonumber(v.Count) or 0,
-                Region = v.Region
-            })
-        end
-
-        if #ArrayServers == 0 then error("No servers") end
-
-        local chosen
-        for _ = 1, 100 do
-            local pick = ArrayServers[math.random(1, #ArrayServers)]
-            if pick then
-                if (not getgenv().DontHopSameServer or pick.JobId ~= game.JobId) then
-                    if not max or pick.Players < max then
-                        chosen = pick
-                        break
-                    end
-                end
-            end
-        end
-
-        if not chosen then error("No suitable server") end
-
-        setStatus(("Teleporting (%s) -> %s"):format(reason or "GUI", chosen.JobId))
-
-        ReplicatedStorage:WaitForChild("__ServerBrowser"):InvokeServer(
-            "teleport",
-            chosen.JobId
-        )
-    end)
-
-    if not success then
-        warn(err)
-        return false, tostring(err)
-    end
-
-    return true, "Teleporting..."
-end
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "ServerHop"
-gui.ResetOnSpawn = false
-pcall(function()
-    gui.Parent = (gethui and gethui()) or CoreGui
-end)
-
-local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 100, 0, 50)
-main.Position = UDim2.new(0, 20, 0.5, -80)
-main.BackgroundColor3 = Color3.fromRGB(25,25,25)
-main.Parent = gui
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
-
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -30, 0, 25)
-title.Position = UDim2.new(0, 10, 0, 5)
-title.BackgroundTransparency = 1
-title.Text = "Server Hop"
-title.TextColor3 = Color3.new(1,1,1)
-title.Font = Enum.Font.GothamBold
-title.TextSize = 14
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = main
-
-local close = Instance.new("TextButton")
-close.Size = UDim2.new(0, 20, 0, 20)
-close.Position = UDim2.new(1, -25, 0, 5)
-close.Text = "X"
-close.BackgroundColor3 = Color3.fromRGB(50,50,50)
-close.TextColor3 = Color3.new(1,1,1)
-close.Parent = main
-Instance.new("UICorner", close)
-
-local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, -20, 0, 30)
-status.Position = UDim2.new(0, 10, 0, 30)
-status.BackgroundTransparency = 1
-status.Text = "Ready"
-status.TextColor3 = Color3.fromRGB(200,200,200)
-status.TextSize = 12
-status.TextXAlignment = Enum.TextXAlignment.Left
-status.Parent = main
-
-function setStatus(t)
-    status.Text = tostring(t)
-end
-
-local box = Instance.new("TextBox")
-box.Size = UDim2.new(1, -20, 0, 25)
-box.Position = UDim2.new(0, 10, 0, 65)
-box.PlaceholderText = "Max Players"
-box.Text = tostring(getgenv().HopMaxPlayers or "")
-box.BackgroundColor3 = Color3.fromRGB(40,40,40)
-box.TextColor3 = Color3.new(1,1,1)
-box.Parent = main
-Instance.new("UICorner", box)
-
-local btn = Instance.new("TextButton")
-btn.Size = UDim2.new(1, -20, 0, 30)
-btn.Position = UDim2.new(0, 10, 1, -40)
-btn.Text = "HOP"
-btn.BackgroundColor3 = Color3.fromRGB(60,120,255)
-btn.TextColor3 = Color3.new(1,1,1)
-btn.Parent = main
-Instance.new("UICorner", btn)
-
-do
-    local UIS = game:GetService("UserInputService")
-    local drag, start, pos
-
-    main.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 then
-            drag = true
-            start = i.Position
-            pos = main.Position
-        end
-    end)
-
-    main.InputEnded:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 then
-            drag = false
-        end
-    end)
-
-    UIS.InputChanged:Connect(function(i)
-        if drag and i.UserInputType == Enum.UserInputType.MouseMovement then
-            local d = i.Position - start
-            main.Position = UDim2.new(
-                pos.X.Scale, pos.X.Offset + d.X,
-                pos.Y.Scale, pos.Y.Offset + d.Y
-            )
-        end
-    end)
-end
-
-close.MouseButton1Click:Connect(function()
+local function cleanup()
+    running = false
+    for _, connection in ipairs(connections) do connection:Disconnect() end
+    table.clear(connections)
     gui:Destroy()
-end)
-
-btn.MouseButton1Click:Connect(function()
-    local max = tonumber(box.Text)
-    setStatus("Searching...")
-    local ok, msg = HopServer("GUI", max)
-    setStatus(msg)
-end)
-
-local lastHop = 0
-
-local function getHRP(p)
-    return p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 end
+env.ServerHopCleanup = cleanup
+
+connect(closeBtn.Activated, cleanup)
+connect(hopBtn.Activated, function() hopServer("GUI") end)
+
+connect(TeleportService.TeleportInitFailed, function(player, result)
+    if player == LP then
+        hopLock = nil
+        setStatus("Teleport failed: " .. tostring(result))
+    end
+end)
+
+-- Kéo GUI: chuột và cảm ứng
+local dragInput, dragStart, startPos
+
+connect(main.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch
+    then
+        dragInput, dragStart, startPos = input, input.Position, main.Position
+    end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    if not dragInput then return end
+    if input == dragInput or (
+        dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseMovement
+    ) then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if dragInput and (input == dragInput or input.UserInputType == dragInput.UserInputType) then
+        dragInput = nil
+    end
+end)
+
+--// START
+local parented = pcall(function()
+    gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not parented then gui.Parent = LP:WaitForChild("PlayerGui") end
 
 task.spawn(function()
-    while gui.Parent do
-        task.wait(getgenv().NearCheckEvery)
-
-        if not (getgenv().AutoHopNearPlayers and ServerBrowser) then continue end
-        if os.clock() - lastHop < getgenv().AutoHopCooldown then continue end
-
-        local my = getHRP(LP)
-        if not my then continue end
-
-        for _, p in ipairs(Players:GetPlayers()) do
-            if p ~= LP then
-                local hrp = getHRP(p)
-                if hrp then
-                    local dist = (hrp.Position - my.Position).Magnitude
-                    if dist <= getgenv().NearDistance then
-                        lastHop = os.clock()
-                        setStatus("Player near -> hopping")
-                        HopServer("NearPlayer", tonumber(box.Text))
-                        break
-                    end
-                end
-            end
+    local lastHop = -math.huge
+    while running do
+        task.wait(env.NearCheckEvery)
+        if running
+            and env.AutoHopNearPlayers
+            and os.clock() - lastHop >= env.AutoHopCooldown
+            and isPlayerNear()
+        then
+            lastHop = os.clock()
+            task.spawn(hopServer, "Player near") -- không để remote treo làm chết vòng lặp
         end
     end
 end)
-
-setStatus(ServerBrowser and "Ready" or "No ServerBrowser")
