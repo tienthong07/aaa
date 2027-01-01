@@ -37,6 +37,11 @@ local task = (function()
         end
         local out = real.wait(d)
         while P.pause do real.wait() end
+        -- Nút AUTO đang tắt: luồng chính đứng chờ tại đây (vẫn báo là còn sống), các phần nghe ngóng, báo nhóm, UI chạy bình thường
+        while T.off and T.main and coroutine.running() == T.main and not old() do
+            T.alive(0.5)
+            real.wait(0.1)
+        end
         if old() then coroutine.yield() end
         if P.on then
             local co = coroutine.running()
@@ -61,7 +66,7 @@ local task = (function()
     function T.hook(canPause, f)
         local line = info(2, "l")
         return function(...)
-            if old() or (canPause and P.pause) then return end
+            if old() or (canPause and (P.pause or T.off)) then return end
             if not P.on then return f(...) end
             local from, frame = clock(), P.frame
             f(...)
@@ -4874,10 +4879,9 @@ end
 -- Tự đo cách đánh nào hạ quái nhanh nhất rồi giữ cách đó: có / không dùng chiêu, 240 / 360 lệnh mỗi giây
 CombatState.Tune = {
     arms = {
-        { rate = 240, skill = true }, { rate = 240, skill = false },
-        { rate = 360, skill = true }, { rate = 360, skill = false },
+        { rate = 360, skill = true }, -- luôn đánh nhịp cao nhất kèm chiêu X
     },
-    per = 6, i = 1, nextAt = {}, fails = 0,
+    best = 1, per = 6, i = 1, nextAt = {}, fails = 0,
 }
 function CombatState.Tune.Arm()
     local T = CombatState.Tune
@@ -4906,9 +4910,7 @@ end
 function CombatState.Tune.Stalled()
     local T = CombatState.Tune
     if T.Arm().rate <= 240 then return end
-    for _, a in ipairs(T.arms) do if a.rate > 240 then a.off = true end end
-    T.i, T.best = 1, 1
-    if T.arms[1].sec and T.arms[2].sec and T.arms[2].hp / T.arms[2].sec > T.arms[1].hp / T.arms[1].sec then T.best = 2 end
+    for _, a in ipairs(T.arms) do a.rate = 240 end
     print("[DANH]", "Server dung khi danh 360 lenh/giay -> ve 240")
 end
 
@@ -4918,12 +4920,15 @@ function CombatState.Tune.Cast(mob, hrp, hum, tool)
     local big = CombatState.NoReset == true
     if getgenv().DojoFarmSkill == false or T.casting or not (big or T.Arm().skill) or CombatState.AbortIf or CombatState.NetStalled
         or CombatState.VolcanoBringOverride == true or now < (T.offUntil or 0) then return end
-    if not tool or tool.Name ~= "Dragon Talon" or (not big and hum.Health / math.max(hum.MaxHealth, 1) < 0.3) then return end
+    local fist = tool ~= nil and tool.ToolTip == "Melee"
+    if not fist and (not tool or tool.ToolTip ~= "Sword") then return end
+    local talon = tool.Name == "Dragon Talon"
+    if not big and hum.Health / math.max(hum.MaxHealth, 1) < (talon and 0.3 or 0.2) then return end
     local low = string.lower(mob.Name)
     if low:find("golem", 1, true) or low:find("magma", 1, true) then return end
     local trigger = getgenv().DojoTriggerMobileSkill
     if type(trigger) ~= "function" then return end
-    local key = now >= (T.nextAt.X or 0) and "X" or now >= (T.nextAt.Z or 0) and "Z" or big and now >= (T.nextAt.C or 0) and "C" or nil
+    local key = now >= (T.nextAt.X or 0) and "X" or nil -- chỉ xả chiêu X
     if not key then return end
     T.casting = true
     task.spawn(function()
@@ -4934,7 +4939,7 @@ function CombatState.Tune.Cast(mob, hrp, hum, tool)
             end
         end, hrp.Position)
         fired = ok and fired == true
-        T.nextAt[key] = tick() + (fired and (key == "X" and 10 or key == "C" and 16 or 6) or 2)
+        T.nextAt[key] = tick() + (not fired and 2 or talon and 10 or 7)
         T.fails = fired and 0 or T.fails + 1
         if T.fails >= 4 then T.fails, T.offUntil = 0, tick() + 60 end
         task.wait(0.35)
@@ -4947,6 +4952,7 @@ end
 
 -- Mỗi nhịp đánh = 3 lệnh. Còn được gửi nhịp nào ngay lúc này không (hết thì khỏi quét quái cho tốn máy)
 function CombatState.HitReady()
+    if task.off then return false end -- nút AUTO đang tắt: không đánh
     local now = tick()
     if now < (CombatState.hitHold or 0) then -- đang chờ hàng đợi ở server vơi bớt
         CombatState.hitTokens, CombatState.hitTokenAt = 0, now
@@ -4971,7 +4977,7 @@ end
 function CombatState.SeaRate(n)
     if CombatState.NetStalled then CombatState.seaSlow = true end -- server từng đứng khi đang đánh: từ đó gửi thưa thôi
     CombatState.HitPerSec = tonumber(getgenv().DojoFishRemotePerSec) or tonumber(getgenv().DojoSharkRemotePerSec)
-        or CombatState.seaSlow and 90 or math.clamp(110 + 40 * math.max(n or 1, 1), 150, 240)
+        or CombatState.seaSlow and 240 or 360
 end
 
 -- Terrorshark có cá con theo cùng: đo xem chia bớt đòn cho cá thì Terrorshark có tụt máu chậm đi không, rồi chọn cách tốt hơn
@@ -5014,6 +5020,7 @@ CombatState.Shun = { file = "kaitun_server_dung.txt" }
 
 -- Dòng báo chung, hiện đứng trước dòng trạng thái đang có (nil = bỏ đi)
 function CombatState.Note(text)
+    if text == nil and task.off then text = "⏸ AUTO TẮT: bạn tự điều khiển, bấm lại nút AUTO để script làm tiếp" end
     if CombatState.netNote == text then return end
     CombatState.netNote = text
     if type(getgenv().DojoSetStatusFn) == "function" then pcall(getgenv().DojoSetStatusFn) end
@@ -5157,6 +5164,7 @@ end
 -- Bỏ server này. same: lỗi ở phía mình, server vẫn tốt -> vào lại chính nó để còn ở cùng nhóm (vừa vào lại mà vẫn bị thì cũng đi chỗ khác).
 -- still(): còn hỏng không, hết hỏng thì thôi khỏi đi
 function CombatState.StallRejoin(why, same, still)
+    if task.off then return end -- nút AUTO đang tắt: người chơi đang tự tay lái, đừng vào lại server
     -- Đi theo đội nên phải ở đúng server này. Lúc mới vào, server hay để lệnh chờ một hai phút: cứ đợi.
     -- Hỏng liền 4 phút (khung hình script chết hẳn thì 45 giây) mới thử vào lại
     local now = tick()
@@ -5916,9 +5924,9 @@ local function LoadAttack()
 
     -- Số nhịp cho lần gọi này. FPS thấp thì mỗi khung hình gửi nhiều nhịp hơn để đủ số nhịp mỗi giây (trước đây 5 FPS là chỉ gửi được 60%)
     local function beatsFor(gap, delayCfg)
-        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 6)
+        local maxCap = math.max(tonumber(getgenv().DojoMaxAttackBurst) or 16, 24)
         local n = math.clamp(tonumber(getgenv().DojoAttackBurst) or 5, 1, maxCap)
-        if delayCfg <= 0 and n >= 5 then n = math.clamp(math.ceil(gap * 85), n, maxCap) end
+        if delayCfg <= 0 and n >= 5 then n = math.clamp(math.ceil(gap * 125), n, maxCap) end
         return n
     end
 
@@ -6334,7 +6342,7 @@ local function BringMob()
         end
     end
     table.sort(near, function(a, b) return a[4] < b[4] end)
-    local room = math.clamp(tonumber(getgenv().DojoBringCount) or 6, 2, 12) - 1
+    local room = math.clamp(tonumber(getgenv().DojoBringCount) or 8, 2, 12) - 1
     for _, e in ipairs(near) do
         if room <= 0 then break end
         local v, hum, hrp, liveDist = e[1], e[2], e[3], e[4]
@@ -6691,10 +6699,38 @@ local function GetNearestMob(filter)
     return nearest
 end
 
+-- Farm quái: tới chỗ nhiều con đứng gần nhau trước (gom một lần đánh được cả cụm), không cứ con gần nhất. Mỗi con đứng quanh đáng bay thêm 110 stud
+function CombatState.DenseMob(filter)
+    local enemies, root, now = workspace:FindFirstChild("Enemies"), HumanoidRootPart(), tick()
+    if not enemies or not root then return nil end
+    local list = {}
+    for _, v in ipairs(enemies:GetChildren()) do
+        local hum, hrp = v:FindFirstChildOfClass("Humanoid"), v:FindFirstChild("HumanoidRootPart")
+        if hum and hrp and hum.Health > 0 and filter(v) and now >= (CombatState.IgnoreUntil[v] or 0)
+            and not (root.Position.Y > -300 and hrp.Position.Y < -500) then
+            if not CombatState.IsBringableMob(v) then return v end -- boss ra thì đánh boss
+            list[#list + 1] = { mob = v, at = hrp.Position, from = CombatState.TrackOrigin(v) or hrp.Position, d = (root.Position - hrp.Position).Magnitude }
+        end
+    end
+    local best, score
+    for _, a in ipairs(list) do
+        local near = 0
+        for _, b in ipairs(list) do
+            if a ~= b and near < 6 and math.abs(a.from.Y - b.from.Y) <= 85 and (a.from - b.from).Magnitude <= 235 then near = near + 1 end
+        end
+        local sc = a.d - near * 110
+        -- Cụm đang đánh dở còn con sống ngay cạnh thì đánh nốt
+        if CombatState.ActiveClusterPos and (a.at - CombatState.ActiveClusterPos).Magnitude <= 18 then sc = sc - 900 end
+        if not score or sc < score then best, score = a.mob, sc end
+    end
+    return best
+end
+
 local function FarmUntil(filter, isDone, roam, onKill)
     LoadAttack()
     CurrentTargetFilter = filter
     Farming = true
+    local buffAt = 0
     local lastCheck, done = 0, false
     while not done do
         if tick() - lastCheck >= 2 then
@@ -6708,7 +6744,12 @@ local function FarmUntil(filter, isDone, roam, onKill)
             else
                 Farming = true
                 CombatState.Main()
-                local mob = GetNearestMob(filter)
+                if tick() >= buffAt then
+                    -- Kĩ năng tộc (V3) hồi 30 giây: bật đều lúc farm
+                    buffAt = tick() + 31
+                    pcall(function() ReplicatedStorage.Remotes.CommE:FireServer("ActivateAbility") end)
+                end
+                local mob = CombatState.DenseMob(filter)
                 if mob then
                     local killed = goo(mob)
                     if killed then
@@ -6829,7 +6870,7 @@ do
 
     local OcrBanner = Instance.new("Frame")
     OcrBanner.Name = "PythonOcrBanner"
-    OcrBanner.Size = UDim2.new(1, -34, 1, 0)
+    OcrBanner.Size = UDim2.new(1, -122, 1, 0)
     OcrBanner.Position = UDim2.new(0, 0, 0, 0)
     OcrBanner.BackgroundColor3 = Color3.fromRGB(22, 38, 72)
     OcrBanner.BorderSizePixel = 0
@@ -6869,6 +6910,24 @@ do
     ToggleBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
     ToggleBtn.Parent = Header
     Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(0, 6)
+
+    -- Nút AUTO: tắt để tự tay lái thuyền, bắn móc, kéo tim; bật lại thì script làm tiếp từ chỗ đang dở
+    local AutoBtn = ToggleBtn:Clone()
+    AutoBtn.Name = "AutoBtn"
+    AutoBtn.Size = UDim2.new(0, 82, 1, 0)
+    AutoBtn.Position = UDim2.new(1, -116, 0, 0)
+    AutoBtn.TextSize = 13
+    AutoBtn.Parent = Header
+    local function paintAuto()
+        AutoBtn.Text = task.off and "AUTO: TẮT" or "AUTO: BẬT"
+        AutoBtn.BackgroundColor3 = task.off and Color3.fromRGB(200, 50, 50) or Color3.fromRGB(0, 150, 75)
+    end
+    paintAuto()
+    AutoBtn.MouseButton1Click:Connect(function()
+        if type(getgenv().DojoSetAuto) ~= "function" then return end
+        pcall(getgenv().DojoSetAuto, task.off == true)
+        paintAuto()
+    end)
 
     local Body = Instance.new("Frame")
     Body.Name = "Body"
@@ -13593,6 +13652,7 @@ function BoatDrive.Step(dt)
 end
 
 function BoatDrive.Start(boat, seat)
+    if task.off then return end
     BoatDrive.aliveAt = tick()
     if BoatDrive.conn and BoatDrive.seat == seat then return end
     BoatDrive.Stop()
@@ -14133,12 +14193,13 @@ function BoatDrive.Fight(boat, seat, stopFn)
                 task.wait(0.1)
                 local trigger = getgenv().DojoTriggerMobileSkill
                 local char, root = LocalPlayer.Character, HumanoidRootPart()
-                local tool = char and (char:FindFirstChild("Dragon Talon") or CombatState.SeaTool())
+                local tool = char and char:FindFirstChildWhichIsA("Tool")
+                if tool and tool.ToolTip ~= "Melee" and tool.ToolTip ~= "Sword" then tool = nil end
                 local hrp = F.cur and F.cur:FindFirstChild("HumanoidRootPart")
                 local h = F.cur and F.cur:FindFirstChildOfClass("Humanoid")
                 if type(trigger) == "function" and tool and root and hrp and h and h.Health > 0 and not CombatState.NetStalled and not F.rest
                     and (hrp.Position - root.Position).Magnitude < 45 then
-                    for _, key in ipairs({ "X", "Z" }) do
+                    for _, key in ipairs({ "X" }) do
                         if fighting and tick() >= (nextAt[key] or 0) then
                             casting = true
                             local okCast, fired = pcall(trigger, tool, key, 0.03, function()
@@ -14151,7 +14212,7 @@ function BoatDrive.Fight(boat, seat, stopFn)
                             casting = false
                             fired = okCast and fired == true
                             fails = fired and 0 or fails + 1
-                            nextAt[key] = tick() + (fired and (key == "X" and 11 or 7) or 2)
+                            nextAt[key] = tick() + (fired and (tool.Name == "Dragon Talon" and 10 or 7) or 2)
                             -- Chiêu còn giữ người lại thì gỡ để bám tiếp con cá
                             task.wait(0.5)
                             root = HumanoidRootPart()
@@ -17047,7 +17108,7 @@ getgenv().DojoTerrorsharkResumeAtPct   = 0.72 -- hồi tới mức này thì xu�
 getgenv().DojoTerrorsharkMaxEvadeSec   = 45
 getgenv().DojoTerrorsharkWaitGone      = tonumber(getgenv().DojoTerrorsharkWaitGone) or 9 -- nó biến mất thì đứng chờ tại chỗ mấy giây
 getgenv().DojoTerrorsharkMaxDetectDist = tonumber(getgenv().DojoTerrorsharkMaxDetectDist) or 2200
-getgenv().DojoTerrorsharkUseSkills     = (getgenv().DojoTerrorsharkUseSkills == true)
+getgenv().DojoTerrorsharkUseSkills     = true
 getgenv().DojoRedBoatSpeed             = tonumber(getgenv().DojoRedBoatSpeed) or 260
 getgenv().DojoRedMaxDist               = tonumber(getgenv().DojoRedMaxDist) or 58000
 getgenv().DojoRedOrbitRadius           = tonumber(getgenv().DojoRedOrbitRadius) or 2500
@@ -17246,24 +17307,6 @@ do
         end
     end
 
-    local function AimAndCastSkillAtShark(keyCode, aimPos)
-        pcall(function()
-            local root = HumanoidRootPart()
-            local cam = Workspace.CurrentCamera
-            if root and cam and typeof(aimPos) == "Vector3" then
-                local diff = aimPos - root.Position
-                local backDir = (diff.Magnitude > 0.5) and diff.Unit or Vector3.new(0, -1, 0)
-                cam.CFrame = CFrame.new(root.Position - backDir * 8 + Vector3.new(0, 2.5, 0), aimPos)
-                local vp, onScr = cam:WorldToViewportPoint(aimPos)
-                if onScr then
-                    VirtualInputManager:SendMouseMoveEvent(math.floor(vp.X + 0.5), math.floor(vp.Y + 0.5), game)
-                end
-            end
-            VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
-            task.wait(0.12)
-            VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
-        end)
-    end
 
     -- Đánh Terrorshark kiểu "treo trên đầu": đứng yên một chỗ ngay phía trên, nó bơi / nhảy quanh dưới chân cũng không nhúc nhích,
     -- nó lặn thì đứng chờ tại chỗ. Bị cắn trúng thì nhích sang bên. Yếu máu mới bay thẳng lên hồi, đủ máu xuống đánh tiếp.
@@ -17303,7 +17346,7 @@ do
         EnableCombatBuffs()
         print("[SHARK]", string.format("Danh Terrorshark: mau %d/%d, cach %d stud", F.hp, F.max, me and (me.Position - F.at).Magnitude or 0))
 
-        local safeSkills, skillIdx, tool = { Enum.KeyCode.X, Enum.KeyCode.C }, 1, nil
+        local tool
         local function refresh()
             if type(CombatState.RefreshAttackFn) == "function" then task.spawn(function() pcall(CombatState.RefreshAttackFn) end) end
         end
@@ -17492,11 +17535,23 @@ do
                 if F.sec >= 5 or (F.hits == 0 and F.sec >= 3.2) then judge(hum) end
             end
 
-            if getgenv().DojoTerrorsharkUseSkills == true and here and not F.rest and pct >= 0.6 and dist <= 60 and now - (F.skillAt or 0) >= 1.8 then
-                F.skillAt = now
-                local key = safeSkills[skillIdx]
-                skillIdx = skillIdx % #safeSkills + 1
-                task.spawn(AimAndCastSkillAtShark, key, F.at)
+            -- Vừa đánh tay vừa xả chiêu X
+            if getgenv().DojoTerrorsharkUseSkills ~= false and here and not F.rest and not F.casting and pct >= 0.45 and dist <= 60 and now >= (F.skillAt or 0)
+                and tool and (tool.ToolTip == "Melee" or tool.ToolTip == "Sword") and type(getgenv().DojoTriggerMobileSkill) == "function" then
+                local used, at = tool, F.at
+                F.casting = true
+                task.spawn(function()
+                    local ok, fired = pcall(getgenv().DojoTriggerMobileSkill, used, "X", 0.03, function()
+                        local mp = used:FindFirstChild("MousePos", true)
+                        if mp and mp:IsA("Vector3Value") then mp.Value = at elseif mp and mp:IsA("CFrameValue") then mp.Value = CFrame.new(at) end
+                    end, at)
+                    F.skillAt = tick() + (ok and fired == true and (used.Name == "Dragon Talon" and 10 or 7) or 3)
+                    task.wait(0.5)
+                    -- Chiêu kéo người xuống thấp / ra xa thì gỡ ra bay lên lại
+                    local r2, h2 = HumanoidRootPart(), Humanoid()
+                    if r2 and h2 and h2.Health > 0 and (r2.Position - F.at).Magnitude > F.h + 45 then module.Unstick(r2, h2) end
+                    F.casting = false
+                end)
             end
 
             if now - (F.sayAt or 0) > 0.5 then
@@ -20515,6 +20570,7 @@ local RunBlackBeltVolcano = (function()
 
     -- Ra chiêu: thử phím -> chạm nút -> tín hiệu nút, cách nào ra chiêu thật (tốn năng lượng / vào hồi chiêu) thì nhớ để dùng tiếp
     local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onStep, aim)
+        if task.off then return false end
         local ways = { "KeySkill", "TapSkill", "SignalSkill" }
         local ch = LocalPlayer.Character
         local en = ch and ch:FindFirstChild("Energy")
@@ -25261,8 +25317,8 @@ end)()
             if tick() - P.testAt < 5 then return end
             P.testAt = nil
             if fps < P.before * 1.4 then
-                P.rate, P.locked = 240, true
-                S.Log(string.format("Ha nhip danh khong do giat (%.1f -> %.1f FPS), tra ve 240", P.before, fps))
+                P.rate, P.locked = 360, true
+                S.Log(string.format("Ha nhip danh khong do giat (%.1f -> %.1f FPS), tra ve 360", P.before, fps))
             else
                 S.Log(string.format("Ha nhip danh con %d: %.1f -> %.1f FPS", P.rate, P.before, fps))
             end
@@ -25382,7 +25438,7 @@ end)()
             if F.label then pcall(function() F.label:Destroy() end) end
         end
         if not on then return end
-        F = { conns = {}, frames = 0, added = 0, where = {}, muted = {}, from = tick(), pace = { rate = 240 } }
+        F = { conns = {}, frames = 0, added = 0, where = {}, muted = {}, from = tick(), pace = { rate = 360 } }
         S.fight, S.slim = F, setmetatable({}, { __mode = "k" })
         S.MuteFx(F)
         S.StickBoss(F)
@@ -27623,7 +27679,7 @@ end)()
     -- Mức văng lấy từ lần văng trước của chính acc (chưa có thì 1950 MB). Tắt: LeviRamGuard = false. Tự đặt mức: LeviRam = 1700
     function V.Spare()
         -- Đang rảnh: chỉ đứng chờ ở Tiki, không dính chuyến săn nào
-        if V.World() ~= nil or V.rode or CombatState.leaving or env.ManualJoiningJobId == true or #CombatState.Loot.Held() > 0 then return false end
+        if task.off or V.World() ~= nil or V.rode or CombatState.leaving or env.ManualJoiningJobId == true or #CombatState.Loot.Held() > 0 then return false end
         if V.cap then return not S.running and not V.out and not V.ran and not V.going and V.MyBoat() == nil and V.stage == "gom" end
         local lv = V.capRec and V.capRec.job == Meet.job and V.Of(V.capRec)
         if lv then return not lv.go and not lv.b and V.stage == "cho thuyen" end
@@ -29225,7 +29281,8 @@ end)()
             task.wait(0.2)
             return
         end
-        if not V.path then
+        if not V.path or V.repath then
+            V.repath = nil
             V.path = V.Route(seat.Position)
             V.Log(string.format("Da moc duoc tim sau %d giay -> keo ve Hydra, tu (%d, %d) qua %d diem", V.hookFrom and tick() - V.hookFrom or 0, seat.Position.X, seat.Position.Z, #V.path))
         end
@@ -29415,6 +29472,31 @@ end)()
         else V.Gather() end
         V.goneAt = nil
     end
+    -- Nút AUTO trên UI. Tắt: nhả phím lái, trả thuyền, ngừng bay, trả camera; đang ngồi lái thì vẫn ngồi nguyên
+    function env.DojoSetAuto(on)
+        if on == (task.off ~= true) then return end
+        if not on then
+            task.off = true
+            BoatDrive.seat = nil -- để BoatDrive.Stop không đẩy mình khỏi ghế lái
+            pcall(BoatDrive.Stop)
+            pcall(K4CancelMoveTween)
+            pcall(V.FreeEyes)
+            V.gunKeep, V.gunOff = V.gunOff, true -- thuyền viên nhường ghế súng móc cho mình tự bắn
+            V.Log("TAT AUTO: nguoi choi tu dieu khien (buoc " .. tostring(V.stage) .. ")")
+            CombatState.Note("⏸ AUTO TẮT: bạn tự điều khiển, bấm lại nút AUTO để script làm tiếp")
+            return
+        end
+        -- Mấy mốc giờ cũ không còn đúng: tính lại từ đầu, đường kéo tim cũng tìm lại từ chỗ thuyền đang đứng
+        for _, k in ipairs({ "goneAt", "linedAt", "around", "aroundTill", "waitFrom", "coldAt", "lagFrom" }) do V[k] = nil end
+        V.repath, V.gunOff, V.gunKeep = true, V.gunKeep, nil
+        if V.stage == "tim" and V.World() ~= "tim" then V.stage = "keo" end -- trong lúc tắt người chơi đã tự kéo tim đi mất rồi
+        BoatDrive.goal, BoatDrive.aim = nil, nil
+        CombatState.badSeen, CombatState.badAt = nil, nil
+        task.off = nil
+        CombatState.Note(nil)
+        V.Log("BAT AUTO: script lam tiep")
+    end
+
     function V.RunCaptain()
         V.cap, V.capName, V.capId = true, LocalPlayer.Name, Meet.me
         -- Học Shipwright, đủ 99 ván, nâng 2 kỹ năng lên III rồi mới đi săn. Tắt: LeviShip = false trong DojoTeam
