@@ -5157,6 +5157,16 @@ end
 -- Bỏ server này. same: lỗi ở phía mình, server vẫn tốt -> vào lại chính nó để còn ở cùng nhóm (vừa vào lại mà vẫn bị thì cũng đi chỗ khác).
 -- still(): còn hỏng không, hết hỏng thì thôi khỏi đi
 function CombatState.StallRejoin(why, same, still)
+    -- Đi theo đội nên phải ở đúng server này. Lúc mới vào, server hay để lệnh chờ một hai phút: cứ đợi.
+    -- Hỏng liền 4 phút (khung hình script chết hẳn thì 45 giây) mới thử vào lại
+    local now = tick()
+    if not CombatState.badSeen or now - CombatState.badSeen > 8 then CombatState.badAt = now end
+    CombatState.badSeen = now
+    if now - CombatState.badAt < (CombatState.frozen and 45 or 240) then
+        CombatState.badNote = true
+        if not CombatState.leaving then CombatState.Note(string.format("⏳ Server chậm trả lời, đang đợi %d giây", now - CombatState.badAt)) end
+        return
+    end
     if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
     if CombatState.leaving and tick() - CombatState.leaving < 240 then return end
     local hop = getgenv().DojoHopState
@@ -5181,40 +5191,17 @@ function CombatState.StallRejoin(why, same, still)
 end
 
 function CombatState.Leave(why, same, still, hop)
-    local job, service = game.JobId, game:GetService("TeleportService")
-    -- Đang săn Leviathan: luôn vào lại đúng server này để còn ở cùng đội, không nhảy sang server vắng
-    local levi = type(getgenv().DojoMeet) == "table" and getgenv().DojoMeet.Levi
-    local stay = type(levi) == "table" and levi.Stay()
-    local back = (same or stay) and not CombatState.Shun.Has(job)
-    CombatState.Shun.Add(job)
-    CombatState.Note(back and "🚪 Bị kẹt -> vào lại server này" or "🚪 Server đứng -> sang server khác")
+    local job = game.JobId
+    -- Luôn vào lại đúng server này, không vào được thì ở lại đợi. Không bao giờ nhảy sang server khác
+    CombatState.badNote = nil
+    CombatState.Note("🚪 Server không trả lời -> thử vào lại server này")
     task.limit(8, CombatState.KeepDragon)
-    if type(hop) ~= "table" or type(hop.Try) ~= "function" then
-        -- Script chưa tải tới phần đổi server: gọi thẳng Roblox
-        if back then service:TeleportToPlaceInstance(game.PlaceId, job, LocalPlayer) else service:Teleport(game.PlaceId, LocalPlayer) end
-        task.wait(20)
-        return
-    end
+    if type(hop) ~= "table" or type(hop.Go) ~= "function" then return end
     hop.busyAt, hop.failed, hop.started, hop.why = tick(), nil, nil, {}
     hop.stop = function() return not still() end
-    if back then
-        hop.Send("roblox", job)
-        if hop.stop() then return end
-    end
-    pcall(hop.Mark, job)
-    -- Server vắng đã biết sẵn, không có thì hỏi danh sách công khai của Roblox: cả hai đều không cần server này trả lời
-    local list = stay and {} or hop.Ready(8)
-    if not stay and #list == 0 and type(getgenv().DojoPublicServers) == "function" then
-        local ok, few = pcall(getgenv().DojoPublicServers, 8)
-        list = ok and type(few) == "table" and few or {}
-    end
-    hop.busyAt = tick()
-    hop.Try(list, "Server đứng", 3, true)
-    if hop.stop() then return end
-    hop.busyAt = tick()
-    hop.Send("any")
-    if hop.stop() then return end
-    hop.Send("roblox", job) -- cùng đường: vào lại server cũ
+    local res = hop.Go(job, false, true)
+    CombatState.badAt = tick() -- đợi đủ một lượt nữa rồi mới thử lại
+    if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("Chưa vào lại được: " .. tostring(res) .. " -> ở lại đợi tiếp") end
 end
 
 -- Canh nhịp khung hình: vòng lặp của script vẫn chạy mà Heartbeat im luôn thì mọi thứ chạy theo khung hình (bay, đánh, lái) đã chết.
@@ -5337,6 +5324,10 @@ task.spawn(function()
     local told = nil
     while true do
         local ok, err = pcall(CombatState.NetWatch)
+        if CombatState.badNote and not CombatState.leaving and tick() - (CombatState.badSeen or 0) > 8 then
+            CombatState.badNote = nil
+            CombatState.Note(nil)
+        end
         if not ok and err ~= told then
             told = err
             warn("[MANG] " .. tostring(err))
@@ -6798,7 +6789,7 @@ do
 
     local Panel = Instance.new("Frame")
     Panel.Name = "MainPanel"
-    Panel.Size = UDim2.new(0, 412, 0, 152)
+    Panel.Size = UDim2.new(0, 412, 0, 166)
     Panel.Position = UDim2.new(0, 10, 0, 48)
     Panel.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
     Panel.BackgroundTransparency = 0
@@ -7055,7 +7046,11 @@ do
     -- Spy đang nói gì, luôn hiện ngay dưới dòng trạng thái
     local SpyLabel = StatusLabel:Clone()
     SpyLabel.Name = "SpyLabel"
-    SpyLabel.Position = UDim2.new(0, 2, 0, 48)
+    SpyLabel.Position = UDim2.new(0, 2, 0, 46)
+    SpyLabel.Size = UDim2.new(1, -4, 0, 32) -- câu dài thì xuống dòng
+    SpyLabel.TextSize = 11
+    SpyLabel.TextWrapped = true
+    SpyLabel.TextYAlignment = Enum.TextYAlignment.Center
     SpyLabel.TextColor3 = Color3.fromRGB(255, 214, 120)
     SpyLabel.Text = "🕵️ Spy: đang hỏi..."
     SpyLabel.Parent = Body
@@ -7066,7 +7061,7 @@ do
         isCollapsed = not isCollapsed
         Body.Visible = not isCollapsed
         ToggleBtn.Text = isCollapsed and "+" or "–"
-        local expandedH = 152
+        local expandedH = 166
         Panel.Size = isCollapsed and UDim2.new(0, 412, 0, 48) or UDim2.new(0, 412, 0, expandedH)
     end)
 
@@ -7284,7 +7279,7 @@ do
         local JobIdBar = Instance.new("Frame")
         JobIdBar.Name = "JobIdBar"
         JobIdBar.Size = UDim2.new(1, 0, 0, 28)
-        JobIdBar.Position = UDim2.new(0, 0, 0, 70)
+        JobIdBar.Position = UDim2.new(0, 0, 0, 82)
         JobIdBar.BackgroundTransparency = 1
         JobIdBar.Parent = Body
 
@@ -21223,7 +21218,7 @@ local RunAutoDragonTether, RunUnlockDracoRace, RunResetAndAllocateStats, RunDrac
                     body.Visible = true
                     if toggleBtn then toggleBtn.Text = "–" end
                     local hasWGrid = body:FindFirstChild("WeaponGrid") ~= nil
-                    panel.Size = UDim2.new(0, 412, 0, 152)
+                    panel.Size = UDim2.new(0, 412, 0, 166)
                 end
             end
         end)
@@ -27585,19 +27580,90 @@ end)()
     end
 
     -- Dòng "Spy nói gì" trên UI: 30 giây hỏi lại một lần (hỏi không mất fragment)
+    V.LINES = {
+        "I haven't heard a thing, mate. It's quiet as a ghost ship out there.",
+        "Some citizens claim they heard something strange, I doubt it though..",
+        "I heard it's been a bit chilly outside. That's a bit strange..",
+        "It's just downright freezing outside!",
+        "The Leviathan is out there! Go find it before it causes more destruction.",
+    }
     function V.SpyText()
         local v = V.spySaid
         if v == nil then return "đang hỏi..." end
         local n = type(v) == "number" and v or tonumber(string.match(tostring(v), "^%s*(%-?%d+)%s*$"))
         local out
         if not n then out = S.Show(v) -- game trả lời bằng chữ: hiện nguyên văn
-        elseif n < 0 then out = "chưa biết gì, cần hạ thêm sự kiện biển"
-        elseif n >= 5 then out = "Leviathan đang ở ngoài kia, đi tìm được rồi"
-        else out = string.format("có tin, đã mua %d/5 (%d f)", n, S.Frags()) end
+        elseif n < 0 then out = "“I don't know anything yet.” (đang nghỉ, hạ thêm sự kiện biển)"
+        elseif n >= 5 then out = "“" .. V.LINES[5] .. "”"
+        else out = string.format("“%s” (đã mua %d/4, %d f)", V.LINES[math.max(n, 1)] or "?", math.max(n - 1, 0), S.Frags()) end
         local age = tick() - (V.spyOkAt or tick())
         return out .. (age > 75 and string.format(" | %d phút trước", math.ceil(age / 60)) or "")
     end
+    -- ---------- CANH RAM ----------
+    -- Đầy RAM là Android tắt ngang game. Đang đứng chờ mà RAM lên gần mức từng bị văng thì chủ động vào lại đúng server này cho game nạp lại từ đầu.
+    -- Mức văng lấy từ lần văng trước của chính acc (chưa có thì 1950 MB). Tắt: LeviRamGuard = false. Tự đặt mức: LeviRam = 1700
+    function V.Spare()
+        -- Đang rảnh: chỉ đứng chờ ở Tiki, không dính chuyến săn nào
+        if V.World() ~= nil or V.rode or CombatState.leaving or env.ManualJoiningJobId == true or #CombatState.Loot.Held() > 0 then return false end
+        if V.cap then return not S.running and not V.out and not V.ran and not V.going and V.MyBoat() == nil and V.stage == "gom" end
+        local lv = V.capRec and V.capRec.job == Meet.job and V.Of(V.capRec)
+        if lv then return not lv.go and not lv.b and V.stage == "cho thuyen" end
+        return V.stage == "wait"
+    end
+    function V.RamGuard()
+        local beat = env.__KaitunBeat
+        if type(beat) ~= "table" or V.guarding then return end
+        V.guarding = true
+        local file = "kaitun_ram_" .. tostring(LocalPlayer.UserId) .. ".txt"
+        local top, lastAt, lastStart = 1950, 0, 0
+        pcall(function()
+            local a, b, c = string.match(readfile(file), "^(%d+)|(%d+)|(%d+)")
+            top, lastAt, lastStart = tonumber(a) or top, tonumber(b) or 0, tonumber(c) or 0
+        end)
+        local crash = beat.crash
+        if crash and crash.how == "đang chạy" and (crash.ram or 0) > 1000 then top = lastAt > 0 and math.min(top, crash.ram) or math.min(1950, crash.ram) end
+        local function save() pcall(writefile, file, string.format("%d|%d|%d", top, lastAt, lastStart)) end
+        save()
+        task.spawn(function()
+            local from = tick()
+            task.wait(90)
+            local start, sayAt = beat.Mem(), 0
+            local limit = tonumber(cfg.LeviRam) or top - 250
+            while V.On() do
+                local ram = beat.Mem()
+                if tick() >= sayAt then
+                    sayAt = tick() + (tick() - from < 1800 and 120 or 300)
+                    V.Log(string.format("RAM %d MB (luc vao %d, script %d MB, muc vao lai %d) | %d phut | %s", ram, start, math.floor(gcinfo() / 1024), limit, (tick() - from) / 60, tostring(V.stage)))
+                end
+                -- Vừa vào mà đã cao sẵn thì vào lại cũng không giảm: chỉ làm khi RAM đã phình thêm rõ, và cách nhau ít nhất 15 phút
+                if cfg.LeviRamGuard ~= false and ram >= limit and ram >= start + 200 and tick() - from > 480 and os.time() - lastAt > 900 then
+                    if env.__KaitunQueued ~= true then
+                        if not V.ramSaid then
+                            V.ramSaid = true
+                            V.Log("RAM cao nhung chua bat tu chay lai (thieu LeviathanLoader hoac file leviathan.txt) -> khong tu vao lai")
+                        end
+                    elseif V.Spare() then
+                        -- Mỗi acc chờ lệch nhau để cả đội không cùng tải lại một lúc
+                        task.wait((LocalPlayer.UserId % 8) * 12)
+                        if V.On() and V.Spare() then
+                            lastAt, lastStart = os.time(), start
+                            save()
+                            V.Log(string.format("RAM %d MB, sap day -> vao lai dung server nay cho nhe", beat.Mem()))
+                            V.Say("RAM sắp đầy, vào lại đúng server này cho nhẹ")
+                            local hop = env.DojoHopState
+                            local why = type(hop) == "table" and type(hop.Go) == "function" and hop.Go(game.JobId, false, true)
+                            V.Log("Chua vao lai duoc: " .. tostring(why) .. " -> o lai, 15 phut sau thu tiep")
+                        end
+                    end
+                end
+                task.wait(15)
+            end
+            V.guarding = nil
+        end)
+    end
+
     function V.ShowSpy()
+        V.RamGuard()
         if V.showing then return end
         V.showing = true
         task.spawn(function()
@@ -27630,6 +27696,7 @@ end)()
         local lv = { st = V.stage, spy = V.spy, near = V.near, d = V.dist, hp = V.hp, done = V.st.done == 1 or nil, poor = V.Poor() ~= nil or nil, quit = V.lamp and V.lamp.quit or nil }
         if V.cap then
             local _, seat = V.MyBoat()
+            lv.full = V.SpyDone() > 0 or nil
             lv.cap, lv.gun, lv.go, lv.hunt, lv.bad, lv.cold, lv.call = true, V.gun, V.going, V.hunt, V.bad, V.cold or nil, {}
             if seat then lv.b = { x = math.floor(seat.Position.X), z = math.floor(seat.Position.Z) } end
             for id in pairs(V.crew) do lv.call[#lv.call + 1] = id end
@@ -29458,7 +29525,7 @@ end)()
             else
                 V.ToDock()
             end
-            V.Say(lv.st == "nghe" and "chờ thuyền trưởng " .. who .. " lo nghề sửa thuyền và ván gỗ" or lv.st == "cho spy" and "chờ có acc đủ fragment mua spy" or "chờ thuyền trưởng " .. who .. " mua thuyền")
+            V.Say(lv.st == "nghe" and "chờ " .. who .. " học sửa thuyền, cày ván" or lv.st == "cho spy" and "chờ có acc đủ fragment mua spy" or "chờ thuyền trưởng " .. who .. " mua thuyền")
             task.wait(0.5)
             return
         end
@@ -29513,7 +29580,7 @@ end)()
         if not (seat and V.InSeat(seat)) then V.Hold(helm, rank) else V.Let() end
         V.Say(heart and (heart.hooked and "💙 đã móc tim, theo thuyền về Hydra" or "💙 chờ thuyền trưởng móc tim")
             or world == "bang" and "🧊 đã tới đảo băng, chờ đủ người"
-            or string.format("trên thuyền của %s | spy: %s", who, V.spy == 5 and "đã mua đủ" or V.spy == -1 and "chưa bán tin" or V.spy and V.spy .. "/5" or "đang hỏi"))
+            or string.format("trên thuyền của %s | spy: %s", who, V.spy == 5 and "đã mua đủ" or V.spy == -1 and "đang nghỉ" or V.spy and math.max(V.spy - 1, 0) .. "/4" or "đang hỏi"))
         task.wait(0.3)
     end
     -- Thuyền của thuyền trưởng nếu nó đang ở ngay chỗ đánh
@@ -29565,8 +29632,11 @@ end)()
     end
     -- Thiếu fragment mua spy: tranh thủ lúc thuyền trưởng còn học nghề / cày ván thì farm quái Tiki gọi Tyrant, thuyền trưởng xong là ngừng
     function V.Poor()
-        if V.cap or env.DojoAutoSpy == false or not V.spy or V.spy >= 5 then return nil end
-        local need = (5 - math.max(V.spy, 0)) * V.SPY
+        if V.cap or env.DojoAutoSpy == false or not V.spy or V.spy < 0 or V.spy >= 5 then return nil end
+        -- Trong server có acc đã mua đủ (thuyền trưởng hoặc thuyền viên) thì cả đội đi được rồi, khỏi cày
+        local cap = V.capRec and V.Of(V.capRec)
+        if cap and (cap.spy == 5 or cap.full == true) then return nil end
+        local need = (5 - math.max(V.spy, 1)) * V.SPY -- mua 4 lần là đủ
         return S.Frags() < need and need or nil
     end
     function V.FragGoal()
@@ -29578,6 +29648,7 @@ end)()
     function V.EarnFrags(need)
         V.Log(string.format("Thieu fragment mua spy (%d/%d) -> farm quai Tiki goi Tyrant trong luc cho", S.Frags(), need))
         V.stage = "cho thuyen"
+        V.Say(string.format("bay tới Tiki farm Tyrant kiếm fragment mua spy (%d/%d)", S.Frags(), need))
         V.Let()
         S.callOff = function() return V.FragGoal() == nil end
         local ok, err = pcall(S.Tyrant, need)
@@ -29631,8 +29702,10 @@ end)()
         Meet.early = nil
         V.Hear()
         CombatState.SeaMelee = cfg.LeviMelee == true
+        V.Say("acc thuyền viên, đang nạp phần đánh")
         pcall(LoadAttack)
         SetDojoProgress("Săn Leviathan mở cổng Draco", 0, 3)
+        V.Say("acc thuyền viên, chờ nhân vật và tin của thuyền trưởng")
         WaitCharacterReady(40)
         while V.On() and V.st.done ~= 1 do
             if (V.st.miss or 0) >= 2 and V.World() ~= "hydra" then
