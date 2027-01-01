@@ -657,17 +657,17 @@ do
         if audioFallbackLocked then return end
         audioFallbackLocked = true
 
+        local quiet = Instance.new("SoundGroup")
+        quiet.Name, quiet.Volume = "DojoQuiet", 0
+        quiet.Parent = SoundSvc
+        hookedSounds[quiet] = true
         local function muteNode(inst)
             if not inst or hookedSounds[inst] then return end
             if inst:IsA("Sound") or inst:IsA("SoundGroup") then
                 hookedSounds[inst] = true
                 pcall(function() inst.Volume = 0 end)
                 pcall(function()
-                    inst:GetPropertyChangedSignal("Volume"):Connect(function()
-                        if getgenv().AutoMuteAudio ~= false and inst.Volume > 0 then
-                            pcall(function() inst.Volume = 0 end)
-                        end
-                    end)
+                    if inst:IsA("Sound") then inst.SoundGroup = quiet else inst.Volume = 0 end
                 end)
             end
         end
@@ -3315,7 +3315,7 @@ do
                     and not processedGeo[desc]
                     and not isProtectedGeometry(desc)
                 then
-                    pendingGeoQueue[#pendingGeoQueue + 1] = desc
+                    if #pendingGeoQueue < 1500 then pendingGeoQueue[#pendingGeoQueue + 1] = desc end -- làm không kịp thì bỏ bớt, đừng giữ xác vật đã xoá trong RAM
                 end
             end))
 
@@ -3354,6 +3354,7 @@ do
                     local budgetStart = os.clock()
                     for i = 1, #batch do
                         pcall(slimGeometry, batch[i])
+                        batch[i] = false
                         if os.clock() - budgetStart >= 0.0006 then
                             task.wait()
                             budgetStart = os.clock()
@@ -8311,7 +8312,7 @@ local InvalidateInventoryCache, ScanControllerItem, HasDojoItem = (function()
 
     local LastInvalidateClock = 0
     local InvRequestClock = 0
-    local noCountUntil = {}
+    local noCountUntil = setmetatable({}, { __mode = "k" }) -- khoá là bản ghi của mỗi lượt đọc kho: giữ chặt là ôm mãi mấy nghìn ô đồ cũ
 
     InvalidateInventoryCache = function()
         table.clear(noCountUntil)
@@ -9907,6 +9908,8 @@ end
 function BoatLearn.Unwatch()
     if BoatLearn.conn then BoatLearn.conn:Disconnect() end
     BoatLearn.conn = nil
+    local w = BoatLearn.watch
+    if w then task.delay(90, function() if BoatLearn.watch == w and not BoatLearn.conn then BoatLearn.watch = nil end end) end
 end
 
 function BoatLearn.Money()
@@ -11225,6 +11228,42 @@ function BoatNav.Take(p)
     return true
 end
 
+-- 5 phút một lần: bỏ những ô đã hết hạn và khối đá ở xa mà game đã gỡ khỏi bản đồ, không thì đi càng xa càng tốn RAM
+function BoatNav.Prune(rest)
+    local now, root = tick(), HumanoidRootPart()
+    BoatNav.pruneAt = BoatNav.pruneAt or now
+    if now - BoatNav.pruneAt < 300 or not root then return end
+    BoatNav.pruneAt = now
+    local function drop(tbl, old)
+        for k, v in pairs(tbl) do
+            if old(v) then tbl[k] = nil end
+        end
+        rest()
+    end
+    drop(BoatNav.rock, function(c) return now > c[2] end)
+    drop(BoatNav.seen, function(c) return now - c[2] > 900 end)
+    drop(BoatNav.soft, function(t) return now > t end)
+    drop(BoatNav.marks, function(t) return now > t end)
+    drop(BoatNav.spots, function(t) return now - t > 900 end)
+    local at, live, gone, keep, n = root.Position, {}, {}, {}, 0
+    for p, b in pairs(BoatNav.boxOf) do
+        if p.Parent then live[b] = true end
+    end
+    for _, b in ipairs(BoatNav.boxes) do
+        local dx, dz = b[1] - at.X, b[2] - at.Z
+        if live[b] or dx * dx + dz * dz < 9000 ^ 2 then keep[#keep + 1] = b else gone[b], n = true, n + 1 end
+    end
+    if n == 0 then return end
+    BoatNav.boxes = keep
+    for spot, b in pairs(BoatNav.spotBox) do
+        if gone[b] then BoatNav.spotBox[spot], BoatNav.spots[spot] = nil, nil end
+    end
+    -- Game có thể gắn lại đúng khối đá đó khi quay lại: cho phép ghi lại từ đầu
+    for p, b in pairs(BoatNav.boxOf) do
+        if gone[b] then BoatNav.boxOf[p], BoatNav.stamped[p] = nil, nil end
+    end
+end
+
 -- Quét cả thư mục đá 90 giây một lần; ở giữa chỉ xử lý khối đá mới xuất hiện
 function BoatNav.Scan()
     if BoatNav.scanning or tick() - (BoatNav.scanAt or -99) < 1.5 then return end
@@ -11236,7 +11275,14 @@ function BoatNav.Scan()
         BoatNav.sea, BoatNav.fullAt = sea, nil
         if BoatNav.seaConn then BoatNav.seaConn:Disconnect() end
         BoatNav.seaConn = sea.DescendantAdded:Connect(task.hook(false, function(d)
-            if d:IsA("BasePart") then BoatNav.queue[#BoatNav.queue + 1] = d end
+            if not d:IsA("BasePart") then return end
+            if not BoatNav.scanning and tick() - (BoatNav.scanAt or -99) > 20 then
+                -- Không lái (đứng trên bờ, đi nhờ thuyền): không ai đọc hàng đợi này, chất mãi là ôm xác mọi khối đá đã đi qua. Lúc lái lại thì quét cả thư mục
+                if #BoatNav.queue > 0 then BoatNav.queue = {} end
+                BoatNav.fullAt = nil
+            else
+                BoatNav.queue[#BoatNav.queue + 1] = d
+            end
         end))
     end
     local full = tick() - (BoatNav.fullAt or -999) > 90
@@ -11269,6 +11315,7 @@ function BoatNav.Scan()
             end
             if full then
                 print("[THUYEN]", string.format("Ban do da bien: %d khoi da", n))
+                BoatNav.Prune(rest)
             end
         end)
         if not ok then warn("[THUYEN] loi quet da bien: " .. tostring(err)) end
@@ -17883,7 +17930,6 @@ do
             end
             if not gcList then ok, gcList = pcall(getgc, true) end
             if ok and type(gcList) == "table" then
-                local sliceStart = os.clock()
                 for i = 1, #gcList do
                     local t = gcList[i]
                     if type(t) == "table" and rawget(t, "Type") == "Material" then
@@ -17925,15 +17971,11 @@ do
                             end
                         end
                     end
-                    local gcStep = (Farming == true) and 10000 or 30000
-                    local gcBudget = (Farming == true) and 0.0008 or 0.0045
-                    if (i % gcStep == 0) and (os.clock() - sliceStart >= gcBudget) then
-                        task.wait()
-                        sliceStart = os.clock()
-                    end
+                    -- Đi hết một lượt rồi thả ngay, không cầm danh sách qua nhiều khung hình
                 end
             end
 
+            if type(gcList) == "table" then pcall(table.clear, gcList) end
             gcList = nil -- danh sách hàng trăm nghìn bảng: thả ra ngay
             local liveGuide = (hasAmbiguous or firstDone) and readLiveModuleMaterialCounts() or nil
             local nextResolved = {}
@@ -18049,6 +18091,9 @@ do
                 if hurry then minInterval = 0.5 end
                 if not filterOk and burst >= 5 then minInterval = math.max(minInterval, activeM1 and 10 or 6) end
                 if sailing then minInterval = asked and 90 or 300 end
+                -- Lục cả bộ nhớ (getgc) là ôm luôn đống rác game đang chờ dọn: lục dày thì rác không bao giờ được dọn, RAM tăng tới khi văng.
+                -- Có bộ lọc của executor thì không sao (chỉ nhận về vài bảng). Không có thì ít nhất 4 phút một lần, ngoài biển 15 phút
+                minInterval = math.max(minInterval, filterOk and 5 or atSea and 900 or 240)
                 if not scanning and (now - lastScanClock >= minInterval) then
                     burst = burst + 1
                     scanning = true
@@ -18087,6 +18132,85 @@ do
             best = math.max(best, c1, c2, c3)
         end
         return best
+    end
+
+    -- Số lượng món đồ game ghi sẵn trong máy (ItemReplicationService): đọc thẳng, khỏi hỏi server, khỏi lục cả bộ nhớ. Tắt: getgenv().DojoBag = false
+    -- sure: món này đọc thẳng ra số đúng rồi | wrong: mã món không khớp, tạm dùng cách cũ tới lúc nào | none: đang tin là 0 tới lúc nào
+    local Bag = { ids = {}, sure = {}, wrong = {}, zero = {}, none = {}, tries = 0 }
+    CombatState.Bag = Bag
+    function Bag.Sure(name) return Bag.sure[name] == true or os.clock() < (Bag.none[name] or 0) end
+    function Bag.Note(text)
+        print("[KHO]", text)
+        local lv = CombatState.Levi
+        if lv and lv.Log then pcall(lv.Log, text) end
+    end
+    function Bag.Load()
+        if Bag.svc then return true end
+        if not Bag.loading and os.clock() >= (Bag.at or 0) then
+            Bag.tries = Bag.tries + 1
+            Bag.at, Bag.loading = os.clock() + (Bag.tries > 6 and 300 or 15), true
+            task.spawn(function()
+                local ok, err = pcall(function()
+                    local mod = ReplicatedStorage:FindFirstChild("ItemReplicationService")
+                    local keyMod = mod and mod:FindFirstChild("KEYS")
+                    if not keyMod then error("khong thay ItemReplicationService.KEYS", 0) end
+                    local svc, keys = require(mod), require(keyMod)
+                    if keys.QUANTITY == nil or type(svc.ReadItem) ~= "function" then error("ItemReplicationService khac truoc", 0) end
+                    local eco = ReplicatedStorage:FindFirstChild("Economy")
+                    local idMod = eco and eco:FindFirstChild("ItemId")
+                    pcall(function() Bag.names = idMod and require(idMod) or nil end)
+                    Bag.key, Bag.svc = keys.QUANTITY, svc
+                end)
+                if not ok and Bag.tries == 1 then Bag.Note("Chua doc thang duoc kho do: " .. tostring(err)) end
+                Bag.loading = nil
+            end)
+        end
+        local by = os.clock() + 2.5
+        while Bag.loading and os.clock() < by do task.wait(0.05) end
+        return Bag.svc ~= nil
+    end
+    -- Mã của món: hỏi bảng tên của game, không có thì lấy mã của ô đồ đang có trong kho
+    function Bag.Id(name)
+        if Bag.ids[name] ~= nil then return Bag.ids[name] end
+        local id
+        pcall(function()
+            local opt = Bag.names.getId(name, "Material")
+            if type(opt) == "number" or type(opt) == "string" then id = opt elseif opt ~= nil then id = opt:asNullable() end
+        end)
+        if id == nil then
+            local ok, has, _, tile = pcall(ScanControllerItem, name, false)
+            if ok and has then id = tile end
+        end
+        Bag.ids[name] = id
+        return id
+    end
+    -- Trả về số lượng và có chắc không. nil = không đọc được bằng cách này
+    function Bag.Read(name)
+        if getgenv().DojoBag == false or os.clock() < (Bag.wrong[name] or 0) or not Bag.Load() then return nil end
+        local svc = Bag.svc
+        local okI, ready = pcall(function() return svc.IsInitialized end)
+        if okI and ready == false then return nil end
+        local id = Bag.Id(name)
+        if id == nil then return nil end
+        local ok, v = pcall(function() return svc:ReadItem(Bag.key, id) end)
+        if not ok then return nil end
+        v = tonumber(v) or 0
+        if v > 0 and not Bag.sure[name] then
+            Bag.sure[name] = true
+            Bag.Note(string.format("Dem %s: doc thang tu kho (ma %s) = %d", name, tostring(id), v))
+        end
+        return math.max(math.floor(v), 0), Bag.Sure(name)
+    end
+    -- Đọc thẳng ra 0 thì đối chiếu với cách cũ: cách cũ thấy có thì mã món sai, cùng ra 0 thì tin là 0 một lúc (mỗi lần tin lâu hơn)
+    function Bag.Check(name, own, old)
+        if own ~= 0 or Bag.Sure(name) then return end
+        if old > 0 then
+            Bag.wrong[name], Bag.ids[name] = os.clock() + 900, nil
+            Bag.Note(string.format("Dem %s: doc thang ra 0 nhung cach cu thay %d -> tam dung cach cu", name, old))
+        else
+            Bag.zero[name] = (Bag.zero[name] or 0) + 1
+            Bag.none[name] = os.clock() + math.min(120 * 2 ^ (Bag.zero[name] - 1), 1800)
+        end
     end
 
     local function ReadSingleMaterialCount(itemName, forceFresh)
@@ -18153,6 +18277,11 @@ do
     ReadExactInventoryCount = function(itemName, forceFresh)
         local targetLow = string.lower(tostring(itemName or ""))
         if targetLow == "" then return 0 end
+        local own, sure = Bag.Read(itemName)
+        if own and (own > 0 or sure) then
+            MaterialCountCache[targetLow] = own
+            return own
+        end
         if forceFresh then
             if Farming == true then
                 FetchServerInventory(true)
@@ -18185,6 +18314,7 @@ do
             end
         end
         MaterialCountCache[targetLow] = bestCount
+        Bag.Check(itemName, own, bestCount)
         return bestCount
     end
 
@@ -18468,121 +18598,8 @@ do
         end
     end
 
-    local function QueueMagnetInventorySync()
-        EmberFast.nextAt = math.min(EmberFast.nextAt, os.clock() + 1.5)
-        EmberFast.Count()
-    end
 
-    local function PulseSingleEmberMagnet(root, topObj, part)
-        if not root or not IsEmberPickupStillActive(topObj, part) then
-            return false
-        end
-        local nowTick = tick()
-        EmberFirstSeenAt[topObj] = EmberFirstSeenAt[topObj] or nowTick
-        local age = math.max(0, nowTick - EmberFirstSeenAt[topObj])
 
-        local liveCF = SampleNativeEmberCF(topObj, part, root.Position, age)
-        if not liveCF then
-            return false
-        end
-
-        local dist = (liveCF.Position - root.Position).Magnitude
-        local maxPull = math.max(tonumber(getgenv().BlazeEmberMagnetRange) or 160, 20)
-        if dist > maxPull then
-            return false
-        end
-
-        ActiveMagnetEmbers[topObj] = part
-        if dist <= 38 then
-            TriggerEmberTouchAndPrompt(root, topObj, part)
-        end
-        return true
-    end
-
-    local function TryRegisterEmberCandidate(inst)
-        if not inst or not inst.Parent then return end
-        if not (inst:IsA("Model") or inst:IsA("BasePart")) then return end
-        local isDirect = (inst.Parent == Workspace)
-        if not IsBlazeEmberObjectName(string.lower(inst.Name), isDirect) then return end
-        if IsExcludedEmberInstance(inst) then return end
-
-        local topObj = ResolveTopEmberObject(inst)
-        if not topObj or IsExcludedEmberInstance(topObj) then return end
-        TrackedEmberObjects[topObj] = true
-        EmberFirstSeenAt[topObj] = EmberFirstSeenAt[topObj] or tick()
-
-        task.defer(function()
-            if not topObj or not topObj.Parent then return end
-            local part = ExtractEmberPart(topObj)
-            local root = HumanoidRootPart()
-            if part and part.Parent and IsEmberPickupStillActive(topObj, part) then
-                SampleNativeEmberCF(topObj, part, root and root.Position or nil, 0)
-                if root and getgenv().AutoMagnetBlazeEmber ~= false then
-                    PulseSingleEmberMagnet(root, topObj, part)
-                end
-            end
-        end)
-    end
-
-    Workspace.ChildAdded:Connect(TryRegisterEmberCandidate)
-    Workspace.DescendantAdded:Connect(task.hook(false, function(desc)
-        if getgenv().DojoBossFx or activeSailBoat ~= nil then return end
-        if desc and (desc:IsA("Model") or desc:IsA("BasePart")) then
-            local low = string.lower(desc.Name)
-            if low:find("ember", 1, true) ~= nil then
-                TryRegisterEmberCandidate(desc)
-            end
-        end
-    end))
-
-    RunService.Heartbeat:Connect(task.hook(true, function()
-        if getgenv().AutoMagnetBlazeEmber == false then return end
-        local now = os.clock()
-        if activeSailBoat ~= nil then return end -- đang lái thuyền thì không có Ember để hút
-        if now - lastMagnetTickAt < 0.04 then return end
-        lastMagnetTickAt = now
-
-        local absorbedAny = false
-        for obj, part in pairs(ActiveMagnetEmbers) do
-            if not IsEmberPickupStillActive(obj, part) then
-                ActiveMagnetEmbers[obj] = nil
-                TrackedEmberObjects[obj] = nil
-                absorbedAny = true
-            end
-        end
-        if absorbedAny then
-            QueueMagnetInventorySync()
-        end
-
-        local root = HumanoidRootPart()
-        if not root then return end
-        local nowTick = tick()
-
-        -- ChildAdded đã bắt Ember mới; chỉ quét bù 4 lần/giây
-        if now - lastEmberChildScanAt >= 0.25 then
-            lastEmberChildScanAt = now
-            for _, ch in ipairs(Workspace:GetChildren()) do
-                if (ch:IsA("Model") or ch:IsA("BasePart")) and not NON_EMBER_CONTAINERS[ch.Name] then
-                    if IsBlazeEmberObjectName(string.lower(ch.Name), true) then
-                        TrackedEmberObjects[ch] = true
-                    end
-                end
-            end
-        end
-
-        for topObj in pairs(TrackedEmberObjects) do
-            if not topObj or not topObj.Parent then
-                TrackedEmberObjects[topObj] = nil
-            elseif not (IgnoreEmberUntil[topObj] and nowTick < IgnoreEmberUntil[topObj]) then
-                local part = ExtractEmberPart(topObj)
-                if IsEmberPickupStillActive(topObj, part) then
-                    PulseSingleEmberMagnet(root, topObj, part)
-                else
-                    TrackedEmberObjects[topObj] = nil
-                end
-            end
-        end
-    end))
 
     FindAllBlazeEmberPickups = function(fullScan)
         local root = HumanoidRootPart()
@@ -22382,11 +22399,13 @@ end)()
     end
 
     function S.Planks(fresh)
-        if not fresh and tick() - (S.plankAt or 0) < 5 then return S.plankN or 0 end
+        -- Đọc thẳng được từ kho thì nhẹ, mỗi giây đọc lại; không thì 5 giây
+        if not fresh and tick() - (S.plankAt or 0) < (CombatState.Bag and CombatState.Bag.Sure("Wooden Plank") and 1 or 5) then return S.plankN or 0 end
         local best = 0
         for _, name in ipairs({ "Wooden Plank", "Wooden Planks" }) do
             local ok, n = pcall(GetMaterialCount, name, true)
             if ok and tonumber(n) and n > best then best = n end
+            if best > 0 or (CombatState.Bag and CombatState.Bag.Sure(name)) then break end
         end
         S.plankAt, S.plankN = tick(), best
         return best
@@ -24739,7 +24758,7 @@ end)()
             if now >= goal then return finish(true) end
             if stopped() then return finish(false) end
             -- 30% mỗi cây ra ván: 30 cây liền không ra thì chỗ này không cho ván
-            if dry >= 30 and S.Planks(true) <= got then return finish(false, "vo 30 cay khong ra van nao") end
+            if dry >= (CombatState.Bag and not CombatState.Bag.Sure("Wooden Plank") and 90 or 30) and S.Planks(true) <= got then return finish(false, "vo 30 cay khong ra van nao") end
             if tick() - brokeAt > 150 then return finish(false, "150 giay khong lam vo duoc cay nao") end
             local hum, root = Humanoid(), HumanoidRootPart()
             if not hum or not root or hum.Health <= 0 then
@@ -25280,8 +25299,11 @@ end)()
                     local low = string.lower(o.Name)
                     if low:find("effect", 1, true) or low:find("vfx", 1, true) or low == "fx" or low:find("particle", 1, true) or low:find("shake", 1, true) then
                         local ok, list = pcall(getconnections, o.OnClientEvent)
-                        for _, c in ipairs(ok and type(list) == "table" and list or {}) do
-                            if pcall(function() c:Disable() end) then F.muted[#F.muted + 1] = c end
+                        if ok and type(list) == "table" and #list > 0 then
+                            pcall(function() F.conns[#F.conns + 1] = o.OnClientEvent:Connect(function() end) end)
+                            for _, c in ipairs(list) do
+                                if pcall(function() c:Disable() end) then F.muted[#F.muted + 1] = c end
+                            end
                         end
                         names[#names + 1] = o.Name
                     end
@@ -25758,10 +25780,11 @@ end)()
             S.light = nil
             if L.conn then L.conn:Disconnect() end
             for _, c in ipairs(L.muted) do pcall(function() c:Enable() end) end
+            for _, c in ipairs(L.ears) do c:Disconnect() end
             getgenv().DojoBossFx = nil
         end
         if not on or getgenv().DojoBossFx then return end
-        L = { muted = {} }
+        L = { muted = {}, ears = {} }
         S.light = L
         getgenv().DojoBossFx = true
         if type(getconnections) == "function" and getgenv().DojoBossMuteFx ~= false then
@@ -25778,8 +25801,11 @@ end)()
             end
             for _, o in ipairs(S.fxRemotes) do
                 local ok, list = pcall(getconnections, o.OnClientEvent)
-                for _, c in ipairs(ok and type(list) == "table" and list or {}) do
-                    if pcall(function() c:Disable() end) then L.muted[#L.muted + 1] = c end
+                if ok and type(list) == "table" and #list > 0 then
+                    pcall(function() L.ears[#L.ears + 1] = o.OnClientEvent:Connect(function() end) end) -- không còn ai nghe thì lệnh server gửi xuống xếp hàng mãi trong RAM
+                    for _, c in ipairs(list) do
+                        if pcall(function() c:Disable() end) then L.muted[#L.muted + 1] = c end
+                    end
                 end
             end
         end
@@ -27580,32 +27606,21 @@ end)()
     end
     -- ---------- THEO DÕI RAM ----------
     -- Chỉ ghi vào file nhật ký. Trước đây RAM cao thì tự vào lại server: server đủ 12 người hoặc Roblox từ chối lệnh là acc văng ra ngoài luôn, nên đã bỏ
-    function V.MemTop()
-        local rows, out = {}, {}
-        pcall(function()
-            local stats = game:GetService("Stats")
-            for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
-                local ok, mb = pcall(stats.GetMemoryUsageMbForTag, stats, tag)
-                if ok and tonumber(mb) and mb >= 20 then rows[#rows + 1] = { tag.Name, mb } end
-            end
-            table.sort(rows, function(a, b) return a[2] > b[2] end)
-        end)
-        for i = 1, math.min(#rows, 6) do out[i] = string.format("%s %d", rows[i][1], rows[i][2]) end
-        return table.concat(out, ", ")
-    end
     function V.RamWatch()
-        local beat = env.__KaitunBeat
-        if type(beat) ~= "table" or V.guarding then return end
+        if V.guarding then return end
         V.guarding = true
         task.spawn(function()
             local from = tick()
-            task.wait(90)
-            local start = beat.Mem()
+            task.wait(215)
             while V.On() do
-                local ram = beat.Mem()
-                V.Log(string.format("RAM %d MB (luc vao %d, script %d MB) | %d phut | %s%s", ram, start, math.floor(gcinfo() / 1024), (tick() - from) / 60,
-                    tostring(V.stage), ram >= 1500 and " | " .. V.MemTop() or ""))
-                task.wait(tick() - from < 1800 and 120 or 300)
+                local R = CombatState.Ram
+                if R and R.now then
+                    pcall(function()
+                        local a, b = R.Lines()
+                        V.Log(string.format("%s | %s | %s | tang: %s", a, b, tostring(V.stage), R.Up(6)))
+                    end)
+                end
+                task.wait(tick() - from < 1800 and 180 or 300)
             end
             V.guarding = nil
         end)
@@ -30353,7 +30368,7 @@ do
         if want or Dark.button then
             local b = Dark.Board()
             b.Visible = want
-            if want then b.Text = dark and string.format("Đã tắt hình cho nhẹ máy (%.0f FPS)\nChạm để hiện hình", getgenv().DojoFps) or "Chạm để tắt hình cho nhẹ máy" end
+            if want then local ram = CombatState.Ram and CombatState.Ram.Short() or "" b.Text = dark and string.format("Đã tắt hình cho nhẹ máy (%.0f FPS%s)\nChạm để hiện hình", getgenv().DojoFps, ram) or "Chạm để tắt hình cho nhẹ máy" .. ram end
         end
     end))
 end
@@ -30751,7 +30766,59 @@ end
         return ok and tonumber(v) and string.format("%.0f", v) or "?"
     end
 
+    -- RAM so với mốc lúc bản đồ vừa nạp xong (3 phút sau khi vào game), 30 giây đo lại một lần
+    local Ram = { from = os.clock() }
+    CombatState.Ram = Ram
+    function Ram.Take()
+        local st = game:GetService("Stats")
+        local m = { at = os.clock(), all = 0, lua = gcinfo() / 1024, n = 0, tags = {} }
+        pcall(function() m.all = tonumber(st:GetTotalMemoryUsageMb()) or 0 end)
+        pcall(function() m.n = tonumber(st.InstanceCount) or 0 end)
+        pcall(function()
+            for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
+                local ok, mb = pcall(st.GetMemoryUsageMbForTag, st, tag)
+                if ok and tonumber(mb) then m.tags[tag.Name] = tonumber(mb) end
+            end
+        end)
+        return m
+    end
+    function Ram.Step()
+        local now = os.clock()
+        if now - (Ram.stepAt or -99) < 30 then return end
+        Ram.stepAt, Ram.now = now, Ram.Take()
+        if not Ram.base and now - Ram.from > 180 then Ram.base = Ram.now end
+    end
+    -- Mấy phần tăng nhiều nhất từ mốc tới giờ
+    function Ram.Up(n)
+        local a, b, rows, out = Ram.base, Ram.now, {}, {}
+        if not a or not b then return "" end
+        for name, mb in pairs(b.tags) do
+            local d = mb - (a.tags[name] or 0)
+            if d >= 5 then rows[#rows + 1] = { name, d } end
+        end
+        table.sort(rows, function(x, y) return x[2] > y[2] end)
+        for i = 1, math.min(#rows, n) do out[i] = string.format("%s +%.0f", rows[i][1], rows[i][2]) end
+        return table.concat(out, ", ")
+    end
+    function Ram.Lines()
+        local a, b = Ram.base, Ram.now
+        if not b then return "RAM ?", "" end
+        a = a or b
+        local d = b.all - a.all
+        return string.format("RAM %.0f MB (%s%.0f) | %.0f phut", b.all, d >= 0 and "+" or "", d, (b.at - a.at) / 60),
+            string.format("script %.0f MB (%s%.0f) | vat %.0fk (%s%.0fk)", b.lua, b.lua >= a.lua and "+" or "", b.lua - a.lua, b.n / 1000, b.n >= a.n and "+" or "", (b.n - a.n) / 1000)
+    end
+    function Ram.Short()
+        local b = Ram.now
+        return b and b.all > 0 and string.format(" | RAM %.1f GB%s", b.all / 1024, b.all >= 2000 and " ⚠️" or "") or ""
+    end
+
     function L.Measure()
+        pcall(Ram.Step)
+        local okA, ramA, ramB = pcall(Ram.Lines)
+        local okC, ramC = pcall(Ram.Up, 3)
+        if not okA then ramA, ramB = "RAM ?", "" end
+        if not okC then ramC = "" end
         local st, n = game:GetService("Stats"), math.max(T.frames, 1)
         local ok, moving = pcall(function() return st.MovingPrimitivesCount end)
         local made, clock = getgenv().__DojoAdded or 0, os.clock()
@@ -30766,6 +30833,7 @@ end
         L.rows = {
             doing ~= "" and doing or "...",
             string.format("FPS %.0f | lau nhat %.0f ms", getgenv().DojoFps or 0, T.worst * 1000),
+            ramA, ramB, "tang: " .. (ramC ~= "" and ramC or "-"),
             string.format("script %.0f | mang+ve %.0f (%.0f) ms", T.run * 1000 / n, T.net * 1000 / n, T.tail * 1000 / n),
             string.format("vat ly %.0f | hoat hinh %.0f ms", T.phys * 1000 / n, T.anim * 1000 / n),
             string.format("kaitun %s ms %s", L.mine and string.format("%.1f", L.mine) or "?", L.top or ""),
