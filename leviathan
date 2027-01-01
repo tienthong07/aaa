@@ -2064,8 +2064,9 @@ do
     end
 
     -- Áp dụng tức thì mức Engine ngay khi nạp script (không mở menu đè lên ChooseTeam)
-    VirtualInputManager:ApplyEngineSettings(getgenv().AutoMuteAudio ~= false, getgenv().AutoLowGraphics ~= false)
-    if getgenv().AutoMuteAudio ~= false then
+    local quiet = VirtualInputManager:ApplyEngineSettings(getgenv().AutoMuteAudio ~= false, getgenv().AutoLowGraphics ~= false)
+    -- Tắt được tiếng của cả game rồi thì thôi: khoá từng tiếng một là phải nghe mọi vật mới trong cả game, vật nào cũng bị giữ lại trong RAM một lúc
+    if getgenv().AutoMuteAudio ~= false and not quiet then
         task.spawn(LockAllGameSoundsZero)
     end
     task.spawn(function()
@@ -3237,68 +3238,20 @@ do
             env.__DojoSlimLive = true
             for _, c in ipairs(env.__DojoEarlyHooks or {}) do pcall(function() c:Disconnect() end) end
             env.__DojoEarlyHooks = nil
-            local FXKIND = {}
-            for _, n in ipairs({ "ParticleEmitter", "Trail", "Beam", "PointLight", "SpotLight", "SurfaceLight", "Fire", "Smoke", "Sparkles", "Highlight", "Explosion" }) do FXKIND[n] = true end
-            -- Đang tắt hình 3D: chỉ tắt hiệu ứng, phần trau chuốt hình ghi lại chỗ (cha của nó), bật hình lên mới làm
-            local later, laterN, laterAt = {}, 0, os.clock()
-            -- Chỗ nào game đã xoá thì thôi nhớ, đừng giữ xác nó trong RAM
-            local function dropGone()
-                laterN, laterAt = 0, os.clock()
-                for box in pairs(later) do
-                    if box:IsDescendantOf(Workspace) then laterN = laterN + 1 else later[box] = nil end
-                end
-            end
-            -- full: người dùng tự bật hình để xem thì mới trau chuốt cả bản đồ; hình lên tạm lúc làm đảo núi lửa thì thôi, để dành sức máy
+            -- full: người dùng tự bật hình để xem thì trau chuốt lại cả bản đồ (lúc tắt hình không theo dõi vật mới); hình lên tạm thì thôi, để dành sức máy
             env.__DojoSweep = function(full)
-                if full and tidyLeft then task.spawn(tidy) end
-                local list = later
-                later, laterN = {}, 0
-                task.spawn(function()
-                    local from = os.clock()
-                    for box in pairs(list) do
-                        if env.__DojoDark then return end
-                        for _, d in ipairs(box:IsDescendantOf(Workspace) and box:GetChildren() or {}) do
-                            local ok, done = pcall(slimFastFX, d)
-                            if ok and not done and not isProtectedGeometry(d) then pcall(slimGeometry, d) end
-                            if os.clock() - from > 0.001 then
-                                task.wait()
-                                from = os.clock()
-                            end
-                        end
-                    end
-                end)
+                if not full then return end
+                tidyLeft = true
+                task.spawn(tidy)
             end
-            -- Blaze Ember, hoa lửa, lỗ phun trên đảo núi lửa: script nhận ra chúng nhờ hiệu ứng còn bật, tắt đi là tưởng đã nhặt / đã vá
-            local function questFx(d)
-                if isQuestIndicatorObject(d) then return true end
-                local up = d.Parent
-                for _ = 1, 4 do
-                    if not up or up == Workspace then return false end
-                    if string.find(string.lower(up.Name), "flower", 1, true) then return true end
-                    up = up.Parent
-                end
-                return d:FindFirstAncestor("VolcanoRocks") ~= nil
-            end
-            Workspace.DescendantAdded:Connect(task.hook(false, function(desc)
+            local function onNew(desc)
                 env.__DojoAdded = (env.__DojoAdded or 0) + 1
                 local class = desc.ClassName
                 if PLAIN[class] then return end
-                if env.__DojoDark then
-                    if FXKIND[class] then
-                        if not questFx(desc) then vanish(desc, class) end
-                    elseif class == "BillboardGui" or class == "SurfaceGui" then
-                        if env.__DojoPopup and env.AutoDisableDamageCounter ~= false then env.__DojoPopup(desc) end
-                    elseif laterN < 4000 then
-                        local box = desc.Parent
-                        if box and box ~= Workspace and not later[box] then later[box], laterN = true, laterN + 1 end
-                    end
-                    return
-                end
                 if (class == "BillboardGui" or class == "SurfaceGui") and env.__DojoPopup and env.AutoDisableDamageCounter ~= false then env.__DojoPopup(desc) end
                 if os.clock() < (env.__DojoGunUntil or 0) then
                     -- Đang giữ M1 súng: mỗi viên đạn đẻ ra cả đống vật, chỉ tắt hình rồi thôi, khỏi soi tên / soi cha từng món
                     local kind = desc.ClassName
-                    if PLAIN[kind] then return end
                     if kind == "ParticleEmitter" or kind == "Trail" or kind == "Beam" or kind == "PointLight" or kind == "SpotLight" or kind == "Fire"
                         or kind == "Smoke" or kind == "Sparkles" or kind == "Highlight" then
                         if not string.find(string.lower(desc.Parent and desc.Parent.Name or ""), "flower", 1, true) then vanish(desc, kind) end
@@ -3317,13 +3270,24 @@ do
                 then
                     if #pendingGeoQueue < 1500 then pendingGeoQueue[#pendingGeoQueue + 1] = desc end -- làm không kịp thì bỏ bớt, đừng giữ xác vật đã xoá trong RAM
                 end
-            end))
+            end
+            -- Tắt hình rồi thì khỏi trau chuốt vật mới: gỡ luôn tai nghe. Còn nghe là mỗi vật game vừa tạo đều bị Lua "cầm",
+            -- xoá đi rồi vẫn nằm trong RAM tới lần dọn rác sau (có khi cả phút)
+            local eye
+            env.__DojoWatch = function(on)
+                if on and not eye then
+                    eye = Workspace.DescendantAdded:Connect(task.hook(false, onNew))
+                elseif not on and eye then
+                    eye:Disconnect()
+                    eye, pendingGeoQueue = nil, {}
+                end
+            end
+            env.__DojoWatch(env.__DojoDark ~= true)
 
             -- Rút hàng đợi theo ngân sách <= 0.6ms/frame + tự khóa SimulationRadius <= 150 mỗi khi đứng ở Tiki Outpost
             local lastTikiSimGuardAt = 0
             while task.wait(0.12) do
                 local now = os.clock()
-                if laterN > 0 and now - laterAt > 60 then dropGone() end
                 if now - lastTikiSimGuardAt >= 1.2 then
                     lastTikiSimGuardAt = now
                     local myChar = plr.Character
@@ -6070,7 +6034,7 @@ local function LoadAttack()
         local gap = now - lastAuraAttack
         lastAuraAttack = now
 
-        local activateGap = (delayCfg <= 0.10) and 0.045 or 0.16
+        local activateGap = getgenv().__DojoDark and 0.2 or (delayCfg <= 0.10) and 0.045 or 0.16
         if (now - lastAuraActivate >= activateGap) and (now - lastToolActivate >= activateGap) then
             lastAuraActivate = now
             lastToolActivate = now
@@ -6138,7 +6102,7 @@ local function LoadAttack()
         local gap = now - lastAttack
         lastAttack = now
 
-        local activateGap = (delayCfg <= 0.10) and 0.045 or 0.16
+        local activateGap = getgenv().__DojoDark and 0.2 or (delayCfg <= 0.10) and 0.045 or 0.16
         if now - lastToolActivate >= activateGap then
             lastToolActivate = now
             pcall(tool.Activate, tool)
@@ -6348,6 +6312,16 @@ do
 end
 
 CombatState.PileWatch = setmetatable({}, { __mode = "k" })
+CombatState.mobNo, CombatState.mobNos = 0, setmetatable({}, { __mode = "k" })
+-- Số thứ tự của một con quái: ghi số này thay vì ghi chính nó, không thì con chết rồi vẫn bị giữ trong RAM
+function CombatState.MobNo(m)
+    local no = CombatState.mobNos[m]
+    if not no then
+        no = CombatState.mobNo + 1
+        CombatState.mobNo, CombatState.mobNos[m] = no, no
+    end
+    return no
+end
 
 -- Dời con quái một đoạn về phía chỗ gom
 function CombatState.PullTo(from, to, step)
@@ -6450,9 +6424,9 @@ local function BringMob()
             if liveDist > 8 then
                 CombatState.PileWatch[v] = nil
             elseif not w or hum.Health < w.hp - 1 then
-                CombatState.PileWatch[v] = { hp = hum.Health, at = now, focus = focusMob, focusHp = focusHum.Health }
-            elseif w.focus ~= focusMob then
-                w.focus, w.focusHp, w.at = focusMob, focusHum.Health, now
+                CombatState.PileWatch[v] = { hp = hum.Health, at = now, focus = CombatState.MobNo(focusMob), focusHp = focusHum.Health }
+            elseif w.focus ~= CombatState.MobNo(focusMob) then
+                w.focus, w.focusHp, w.at = CombatState.MobNo(focusMob), focusHum.Health, now
             elseif now - w.at > 2.5 and focusHum.Health < w.focusHp - 1 then
                 CombatState.PileWatch[v] = nil
                 CombatState.NoBring[v] = true
@@ -25361,6 +25335,7 @@ end)()
     end
 
     function S.FightMode(on)
+        if on and S.light then S.LightFx(false) end -- đang tắt hiệu ứng kiểu nhẹ: trả lại trước, không thì hai bên bật tắt chồng nhau
         local F = S.fight
         if F then
             S.fight = nil
@@ -25621,7 +25596,7 @@ end)()
         local c = S.partOf[m]
         if c and c.Parent and m.Parent then return c end
         c = S.FindPart(m)
-        S.partOf[m] = c
+        if c ~= m then S.partOf[m] = c end
         return c
     end
     function S.FindPart(m)
@@ -27617,7 +27592,13 @@ end)()
                 if R and R.now then
                     pcall(function()
                         local a, b = R.Lines()
-                        V.Log(string.format("%s | %s | %s | tang: %s", a, b, tostring(V.stage), R.Up(6)))
+                        if not V.ramSaid then
+                            V.ramSaid = true
+                            local okS, on, far = pcall(function() return Workspace.StreamingEnabled, Workspace.StreamingTargetRadius end)
+                            V.Log(string.format("RAM to nhat: %s | nap ban do tung vung: %s, ban kinh %s", R.Up(10, "tags", true), okS and tostring(on) or "?", okS and tostring(far) or "?"))
+                        end
+                        V.Log(string.format("%s | %s | %s | tang: %s | kich ban: %s | tra RAM: %s | vat moi %.0f/s %s", a, b, tostring(V.stage), R.Up(8), R.Up(3, "scripts"), R.save.Text(),
+                            CombatState.Lean.made or 0, CombatState.Lean.madeBy or ""))
                     end)
                 end
                 task.wait(tick() - from < 1800 and 180 or 300)
@@ -27733,6 +27714,7 @@ end)()
     end
     function V.Pace()
         if V.stage == "tim" or V.stage == "bang" or V.stage == "danh" then return 1 end
+        if V.stage == "nghe" and not S.helping then return 4 end
         return not V.cap and V.boss == nil and 4 or 2
     end
     function V.Leave()
@@ -30316,11 +30298,12 @@ do
         if c and c.Visible ~= on then c.Visible = on end
     end
     function Dark.Set(on)
-        pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+        pcall(function() RunService:Set3dRenderingEnabled(not on or Dark.washing == true) end)
         pcall(Dark.Cover, on == true and getgenv().DojoCover ~= false)
         if on ~= Dark.on then
             Dark.on = on
             getgenv().__DojoDark = on or nil
+            if type(getgenv().__DojoWatch) == "function" then pcall(getgenv().__DojoWatch, not on) end
             if not on and type(getgenv().__DojoSweep) == "function" then pcall(getgenv().__DojoSweep, Dark.show == true) end
             if type(setfpscap) == "function" then
                 if on then
@@ -30421,7 +30404,7 @@ end
         if o:IsA("BasePart") then p = o
         elseif o:IsA("Model") then p = o.PrimaryPart or o:FindFirstChild("HumanoidRootPart") end
         p = p or o:FindFirstChildWhichIsA("BasePart", true)
-        L.part[o] = p
+        if p ~= o then L.part[o] = p end
         return p
     end
 
@@ -30610,7 +30593,7 @@ end
     function L.Fx(now)
         local ship = getgenv().DojoShip
         if type(ship) ~= "table" or type(ship.LightFx) ~= "function" then return end
-        local want = L.weak and not L.broken and getgenv().DojoLean ~= false and CombatState.Dark.on and now - (CombatState.sailAt or -99) < 3
+        local want = L.weak and not L.broken and getgenv().DojoLean ~= false and CombatState.Dark.on
         if want then
             if not ship.light and not getgenv().DojoBossFx and now - (L.fxAt or -9) > 2 then
                 L.fxAt = now
@@ -30766,20 +30749,62 @@ end
         return ok and tonumber(v) and string.format("%.0f", v) or "?"
     end
 
-    -- RAM so với mốc lúc bản đồ vừa nạp xong (3 phút sau khi vào game), 30 giây đo lại một lần
-    local Ram = { from = os.clock() }
+    -- ---------- RAM ----------
+    -- So với mốc lúc bản đồ vừa nạp xong (3 phút sau khi vào game), 30 giây đo lại một lần
+    local Ram, Stats = { from = os.clock() }, game:GetService("Stats")
     CombatState.Ram = Ram
-    function Ram.Take()
-        local st = game:GetService("Stats")
-        local m = { at = os.clock(), all = 0, lua = gcinfo() / 1024, n = 0, tags = {} }
-        pcall(function() m.all = tonumber(st:GetTotalMemoryUsageMb()) or 0 end)
-        pcall(function() m.n = tonumber(st.InstanceCount) or 0 end)
-        pcall(function()
-            for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
-                local ok, mb = pcall(st.GetMemoryUsageMbForTag, st, tag)
-                if ok and tonumber(mb) then m.tags[tag.Name] = tonumber(mb) end
+    function Ram.All()
+        local ok, mb = pcall(function() return Stats:GetTotalMemoryUsageMb() end)
+        return ok and tonumber(mb) or 0
+    end
+    -- Bảng bộ nhớ của Roblox (đúng bảng trong Developer Console): phần của game, phần lõi máy ("loi/..."), phần không rõ.
+    -- Bộ nhớ từng kịch bản của game để riêng, vì nó đã nằm trong LuaHeap rồi
+    local function tree(m)
+        local found = 0
+        local function walk(o, path, box)
+            local kids = o:GetChildren()
+            if #kids == 0 then
+                local mb = tonumber(o:GetValue())
+                if path == "" then path = o.Name end
+                if mb then box[path], found = (box[path] or 0) + mb, found + 1 end
+                return
             end
-        end)
+            for _, k in ipairs(kids) do walk(k, path == "" and k.Name or path .. "/" .. k.Name, box) end
+        end
+        for _, part in ipairs(Stats.PerformanceStats.Memory:GetChildren()) do
+            local low = string.lower(part.Name)
+            if string.find(low, "script", 1, true) and #part:GetChildren() > 0 then walk(part, "", m.scripts)
+            elseif string.find(low, "core", 1, true) then walk(part, "loi", m.tags)
+            elseif string.find(low, "untracked", 1, true) then walk(part, "khong ro", m.tags)
+            else walk(part, "", m.tags) end
+        end
+        return found
+    end
+    function Ram.Take()
+        local m = { at = os.clock(), all = Ram.All(), lua = gcinfo() / 1024, n = 0, tags = {}, scripts = {} }
+        pcall(function() m.n = tonumber(Stats.InstanceCount) or 0 end)
+        local ok, found = pcall(tree, m)
+        if ok then
+            -- Máy nào trả về byte thay vì MB thì đổi lại
+            local sum = 0
+            for _, mb in pairs(m.tags) do sum = sum + mb end
+            if m.all > 0 and sum > m.all * 50 then
+                for _, box in ipairs({ m.tags, m.scripts }) do
+                    for name, mb in pairs(box) do box[name] = mb / 1048576 end
+                end
+            end
+        end
+        if not ok or found < 5 then
+            m.tags, m.scripts = {}, {}
+            pcall(function()
+                for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
+                    local fine, mb = pcall(Stats.GetMemoryUsageMbForTag, Stats, tag)
+                    if fine and tonumber(mb) then m.tags[tag.Name] = tonumber(mb) end
+                end
+            end)
+        end
+        -- Máy ảo còn trống bao nhiêu RAM (executor nào không cho đọc thì thôi)
+        pcall(function() m.free = tonumber(settings().Network.FreeMemoryMBytes) end)
         return m
     end
     function Ram.Step()
@@ -30788,42 +30813,226 @@ end
         Ram.stepAt, Ram.now = now, Ram.Take()
         if not Ram.base and now - Ram.from > 180 then Ram.base = Ram.now end
     end
-    -- Mấy phần tăng nhiều nhất từ mốc tới giờ
-    function Ram.Up(n)
+    -- Mấy phần tăng nhiều nhất từ mốc tới giờ. big = true: mấy phần đang to nhất
+    function Ram.Up(n, kind, big)
         local a, b, rows, out = Ram.base, Ram.now, {}, {}
-        if not a or not b then return "" end
-        for name, mb in pairs(b.tags) do
-            local d = mb - (a.tags[name] or 0)
-            if d >= 5 then rows[#rows + 1] = { name, d } end
+        if not b or (not a and not big) then return "" end
+        kind = kind or "tags"
+        for name, mb in pairs(b[kind]) do
+            local d = big and mb or mb - (a[kind][name] or 0)
+            if d >= (kind == "scripts" and 2 or 5) then rows[#rows + 1] = { name, d } end
         end
         table.sort(rows, function(x, y) return x[2] > y[2] end)
-        for i = 1, math.min(#rows, n) do out[i] = string.format("%s +%.0f", rows[i][1], rows[i][2]) end
+        for i = 1, math.min(#rows, n) do out[i] = string.format(big and "%s %.0f" or "%s +%.0f", rows[i][1], rows[i][2]) end
         return table.concat(out, ", ")
     end
     function Ram.Lines()
         local a, b = Ram.base, Ram.now
         if not b then return "RAM ?", "" end
         a = a or b
-        local d = b.all - a.all
-        return string.format("RAM %.0f MB (%s%.0f) | %.0f phut", b.all, d >= 0 and "+" or "", d, (b.at - a.at) / 60),
-            string.format("script %.0f MB (%s%.0f) | vat %.0fk (%s%.0fk)", b.lua, b.lua >= a.lua and "+" or "", b.lua - a.lua, b.n / 1000, b.n >= a.n and "+" or "", (b.n - a.n) / 1000)
+        local d, gc = b.all - a.all, Ram.gc
+        return string.format("RAM %.0f MB (%s%.0f) | %.0f phut%s", b.all, d >= 0 and "+" or "", d, (b.at - a.at) / 60, b.free and string.format(" | may con %.0f", b.free) or ""),
+            string.format("script %.0f MB (%s%.0f) | vat %.0fk (%s%.0fk)%s", b.lua, b.lua >= a.lua and "+" or "", b.lua - a.lua, b.n / 1000, b.n >= a.n and "+" or "", (b.n - a.n) / 1000,
+                gc.len and string.format(" | don rac %.0fs -%.0fk", gc.len, (gc.freed or 0) / 1000) or "")
+    end
+    -- Bốn dòng trên bảng số đo lúc tắt hình: chụp một tấm là biết RAM phình ở đâu
+    function Ram.Rows()
+        local a, b = Ram.base, Ram.now
+        if not b then return "RAM ?", "", "", "" end
+        a = a or b
+        local function up(v) return (v >= 0 and "+" or "") .. string.format("%.0f", v) end
+        local grow = string.gsub(string.gsub(Ram.Up(3), "Graphics", "G."), "Physics", "P.")
+        local gc, saved = Ram.gc, Ram.save.Text()
+        return string.format("RAM %.0f MB (%s) | %.0f phut%s", b.all, up(b.all - a.all), (b.at - a.at) / 60, b.free and string.format(" | con %.0f", b.free) or ""),
+            string.format("script %.0f MB (%s) | vat %.0fk (%sk)", b.lua, up(b.lua - a.lua), b.n / 1000, up((b.n - a.n) / 1000)),
+            "tang: " .. (grow ~= "" and grow or "-"),
+            string.format("rac %s%s", gc.len and string.format("%.0fs -%.0fk", gc.len, (gc.freed or 0) / 1000) or "?", saved ~= "" and " | tra: " .. saved or "")
     end
     function Ram.Short()
         local b = Ram.now
         return b and b.all > 0 and string.format(" | RAM %.1f GB%s", b.all / 1024, b.all >= 2000 and " ⚠️" or "") or ""
     end
 
+    -- Vật game đã xoá mà Lua từng chạm vào thì vẫn nằm trong RAM tới khi Lua dọn xong một vòng rác. Đo: một vòng bao lâu, mỗi vòng trả lại bao nhiêu vật.
+    -- Vòng nào cũng trả lại nhiều mà lâu lâu mới dọn thì tạo một ít rác cho nó dọn sớm hơn. Tắt: getgenv().DojoGcPump = false
+    local Gc, WEAK = { at = os.clock(), n = 0, max = 0 }, { __mode = "v" }
+    Ram.gc = Gc
+    function Ram.LookGc(now)
+        local count = tonumber(Stats.InstanceCount) or 0
+        if Gc.probe == nil then
+            Gc.probe = setmetatable({ {} }, WEAK)
+        elseif Gc.probe[1] == nil then
+            Gc.probe = setmetatable({ {} }, WEAK)
+            Gc.len, Gc.at, Gc.n = now - Gc.at, now, Gc.n + 1
+            Gc.before, Gc.low, Gc.till = math.max(Gc.max, count), count, now + 12
+        end
+        if Gc.till then
+            Gc.low = math.min(Gc.low, count)
+            if now >= Gc.till then Gc.freed, Gc.max, Gc.till = math.max(Gc.before - Gc.low, 0), count, nil end
+        else
+            Gc.max = math.max(Gc.max, count)
+        end
+        if Gc.force or (getgenv().DojoGcPump ~= false and now - Gc.at > 40 and (Gc.freed or 0) >= 4000) then
+            for _ = 1, Gc.force and 6 or 3 do Gc.junk = table.create(65536, 0) end
+            Gc.junk = nil
+        end
+    end
+
+    -- ---------- RAM TĂNG QUÁ: THỬ LẦN LƯỢT TỪNG CÁCH TRẢ LẠI ----------
+    -- Đo trước và sau, cách nào bớt được RAM thì lát nữa làm lại, không bớt thì thưa dần. Không bao giờ vào lại server. Tắt: getgenv().DojoRamSave = false
+    local Dark, Save = CombatState.Dark, { at = os.clock() }
+    Ram.save = Save
+    -- Đang lái thuyền, đang đánh boss / sự kiện biển thì đừng động vào hình
+    local function calm()
+        local char, ship = LocalPlayer.Character, getgenv().DojoShip
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local seat = hum and hum.SeatPart
+        return hum ~= nil and hum.Health > 0 and not (seat and seat:IsA("VehicleSeat")) and CombatState.seaBusy ~= true and not (type(ship) == "table" and ship.fight)
+    end
+    Save.list = {
+        { name = "rac", run = function()
+            local n, by = Gc.n, os.clock() + 60
+            Gc.force = true
+            while Gc.n == n and os.clock() < by do task.wait(0.5) end
+            Gc.force = nil
+            task.wait(8)
+        end },
+        -- Tắt hình lâu thì phần vẽ của game không chạy, thứ gì chờ phần vẽ dọn sẽ nằm lại trong RAM: mở hình vài giây phía sau nền đen cho nó dọn rồi tắt lại
+        { name = "hinh", when = function(w)
+            return Dark.on and not Dark.leaving and getgenv().DojoWash ~= false and ((w.gain or 0) >= 15 or Ram.All() < 1800) and calm()
+        end, run = function()
+            local from, low, lowAt = os.clock(), Ram.All(), os.clock()
+            local top = low + 120
+            Dark.washing = true
+            pcall(function() RunService:Set3dRenderingEnabled(true) end)
+            repeat
+                task.wait(1)
+                local mb = Ram.All()
+                if mb < low - 3 then low, lowAt = mb, os.clock() end
+            until not Dark.on or mb > top or os.clock() - from > 20 or (os.clock() - from > 5 and os.clock() - lowAt > 3)
+            Dark.washing = nil
+            if Dark.on then pcall(function() RunService:Set3dRenderingEnabled(false) end) end
+        end },
+        -- Game nạp bản đồ từng vùng: vùng đã đi qua cứ nằm lại trong RAM, xin máy bỏ bớt vùng ở xa (tới gần thì game tự nạp lại)
+        -- Thuyền trưởng thì không: chết rồi hồi sinh ở Tiki mà thuyền ngoài khơi bị bỏ khỏi máy là tưởng mất thuyền
+        { name = "dao xa", when = function()
+            if CombatState.Levi and CombatState.Levi.cap then return false end
+            local ok, on = pcall(function() return Workspace.StreamingEnabled == true and Workspace.StreamOutBehavior ~= Enum.StreamOutBehavior.Opportunistic end)
+            return ok and on and getgenv().DojoStreamOut ~= false
+        end, run = function()
+            if not pcall(function() Workspace.StreamOutBehavior = Enum.StreamOutBehavior.Opportunistic end) and type(sethiddenproperty) == "function" then
+                pcall(sethiddenproperty, Workspace, "StreamOutBehavior", Enum.StreamOutBehavior.Opportunistic)
+            end
+            task.wait(25)
+        end },
+    }
+    function Save.Need()
+        local a, b = Ram.base, Ram.now
+        if not b or b.all <= 0 then return false end
+        return b.all >= 1750 or (b.free ~= nil and b.free > 0 and b.free < 400) or (Ram.press ~= nil and Ram.press ~= "Normal") or (a ~= nil and b.all - a.all >= 150)
+    end
+    function Save.Text()
+        local out = {}
+        for _, w in ipairs(Save.list) do
+            if w.n then out[#out + 1] = string.format("%s %s%.0f", w.name, w.gain >= 0 and "-" or "+", math.abs(w.gain)) end
+        end
+        return table.concat(out, ", ")
+    end
+    function Save.Step()
+        local now = os.clock()
+        if getgenv().DojoRamSave == false or Dark.leaving or now - Save.at < 60 then return end
+        local need, mb = Save.Need(), Ram.All()
+        for _, w in ipairs(Save.list) do
+            -- Cách này từng ăn và RAM lại phình lên: làm luôn, khỏi chờ tới mức báo động
+            local again = w.left ~= nil and w.gain >= 15 and mb - w.left >= 40
+            if (need or again) and now >= (w.next or 0) and (not w.when or w.when(w)) then
+                local before = mb
+                local ok, err = pcall(w.run)
+                Gc.force, Dark.washing = nil, nil
+                local after = Ram.All()
+                for _ = 1, 5 do
+                    task.wait(1)
+                    after = math.min(after, Ram.All())
+                end
+                Save.at = os.clock()
+                w.n, w.gain, w.left = (w.n or 0) + 1, before - after, after
+                if w.gain >= 15 then
+                    w.bad, w.next = 0, Save.at + 300
+                else
+                    w.bad = (w.bad or 0) + 1
+                    w.next = w.gain <= -25 and math.huge or Save.at + 600 * 2 ^ w.bad -- làm xong RAM còn tăng thêm thì thôi hẳn
+                end
+                local text = string.format("Thu tra RAM bang cach \"%s\": %.0f -> %.0f MB%s", w.name, before, after, ok and "" or " | loi: " .. tostring(err))
+                local levi = CombatState.Levi
+                if levi and levi.Log then levi.Log(text) else print("[RAM]", text) end
+                return
+            end
+        end
+    end
+    pcall(function()
+        game.ClientMemoryPressureChanged:Connect(task.hook(false, function(level)
+            Ram.press = tostring(level.Name)
+            Save.at = math.min(Save.at, os.clock() - 50)
+            print("[RAM]", "Roblox bao bo nho: " .. Ram.press)
+        end))
+    end)
+    task.spawn(function()
+        while true do
+            task.wait(1)
+            pcall(Ram.LookGc, os.clock())
+        end
+    end)
+    task.spawn(function()
+        while true do
+            task.wait(10)
+            local ok, err = pcall(Save.Step)
+            if not ok then
+                Gc.force, Dark.washing, Save.at = nil, nil, os.clock()
+                print("[RAM]", "Loi luc tra RAM: " .. tostring(err))
+            end
+        end
+    end)
+
+    -- Vật mới sinh ra từ đâu: chỉ nghe 1,5 giây trong mỗi 20 giây (nghe suốt thì chính nó làm vật đã xoá nằm lại trong RAM)
+    local INSIDE = { _WorldOrigin = true, Enemies = true, SeaBeasts = true, Boats = true, NPCs = true, Characters = true, Map = true, Sea = true }
+    function L.Sample(sec)
+        local n, where, from = 0, {}, os.clock()
+        local conn = Workspace.DescendantAdded:Connect(task.hook(false, function(d)
+            n = n + 1
+            if n % 4 ~= 1 or n > 400 then return end
+            local top, under = d, nil
+            for _ = 1, 12 do
+                local up = top.Parent
+                if up == nil or up == Workspace then break end
+                under, top = top, up
+            end
+            local key = top.Name
+            if under and INSIDE[key] then key = key .. "/" .. string.sub(under.Name, 1, 14) end
+            where[key] = (where[key] or 0) + 1
+        end))
+        task.wait(sec)
+        conn:Disconnect()
+        local rows, sum, out = {}, 0, {}
+        for key, v in pairs(where) do
+            rows[#rows + 1], sum = { key, v }, sum + v
+        end
+        table.sort(rows, function(x, y) return x[2] > y[2] end)
+        for i = 1, math.min(#rows, 2) do out[i] = string.format("%s %.0f%%", string.gsub(rows[i][1], "^_WorldOrigin/", "FX/"), rows[i][2] / sum * 100) end
+        L.made, L.madeBy = n / math.max(os.clock() - from, 0.1), table.concat(out, ", ")
+    end
+    task.spawn(function()
+        while true do
+            task.wait(20)
+            pcall(L.Sample, 1.5)
+        end
+    end)
+
     function L.Measure()
         pcall(Ram.Step)
-        local okA, ramA, ramB = pcall(Ram.Lines)
-        local okC, ramC = pcall(Ram.Up, 3)
-        if not okA then ramA, ramB = "RAM ?", "" end
-        if not okC then ramC = "" end
+        local okA, ramA, ramB, ramC, ramD = pcall(Ram.Rows)
+        if not okA then ramA, ramB, ramC, ramD = "RAM ?", "", "", "" end
         local st, n = game:GetService("Stats"), math.max(T.frames, 1)
         local ok, moving = pcall(function() return st.MovingPrimitivesCount end)
-        local made, clock = getgenv().__DojoAdded or 0, os.clock()
-        local added = (made >= (L.madeOld or 0) and made - (L.madeOld or 0) or made) / math.max(clock - (L.madeAt or clock - 2), 0.1)
-        L.madeOld, L.madeAt = made, clock
         -- Dòng đầu: script đang làm gì (tắt hình rồi thì nhìn vào đây)
         local doing = tostring(getgenv().__KaitunLastStatus or "")
         pcall(function()
@@ -30833,14 +31042,13 @@ end
         L.rows = {
             doing ~= "" and doing or "...",
             string.format("FPS %.0f | lau nhat %.0f ms", getgenv().DojoFps or 0, T.worst * 1000),
-            ramA, ramB, "tang: " .. (ramC ~= "" and ramC or "-"),
-            string.format("script %.0f | mang+ve %.0f (%.0f) ms", T.run * 1000 / n, T.net * 1000 / n, T.tail * 1000 / n),
-            string.format("vat ly %.0f | hoat hinh %.0f ms", T.phys * 1000 / n, T.anim * 1000 / n),
+            ramA, ramB, ramC, ramD,
+            string.format("ms: script %.0f | mang+ve %.0f (%.0f) | vat ly %.0f | hinh %.0f", T.run * 1000 / n, T.net * 1000 / n, T.tail * 1000 / n, T.phys * 1000 / n, T.anim * 1000 / n),
             string.format("kaitun %s ms %s", L.mine and string.format("%.1f", L.mine) or "?", L.top or ""),
             string.format("CPU %s GPU %s | mang %s KB/s", counter("CPU"), counter("GPU"), counter("NetworkReceived")),
-            string.format("vat moi %.0f/s | dang dong %.0f", added, ok and tonumber(moving) or 0),
-            string.format("gan: %d quai %d tau | da cat %d", (L.left.Enemies or 0) + (L.left.SeaBeasts or 0), L.ships, L.n),
-            string.format("server: %d thuyen khac ngoai khoi", L.mates),
+            string.format("vat moi %.0f/s | dang dong %.0f", L.made or 0, ok and tonumber(moving) or 0),
+            "moi tu: " .. (L.madeBy or "-"),
+            string.format("gan: %d quai %d tau | cat %d | %d thuyen khac", (L.left.Enemies or 0) + (L.left.SeaBeasts or 0), L.ships, L.n, L.mates),
         }
         local meet = getgenv().DojoMeet
         local team = type(meet) == "table" and meet.Isle and meet.Isle.Line()
