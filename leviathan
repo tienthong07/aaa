@@ -331,6 +331,14 @@ do
                 else
                     ok = pcall(RawVU.Button1Up, RawVU, Vector2.new(b, c), d)
                 end
+            elseif cmd == "wake" and RawVU then
+                if SetThreadIdFn then
+                    pcall(SetThreadIdFn, InitialThreadId)
+                end
+                ok = pcall(function()
+                    RawVU:CaptureController()
+                    RawVU:ClickButton2(Vector2.new(0, 0), a)
+                end)
             elseif cmd ~= "noop" and RawVIM then
                 if SetThreadIdFn then
                     pcall(SetThreadIdFn, InitialThreadId)
@@ -430,6 +438,18 @@ do
     end
 
 
+    -- Báo cho Roblox biết máy này còn người: bấm chuột phải ở góc màn hình, không chạm vào nút nào
+    function VirtualInputManager:Wake(camCF)
+        if VIM_Coroutine and coroutine.status(VIM_Coroutine) == "suspended" then
+            local coOk, vuOk = coroutine.resume(VIM_Coroutine, "wake", camCF)
+            if coOk and vuOk then return true end
+        end
+        local down = VirtualInputManager:SendMouseButtonEvent(0, 0, 1, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(0, 0, 1, false, game, 1)
+        return down
+    end
+
     function VirtualInputManager:ApplyEngineSettings(muteAudio, lowGraphics)
         if VIM_Coroutine and coroutine.status(VIM_Coroutine) == "suspended" then
             local coOk, res = coroutine.resume(VIM_Coroutine, "apply_settings", muteAudio, lowGraphics)
@@ -455,6 +475,28 @@ end
 local TeamPlayer = Players.LocalPlayer
 local LocalPlayer = TeamPlayer
 local plr = TeamPlayer
+
+-- ====== CHỐNG BỊ NGẮT VÌ ĐỨNG YÊN ======
+-- 20 phút không có thao tác chạm / bấm phím nào là Roblox tự ngắt kết nối. Bay và đánh bằng lệnh không được tính là thao tác,
+-- nên acc đứng chờ ở Tiki rất dễ dính. Game báo đứng yên (sau khoảng 2 phút) là đánh thức ngay; 8 phút liền không thấy thao tác nào thì cũng tự làm, phòng khi game không báo
+do
+    local Awake = { at = os.clock(), n = 0 }
+    getgenv().__DojoAwake = Awake
+    local function wake()
+        Awake.at, Awake.n = os.clock(), Awake.n + 1
+        local cam = workspace.CurrentCamera
+        local ok, done = pcall(VirtualInputManager.Wake, VirtualInputManager, cam and cam.CFrame or CFrame.new())
+        if Awake.n == 1 or not (ok and done) then print("[THUC]", ok and done and "Dung yen lau -> da bao cho Roblox biet con nguoi" or "Khong gia duoc thao tac: " .. tostring(done)) end
+    end
+    plr.Idled:Connect(task.hook(false, wake))
+    game:GetService("UserInputService").InputBegan:Connect(task.hook(false, function() Awake.at = os.clock() end))
+    task.spawn(function()
+        while true do
+            task.wait(30)
+            if os.clock() - Awake.at > 480 then wake() end
+        end
+    end)
+end
 
 -- ====== TỰ CHẠY LẠI SAU KHI ĐỔI SERVER + GHI LÝ DO BỊ REJOIN / DISCONNECT ======
 -- Lưu file này vào thư mục "workspace" của executor với tên leviathan.txt, hoặc điền LeviathanLoader = 'loadstring(...)()' trước script.
@@ -494,13 +536,35 @@ do
     end
     function Beat.Write(mark)
         if type(writefile) ~= "function" then return end
-        pcall(writefile, Beat.file, string.format("%s|%d|%d|%d|%s|%s", mark, os.time(), Beat.Mem(), math.floor(gcinfo() / 1024), tostring(game.JobId), Beat.Cut(getgenv().__KaitunLastStatus or "vừa vào game", 120)))
+        local doing = tostring(getgenv().__KaitunLastStatus or "vừa vào game")
+        if mark == "loi" and Beat.err then doing = Beat.err .. " ; " .. doing end
+        pcall(writefile, Beat.file, string.format("%s|%d|%d|%d|%s|%s", mark, os.time(), Beat.Mem(), math.floor(gcinfo() / 1024), tostring(game.JobId), Beat.Cut(doing, 200)))
+    end
+    -- Lý do rời server lần trước, viết cho người đọc
+    function Beat.Why(mark, doing, ram)
+        local low = string.lower(doing)
+        local now = string.match(doing, "; (.+)$") or doing
+        local function has(w) return string.find(low, w, 1, true) ~= nil end
+        local why = mark == "chay" and "game tắt ngang, RAM " .. ram .. " MB" or mark == "doi" and "chuyển server"
+            or has("idle") and "đứng yên quá 20 phút, Roblox ngắt"
+            or has("clientinitiated") and "app Roblox tự ngắt (vào lại / chuyển server)"
+            or has("teleport failed") and "lệnh chuyển server bị Roblox từ chối"
+            or has("device") and "acc bị mở ở máy khác"
+            or has("kick") and "bị kick: " .. Beat.Cut(doing, 60)
+            or has("connection") and "mất kết nối mạng"
+            or Beat.Cut(doing, 70)
+        return why .. " | đang: " .. Beat.Cut(now, 60)
     end
     pcall(function()
         if not isfile(Beat.file) then return end
         local mark, at, ram, vm, job, doing = string.match(readfile(Beat.file), "^(%a+)|(%d+)|(%d+)|(%d+)|([^|]*)|(.*)$")
         local gap = mark and os.time() - tonumber(at) or 0
         if not mark or gap > 6 * 3600 then return end
+        -- Chạy lại script ngay trong server đang đứng thì không tính là rời server
+        if gap < 1800 and not (job == tostring(game.JobId) and mark == "chay" and gap < 30) then
+            Beat.last = string.format("↩ Lần trước rời server %s: %s", os.date("%H:%M", tonumber(at)), Beat.Why(mark, doing, ram))
+            writeLog(Beat.last)
+        end
         -- "chay" = đang chạy bình thường thì tắt ngang. "doi" = đang đổi server: quá 5 phút mới vào lại được thì cũng là văng
         local how = mark == "chay" and not (job == tostring(game.JobId) and gap < 30) and "đang chạy" or mark == "doi" and gap > 300 and "lúc đổi server" or nil
         if not how then return end
@@ -533,7 +597,10 @@ do
             msg = tostring(msg or "")
             if msg == "" or msg == lastMsg then return end
             lastMsg = msg
-            writeLog("LỖI ROBLOX: " .. msg:gsub("%s+", " ") .. " | Đang làm: " .. tostring(getgenv().__KaitunLastStatus or "?"))
+            local code = ""
+            pcall(function() code = " (mã " .. tostring(game:GetService("GuiService"):GetErrorCode().Value) .. ")" end)
+            Beat.err = string.gsub(msg, "%s+", " ") .. code
+            writeLog("LỖI ROBLOX: " .. Beat.err .. " | Đang làm: " .. tostring(getgenv().__KaitunLastStatus or "?"))
             Beat.hold = os.clock() + 90
             Beat.Write("loi")
         end)
@@ -2144,8 +2211,28 @@ do
         end)
     end
 
+    -- Bảng lỗi đang hiện có phải lỗi ĐỔI SERVER không. Bảng "Mất kết nối / bị kick" phải để nguyên cho người dùng đọc lý do:
+    -- nút đầu tiên của bảng đó là Reconnect, tự bấm vào là acc bị đưa sang một server bất kỳ
+    local function IsTeleportPrompt(prompt)
+        local kind, text = nil, ""
+        pcall(function() kind = tonumber(EarlyGuiSvc:GetErrorType().Value) end)
+        if kind == 768 then return true end                     -- TeleportErrors
+        if kind == 256 or kind == 512 then return false end     -- DisconnectErrors, PlacelaunchErrors
+        pcall(function()
+            for _, d in ipairs(prompt and prompt:GetDescendants() or {}) do
+                if d:IsA("TextLabel") then text = text .. " " .. tostring(d.Text) end
+            end
+        end)
+        local code = tonumber(string.match(text, "(%d%d%d)%s*%)"))
+        if code then return code >= 768 and code < 800 end
+        return string.find(string.lower(text), "teleport", 1, true) ~= nil or os.clock() - lastEarlyTpFailAt < 4
+    end
+
     local function DismissEarlyTeleportErrorPopup()
         local hadPopup = false
+        local showing
+        pcall(function() showing = EarlyCoreGui.RobloxPromptGui.promptOverlay:FindFirstChild("ErrorPrompt") end)
+        if showing and showing.Visible and not IsTeleportPrompt(showing) then return false end
         pcall(function()
             EarlyGuiSvc:ClearError()
         end)
@@ -2208,10 +2295,13 @@ do
             if not overlay then return end
             overlay.ChildAdded:Connect(function(ch)
                 if ch and ch.Name == "ErrorPrompt" then
-                    lastEarlyTpFailAt = os.clock()
-                    getgenv().__DojoTpPopAt = tick()
-                    totalEarlyTpFails = totalEarlyTpFails + 1
-                    task.delay(0.12, DismissEarlyTeleportErrorPopup)
+                    task.delay(0.12, function()
+                        if not IsTeleportPrompt(ch) then return end
+                        lastEarlyTpFailAt = os.clock()
+                        getgenv().__DojoTpPopAt = tick()
+                        totalEarlyTpFails = totalEarlyTpFails + 1
+                        DismissEarlyTeleportErrorPopup()
+                    end)
                 end
             end)
         end
@@ -4951,6 +5041,46 @@ function CombatState.Tune.Cast(mob, hrp, hum, tool)
 end
 
 -- Mỗi nhịp đánh = 3 lệnh. Còn được gửi nhịp nào ngay lúc này không (hết thì khỏi quét quái cho tốn máy)
+-- Thuyền viên phụ đánh giùm thuyền trưởng: để thuyền trưởng đánh trước cho con đó mất 15% máu rồi cả đội mới đánh,
+-- như vậy thuyền trưởng luôn gây hơn 10% máu mà được tính phần, dù cả chục acc cùng xả vào làm nó chết trong một giây.
+-- Thuyền trưởng không ở đó, hoặc 20 giây mà nó chưa mất thêm máu, thì đánh luôn
+CombatState.spare = setmetatable({}, { __mode = "k" })
+function CombatState.CapNear(at)
+    local who = Players:GetPlayerByUserId(tonumber(CombatState.HelpCap) or 0)
+    local char = who and who.Character
+    local root, hum = char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
+    return root ~= nil and hum ~= nil and hum.Health > 0 and (root.Position - at).Magnitude < 700
+end
+function CombatState.Spare(m)
+    if not CombatState.HelpCap or not m or not m.Parent then return false end
+    local now, e = tick(), CombatState.spare[m]
+    if e and now - e.at < 0.03 then return e.out end
+    local ship = getgenv().DojoShip
+    local h = m:FindFirstChildOfClass("Humanoid")
+    local low = string.lower(m.Name)
+    -- Quái thường trên đảo thì cứ đánh, chỉ nhường con nào có thưởng
+    if h and not (low:find("shark", 1, true) or low:find("piranha", 1, true) or low:find("crew", 1, true) or low:find("beast", 1, true) or low:find("tyrant", 1, true)) then return false end
+    local hp = h and h.Health or type(ship) == "table" and ship.BigHp(m) or 0
+    if not e then
+        e = { top = math.max(h and h.MaxHealth or 0, hp, 1), hp = hp, hurtAt = now }
+        CombatState.spare[m] = e
+    end
+    e.at, e.top = now, math.max(e.top, hp)
+    if hp < e.hp - 1 then e.hurtAt = now end
+    e.hp = hp
+    e.part = e.part and e.part.Parent and e.part or m:FindFirstChild("HumanoidRootPart") or type(ship) == "table" and ship.BigPart(m) or nil
+    e.out = hp > e.top * 0.85 and now - e.hurtAt < 20 and e.part ~= nil and CombatState.CapNear(e.part.Position)
+    return e.out
+end
+-- Chiêu trúng cả cụm và rất đau: quanh chỗ ngắm còn con đang để dành thì khoan
+function CombatState.NoCast(at)
+    if not CombatState.HelpCap or typeof(at) ~= "Vector3" then return false end
+    for m, e in pairs(CombatState.spare) do
+        if m.Parent and e.hp > 0 and tick() - e.at < 3 and e.part and e.part.Parent and (e.part.Position - at).Magnitude < 90
+            and e.out then return true end
+    end
+    return false
+end
 function CombatState.HitReady()
     if task.off then return false end -- nút AUTO đang tắt: không đánh
     local now = tick()
@@ -5012,8 +5142,7 @@ function CombatState.Split.Feed(hp, small)
     end
 end
 
--- Theo dõi server còn trả lời không: 5 giây hỏi một câu. Hơn 6 giây không trả lời: ngừng đánh và hiện lên màn hình. Không trả lời lâu: sang server KHÁC
--- (vào lại đúng server đang đứng thì lại đứng tiếp, mấy tab cứ quay về một server chết là vì vậy). Tắt: getgenv().DojoStallRejoin = false
+-- Theo dõi server còn trả lời không: 5 giây hỏi một câu. Hơn 6 giây không trả lời: ngừng đánh và hiện lên màn hình. Không trả lời lâu thì vẫn ở lại đợi
 CombatState.Net = { ping = 0, waited = 0, dead = 0, quiet = 0, serial = 0 }
 CombatState.ease = 1 -- đang gửi đòn đánh bằng mấy phần tốc độ thường
 CombatState.Shun = { file = "kaitun_server_dung.txt" }
@@ -5104,7 +5233,7 @@ function CombatState.NetBack(ping, frames)
     local N = CombatState.Net
     if CombatState.NetStalled then print("[MANG]", string.format("Server tra loi lai sau %d giay", N.waited)) end
     CombatState.askAt, CombatState.askDoneAt, CombatState.NetStalled, N.waited = nil, tick(), nil, 0
-    if not CombatState.leaving and N.dead <= 5 then CombatState.Note(nil) end
+    if N.dead <= 5 then CombatState.Note(nil) end
     if ping then
         -- Server chậm kinh niên (hơn 2,5 giây mới trả lời): đếm lại, máy mình ít khung hình quá thì không tính
         N.ping, N.slow = ping, frames > 4 and ping > 2.5 and (N.slow or 0) + (ping > 6 and 2 or 1) or 0
@@ -5136,16 +5265,6 @@ end
 function CombatState.NetHeard()
     return CombatState.netSeen and not CombatState.NetStalled and CombatState.askDoneAt and math.floor(tick() - CombatState.askDoneAt) or nil
 end
--- Từ lúc mình bị kẹt tới giờ, server này vẫn trả lời một acc khác cùng nhóm: server không hỏng, chỉ đường truyền của mình bị kẹt
-function CombatState.MatesFine()
-    local meet = getgenv().DojoMeet
-    if type(meet) ~= "table" or type(meet.Records) ~= "table" or tick() - (meet.okAt or -999) > 45 then return false end
-    local since = meet.Now() - CombatState.Net.waited
-    for id, rec in pairs(meet.Records) do
-        if id ~= meet.me and rec.job == meet.job and type(rec.ty) == "table" and tonumber(rec.ty.heard) and rec.t - rec.ty.heard > since + 3 then return true end
-    end
-    return false
-end
 
 -- Đang ở đảo tiền sử, hoặc đang trade / drop với acc khác: không tự ý bỏ đi vì mấy lỗi nhỏ
 function CombatState.Pinned()
@@ -5155,65 +5274,32 @@ function CombatState.Pinned()
         or (type(meet.Levi) == "table" and (meet.Levi.Stay() or (meet.task == "levi" and meet.Levi.Busy())))
 end
 
--- Chờ server trả lời lại bao nhiêu giây rồi mới bỏ đi
+-- Server im bao nhiêu giây thì coi là đứng
 function CombatState.Patience()
     if #CombatState.Loot.Held() > 0 then return 120 end -- đang cầm trái rồng, rời server là mất
     return CombatState.Pinned() and 45 or 20
 end
 
--- Bỏ server này. same: lỗi ở phía mình, server vẫn tốt -> vào lại chính nó để còn ở cùng nhóm (vừa vào lại mà vẫn bị thì cũng đi chỗ khác).
--- still(): còn hỏng không, hết hỏng thì thôi khỏi đi
-function CombatState.StallRejoin(why, same, still)
-    if task.off then return end -- nút AUTO đang tắt: người chơi đang tự tay lái, đừng vào lại server
-    -- Đi theo đội nên phải ở đúng server này. Lúc mới vào, server hay để lệnh chờ một hai phút: cứ đợi.
-    -- Hỏng liền 4 phút (khung hình script chết hẳn thì 45 giây) mới thử vào lại
+-- Server chậm / đứng, hoặc script bị kẹt (same = true): chỉ hiện lên màn hình rồi đợi, KHÔNG tự vào lại server.
+-- Nhật ký thật: lệnh vào lại bị Roblox từ chối ("Cannot teleport without a valid teleport token"), vài giây sau acc bị ngắt khỏi game và nằm ngoài luôn
+function CombatState.Stalled(why, same)
+    if task.off then return end -- nút AUTO đang tắt: người chơi đang tự tay lái
     local now = tick()
-    if not CombatState.badSeen or now - CombatState.badSeen > 8 then CombatState.badAt = now end
-    CombatState.badSeen = now
-    if now - CombatState.badAt < (CombatState.frozen and 45 or 240) then
-        CombatState.badNote = true
-        if not CombatState.leaving then CombatState.Note(string.format("⏳ Server chậm trả lời, đang đợi %d giây", now - CombatState.badAt)) end
-        return
+    if not CombatState.badSeen or now - CombatState.badSeen > 8 then CombatState.badAt, CombatState.badTold = now, nil end
+    CombatState.badSeen, CombatState.badNote = now, true
+    local sec = now - CombatState.badAt
+    if not CombatState.NetStalled then
+        CombatState.Note(same == true and string.format("⚠️ Script bị kẹt %d giây (%s), không tự hết thì chạy lại loader", sec, why)
+            or string.format("⏳ Server chậm, đang đợi %d giây (%s)", sec, why))
     end
-    if getgenv().DojoStallRejoin == false or tick() < (CombatState.rejoinAfter or 0) then return end
-    if CombatState.leaving and tick() - CombatState.leaving < 240 then return end
-    local hop = getgenv().DojoHopState
-    if type(hop) == "table" then
-        if hop.started and not hop.failed and tick() - hop.started < 75 then return end -- đang chuyển server rồi (máy yếu rời server rất lâu)
-        if hop.busyAt and tick() - hop.busyAt < 60 then return end -- một lượt đổi server khác đang chạy
+    if sec > 240 and not CombatState.badTold then
+        CombatState.badTold = true
+        if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("SERVER ĐỨNG " .. math.floor(sec) .. " giây (" .. why .. ") -> ở lại đợi") end
     end
-    local token = tick()
-    CombatState.leaving = token
-    print("[MANG]", "ROI SERVER NAY: " .. why)
-    if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("SERVER ĐỨNG -> rời đi: " .. why) end
-    task.spawn(function()
-        local ok, err = pcall(CombatState.Leave, why, same == true, still or function() return true end, hop)
-        if not ok then warn("[MANG] " .. tostring(err)) end
-        if type(hop) == "table" then hop.busyAt, hop.stop = nil, nil end
-        if CombatState.leaving == token then CombatState.leaving = nil end
-        -- Đi không được thì nghỉ lâu dần rồi mới thử lại (15, 30, 60 giây): dồn dập quá dễ văng game
-        CombatState.leaveTry = (CombatState.leaveTry or 0) + 1
-        CombatState.rejoinAfter = tick() + math.min(7.5 * 2 ^ CombatState.leaveTry, 60)
-        CombatState.Note(nil)
-    end)
-end
-
-function CombatState.Leave(why, same, still, hop)
-    local job = game.JobId
-    -- Luôn vào lại đúng server này, không vào được thì ở lại đợi. Không bao giờ nhảy sang server khác
-    CombatState.badNote = nil
-    CombatState.Note("🚪 Server không trả lời -> thử vào lại server này")
-    task.limit(8, CombatState.KeepDragon)
-    if type(hop) ~= "table" or type(hop.Go) ~= "function" then return end
-    hop.busyAt, hop.failed, hop.started, hop.why = tick(), nil, nil, {}
-    hop.stop = function() return not still() end
-    local res = hop.Go(job, false, true)
-    CombatState.badAt = tick() -- đợi đủ một lượt nữa rồi mới thử lại
-    if type(getgenv().KaitunLog) == "function" then getgenv().KaitunLog("Chưa vào lại được: " .. tostring(res) .. " -> ở lại đợi tiếp") end
 end
 
 -- Canh nhịp khung hình: vòng lặp của script vẫn chạy mà Heartbeat im luôn thì mọi thứ chạy theo khung hình (bay, đánh, lái) đã chết.
--- Gặp thật trên một tab giả lập: số FPS đứng im, nhân vật đứng một chỗ, lệnh mạng treo. Chỉ có vào lại server mới hết.
+-- Gặp thật trên một tab giả lập: số FPS đứng im, nhân vật đứng một chỗ, lệnh mạng treo. Chỉ báo lên màn hình để người dùng tự vào lại game.
 -- Đếm theo số lần vòng lặp thức dậy chứ không theo đồng hồ, nên máy đứng hình rồi chạy lại không bị nhầm
 function CombatState.BeatWatch()
     local prof, last, quiet = getgenv().__DojoProf, nil, 0
@@ -5227,9 +5313,9 @@ function CombatState.BeatWatch()
         if quiet >= 15 then
             if not CombatState.frozen then
                 CombatState.frozen = tick()
-                print("[MAY]", "Khung hinh cua script dung im " .. quiet .. " giay -> vao lai server")
+                print("[MAY]", "Khung hinh cua script dung im " .. quiet .. " giay -> can chay lai script")
             end
-            CombatState.StallRejoin("khung hình của script đứng im", true, function() return CombatState.frozen ~= nil end)
+            CombatState.Stalled("khung hình của script đứng im", true)
         end
     end
 end
@@ -5256,12 +5342,9 @@ function CombatState.NetWatch()
             local most = CombatState.Patience()
             if N.waited > 6 and CombatState.netSeen then CombatState.NetBad() end
             if CombatState.NetStalled then
-                if not CombatState.leaving then
-                    CombatState.Note(string.format("⚠️ Server không trả lời %ds (%s)", N.waited,
-                        getgenv().DojoStallRejoin == false and "đang chờ" or string.format("quá %ds thì rời đi", most)))
-                end
+                CombatState.Note(string.format("⚠️ Server không trả lời %d giây, đang đợi", N.waited))
                 if N.waited > most then
-                    CombatState.StallRejoin(string.format("%d giây không trả lời", N.waited), CombatState.MatesFine(), function() return CombatState.NetStalled == true end)
+                    CombatState.Stalled(string.format("%d giây không trả lời", N.waited))
                 end
             elseif not CombatState.netSeen and N.waited > 15 then
                 -- Chưa lần nào thấy câu này được trả lời: hỏi thêm bằng lệnh kho đồ cho chắc
@@ -5270,7 +5353,7 @@ function CombatState.NetWatch()
                     task.spawn(function() pcall(task.ask, CommF(), "getInventory") end)
                 end
                 if N.waited > 60 then
-                    CombatState.StallRejoin("không trả lời từ lúc vào", false, function() return CombatState.askAt ~= nil end)
+                    CombatState.Stalled("không trả lời từ lúc vào")
                 end
             end
         end
@@ -5278,15 +5361,15 @@ function CombatState.NetWatch()
         CombatState.NetAsk()
     end
 
-    -- 2. Chết mà không hồi sinh: chọn lại phe để server tạo nhân vật mới, vẫn không được thì đi server khác
+    -- 2. Chết mà không hồi sinh: chọn lại phe để server tạo nhân vật mới, vẫn không được thì đợi tiếp
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if hum and hum.Health > 0 then
-        if N.dead > 5 and not CombatState.leaving then CombatState.Note(nil) end
+        if N.dead > 5 then CombatState.Note(nil) end
         N.dead, N.born, N.teamAt = 0, true, nil
     elseif N.born then
         N.dead = N.dead + step
-        if N.dead > 7 and not CombatState.NetStalled and not CombatState.leaving then
+        if N.dead > 7 and not CombatState.NetStalled then
             CombatState.Note(string.format("💀 Chờ hồi sinh %d giây", N.dead))
         end
         if N.dead > 12 and now - (N.teamAt or -99) > 9 then
@@ -5298,17 +5381,17 @@ function CombatState.NetWatch()
             end
         end
         if N.dead > 32 then
-            CombatState.StallRejoin(string.format("chết %d giây không hồi sinh", N.dead), false, function() return N.dead > 0 end)
+            CombatState.Stalled(string.format("chết %d giây không hồi sinh", N.dead))
         end
     end
 
     if (N.slow or 0) >= 8 and not CombatState.Pinned() then
-        CombatState.StallRejoin(string.format("server chậm quá, %.1f giây mới trả lời", N.ping), false, function() return N.slow >= 8 end)
+        CombatState.Stalled(string.format("server chậm quá, %.1f giây mới trả lời", N.ping))
     end
 
     -- 3. Mấy lệnh liền đều không ai trả lời dù server vẫn sống
     if (task.lost or 0) >= 4 then
-        CombatState.StallRejoin(task.lost .. " lệnh liền không được trả lời", false, function() return (task.lost or 0) >= 4 end)
+        CombatState.Stalled(task.lost .. " lệnh liền không được trả lời")
     end
 
     -- 4. Vòng lặp chính 75 giây không thức dậy lần nào: kẹt ở một lệnh không bao giờ trả về
@@ -5319,7 +5402,7 @@ function CombatState.NetWatch()
             N.quiet = N.quiet + step
         end
         if N.quiet > 75 then
-            CombatState.StallRejoin("vòng lặp chính bị kẹt", true, function() return N.quiet > 0 end)
+            CombatState.Stalled("vòng lặp chính bị kẹt", true)
         end
     end
 end
@@ -5332,7 +5415,7 @@ task.spawn(function()
     local told = nil
     while true do
         local ok, err = pcall(CombatState.NetWatch)
-        if CombatState.badNote and not CombatState.leaving and tick() - (CombatState.badSeen or 0) > 8 then
+        if CombatState.badNote and tick() - (CombatState.badSeen or 0) > 8 then
             CombatState.badNote = nil
             CombatState.Note(nil)
         end
@@ -5962,7 +6045,7 @@ local function LoadAttack()
         for i = 1, #targetEntries do
             local entry = targetEntries[i]
             local m, p, d = entry[1], entry[2], entry[3]
-            if m and m.Parent and p and p.Parent then
+            if m and m.Parent and p and p.Parent and not CombatState.Spare(m) then
                 local dist = d or (p.Position - root.Position).Magnitude
                 if not mainPart and dist <= 84 then
                     mainPart = p
@@ -6014,6 +6097,11 @@ local function LoadAttack()
         end
 
         local targets = getAttackTargets()
+        if CombatState.HelpCap then
+            for i = #targets, 1, -1 do
+                if CombatState.Spare(targets[i][1]) then table.remove(targets, i) end
+            end
+        end
         local extra = getgenv().VolcanoExtraHitTarget
         if type(extra) == "table" and extra.part and extra.part.Parent then
             local root = char:FindFirstChild("HumanoidRootPart")
@@ -7115,12 +7203,35 @@ do
     SpyLabel.Parent = Body
     getgenv().DojoSpyLabel = SpyLabel
 
+    CombatState.panelH = 166
     local isCollapsed = false
+    -- Vừa vào lại game: 15 phút đầu hiện lý do lần rời server trước, để biết acc bị vào lại vì cái gì
+    do
+        local beat = getgenv().__KaitunBeat
+        if type(beat) == "table" and beat.last then
+            local why = SpyLabel:Clone()
+            why.Name = "LastExit"
+            why.Position = UDim2.new(0, 2, 0, 113)
+            why.Size = UDim2.new(1, -4, 0, 28)
+            why.TextColor3 = Color3.fromRGB(255, 160, 140)
+            why.Text = beat.last
+            why.Parent = Body
+            CombatState.panelH = 196
+            Panel.Size = UDim2.new(0, 412, 0, 196)
+            task.delay(900, function()
+                CombatState.panelH = 166
+                pcall(function()
+                    why:Destroy()
+                    if not isCollapsed then Panel.Size = UDim2.new(0, 412, 0, 166) end
+                end)
+            end)
+        end
+    end
     ToggleBtn.MouseButton1Click:Connect(function()
         isCollapsed = not isCollapsed
         Body.Visible = not isCollapsed
         ToggleBtn.Text = isCollapsed and "+" or "–"
-        local expandedH = 166
+        local expandedH = CombatState.panelH
         Panel.Size = isCollapsed and UDim2.new(0, 412, 0, 48) or UDim2.new(0, 412, 0, expandedH)
     end)
 
@@ -7729,6 +7840,13 @@ do
         end)
 
         getgenv().CopyServerJobId = CopyCurrentServerJobId
+        -- Điền sẵn Job ID mà không đè lên chữ người dùng đang gõ
+        getgenv().DojoFillJobId = function(id)
+            id = string.lower(tostring(id or ""))
+            if JobIdInput.Text == id or JobIdInput:IsFocused() or (JobIdInput.Text ~= "" and JobIdInput.Text ~= CombatState.filledJob) then return end
+            CombatState.filledJob = id
+            JobIdInput.Text = id
+        end
         getgenv().JoinServerByJobId = JoinServerByJobId
 
         -- Tự động Join ngay khi khởi động nếu người dùng truyền sẵn getgenv().JoinJobId hoặc Config.JOB_ID
@@ -14754,6 +14872,7 @@ local CachedSea6UiMatch = false
 
     -- ---------- SANG SERVER CỦA NHÓM ----------
     function Meet.Join(job, mode)
+        if type(Meet.Levi) == "table" and Meet.Levi.Stay() then return end -- săn Leviathan: ở yên server đang đứng, không tự sang server nào
         local hop = getgenv().DojoHopState
         if type(hop) ~= "table" or type(hop.Go) ~= "function" or hop.busyAt or getgenv().ManualJoiningJobId == true then return end
         if CombatState.Shun.Has(job) then
@@ -16430,26 +16549,9 @@ local RunPurpleBeltElite = nil
         end)
     end
 
-    -- Tự động tắt bảng báo lỗi Teleport Failed (Error Code 773 / GameFull) nếu lỡ bật lên để không treo màn hình
+    -- Tự tắt bảng báo lỗi Teleport Failed nếu lỡ bật lên (bảng mất kết nối thì để nguyên)
     local function dismissTeleportErrorPopup()
-        pcall(function()
-            GuiService:ClearError()
-        end)
-        pcall(function()
-            local coreGui = game:GetService("CoreGui")
-            local promptGui = coreGui:FindFirstChild("RobloxPromptGui")
-            local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
-            if overlay then
-                local errPrompt = overlay:FindFirstChild("ErrorPrompt")
-                if errPrompt and errPrompt.Visible then
-                    local okBtn = errPrompt:FindFirstChild("ButtonArea", true)
-                    local btn = okBtn and okBtn:FindFirstChildWhichIsA("GuiButton", true)
-                    if btn then
-                        ClickGuiButton(btn)
-                    end
-                end
-            end
-        end)
+        if type(getgenv().DojoDismissTeleportPopup) == "function" then pcall(getgenv().DojoDismissTeleportPopup) end
     end
 
 
@@ -16729,6 +16831,9 @@ local RunPurpleBeltElite = nil
 
     -- Gửi một lệnh. game: nhờ server của game chuyển | roblox: tự gọi Roblox | any: Roblox xếp vào server bất kỳ | zou: lệnh sang biển 3 của game
     function Hop.Send(way, id)
+        -- Chốt chặn cuối: đang săn Leviathan thì không hàm nào trong script được tự đổi / tự vào lại server. Nút JOIN trên bảng không đi qua đây
+        local meet = getgenv().DojoMeet
+        if type(meet) == "table" and type(meet.Levi) == "table" and meet.Levi.Stay() then return "dang o yen" end
         Hop.failed, Hop.started, Hop.state, Hop.stateAt, Hop.softAt = nil, nil, nil, nil, nil
         Hop.aim, Hop.sentAt = id, tick()
         dismissTeleportErrorPopup()
@@ -20433,7 +20538,7 @@ local RunBlackBeltVolcano = (function()
 
     -- Ra chiêu: thử phím -> chạm nút -> tín hiệu nút, cách nào ra chiêu thật (tốn năng lượng / vào hồi chiêu) thì nhớ để dùng tiếp
     local function TriggerMobileUseSkillButton(tool, keyStr, holdSec, onStep, aim)
-        if task.off then return false end
+        if task.off or CombatState.NoCast(aim) then return false end
         local ways = { "KeySkill", "TapSkill", "SignalSkill" }
         local ch = LocalPlayer.Character
         local en = ch and ch:FindFirstChild("Energy")
@@ -25419,7 +25524,10 @@ end)()
     function S.NeedFrags(need)
         while S.Frags() < need do
             if S.CalledOut() then return false end
-            S.Tyrant(need)
+            S.helping = "frag"
+            local ok, err = pcall(S.Tyrant, need)
+            S.helping = nil
+            if not ok then error(err, 0) end
             task.wait(0.5)
         end
         return true
@@ -25915,6 +26023,7 @@ end)()
         local conn = S.WatchValor()
         -- Lúc học nghề / kiếm Valor chỉ đi tối đa biển 5
         SailPath.Cap(getgenv().DojoLearnMaxSea or 5)
+        S.helping = S.st.owned and hunt == true and "valor" or nil -- đã học xong nghề thì gọi thuyền viên đi cùng
         S.grinding, CombatState.ValorHunt = S.Next() ~= nil, hunt == true and getgenv().DojoValorHunt ~= false or nil
         while not stop() do
             local gone = false
@@ -25939,7 +26048,7 @@ end)()
             end
             task.wait(0.1)
         end
-        S.grinding, S.needXp, CombatState.ValorHunt = false, nil, nil
+        S.grinding, S.needXp, CombatState.ValorHunt, S.helping = false, nil, nil, nil
         SailPath.Cap(nil)
         if conn then conn:Disconnect() end
         S.valorNow = S.Valor()
@@ -26704,32 +26813,6 @@ end)()
         return getgenv().DojoMakeCrew ~= false and (S.crewTries or 0) < 3 and tick() >= (S.crewAfter or 0)
     end
 
-    -- Game có lúc không hiện phần crew khi vừa đổi từ Hải Quân sang: vào lại đúng server này (30 phút tối đa một lần), dấu trong file giữ phe Hải Tặc
-    function S.CrewRejoin()
-        if os.time() - (tonumber(S.st.crewRejoin) or 0) < 1800 then return end
-        local lean, hop = CombatState.Lean, getgenv().DojoHopState
-        if not (getgenv().__KaitunQueued == true or (lean and lean.Returns())) then
-            S.Log("Khong chac script tu chay lai sau khi vao lai game -> khong vao lai de tao crew")
-            return
-        end
-        S.st.crewRejoin = os.time()
-        S.Save()
-        S.CrewMark(true)
-        SetDojoStatus("🔁 Chưa thấy phần tạo crew -> vào lại server này với phe Hải Tặc...")
-        S.Log("Vao lai server de hien phan tao crew")
-        pcall(CombatState.KeepDragon)
-        task.wait(1.5)
-        if type(hop) == "table" and type(hop.Send) == "function" then
-            hop.busyAt = tick()
-            for _ = 1, 2 do pcall(hop.Send, "roblox", game.JobId) task.wait(6) end
-            hop.busyAt = nil
-        else
-            pcall(function() game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
-            task.wait(25)
-        end
-        S.Log("Khong vao lai duoc server")
-    end
-
     -- Có crew để craft Galleon: chưa có thì sang Hải Tặc tạo, xong (hay hỏng) cũng về lại Hải Quân. Trả về true nếu đã có crew
     function S.GetCrew()
         if S.st.crew and not getgenv().__KaitunCrewRun then return true end
@@ -26745,7 +26828,6 @@ end)()
                     if made then break end
                     task.wait(3)
                 end
-                if not made then S.CrewRejoin() end -- đi được là hết đoạn này, script chạy lại từ đầu ở phe Hải Tặc
             end)
             if not ok then S.Log("Loi tao crew: " .. tostring(err)) end
         end
@@ -27467,71 +27549,41 @@ end)()
         local age = tick() - (V.spyOkAt or tick())
         return out .. (age > 75 and string.format(" | %d phút trước", math.ceil(age / 60)) or "")
     end
-    -- ---------- CANH RAM ----------
-    -- Đầy RAM là Android tắt ngang game. Đang đứng chờ mà RAM lên gần mức từng bị văng thì chủ động vào lại đúng server này cho game nạp lại từ đầu.
-    -- Mức văng lấy từ lần văng trước của chính acc (chưa có thì 1950 MB). Tắt: LeviRamGuard = false. Tự đặt mức: LeviRam = 1700
-    function V.Spare()
-        -- Đang rảnh: chỉ đứng chờ ở Tiki, không dính chuyến săn nào
-        if task.off or V.World() ~= nil or V.rode or CombatState.leaving or env.ManualJoiningJobId == true or #CombatState.Loot.Held() > 0 then return false end
-        if V.cap then return not S.running and not V.out and not V.ran and not V.going and V.MyBoat() == nil and V.stage == "gom" end
-        local lv = V.capRec and V.capRec.job == Meet.job and V.Of(V.capRec)
-        if lv then return not lv.go and not lv.b and V.stage == "cho thuyen" end
-        return V.stage == "wait"
+    -- ---------- THEO DÕI RAM ----------
+    -- Chỉ ghi vào file nhật ký. Trước đây RAM cao thì tự vào lại server: server đủ 12 người hoặc Roblox từ chối lệnh là acc văng ra ngoài luôn, nên đã bỏ
+    function V.MemTop()
+        local rows, out = {}, {}
+        pcall(function()
+            local stats = game:GetService("Stats")
+            for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
+                local ok, mb = pcall(stats.GetMemoryUsageMbForTag, stats, tag)
+                if ok and tonumber(mb) and mb >= 20 then rows[#rows + 1] = { tag.Name, mb } end
+            end
+            table.sort(rows, function(a, b) return a[2] > b[2] end)
+        end)
+        for i = 1, math.min(#rows, 6) do out[i] = string.format("%s %d", rows[i][1], rows[i][2]) end
+        return table.concat(out, ", ")
     end
-    function V.RamGuard()
+    function V.RamWatch()
         local beat = env.__KaitunBeat
         if type(beat) ~= "table" or V.guarding then return end
         V.guarding = true
-        local file = "kaitun_ram_" .. tostring(LocalPlayer.UserId) .. ".txt"
-        local top, lastAt, lastStart = 1950, 0, 0
-        pcall(function()
-            local a, b, c = string.match(readfile(file), "^(%d+)|(%d+)|(%d+)")
-            top, lastAt, lastStart = tonumber(a) or top, tonumber(b) or 0, tonumber(c) or 0
-        end)
-        local crash = beat.crash
-        if crash and crash.how == "đang chạy" and (crash.ram or 0) > 1000 then top = lastAt > 0 and math.min(top, crash.ram) or math.min(1950, crash.ram) end
-        local function save() pcall(writefile, file, string.format("%d|%d|%d", top, lastAt, lastStart)) end
-        save()
         task.spawn(function()
             local from = tick()
             task.wait(90)
-            local start, sayAt = beat.Mem(), 0
-            local limit = tonumber(cfg.LeviRam) or top - 250
+            local start = beat.Mem()
             while V.On() do
                 local ram = beat.Mem()
-                if tick() >= sayAt then
-                    sayAt = tick() + (tick() - from < 1800 and 120 or 300)
-                    V.Log(string.format("RAM %d MB (luc vao %d, script %d MB, muc vao lai %d) | %d phut | %s", ram, start, math.floor(gcinfo() / 1024), limit, (tick() - from) / 60, tostring(V.stage)))
-                end
-                -- Vừa vào mà đã cao sẵn thì vào lại cũng không giảm: chỉ làm khi RAM đã phình thêm rõ, và cách nhau ít nhất 15 phút
-                if cfg.LeviRamGuard ~= false and ram >= limit and ram >= start + 200 and tick() - from > 480 and os.time() - lastAt > 900 then
-                    if env.__KaitunQueued ~= true then
-                        if not V.ramSaid then
-                            V.ramSaid = true
-                            V.Log("RAM cao nhung chua bat tu chay lai (thieu LeviathanLoader hoac file leviathan.txt) -> khong tu vao lai")
-                        end
-                    elseif V.Spare() then
-                        -- Mỗi acc chờ lệch nhau để cả đội không cùng tải lại một lúc
-                        task.wait((LocalPlayer.UserId % 8) * 12)
-                        if V.On() and V.Spare() then
-                            lastAt, lastStart = os.time(), start
-                            save()
-                            V.Log(string.format("RAM %d MB, sap day -> vao lai dung server nay cho nhe", beat.Mem()))
-                            V.Say("RAM sắp đầy, vào lại đúng server này cho nhẹ")
-                            local hop = env.DojoHopState
-                            local why = type(hop) == "table" and type(hop.Go) == "function" and hop.Go(game.JobId, false, true)
-                            V.Log("Chua vao lai duoc: " .. tostring(why) .. " -> o lai, 15 phut sau thu tiep")
-                        end
-                    end
-                end
-                task.wait(15)
+                V.Log(string.format("RAM %d MB (luc vao %d, script %d MB) | %d phut | %s%s", ram, start, math.floor(gcinfo() / 1024), (tick() - from) / 60,
+                    tostring(V.stage), ram >= 1500 and " | " .. V.MemTop() or ""))
+                task.wait(tick() - from < 1800 and 120 or 300)
             end
             V.guarding = nil
         end)
     end
 
     function V.ShowSpy()
-        V.RamGuard()
+        V.RamWatch()
         if V.showing then return end
         V.showing = true
         task.spawn(function()
@@ -27566,6 +27618,13 @@ end)()
             local _, seat = V.MyBoat()
             lv.full = V.SpyDone() > 0 or nil
             lv.cap, lv.gun, lv.go, lv.hunt, lv.bad, lv.cold, lv.call = true, V.gun, V.going, V.hunt, V.bad, V.cold or nil, {}
+            -- Đi biển cày Valor bằng thuyền thường: cũng báo chỗ thuyền để thuyền viên bay tới phụ
+            lv.help = V.stage == "nghe" and cfg.LeviHelp ~= false and S.helping or nil
+            if lv.help == "valor" and activeSailBoat and activeSailBoat.Parent and BoatLearn.Alive(activeSailBoat) then
+                seat = BoatLearn.Seat(activeSailBoat)
+            elseif V.stage == "nghe" then
+                seat = nil
+            end
             if seat then lv.b = { x = math.floor(seat.Position.X), z = math.floor(seat.Position.Z) } end
             for id in pairs(V.crew) do lv.call[#lv.call + 1] = id end
             table.sort(lv.call)
@@ -27734,12 +27793,13 @@ end)()
         end
         local cap = V.PickBoss()
         V.capRec = cap
+        CombatState.HelpCap = cap and cap.job == Meet.job and cap.ty.lv.help ~= nil and cap.id or nil
         local boat = cap and cap.job == Meet.job and V.CapBoat(cap) or nil
         local helm = boat and BoatLearn.Seat(boat)
         V.dist = alive and helm and math.floor(flat(root.Position, helm.Position)) or nil
         V.near = V.dist ~= nil and V.dist < 170 or nil
-        -- Được gọi mà đang ở server khác: sang đó
-        if cap and cap.job ~= Meet.job and not cap.ty.lv.go and cap.ty.joining == nil and not V.joining and V.stage ~= "den" and tick() >= Meet.blockedUntil then
+        -- Được gọi mà đang ở server khác: sang đó. Chỉ khi LeviGather = true, bình thường acc ở yên server đang đứng
+        if cfg.LeviGather == true and cap and cap.job ~= Meet.job and not cap.ty.lv.go and cap.ty.joining == nil and not V.joining and V.stage ~= "den" and tick() >= Meet.blockedUntil then
             V.joining = true
             local job, id = cap.job, cap.id
             task.spawn(function()
@@ -29333,17 +29393,29 @@ end)()
     end
 
     -- ---------- THUYỀN VIÊN ----------
+    -- Thuyền trưởng ở server khác: script không tự nhảy sang, chỉ điền sẵn Job ID vào ô trên bảng cho người dùng bấm JOIN
+    function V.Away(rec)
+        local name, short = tostring(rec.ty.name), string.sub(tostring(rec.job), 1, 8)
+        if cfg.LeviGather == true then return "được " .. name .. " gọi -> " .. (tick() < Meet.blockedUntil and "server đang đầy, chờ chỗ trống" or "đang sang server của thuyền trưởng") end
+        if rec.ty.place ~= Meet.place or type(env.DojoFillJobId) ~= "function" then return "thuyền trưởng " .. name .. " đang ở server khác (" .. short .. ")" end
+        pcall(env.DojoFillJobId, rec.job)
+        return "thuyền trưởng " .. name .. " ở server khác (" .. short .. "), đã điền sẵn Job ID -> bấm JOIN để vào cùng"
+    end
     function V.WaitText()
         if not Meet.On() then return "chưa nối được server nhóm: " .. tostring(Meet.why or "đang nối...") end
-        local caps, wait, now = 0, 1, Meet.Now()
+        local wait, now, here, away = 1, Meet.Now(), nil, nil
         for id, rec in pairs(Meet.Records) do
             local lv = V.Of(rec)
             if id ~= Meet.me and lv and now - rec.t <= 60 then
-                if lv.cap then caps = caps + 1 elseif not lv.done and lv.boss == nil then wait = wait + 1 end
+                if not lv.cap then
+                    if not lv.done and lv.boss == nil then wait = wait + 1 end
+                elseif rec.job == Meet.job then here = here or rec
+                elseif not away or rec.id < away.id then away = rec end
             end
         end
-        if caps == 0 then return "chưa thấy acc thuyền trưởng nào đang chạy (điền tên vào Captains trong loader)" end
-        return string.format("chờ vào cùng server với thuyền trưởng (%d acc đang chờ, %d thuyền trưởng)", wait, caps)
+        if here then return string.format("chờ thuyền trưởng %s nhận vào đội (%d acc đang chờ)", tostring(here.ty.name), wait) end
+        if away then return V.Away(away) end
+        return "chưa thấy acc thuyền trưởng nào đang chạy (điền tên vào Captains trong loader)"
     end
     -- Thuyền đang chạy nhanh hay đứng: đo từ vị trí ghế lái
     function V.Pulse(helm)
@@ -29427,7 +29499,7 @@ end)()
             else
                 V.ToDock()
             end
-            V.Say(lv.st == "nghe" and "chờ " .. who .. " học sửa thuyền, cày ván" or lv.st == "cho spy" and "chờ có acc đủ fragment mua spy" or "chờ thuyền trưởng " .. who .. " mua thuyền")
+            V.Say(lv.help == "valor" and "chờ " .. who .. " lấy thuyền rồi đi cùng đánh sự kiện biển" or lv.st == "nghe" and "chờ " .. who .. " học sửa thuyền, cày ván" or lv.st == "cho spy" and "chờ có acc đủ fragment mua spy" or "chờ thuyền trưởng " .. who .. " mua thuyền")
             task.wait(0.5)
             return
         end
@@ -29446,7 +29518,7 @@ end)()
         if not heart and V.speed < 40 and tick() >= (V.guardAt or 0) then
             V.guardAt = tick() + 0.7
             -- Đang đậu chờ ở đảo băng: con gì tới gần cũng đánh để giữ thuyền
-            local hunt = lv.hunt == true or world == "bang"
+            local hunt = lv.hunt == true or world == "bang" or lv.help == "valor"
             CombatState.ValorHunt = hunt or nil
             local function stop()
                 local me = HumanoidRootPart()
@@ -29482,7 +29554,7 @@ end)()
         if not (seat and V.InSeat(seat)) then V.Hold(helm, rank) else V.Let() end
         V.Say(heart and (heart.hooked and "💙 đã móc tim, theo thuyền về Hydra" or "💙 chờ thuyền trưởng móc tim")
             or world == "bang" and "🧊 đã tới đảo băng, chờ đủ người"
-            or string.format("trên thuyền của %s | spy: %s", who, V.spy == 5 and "đã mua đủ" or V.spy == -1 and "đang nghỉ" or V.spy and math.max(V.spy - 1, 0) .. "/4" or "đang hỏi"))
+            or string.format(lv.help == "valor" and "đi cùng %s đánh sự kiện biển cày Valor | spy: %s" or "trên thuyền của %s | spy: %s", who, V.spy == 5 and "đã mua đủ" or V.spy == -1 and "đang nghỉ" or V.spy and math.max(V.spy - 1, 0) .. "/4" or "đang hỏi"))
         task.wait(0.3)
     end
     -- Thuyền của thuyền trưởng nếu nó đang ở ngay chỗ đánh
@@ -29522,10 +29594,10 @@ end)()
     end
     function V.Idle(cap)
         V.stage = "wait"
-        if cap and cap.ty.lv.go then
-            V.Say(tostring(cap.ty.name) .. " đang săn dở, chờ chuyến sau")
+        if cap and cap.job ~= Meet.job then
+            V.Say(V.Away(cap))
         elseif cap then
-            V.Say("được " .. tostring(cap.ty.name) .. " gọi -> " .. (tick() < Meet.blockedUntil and "server đang đầy, chờ chỗ trống" or "đang sang server của thuyền trưởng"))
+            V.Say(tostring(cap.ty.name) .. " đang săn dở, chờ chuyến sau")
         else
             V.Say(V.WaitText())
         end
@@ -29545,12 +29617,15 @@ end)()
         local cap = V.capRec
         local lv = cap and cap.job == Meet.job and V.Of(cap)
         if not lv or (lv.st ~= "nghe" and lv.st ~= "cho spy") or V.World() ~= nil then return nil end
+        if lv.help == "valor" then return nil end        -- đi cùng thuyền trưởng đánh sự kiện biển
+        if lv.help == "frag" then return 999999 end      -- thuyền trưởng đang thiếu fragment: cả đội cùng farm quái gọi Tyrant
         return V.Poor()
     end
     function V.EarnFrags(need)
-        V.Log(string.format("Thieu fragment mua spy (%d/%d) -> farm quai Tiki goi Tyrant trong luc cho", S.Frags(), need))
+        local help = need >= 999999
+        V.Log(help and "Thuyen truong thieu fragment -> phu farm quai Tiki, danh Tyrant" or string.format("Thieu fragment mua spy (%d/%d) -> farm quai Tiki goi Tyrant trong luc cho", S.Frags(), need))
         V.stage = "cho thuyen"
-        V.Say(string.format("bay tới Tiki farm Tyrant kiếm fragment mua spy (%d/%d)", S.Frags(), need))
+        V.Say(help and "thuyền trưởng thiếu fragment -> phụ đánh quái Tiki, Tyrant" or string.format("bay tới Tiki farm Tyrant kiếm fragment mua spy (%d/%d)", S.Frags(), need))
         V.Let()
         S.callOff = function() return V.FragGoal() == nil end
         local ok, err = pcall(S.Tyrant, need)
