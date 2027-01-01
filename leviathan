@@ -23900,6 +23900,7 @@ end)()
             pick = W.turn == 6 and 2 or 1
         end
         local way = S.WAYS[pick]
+        local had, hp0 = S.riding and S.Planks(true), shipHp()
         local ok, can = pcall(way.down, hammer)
         if not ok or can == false then
             W.dry, W.best = W.dry + 1, nil
@@ -23909,7 +23910,7 @@ end)()
         local from, last, gains, plus, gainAt, seenAt, cut = tick(), shipHp(), 0, 0, tick(), nil, false
         while true do
             task.wait(0.05)
-            local t, now = tick(), shipHp()
+            local t, now = tick(), had and last or shipHp()
             if now > last then
                 gains, plus, gainAt = gains + 1, plus + now - last, t
                 W.rate = plus / math.max(t - from, 0.1)
@@ -23926,6 +23927,7 @@ end)()
         end
         pcall(way.up, hammer)
         task.wait(0.3)
+        if had and not cut and (S.Planks(true) < had or (seenAt and shipHp() > hp0)) then gains = 1 end
         if gains > 0 then
             W.dry = 0
             if W.best ~= pick then
@@ -24008,8 +24010,11 @@ end)()
     -- Sửa bằng búa của game: rời lái, đứng trên thuyền, xin búa rồi gõ tới khi đầy / hết ván
     function S.NetRepair(boat, seat, hp, max, stopFn)
         BoatDrive.WatchSink()
-        BoatDrive.Stop()
-        BoatDrive.parkedAt = seat.Position
+        -- S.riding: đang đi nhờ thuyền người khác lái, thuyền vẫn chạy
+        if not S.riding then
+            BoatDrive.Stop()
+            BoatDrive.parkedAt = seat.Position
+        end
         local goalAt = math.clamp(tonumber(getgenv().DojoRepairTo) or 0.95, 0.3, 0.995)
         local fromAt, by = tick(), tick() + 1.5
         repeat
@@ -24057,8 +24062,14 @@ end)()
             local rp = RaycastParams.new()
             rp.FilterType = Enum.RaycastFilterType.Include
             rp.FilterDescendantsInstances = { boat }
-            for _, ahead in ipairs({ 22, 28, 18, -18 }) do
-                local off = Vector3.new(math.cos(face) * ahead, 0, math.sin(face) * ahead)
+            local mid
+            if S.riding then
+                local c = boat:GetBoundingBox().Position - seat.Position
+                mid = Vector3.new(c.X - math.sin(face) * S.riding, 0, c.Z + math.cos(face) * S.riding)
+            end
+            for i, ahead in ipairs({ 0, 22, 28, 18, -18 }) do
+                local off = i == 1 and mid or Vector3.new(math.cos(face) * ahead, 0, math.sin(face) * ahead)
+                if i == 1 and not mid then continue end
                 local hit = Workspace:Raycast(seat.Position + off + Vector3.new(0, 14, 0), Vector3.new(0, -40, 0), rp)
                 if hit then
                     spot = hit.Position + Vector3.new(0, 3.2, 0) - seat.Position
@@ -24066,6 +24077,7 @@ end)()
                 end
             end
         end)
+        local onDeck = S.riding and seat.CFrame:PointToObjectSpace(seat.Position + spot) -- thuyền quay thì chỗ đứng quay theo
         local function noSeat(on)
             local h = Humanoid()
             if h then pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Seated, not on) end) end
@@ -24079,7 +24091,7 @@ end)()
             end
             if root and seat.Parent then
                 root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = CFrame.new(seat.Position + spot)
+                root.CFrame = CFrame.new(onDeck and seat.CFrame * onDeck or seat.Position + spot)
             end
         end
         stand()
@@ -24104,7 +24116,7 @@ end)()
             local h = Humanoid()
             if not h or h.Health <= 0 or not seat:IsDescendantOf(Workspace) then return true end
             local now = shipHp()
-            if S.Hurt(boat) then
+            if not onDeck and S.Hurt(boat) then
                 S.Log(string.format("Dang sua thi thuyen bi danh (con %d) -> dung sua", now))
                 pcall(S.DumpNear, seat.Position)
                 S.hurry = tick()
@@ -24112,9 +24124,9 @@ end)()
             end
             if now >= max * goalAt or tick() - fromAt > 900 then return true end
         -- Đang sửa mà bị đánh: dừng ngay, đừng đứng chịu trận
-        local why = S.Threat(seat.Position) or (h.Health / math.max(h.MaxHealth, 1) < 0.45 and "minh yeu mau")
+        local why = not onDeck and S.Threat(seat.Position) or (h.Health / math.max(h.MaxHealth, 1) < 0.45 and "minh yeu mau")
         if why then S.Log("Dang sua thi " .. why .. " -> dung sua") S.hurry = tick() return true end
-        if BoatDrive.BigNear(seat.Position) or BoatDrive.Lost(boat, fromAt) or (type(stopFn) == "function" and stopFn() == true) then return true end
+        if (not onDeck and BoatDrive.BigNear(seat.Position)) or BoatDrive.Lost(boat, fromAt) or (type(stopFn) == "function" and stopFn() == true) then return true end
         SetDojoStatus(string.format("🔨 Đang gõ búa sửa thuyền (%d/%d, còn %d ván)...", shipHp(), max, S.Planks(false)))
         if (S.plankN or 0) < 1 + S.Keep() then return true end
         -- Gõ 4 giây chưa lên máu mà game báo còn ngồi: đứng dậy lại, tối đa 3 lần
@@ -24172,6 +24184,8 @@ end)()
 
     -- Gọi liên tục lúc lái thuyền. Trả về true nếu đã rời lái (để bên lái ngồi lại)
     function S.WantRepair()
+        -- Có thuyền viên sửa rồi thì thuyền trưởng cứ lái tiếp
+        if CombatState.Levi and CombatState.Levi.cap and CombatState.Levi.Fixers() > 0 then return false end
         return getgenv().DojoRepairBoat == true or S.Next() ~= nil
     end
 
@@ -27437,6 +27451,7 @@ end)()
     -- Bay tới chỗ to() trả về (có thể đang di chuyển) tới khi còn cách ngang dưới near studs. Trả về true nếu tới nơi
     function V.Go(to, near, say, stop, high)
         local by = tick() + 300
+        local seenP, seenT, vx, vz = nil, 0, 0, 0
         -- Không tới được thì đứng yên trên không tại chỗ, đừng rơi xuống biển
         local function quit(root)
             if root and not activeMoveEnabled then K4HoldHoverPosition(CFrame.new(root.Position)) end
@@ -27456,16 +27471,25 @@ end)()
             V.Let()
             V.LeaveSeat()
             V.Shortcut(at, d)
-            local saidAt = -9
-            SafeFlyTo(CFrame.new(at.X, at.Y + (high or 60), at.Z), 380, true, function()
+            local saidAt, from, v = -9, tick(), math.sqrt(vx * vx + vz * vz)
+            -- Thuyền đang chạy: bay tới chỗ nó sắp tới, không phải chỗ nó vừa đi qua
+            local lead = v > 20 and v < 400 and d < 6000 and math.min(d / math.max(300 - v, 60) + 1.5, 12) or 0
+            SafeFlyTo(CFrame.new(at.X + vx * lead, at.Y + (high or 60), at.Z + vz * lead), 380, true, function()
                 local r, p, h = HumanoidRootPart(), to(), Humanoid()
                 if not r or not p or not h or h.Health <= 0 or (stop and stop()) then return true end
-                local left = flat(r.Position, p)
+                local left, now = flat(r.Position, p), tick()
+                if not seenP or now - seenT > 3 then
+                    seenP, seenT = p, now
+                elseif now - seenT >= 0.5 then
+                    vx, vz = (p.X - seenP.X) / (now - seenT), (p.Z - seenP.Z) / (now - seenT)
+                    seenP, seenT = p, now
+                    if lead == 0 and d < 6000 and vx * vx + vz * vz > 900 then return true end -- giờ mới biết thuyền đang chạy: nhắm lại
+                end
                 if say and tick() - saidAt > 0.7 then
                     saidAt = tick()
                     V.Say(string.format("%s (còn %d studs)...", say, left))
                 end
-                return left <= near or flat(p, at) > 700
+                return left <= near * (vx * vx + vz * vz > 400 and 0.6 or 1) or (lead > 0 and now - from > lead) or (lead == 0 and flat(p, at) > 700)
             end)
             task.wait(0.05)
         end
@@ -27617,6 +27641,55 @@ end)()
         local ty = rec and rec.ty
         return type(ty) == "table" and ty.task == "levi" and type(ty.lv) == "table" and ty.lv or nil
     end
+    -- Trên đường tìm Leviathan thuyền dưới 70% máu: gọi thuyền viên sửa tới 95%, thuyền trưởng cứ lái
+    function V.MendCall()
+        local boat = (V.stage == "khoi" or V.stage == "bang") and V.MyBoat()
+        if not boat then V.mending, V.shipMax = nil, nil return nil end
+        local hp, max = S.ShipBar()
+        local v = boat:FindFirstChild("Humanoid")
+        if V.barBoat ~= boat then V.barBoat, V.barMax = boat, nil end
+        if hp and max and max > 0 then V.barMax = max end
+        if v and v:IsA("ValueBase") and tonumber(v.Value) then hp = tonumber(v.Value) end
+        if not hp or not V.barMax then V.mending, V.shipMax = nil, nil return nil end
+        V.shipHp, V.shipMax = hp, V.barMax
+        local part = hp / V.barMax
+        if part < (tonumber(cfg.LeviCrewRepairAt) or 0.7) then V.mending = true elseif part >= (env.DojoRepairTo or 0.95) then V.mending = nil end
+        return V.mending
+    end
+    -- Số thuyền viên đang ở trên thuyền mà sửa được. Có ai sửa thì thuyền trưởng khỏi rời lái
+    function V.Fixers()
+        if not V.cap or (V.stage ~= "khoi" and V.stage ~= "bang") then return 0 end
+        if tick() - (V.fixAt or -9) > 1 then
+            V.fixAt, V.fixN = tick(), 0
+            for _, c in ipairs(V.CrewHere()) do if c.fix and c.near then V.fixN = V.fixN + 1 end end
+        end
+        return V.fixN
+    end
+    function V.CrewMend(cap, boat, helm, world)
+        local lv = cap.ty.lv
+        if tick() - (S.plankAt or 0) > 20 then S.Planks(true) end
+        if not V.fix or not S.st.owned or lv.mend ~= true or type(lv.sp) ~= "table" or (S.plankN or 0) < 1 or tick() < (S.repairAfter or 0) then return false end
+        local max = tonumber(lv.sp[2]) or 0
+        local v = boat:FindFirstChild("Humanoid")
+        local hp = v and v:IsA("ValueBase") and tonumber(v.Value) or tonumber(lv.sp[1]) or 0
+        if max <= 0 or hp >= max * (env.DojoRepairTo or 0.95) then return false end -- tin cũ: thuyền vừa sửa xong
+        V.Let()
+        V.LeaveSeat()
+        V.Say("🔨 đứng giữa thuyền, cả đội cùng sửa")
+        S.riding = (V.Rank(cap) % 3 - 1) * 3 -- đứng so le nhau một chút
+        local ok, err = pcall(S.NetRepair, boat, helm, hp, max, function()
+            local now, speed = V.capRec and V.Of(V.capRec), V.Pulse(helm)
+            if not now or now.mend ~= true or V.World() ~= world then return true end
+            -- Thuyền trưởng dừng lại đánh cá thì xuống đánh cùng
+            return not CombatState.NoFish and now.nofish ~= true and speed < 40 and S.Threat(helm.Position) == "co ca"
+        end)
+        S.riding, BoatDrive.lostBoat = nil, nil
+        if not ok then
+            V.Log("Loi sua thuyen khi dang chay: " .. tostring(err))
+            S.repairAfter = tick() + 30
+        end
+        return true
+    end
     function V.Fill(ty)
         local lv = { st = V.stage, spy = V.spy, near = V.near, d = V.dist, hp = V.hp, done = V.st.done == 1 or nil, poor = V.Poor() ~= nil or nil, quit = V.lamp and V.lamp.quit or nil }
         if V.cap then
@@ -27634,8 +27707,12 @@ end)()
             if seat then lv.b = { x = math.floor(seat.Position.X), z = math.floor(seat.Position.Z) } end
             for id in pairs(V.crew) do lv.call[#lv.call + 1] = id end
             table.sort(lv.call)
+            local _, mend = pcall(V.MendCall)
+            lv.mend, lv.sp = mend == true or nil, V.shipMax and { math.floor(V.shipHp), math.floor(V.shipMax) } or nil
         else
             lv.boss = V.boss
+            lv.busy = V.fix and (V.stage == "nghe" or not V.ready) or nil             -- đang học nghề / cày ván: thuyền trưởng chờ
+            lv.fix = V.fix and S.st.owned == true and (S.plankN or 0) > 0 or nil      -- sửa được thuyền
         end
         ty.lv = lv
     end
@@ -27690,7 +27767,7 @@ end)()
                 local lv = V.Of(rec) or {}
                 local r = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
                 local close = r ~= nil and helm ~= nil and flat(r.Position, helm.Position) < 170 and r.Position.Y < 260
-                out[#out + 1] = { id = id, name = p.Name, near = close or (lv.near == true and now - rec.t < 8), hp = tonumber(lv.hp) or 100, spy = tonumber(lv.spy), poor = lv.poor == true }
+                out[#out + 1] = { id = id, name = p.Name, near = close or (lv.near == true and now - rec.t < 8), hp = tonumber(lv.hp) or 100, spy = tonumber(lv.spy), poor = lv.poor == true, busy = lv.busy == true and now - rec.t <= 60, fix = lv.fix == true }
             end
         end
         table.sort(out, function(a, b) return a.id < b.id end)
@@ -27787,7 +27864,7 @@ end)()
         end
         local cap = V.PickBoss()
         V.capRec = cap
-        CombatState.HelpCap = cap and cap.job == Meet.job and cap.ty.lv.help ~= nil and cap.id or nil
+        CombatState.HelpCap = cap and cap.job == Meet.job and (cap.ty.lv.help == "frag" or (cap.ty.lv.help ~= nil and V.stage ~= "nghe")) and cap.id or nil
         local boat = cap and cap.job == Meet.job and V.CapBoat(cap) or nil
         local helm = boat and BoatLearn.Seat(boat)
         V.dist = alive and helm and math.floor(flat(root.Position, helm.Position)) or nil
@@ -28774,6 +28851,16 @@ end)()
                 return
             end
             V.waitFrom = nil
+            -- Thuyền viên còn học nghề / cày ván: chờ xong hết mới mua thuyền. Không chờ: LeviWaitShip = false
+            local busy = 0
+            for _, c in ipairs(list) do if c.busy then busy = busy + 1 end end
+            if busy > 0 and cfg.LeviWaitShip ~= false then
+                V.ToDock()
+                V.askFrom = nil
+                V.Say(string.format("chờ thuyền viên học sửa thuyền, cày ván: còn %d/%d acc", busy, #list))
+                task.wait(1)
+                return
+            end
             -- Chưa nghe đủ các acc báo mức spy: chờ vài giây cho biết đội có đủ fragment không rồi mới mua thuyền
             local heard = V.spy ~= nil and V.spy >= 5
             local silent = 0
@@ -28847,7 +28934,8 @@ end)()
             if V.lagFrom and tick() - V.lagFrom > 12 and tick() > (V.goOnTill or 0) then V.waitUp = tick() + 75 end
             return V.waitUp ~= nil or V.World() ~= nil
         end, function(_, _, dist, _, raw)
-            V.Say(string.format("🧊 tìm đảo băng (%s) | %d người trên thuyền, spy đủ: %d acc%s", raw or tostring(math.floor(dist / 4)) .. "m", n, V.SpyDone(list), V.hunt and " | hạ sự kiện biển để Spy bán tin lại" or CombatState.NoFish and " | bỏ qua cá, chạy thẳng" or ""))
+            V.Say(string.format("🧊 tìm đảo băng (%s) | %d người trên thuyền, spy đủ: %d acc%s", raw or tostring(math.floor(dist / 4)) .. "m", n, V.SpyDone(list), V.hunt and " | hạ sự kiện biển để Spy bán tin lại" or CombatState.NoFish and " | bỏ qua cá, chạy thẳng" or "")
+                .. (V.mending and V.shipMax and string.format(" | 🔨 thuyền %d%%, %d acc đang sửa", V.shipHp / V.shipMax * 100, V.Fixers()) or ""))
         end)
         CombatState.Cruise, CombatState.CruiseFish, CombatState.FishAll, CombatState.ValorHunt = nil, nil, nil, nil
         if not ok then
@@ -29217,8 +29305,24 @@ end)()
         return false
     end
     -- Còn việc phải làm trước khi ra khơi không: học nghề, 99 ván, 2 kỹ năng. Đang có thuyền hoặc đang săn dở thì để sau
+    -- Phần nghề sửa thuyền, dùng chung cho thuyền trưởng và thuyền viên
+    function V.ShipWork(on)
+        V.fix = on and cfg.LeviShip ~= false
+        env.AutoShipwright, env.DojoUpgradeSkills, env.DojoRepairBoat = V.fix, V.fix, V.fix
+        env.DojoExtraFirst = cfg.LeviExtraFirst == true
+        env.DojoExtraSkills = cfg.LeviExtraSkills ~= false     -- Hull Mechanic I và Heavy Hammer I
+        env.DojoRepairTo = tonumber(cfg.LeviRepairTo) or 0.95  -- đã sửa thì sửa tới mức này mới đi tiếp
+        env.DojoRepairAt = tonumber(cfg.LeviRepairAt) or 0.5   -- thuyền còn từ mức này trở xuống thì sửa
+        env.DojoPlankMin = V.fix and (tonumber(cfg.LeviPlankMin) or 40) or 0 -- trước mỗi chuyến còn ít hơn số này thì phá cây cho đầy 99
+    end
+    -- Thuyền viên chỉ đi học / cày ván lúc đội chưa lên thuyền
+    function V.CrewFree()
+        if V.cap then return true end
+        local lv = V.capRec and V.capRec.job == Meet.job and V.Of(V.capRec)
+        return not lv or lv.st == "nghe" or (lv.b == nil and not lv.go)
+    end
     function V.NeedPrep()
-        if not V.fix or V.out or V.ran or V.going or V.World() ~= nil or V.MyBoat() then return false end
+        if not V.fix or not V.CrewFree() or V.out or V.ran or V.going or V.World() ~= nil or V.MyBoat() then return false end
         if S.skip then
             -- Lần trước học / nâng hỏng: đi săn đã, 20 phút sau thử lại, tối đa 3 lần
             S.skipAt = S.skipAt or tick()
@@ -29245,18 +29349,20 @@ end)()
         env.DojoBoatName = "Guardian" -- đi săn cá, cày Valor thì dùng thuyền thường, Beast Hunter để dành cho Leviathan
         local job = S.Todo()
         V.Log(job and "Lo nghe sua thuyen truoc khi ra khoi" or string.format("Con %d van -> pha cay cho day 99", S.Planks(false)))
+        if not V.cap then S.callOff = function() return not V.CrewFree() end end -- thuyền trưởng ra khơi rồi thì bỏ dở, lên thuyền
         local ok, err = pcall(function()
             if job then S.Run() end
             if not S.skip and S.st.owned and S.Planks(true) < env.DojoPlankMin then S.GoPlanks() end
         end)
+        S.callOff = nil
         if not ok then
             V.Log("Loi khi lo nghe sua thuyen: " .. tostring(err))
             S.skip, S.skipAt = true, tick()
         end
         Farming, CurrentTargetFilter, activeSailBoat = false, nil, nil
         K4CancelMoveTween()
-        V.stage, V.waitFrom = "gom", nil
-        SetDojoProgress("Thuyền trưởng săn Leviathan", 0, 1)
+        V.stage, V.waitFrom = V.cap and "gom" or "cho thuyen", nil
+        if V.cap then SetDojoProgress("Thuyền trưởng săn Leviathan", 0, 1) else SetDojoProgress("Săn Leviathan mở cổng Draco", 0, 3) end
         task.wait(0.5)
     end
     -- Cả đội chưa ai mua đủ spy mà ai cũng thiếu fragment: ra khơi cũng không tìm thấy, ở lại Tiki cày Tyrant đã. Tắt: LeviWaitSpy = false
@@ -29361,14 +29467,8 @@ end)()
     function V.RunCaptain()
         V.cap, V.capName, V.capId = true, LocalPlayer.Name, Meet.me
         -- Học Shipwright, đủ 99 ván, nâng 2 kỹ năng lên III rồi mới đi săn. Tắt: LeviShip = false trong DojoTeam
-        V.fix = cfg.LeviShip ~= false
         env.DojoUseGalleon, env.DojoAutoSaber, env.AutoTradeBones, env.DojoTyrantHop = false, false, false, false
-        env.AutoShipwright, env.DojoUpgradeSkills, env.DojoRepairBoat = V.fix, V.fix, V.fix
-        env.DojoExtraFirst = cfg.LeviExtraFirst == true
-        env.DojoExtraSkills = cfg.LeviExtraSkills ~= false     -- Hull Mechanic I và Heavy Hammer I
-        env.DojoRepairTo = tonumber(cfg.LeviRepairTo) or 0.95  -- đã sửa thì sửa tới mức này mới đi tiếp
-        env.DojoRepairAt = tonumber(cfg.LeviRepairAt) or 0.5   -- thuyền còn từ mức này trở xuống thì sửa
-        env.DojoPlankMin = tonumber(cfg.LeviPlankMin) or 40    -- trước mỗi chuyến còn ít hơn số này thì phá cây cho đầy 99
+        V.ShipWork(true)
         V.Log("Acc thuyen truong: san Leviathan" .. (V.fix and ", tu lo nghe sua thuyen" or ""))
         SetDojoProgress("Thuyền trưởng săn Leviathan", 0, 1)
         V.Say("acc thuyền trưởng, đang chuẩn bị")
@@ -29510,6 +29610,7 @@ end)()
             if not ok then V.Log("Loi danh bien: " .. tostring(fought)) V.guardAt = tick() + 10 end
             if ok and fought then return end
         end
+        if not heart and V.CrewMend(cap, boat, helm, world) then return end
         -- Ghế súng móc là của thuyền trưởng: không ngồi, lỡ chạm phải mà dính vào ghế thì đứng dậy ngay
         local _, gunSeat = V.Harpoon(boat)
         if gunSeat then
@@ -29612,8 +29713,8 @@ end)()
             V.Save()
         end
         V.Log("Acc thuyen vien: di theo thuyen truong")
-        env.DojoUseGalleon, env.DojoUpgradeSkills, env.DojoPlankMin, env.DojoAutoSaber = false, false, 0, false
-        env.AutoTradeBones, env.DojoTyrantHop = false, false
+        env.DojoUseGalleon, env.DojoAutoSaber, env.AutoTradeBones, env.DojoTyrantHop = false, false, false, false
+        V.ShipWork(cfg.LeviCrewShip ~= false) -- thuyền viên cũng học nghề, nâng kỹ năng, cày ván như thuyền trưởng. Tắt: LeviCrewShip = false
         V.Say("acc thuyền viên, đang chuẩn bị")
         if not HasDragonTalon() then CombatState.Main = V.AnyWeapon end
         if (V.st.miss or 0) >= 2 then V.st.miss = 1 end -- chạy lại script: cho thêm một chuyến nữa
@@ -29640,6 +29741,12 @@ end)()
                 V.ToDock()
                 task.wait(5)
                 continue
+            end
+            if V.NeedPrep() then
+                CombatState.NoFish, CombatState.ValorHunt = nil, nil
+                V.Prep()
+            else
+                V.ready = true
             end
             local need = tick() >= (V.fragOff or 0) and V.FragGoal()
             if need then V.EarnFrags(need) end
