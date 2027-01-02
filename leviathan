@@ -93,6 +93,9 @@ local task = (function()
         local args, got = table.pack(...), nil
         local first = args[1]
         local limit = type(first) == "string" and (first == "teleport" or string.find(first, "^Travel") ~= nil) and 45 or 15
+        -- Server đang im thì gửi thêm chỉ làm hàng chờ dài ra, tới lúc nó chạy lại là mua thuyền hai ba chiếc một lượt: chờ nó trả lời rồi mới gửi
+        local by = clock() + 25
+        while T.down and limit < 45 and clock() < by do T.wait(0.1) end
         real.spawn(function()
             local out = table.pack(pcall(function() return remote:InvokeServer(table.unpack(args, 1, args.n)) end))
             if out[1] then T.heard, T.lost = clock(), 0 end
@@ -4964,6 +4967,216 @@ function CombatState.Tune.Done(hp, sec)
     end
 end
 
+-- ====== GỬI ĐÒN ĐÁNH VỪA ĐỦ, KHÔNG ĐỂ XẾP HÀNG Ở SERVER ======
+-- Lệnh của một acc được server làm lần lượt. Gửi 360 lệnh đánh mỗi giây mà server làm không kịp thì chúng xếp hàng, mua thuyền, ngồi lái, sửa thuyền gửi sau
+-- phải chờ hết hàng đó: thành "server không trả lời" mười mấy giây trong khi acc khác cùng server vẫn chạy (video 02/01 12:07: một tab chờ 24 giây).
+-- 1) Lúc đánh cứ 2 giây hỏi server một câu. Câu đó được trả lời tức là mọi lệnh gửi trước nó đã làm xong, nên biết chắc còn bao nhiêu lệnh đang chờ:
+--    đầy (room) thì ngưng gửi tới khi vơi, server chậm thì room tự nhỏ lại. Hàng không bao giờ dài thêm được nữa.
+-- 2) Server tính đòn tay theo nhịp hồi của nó, gửi dày hơn nhịp đó không đau hơn. Script tự đo 90 và 360 lệnh mỗi giây, đau gần bằng nhau thì giữ 90.
+-- Tự đặt mức: getgenv().DojoHitRate = 200 (lệnh mỗi giây, 30 tới 450)
+CombatState.Flow = { few = 90, many = 360, total = 1200, sent = 0, acked = 0, room = 120, kinds = {}, mates = 0, sick = 0, fighters = 1, file = "kaitun_nhip_danh.txt" }
+;(function()
+    local F = CombatState.Flow
+    local function blank() return { hp = 0, sec = 0, n = 0 } end
+    local function say(text)
+        local levi = CombatState.Levi
+        if levi and levi.Log then pcall(levi.Log, text) else print("[DANH]", text) end
+    end
+    function F.KindOf()
+        local now = tick()
+        if now - (F.kindAt or -9) > 0.5 then
+            F.kindAt = now
+            local char = LocalPlayer.Character
+            local tool = char and char:FindFirstChildWhichIsA("Tool")
+            local tip = tool and tool.ToolTip
+            F.kindNow = (tip == "Sword" or tip == "Melee") and tip or F.kindNow or "Melee"
+        end
+        return F.kindNow
+    end
+    -- Sổ đo của từng loại vũ khí. Lần chạy trước đo xong rồi (cùng bản game, trong 3 ngày) thì dùng luôn
+    function F.BookOf(kind)
+        local k = F.kinds[kind]
+        if k then return k end
+        k = { mode = "few", try = F.few, few = blank(), many = blank(), run = 0, good = 0, lagSum = 0, lagN = 0 }
+        F.kinds[kind] = k
+        pcall(function()
+            local text = readfile(F.file)
+            if tonumber(string.match(text, "v=(%d+)")) ~= game.PlaceVersion or os.time() - (tonumber(string.match(text, "t=(%d+)")) or 0) > 259200 then return end
+            k.best = tonumber(string.match(text, kind .. "=(%d+)"))
+        end)
+        return k
+    end
+    function F.KeepBest()
+        local lines = { "v=" .. tostring(game.PlaceVersion), "t=" .. os.time() }
+        for kind, k in pairs(F.kinds) do
+            if k.best and not k.borrowed then lines[#lines + 1] = kind .. "=" .. k.best end
+        end
+        pcall(function() writefile(F.file, table.concat(lines, "\n")) end)
+    end
+    -- Lúc này được gửi nhiều nhất bao nhiêu lệnh mỗi giây
+    function F.RateTop()
+        local set = tonumber(getgenv().DojoHitRate)
+        if set then return math.clamp(set, 30, 450) end
+        local k = F.BookOf(F.KindOf())
+        local top = k.best or (k.mode == "many" and F.many or k.try)
+        -- Nhiều acc cùng đánh trong một server thì chia nhau
+        if top > F.few then top = math.clamp(F.total / math.max(F.fighters, 1), F.few, top) end
+        return top
+    end
+    -- Còn được gửi bao nhiêu lệnh nữa trước khi phải chờ server làm bớt
+    function F.SpaceLeft()
+        if not CombatState.netSeen or not CombatState.Net.ask then return 999 end
+        return F.room - (F.sent - F.acked)
+    end
+    -- Server vừa trả lời câu hỏi gửi lúc mới có mark lệnh: mấy lệnh đó xong cả rồi. late: câu này chậm hơn bình thường bao nhiêu giây
+    function F.GotBack(mark, late)
+        F.acked = math.max(F.acked, math.min(mark or F.sent, F.sent))
+        if not late then return end
+        local most = F.RateTop() * 2.5 + 20
+        if late > 0.8 then F.room = math.max(F.room * 0.7, 30) else F.room = math.min(F.room + 25, most) end
+        for _, k in pairs(F.kinds) do
+            if k.wash and (mark or 0) >= k.wash then
+                k.wash = nil
+                k.lagSum, k.lagN = k.lagSum + late, k.lagN + 1
+            end
+        end
+    end
+    -- Có acc khác đứng đánh chung thì máu quái tụt không phải do mình: khỏi đo
+    local function crowded(now)
+        if now - (F.crowdAt or -9) > 1 then
+            F.crowdAt, F.crowd = now, false
+            local me = HumanoidRootPart()
+            for _, p in ipairs(me and Players:GetPlayers() or {}) do
+                local root = p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if root and (root.Position - me.Position).Magnitude < 250 then F.crowd = true break end
+            end
+        end
+        return F.crowd
+    end
+    -- Thử 360 chỉ khi server đang khỏe và không có acc nào khác cùng server đang thử
+    local function mayFlood(now)
+        return not F.rival and (CombatState.ease or 1) >= 0.9 and now - (F.badAt or -999) > 120 and (tonumber(getgenv().DojoFps) or 20) >= 6
+            and (CombatState.Net.late or 0) < 0.6
+    end
+    -- Gọi mỗi khung hình lúc đang đánh: mấy con trong tầm vừa mất thêm bao nhiêu máu
+    -- hit: có mấy con mất máu. Chia đều ra rồi mới cộng, kẻo lúc đánh một con lúc đánh cả đàn thì so không được
+    function F.FeedHurt(lost, now, busy, hit)
+        local kind = F.KindOf()
+        local k = F.BookOf(kind)
+        local dt = now - (k.at or now)
+        k.at = now
+        if k.best or not busy or dt <= 0 or dt > 0.7 or tonumber(getgenv().DojoHitRate) then return end
+        if CombatState.NetStalled or not CombatState.netSeen or CombatState.HelpCap or CombatState.NoReset
+            or now - (CombatState.skillAt or -9) < 1.6 or crowded(now) then return end
+        k.run = k.run + dt
+        -- Mới đổi kiểu: chờ đòn của kiểu trước làm xong hết rồi mới đếm
+        if k.run > 0.5 and not k.wash then
+            local m = k[k.mode]
+            m.hp, m.sec, k.good = m.hp + lost / math.max(hit or 1, 1), m.sec + dt, k.good + dt
+            if lost > 0 then m.n = m.n + 1 end
+        end
+        if k.good < 3 and k.run < 12 then return end
+        k.run, k.good = 0, 0
+        if k.mode == "many" then
+            k.mode, k.wash, F.floodAt = "few", F.sent, now
+        elseif mayFlood(now) and (k.many.sec < 24 or k.few.sec < 24) then
+            k.mode, F.floodAt = "many", now
+        end
+        if k.mode == "few" and k.few.sec > 70 then k.few.hp, k.few.sec = k.few.hp / 2, k.few.sec / 2 end
+        if k.few.sec < 9 or k.many.sec < 9 or k.few.n + k.many.n < 15 or k.wash then return end
+        local a, b, lag = k.few.hp / k.few.sec, k.many.hp / k.many.sec, k.lagN > 0 and k.lagSum / k.lagN or 0
+        -- Gửi ít mà yếu đi hẳn (dưới một nửa) thì khỏi đo lâu: server tính từng đòn, cứ gửi dày
+        local clear = a < b * 0.5 and lag <= 1
+        if not clear and (k.few.sec < 24 or k.many.sec < 24 or k.few.n + k.many.n < 30) then return end
+        local text = string.format("Nhip danh (%s): %d lenh/giay gay %d mau/giay, %d lenh/giay gay %d mau/giay, gui day thi server tra loi cham them %.1f giay",
+            kind, k.try, a, F.many, b, lag)
+        if clear then
+            k.best = F.many
+        elseif a >= b * (lag > 1 and 0.6 or 0.85) then
+            k.best = k.try
+        elseif (k.lost or 0) < 1 or k.try < 180 then
+            -- Thua một lần có thể do hên xui: đo lại từ đầu, thua hai lần liền mới lên mức cao hơn
+            k.lost = (k.lost or 0) + 1
+            if k.lost >= 2 then k.try, k.lost = 180, 0 end
+            k.few, k.many, k.lagSum, k.lagN = blank(), blank(), 0, 0
+            say(text .. " -> do lai, muc " .. k.try)
+            return
+        else
+            k.best = lag > 1 and 180 or F.many
+        end
+        say(text .. " -> chon " .. k.best)
+        F.KeepBest()
+    end
+    -- Mỗi giây một lần: các acc cùng server thế nào
+    function F.LookAround()
+        local meet = getgenv().DojoMeet
+        local mates, sick, fight = 0, 0, 1
+        F.rival = false
+        if type(meet) == "table" and type(meet.Records) == "table" and type(meet.Now) == "function" then
+            local t = meet.Now()
+            for id, rec in pairs(meet.Records) do
+                local ty = rec.ty
+                if id ~= meet.me and rec.job == meet.job and type(ty) == "table" and t - (tonumber(rec.t) or 0) < 15 then
+                    mates = mates + 1
+                    if ty.lag then sick = sick + 1 end
+                    if ty.hit then fight = fight + 1 end
+                    local f = type(ty.flow) == "table" and ty.flow or {}
+                    if f.t and tostring(id) < tostring(meet.me) then F.rival = true end
+                    -- Acc khác đo xong, gửi ít là đủ: dùng luôn kết quả đó, khỏi đo lại
+                    for _, kind in ipairs({ "Melee", "Sword" }) do
+                        local got, k = tonumber(f[kind]), F.BookOf(kind)
+                        if got and not k.best then
+                            k.best, k.borrowed, k.mode = math.clamp(got, 30, F.few), true, "few"
+                        end
+                    end
+                end
+            end
+        end
+        F.mates, F.sick, F.fighters = mates, sick, fight
+        F.trail = F.trail or {}
+        table.insert(F.trail, F.sent)
+        if #F.trail > 11 then table.remove(F.trail, 1) end
+    end
+    -- Mười giây qua đã gửi bao nhiêu lệnh đánh
+    function F.LastTen() return F.trail and F.trail[1] and F.sent - F.trail[1] or 0 end
+    -- Gửi kèm cho cả đội biết: server đang chậm với mình, mình có đang đánh không, đã đo ra nhịp nào
+    function F.FillIn(ty)
+        ty.lag = (CombatState.NetStalled or (CombatState.Net.late or 0) > 3) and true or nil
+        ty.hit = F.LastTen() > 60 or nil
+        ty.flow = { t = tick() - (F.floodAt or -99) < 30 or nil }
+        for kind, k in pairs(F.kinds) do
+            if k.best and k.best <= F.few then ty.flow[kind] = k.best end
+        end
+    end
+    -- Im vì đâu: mạng của tab này, cả server, hay chỉ mình acc này
+    function F.WhoseFault()
+        local meet = getgenv().DojoMeet
+        if type(meet) == "table" and meet.task ~= nil and (tonumber(meet.okAt) or -1) > 0 and tick() - meet.okAt > 14 then
+            return "mang", "tab này mất mạng: VPN hoặc đường truyền"
+        end
+        if F.mates > 0 and F.sick > 0 and F.sick * 2 >= F.mates then return "server", "cả server đang nghẽn" end
+        if F.mates > 0 then return "tab", "chỉ tab này, acc khác vẫn chạy" end
+        return "?", nil
+    end
+    -- Server vừa im: thôi thử gửi dày, ghi lại lúc đó thế nào để lần sau biết đường sửa
+    function F.WentQuiet()
+        local now = tick()
+        F.badAt = now
+        F.room = math.max(F.room * 0.5, 30)
+        for _, k in pairs(F.kinds) do
+            if k.mode == "many" then k.mode, k.run, k.good, k.lagSum, k.lagN = "few", 0, 0, k.lagSum + 6, k.lagN + 1 end
+            if (k.best or 0) > F.few then k.best, k.borrowed = F.few, true end
+        end
+        F.note = string.format("10 giay truoc do gui %d lenh danh, con cho %d | %.0f FPS | binh thuong tra loi trong %.1f giay | dang: %s", F.LastTen(), F.sent - F.acked,
+            tonumber(getgenv().DojoFps) or 0, tonumber(CombatState.Net.ping) or 0, string.sub(tostring(getgenv().__KaitunLastStatus or ""), 1, 70))
+    end
+    function F.CameBack(waited)
+        local _, why = F.WhoseFault()
+        say(string.format("dung mang %d giay (%s; cung server %d acc, %d acc cung cham) | %s", waited, why or "khong ro vi dau", F.mates, F.sick, F.note or ""))
+        F.note = nil
+    end
+end)()
+
 -- Server vừa ngừng trả lời: bỏ hẳn mức 360
 function CombatState.Tune.Stalled()
     local T = CombatState.Tune
@@ -5056,8 +5269,14 @@ function CombatState.HitReady()
         CombatState.hitTokens, CombatState.hitTokenAt = 0, now
         return false
     end
-    local perSec = math.max(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec or CombatState.Tune.Arm().rate) or 240, 15) / 3 * (CombatState.ease or 1)
-    local cap = math.max(perSec / 4, 1)
+    local left = CombatState.Flow.SpaceLeft()
+    if left < 3 then -- server còn đang làm dở mấy lệnh trước: chờ
+        CombatState.hitTokens, CombatState.hitTokenAt = 0, now
+        return false
+    end
+    local perSec = math.max(math.min(tonumber(CombatState.HitPerSec or getgenv().DojoMaxRemotePerSec or CombatState.Tune.Arm().rate) or 240, CombatState.Flow.RateTop()), 15)
+        / 3 * (CombatState.ease or 1) * math.clamp(left / (CombatState.Flow.room * 0.5), 0.15, 1) -- hàng chờ quá nửa thì gửi thưa dần, khỏi dồn một lúc rồi đứng
+    local cap = math.max(perSec / 8, 1)
     CombatState.hitTokens = math.min(cap, (CombatState.hitTokens or cap) + (now - (CombatState.hitTokenAt or now)) * perSec)
     CombatState.hitTokenAt = now
     return CombatState.hitTokens >= 1
@@ -5066,7 +5285,7 @@ end
 -- Trả về số nhịp còn được gửi ngay lúc này
 function CombatState.HitBudget(want)
     CombatState.HitReady()
-    local n = math.min(want, math.floor(CombatState.hitTokens))
+    local n = math.min(want, math.floor(CombatState.hitTokens), math.max(math.floor(CombatState.Flow.SpaceLeft() / 3), 0))
     CombatState.hitTokens = CombatState.hitTokens - n
     return n
 end
@@ -5150,17 +5369,25 @@ end
 function CombatState.Pace(ping, frames)
     local N, was, late = CombatState.Net, CombatState.ease, 0
     if ping then
-        -- Trễ hơn bao nhiêu giây so với lần nhanh nhất trong một phút vừa qua = đòn đánh đang xếp hàng dài chừng đó
+        -- Trễ hơn bao nhiêu giây so với lần nhanh nhất trong 90 giây vừa qua = đòn đánh đang xếp hàng dài chừng đó
+        local now, best = tick(), ping
         N.pings = N.pings or {}
-        table.insert(N.pings, ping)
-        if #N.pings > 12 then table.remove(N.pings, 1) end
-        if frames > 4 then late = math.max(ping - math.min(table.unpack(N.pings)), ping - 2) end
+        table.insert(N.pings, { now, ping })
+        while #N.pings > 3 and now - N.pings[1][1] > 90 do table.remove(N.pings, 1) end
+        for _, p in ipairs(N.pings) do best = math.min(best, p[2]) end
+        if frames > 4 then late = math.max(ping - best, ping - 2) end
+        CombatState.Flow.GotBack(N.mark, late)
         -- Trễ chút ít thì phải hai lần liền mới tính: mạng chập chờn lúc nào cũng có lần chậm lần nhanh
         late, N.late = late <= 0.9 and (N.late or 0) <= 0.4 and 0 or late, late
+        -- Lúc đánh 2 giây hỏi một câu, nhưng nhịp đánh thì 4,5 giây mới chỉnh một lần
+        if now - (N.paceAt or -9) < 4.5 and late <= 2 then return end
+        N.paceAt = now
+    else
+        CombatState.Flow.WentQuiet()
     end
     CombatState.ease = math.clamp(not ping and was * 0.4 or late > 2 and was * 0.5 or late > 0.9 and was * 0.75 or late > 0.4 and was * 0.92 or was + 0.1, 0.2, 1)
     -- Nghỉ tay một chút cho hàng đợi vơi đi, khỏi phí đòn vào con đã chết
-    if late > 0.4 then CombatState.hitHold = tick() + math.min(late, 2) end
+    if late > 1.2 then CombatState.hitHold = tick() + math.min(late, 2) end
     if CombatState.ease < was and (not ping or late > 0.9) then
         print("[DANH]", string.format("Server cham (%s) -> danh thua lai con %d%%", ping and string.format("%.1f giay moi tra loi", ping) or "ngung tra loi", CombatState.ease * 100))
     end
@@ -5170,7 +5397,7 @@ end
 function CombatState.NetAsk()
     local N = CombatState.Net
     if not N.ask or CombatState.askAt then return end
-    CombatState.askAt, N.sent, N.waited, N.serial = tick(), os.clock(), 0, N.serial + 1
+    CombatState.askAt, N.sent, N.waited, N.serial, N.mark, N.againAt = tick(), os.clock(), 0, N.serial + 1, CombatState.Flow.sent, nil
     local mine = N.serial
     task.spawn(function()
         local done, ok, v = false, false, nil
@@ -5199,7 +5426,12 @@ end
 -- Server vừa trả lời
 function CombatState.NetBack(ping, frames)
     local N = CombatState.Net
-    if CombatState.NetStalled then print("[MANG]", string.format("Server tra loi lai sau %d giay", N.waited)) end
+    if CombatState.NetStalled then
+        print("[MANG]", string.format("Server tra loi lai sau %d giay", N.waited))
+        pcall(CombatState.Flow.CameBack, N.waited)
+    end
+    task.down = nil
+    if not ping then CombatState.Flow.GotBack(N.mark) end
     CombatState.askAt, CombatState.askDoneAt, CombatState.NetStalled, N.waited = nil, tick(), nil, 0
     if N.dead <= 5 then CombatState.Note(nil) end
     if ping then
@@ -5213,7 +5445,7 @@ end
 -- Biết chắc server không trả lời: ngừng đánh
 function CombatState.NetBad()
     if CombatState.NetStalled or not CombatState.askAt then return end
-    CombatState.NetStalled = true
+    CombatState.NetStalled, task.down = true, true
     CombatState.Tune.Stalled()
     CombatState.Pace(nil)
     print("[MANG]", "Server ngung tra loi -> tam dung danh")
@@ -5294,7 +5526,10 @@ function CombatState.NetWatch()
     local N, now = CombatState.Net, tick()
     -- Máy đứng hình mấy giây rồi chạy tiếp thì chỉ tính là một nhịp: đó là máy chậm, không phải server chậm
     local step = math.clamp(now - (N.at or now), 0, 1.6)
-    N.at = now
+    N.at, N.bornAt = now, N.bornAt or now
+    pcall(CombatState.Flow.LookAround)
+    -- Từ 2 acc trong server cùng báo chậm là server nghẽn thật: mọi acc cùng đánh thưa lại
+    if CombatState.Flow.sick >= 2 and CombatState.ease > 0.5 then CombatState.ease = 0.5 end
 
     -- 1. Server có trả lời không
     if CombatState.askAt then
@@ -5308,9 +5543,32 @@ function CombatState.NetWatch()
             end
         else
             local most = CombatState.Patience()
-            if N.waited > 6 and CombatState.netSeen then CombatState.NetBad() end
+            -- Mới vào game máy còn đang tải bản đồ, câu trả lời nằm sau đống dữ liệu đó: chờ lâu hơn hãy kết luận
+            if N.waited > (now - N.bornAt < 90 and 15 or 6) and CombatState.netSeen then CombatState.NetBad() end
             if CombatState.NetStalled then
-                CombatState.Note(string.format("⚠️ Server không trả lời %d giây, đang đợi", N.waited))
+                -- Lỡ câu hỏi bị lạc mất thì 10 giây hỏi thêm câu khác, câu nào về trước cũng được
+                if now - (N.againAt or now - 5) >= 10 then
+                    N.againAt = now
+                    local mine, mark = N.serial, CombatState.Flow.sent
+                    task.real.spawn(function()
+                        local ok, v = pcall(N.ask)
+                        if not ok or v == nil or mine ~= N.serial or not CombatState.askAt then return end
+                        N.serial, N.mark = N.serial + 1, mark
+                        CombatState.NetBack()
+                        CombatState.askDoneAt = tick() - 4
+                    end)
+                elseif not N.againAt then
+                    N.againAt = now
+                end
+                local _, why = CombatState.Flow.WhoseFault()
+                CombatState.Note(string.format("⚠️ Server không trả lời %d giây%s, đang đợi", N.waited, why and " (" .. why .. ")" or ""))
+                -- Bảng đang ẩn thì cũng phải biết: đứng lâu là tab này cần người vào lại
+                if N.waited > 120 and now - (N.tellAt or -999) > 300 then
+                    N.tellAt = now
+                    if CombatState.Perk and CombatState.Perk.Tell then
+                        CombatState.Perk.Tell("Server không trả lời " .. math.floor(N.waited / 60) .. " phút", (why or "Chưa rõ vì đâu") .. ". Đợi không hết thì thoát game rồi vào lại.")
+                    end
+                end
                 if N.waited > most then
                     CombatState.Stalled(string.format("%d giây không trả lời", N.waited))
                 end
@@ -5320,13 +5578,22 @@ function CombatState.NetWatch()
                     N.probeAt = now
                     task.spawn(function() pcall(task.ask, CommF(), "getInventory") end)
                 end
-                if N.waited > 60 then
-                    CombatState.Stalled("không trả lời từ lúc vào")
+                -- Nhật ký thật 01/01: acc vào thẳng server Sea 3 hai lần đều im từ lúc vào, vào từ Sea 1 rồi sang thì chạy
+                if N.waited > 30 then
+                    task.down = (task.lost or 0) >= 4 or nil
+                    CombatState.Note(string.format("⚠️ Server chưa trả lời acc này từ lúc vào game (%d giây)%s", N.waited,
+                        N.waited > 90 and " -> thoát hẳn game, vào lại Blox Fruits từ trang chính (Sea 1)" or ", đang đợi"))
+                end
+                if N.waited > 90 and now - (N.tellAt or -999) > 300 then
+                    N.tellAt = now
+                    if CombatState.Perk and CombatState.Perk.Tell then
+                        CombatState.Perk.Tell("Server không nhận acc này", "Im từ lúc vào. Thoát hẳn game, vào lại Blox Fruits từ trang chính (Sea 1) để script tự sang Sea 3.")
+                    end
                 end
             end
         end
-    elseif now - (CombatState.askDoneAt or 0) > 5 then
-        CombatState.NetAsk()
+    elseif now - (CombatState.askDoneAt or 0) > (CombatState.Flow.sent > (N.mark or 0) and (CombatState.Flow.SpaceLeft() < CombatState.Flow.room * 0.5 and 0.6 or 1.2) or 5) then
+        CombatState.NetAsk() -- vừa gửi đòn đánh thì 2 giây hỏi một câu, không đánh thì 5 giây một câu
     end
 
     -- 2. Chết mà không hồi sinh: chọn lại phe để server tạo nhân vật mới, vẫn không được thì đợi tiếp
@@ -5358,7 +5625,7 @@ function CombatState.NetWatch()
     end
 
     -- 3. Mấy lệnh liền đều không ai trả lời dù server vẫn sống
-    if (task.lost or 0) >= 4 then
+    if (task.lost or 0) >= 4 and CombatState.netSeen then
         CombatState.Stalled(task.lost .. " lệnh liền không được trả lời")
     end
 
@@ -5745,7 +6012,7 @@ local function LoadAttack()
         local now = tick()
         local rootPos = root.Position
         local focusMob = CombatState.CurrentMob
-        local lost = 0
+        local lost, hitN = 0, 0
 
         for _, enemy in ipairs(enemiesFolder:GetChildren()) do
             local ignoreExp = CombatState.IgnoreUntil[enemy]
@@ -5758,7 +6025,7 @@ local function LoadAttack()
                         local hp = k.hum.Health
                         if k.hp and hp < k.hp - 1 then -- vừa mất máu
                             k.hurtAt = now
-                            lost = lost + k.hp - hp
+                            lost, hitN = lost + k.hp - hp, hitN + 1
                             if CombatState.SeaFight and not k.terror then seaFar.at, seaFar.n = math.max(seaFar.at - 0.4, dist), seaFar.n + 1 end
                         end
                         k.hp = hp
@@ -5777,6 +6044,7 @@ local function LoadAttack()
         end
 
         CombatState.SwingFeed(lost, now, #targets > 0)
+        CombatState.Flow.FeedHurt(lost, now, #targets > 0, hitN)
         if #targets > 1 then
             table.sort(targets, function(a, b)
                 return a[3] < b[3]
@@ -5898,7 +6166,7 @@ local function LoadAttack()
     -- Tự đo xem vung thưa có làm quái mất máu chậm đi không (xen kẽ 4 giây một kiểu), chậm đi quá 15% thì vung dày lại. Tắt: getgenv().DojoSwingSlow = false
     CombatState.Swing = { thua = { hp = 0, sec = 0 }, day = { hp = 0, sec = 0 }, mode = "thua", run = 0 }
     function CombatState.SwingGap(delayCfg)
-        if not getgenv().__DojoDark then return (delayCfg <= 0.10) and 0.045 or 0.16 end
+        if not getgenv().__DojoDark then return 0.2 end
         local W = CombatState.Swing
         if getgenv().DojoSwingSlow == false or tick() - (CombatState.hurtAt or 0) > 2.5 then return 0.2 end
         return (W.best or W.mode) == "thua" and 1 or 0.2
@@ -5975,6 +6243,7 @@ local function LoadAttack()
 
         local canEnc, encName, xorToken = prepareEncryptedHitArgs()
         local remAtk = remoteAttack
+        CombatState.Flow.sent = CombatState.Flow.sent + burstCount * (canEnc and remAtk and 3 or 2)
 
         for b = 1, burstCount do
             if pile then
@@ -14882,6 +15151,7 @@ local CachedSea6UiMatch = false
                 crew = Meet.crew, spot = Meet.crewSpot, round = Meet.crew and Meet.round or nil, early = Meet.early and true or nil,
             },
         }
+        if CombatState.Flow then pcall(CombatState.Flow.FillIn, rec.ty) end
         if Meet.task == "island" then Meet.Isle.Fill(rec.ty) end
         if Meet.task == "levi" and Meet.Levi then Meet.Levi.Fill(rec.ty) end
         -- Cho cửa sổ server nhóm hiện: RAM, đang làm gì, lần trước văng lúc nào
@@ -20739,7 +21009,7 @@ local RunBlackBeltVolcano = (function()
                     if CombatState.skillWay ~= way then
                         print("[CHIEU]", string.format("%s [%s] ra chieu bang cach %s", tostring(tool.Name), tostring(keyStr), way))
                     end
-                    CombatState.skillWay, CombatState.skillMiss = way, 0
+                    CombatState.skillWay, CombatState.skillMiss, CombatState.skillAt = way, 0, tick()
                     return true
                 end
                 if type(onStep) == "function" then pcall(onStep) end
@@ -24903,6 +25173,8 @@ end)()
                 end
                 e.neighbors = neighbors
                 e.score = d - neighbors * 32
+                -- Ưu tiên bãi nhiều cây chỗ hải tặc kéo tới, hết ở đó mới ra xa
+                if S.woods == "castle" then e.score = e.score + math.max((p - CASTLE_WOODS).Magnitude - 450, 0) * 2 end
             end
 
             table.sort(active, function(a, b) return a.score < b.score end)
@@ -25077,7 +25349,7 @@ end)()
         local trigger = getgenv().DojoTriggerMobileSkill
         if type(trigger) ~= "function" then return false end
         local place = getgenv().DojoPlankPlace
-        if place ~= "castle" and place ~= "hydra" and tick() >= (S.roofAfter or 0) then
+        if place == "tiki" and tick() >= (S.roofAfter or 0) then -- chỉ khi tự đặt getgenv().DojoPlankPlace = "tiki"
             local ok, done, why = pcall(S.RoofPlanks, goal, endAt, stopFn)
             if not ok then done, why = false, "loi " .. tostring(done) end
             if done or not why then return S.Planks(false) >= goal end -- đủ ván, hết giờ hoặc có việc khác
@@ -25087,7 +25359,7 @@ end)()
         end
         local function travel()
             if S.woods == "castle" then
-                SetDojoStatus("🪵 Đang tới Castle on the Sea phá cây lấy ván gỗ...")
+                SetDojoStatus("🪵 Đang tới Pháo đài trên biển phá cây lấy ván gỗ...")
                 local root = HumanoidRootPart()
                 if root and (root.Position - CASTLE_WOODS).Magnitude > 3500 then
                     local commf = CommF()
@@ -25096,12 +25368,14 @@ end)()
                         task.wait(0.8)
                     end
                 end
-                SafeFlyTo(CFrame.new(CASTLE_WOODS), 450, false, stopFn)
+                -- Mỗi acc đáp một góc quanh bãi cây, khỏi cả đội giành một cây
+                local a = (tonumber(LocalPlayer.UserId) or 0) % 12 * math.pi / 6
+                SafeFlyTo(CFrame.new(CASTLE_WOODS + Vector3.new(math.cos(a) * 70, 25, math.sin(a) * 70)), 450, false, stopFn)
             else
                 SafeFlyTo(CFrame.new(HYDRA_ARENA_POS + Vector3.new(0, 25, 0)), 1250, false, stopFn)
             end
         end
-        S.woods = getgenv().DojoPlankPlace == "hydra" and "hydra" or S.noCastle and "hydra" or "castle"
+        S.woods = getgenv().DojoPlankPlace == "hydra" and "hydra" or tick() < (S.noCastleTill or 0) and "hydra" or "castle"
         travel()
         local emptyAt, gainAt, gainN = nil, tick(), S.Planks(true)
         while tick() < endAt and S.Planks(false) < goal do
@@ -25123,13 +25397,31 @@ end)()
                     S.woodsLogged = S.woods
                     S.Log(string.format("Pha cay o %s: thay %d cay, vi du %s", S.woods, #list, entry.model:GetFullName()))
                 end
-                if not entry then
+                if S.woods == "castle" and (root.Position - CASTLE_WOODS).Magnitude > 2500 then
+                    travel() -- vừa chết, hồi sinh ở chỗ khác: bay lại bãi cây
+                    gainAt = math.max(gainAt, tick() - 60)
+                elseif S.woods == "castle" and hum.Health / math.max(hum.MaxHealth, 1) < 0.4 then
+                    -- Hải tặc kéo tới đánh: bay lên cao chờ hồi máu rồi phá tiếp
+                    local by = tick() + 40
+                    TweenTo(CFrame.new(root.Position + Vector3.new(0, 250, 0)), 250, false, stopFn)
+                    local up = HumanoidRootPart()
+                    local at = up and up.CFrame
+                    while up and tick() < by and not (stopFn and stopFn()) do
+                        hum, up = Humanoid(), HumanoidRootPart()
+                        if not hum or not up or hum.Health <= 0 or hum.Health / math.max(hum.MaxHealth, 1) > 0.8 then break end
+                        SetDojoStatus("💤 Hải tặc đánh, bay cao hồi máu rồi phá cây tiếp...")
+                        up.AssemblyLinearVelocity, up.CFrame = Vector3.zero, at
+                        task.wait()
+                    end
+                    K4CancelMoveTween()
+                elseif not entry then
                     emptyAt = emptyAt or tick()
+                    if broken > 0 then SetDojoStatus(string.format("⏳ Chờ cây ở Pháo đài trên biển mọc lại (%d/%d ván, vỡ %d cây)...", S.Planks(false), goal, broken)) end
                     GetHydraDestroyableTrees(true)
                     task.wait(1.5)
-                    if S.woods == "castle" and tick() - emptyAt > 25 then
+                    if S.woods == "castle" and tick() - emptyAt > (broken > 0 and 120 or 40) then
                         S.Log("Castle khong thay cay nao -> sang Hydra")
-                        S.noCastle, S.woods, emptyAt = broken == 0, "hydra", nil
+                        S.noCastleTill, S.woods, emptyAt = tick() + 600, "hydra", nil -- 10 phút sau thử lại Pháo đài
                         travel()
                     end
                 else
