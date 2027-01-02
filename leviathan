@@ -14250,7 +14250,9 @@ function BoatDrive.BigNear(at)
             if name == "SeaBeasts" or low:find("terror", 1, true) or low:find("beast", 1, true) then
                 local h = m:FindFirstChildOfClass("Humanoid")
                 local hrp = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart", true)
-                if hrp and not (h and h.Health <= 0) and Vector3.new(hrp.Position.X - at.X, 0, hrp.Position.Z - at.Z).Magnitude < 900 then return true end
+                local ship = getgenv().DojoShip
+                -- Xác đã chết, hoặc con đánh hoài không ăn thì không tính, không thì thuyền chẳng bao giờ được sửa
+                if hrp and not (h and h.Health <= 0) and not (ship and ship.bigFail and ((ship.bigFail[m] or 0) >= 2 or not h and ship.BigHp(m) <= 0)) and Vector3.new(hrp.Position.X - at.X, 0, hrp.Position.Z - at.Z).Magnitude < 900 then return true end
             end
         end
     end
@@ -24169,8 +24171,23 @@ end)()
         if not now then return false end
         local was = S.hurtBoat == boat and S.hurtHp or now
         S.hurtBoat, S.hurtHp = boat, now
+        if now < was then
+            S.hits = S.hits or {}
+            S.hits[#S.hits + 1] = { tick(), was - now }
+            while #S.hits > 40 do table.remove(S.hits, 1) end
+        end
         if now <= was - 12 then S.hurtAt = tick() return true end
         return false
+    end
+
+    -- 8 giây qua mất từ 4% máu thuyền trở lên mới là đang bị đánh mạnh. Lắt nhắt (sóng dữ, vài phát đạn) thì cứ sửa, búa lên máu nhanh hơn
+    function S.Pounded(boat, full)
+        S.Hurt(boat)
+        local sum = 0
+        for _, h in ipairs(S.hits or {}) do
+            if tick() - h[1] < 8 then sum = sum + h[2] end
+        end
+        return sum >= (full or 2500) * 0.04
     end
 
     -- Không phải lúc tìm đảo mà Sea Beast / tàu địch đang phá thuyền: hạ nó trước, xong mới sửa được
@@ -24333,7 +24350,7 @@ end)()
             local h = Humanoid()
             if not h or h.Health <= 0 or not seat:IsDescendantOf(Workspace) then return true end
             local now = shipHp()
-            if not onDeck and S.Hurt(boat) then
+            if not onDeck and S.Pounded(boat, max) then
                 S.Log(string.format("Dang sua thi thuyen bi danh (con %d) -> dung sua", now))
                 pcall(S.DumpNear, seat.Position)
                 S.hurry = tick()
@@ -24412,7 +24429,7 @@ end)()
         else
             if miss >= 3 then S.netBad = (S.netBad or 0) + 1 end
             S.badRepair = (S.badRepair or 0) + 1
-            S.repairAfter = tick() + (S.badRepair >= 3 and 300 or 25)
+            S.repairAfter = tick() + (S.badRepair >= 3 and 90 or 15)
         end
         -- Đang đứng sát thuyền mà thuyền biến mất khỏi map: chìm rồi, về mua chiếc mới ngay
         if BoatDrive.Lost(boat, fromAt) or not seat:IsDescendantOf(Workspace) then BoatDrive.lostBoat = true end
@@ -24424,6 +24441,16 @@ end)()
         -- Có thuyền viên sửa rồi thì thuyền trưởng cứ lái tiếp
         if CombatState.Levi and CombatState.Levi.cap and CombatState.Levi.Fixers() > 0 then return false end
         return getgenv().DojoRepairBoat == true or S.Next() ~= nil
+    end
+
+    -- Tàu địch còn bám sát thì đánh lại ngay, khỏi chờ hết giờ nghỉ
+    function S.Why(text) S.whyNot, S.whyTill = text, tick() + 12 end
+    function S.Again(at)
+        S.bigAfter = math.min(S.bigAfter or 0, tick())
+        for m, by in pairs(S.bigSkip) do
+            if (S.bigFail[m] or 0) < 2 and by > tick() then S.bigSkip[m] = nil end
+        end
+        return true
     end
 
     function S.OnBoat(boat, seat, stopFn)
@@ -24443,12 +24470,13 @@ end)()
         if not S.mending and hp / max > limit then return false end
         S.mending = boat
         if S.Planks(false) < 1 + S.Keep() then
+            S.Why("hết ván")
             S.repairAfter = tick() + 30
             return false
         end
         -- Vừa mất máu trong 8 giây qua: đang bị đánh, đứng lại sửa là chìm. Chạy tiếp cho thoát rồi mới sửa
-        S.Hurt(boat)
-        if tick() - (S.hurtAt or -99) < 8 then
+        if S.Pounded(boat, max) then
+            S.Why("đang bị đánh mạnh")
             if tick() - (S.hurtSaid or -99) > 15 then
                 S.hurtSaid = tick()
                 S.Log(string.format("Thuyen con %d/%d dang bi danh -> chua sua, lai thoat ra da", hp, max))
@@ -24469,10 +24497,11 @@ end)()
             if threat == "co ca" then
                 local fought = BoatDrive.Fight(boat, seat, stopFn)
                 if fought then return true end
-            elseif S.HuntBig(boat, seat, stopFn) then
+            elseif S.Again(seat.Position) and S.HuntBig(boat, seat, stopFn) then
                 -- Tàu địch bám theo thì phải đánh chìm nó mới sửa được, kể cả khi đã đủ Valor
                 return true
             end
+            S.Why(threat == "co ca" and "cá ở gần" or "tàu địch ở gần")
             if tick() - (S.threatSaid or -99) > 20 then S.threatSaid = tick() S.Log("Chua sua: " .. threat .. " o gan") end
             S.repairAfter = tick() + 1.5
             return false
@@ -24480,6 +24509,8 @@ end)()
         if weak and me.Health / math.max(me.MaxHealth, 1) < 0.3 then return S.HealUp(boat, seat, stopFn) end
         -- Terrorshark / Sea Beast ở gần thì chạy trước, xa rồi mới sửa
         if BoatDrive.BigNear(seat.Position) then
+            S.Why("Sea Beast / Terrorshark ở gần")
+            if tick() - (S.threatSaid or -99) > 20 then S.threatSaid = tick() S.Log("Chua sua: Sea Beast / Terrorshark o gan") end
             S.repairAfter = tick() + 4
             return false
         end
@@ -24523,7 +24554,7 @@ end)()
             S.repairAfter = tick() + 0.5
         else
             S.badRepair = (S.badRepair or 0) + 1
-            S.repairAfter = tick() + (S.badRepair >= 3 and 300 or 25)
+            S.repairAfter = tick() + (S.badRepair >= 3 and 90 or 15)
         end
         return left
     end
@@ -25355,7 +25386,7 @@ end)()
         return first, ready >= math.min(2, open)
     end
     -- stay = true: chỉ dùng chiêu của món đang cầm
-    function S.NextSkill(stay)
+    function S.NextSkill(stay, any)
         local tools, char, from = S.JarTools(), LocalPlayer.Character, 0
         if CombatState.SwordMode() and #tools > 1 and tools[1].ToolTip == "Melee" then tools[#tools + 1] = table.remove(tools, 1) end -- cộng Sword: kiếm trước, melee để cuối
         for i, t in ipairs(tools) do
@@ -25369,16 +25400,16 @@ end)()
         for n = 1, #tools do
             local t = tools[(from + n - 1) % #tools + 1]
             local key, worth = S.ReadyKey(t)
-            if key and worth and t.Parent ~= char then return t, key end
+            if key and (worth or any) and t.Parent ~= char then return t, key end
         end
         return nil
     end
     -- Xả 1 chiêu đã hồi vào điểm at; hold() giữ người đúng chỗ trong lúc ra chiêu
-    function S.Cast(at, hold, stay)
+    function S.Cast(at, hold, stay, any)
         local trigger, hum = getgenv().DojoTriggerMobileSkill, Humanoid()
         if type(trigger) ~= "function" or not hum then return false end
         hold()
-        local tool, key = S.NextSkill(stay)
+        local tool, key = S.NextSkill(stay, any)
         if not tool then return false end
         local id, fist = tool.Name .. key, tool.ToolTip == "Melee"
         if tool.Parent ~= LocalPlayer.Character then
@@ -25991,10 +26022,11 @@ end)()
         return best, kind
     end
 
+    S.bigFail = setmetatable({}, { __mode = "k" }) -- tàu đánh hai lượt không ăn máu
     function S.ShipNear(at, range)
         for _, folder in ipairs(S.Boxes()) do
             for _, m in ipairs(folder:GetChildren()) do
-                if m:IsA("Model") and S.EnemyShip(m, folder.Name) and S.BigHp(m) > 0 then
+                if m:IsA("Model") and (S.bigFail[m] or 0) < 2 and S.EnemyShip(m, folder.Name) and S.BigHp(m) > 0 then
                     local p = S.BigPart(m)
                     if p and (p.Position - at).Magnitude < range then return true end
                 end
@@ -26153,13 +26185,13 @@ end)()
         -- Đang yếu máu (nhiều con đánh cùng lúc): vẫn rời thuyền, bay lên cao hồi máu trước rồi mới lao vào
         if me.Health / math.max(me.MaxHealth, 1) < 0.5 then restFrom = tick() end
         -- Hạ xong một con mà quanh đó còn con khác: đánh tiếp luôn, khỏi quay về thuyền
-        local function nextOne()
-            S.bigSkip[m] = tick() + 20
+        local function nextOne(stuck)
+            S.bigSkip[m] = tick() + (stuck and 12 or 20)
             if S.TooMany(seat.Position) then return false end
             local root = HumanoidRootPart()
             local n, k = S.BigTarget(seat.Parent and seat.Position or root and root.Position or Vector3.zero)
             if not n or (k ~= "Sea Beast" and boatLow()) then return false end
-            if low < max0 * 0.4 then
+            if low < max0 * 0.4 and not stuck then
                 downed = downed + 1
                 S.Log(string.format("DA HA %s (con thu %d)", m.Name, downed))
             end
@@ -26196,7 +26228,8 @@ end)()
                     if spots[spotN] and spots[spotN].Parent then part = spots[spotN] end
                 end
                 if not part then break end
-                if now - fromAt2 > 200 then why = "qua 200 giay" break end
+                -- Tàu địch còn đang mất máu thì đánh tới chìm: bỏ dở là nó đuổi theo bắn thuyền mình
+                if now - fromAt2 > (kind ~= "Sea Beast" and now - hitAt < 20 and 900 or 200) then why = "qua 200 giay" break end
                 -- Mấy con đứng sát nhau thì đòn đánh trúng cả cụm
                 if now - aroundAt > 0.5 then
                     aroundAt, around = now, {}
@@ -26225,7 +26258,20 @@ end)()
                     low, hitAt, turnAt, goodSpot = hp, now, now, true
                 end
                 if CombatState.NetStalled or restFrom then hitAt, turnAt, spotAt = now, now, now end
-                if now - hitAt > 35 then why = "35 giay khong mat mau" break end
+                -- Tưởng đánh tay ăn máu mà thật ra không: dùng lại chiêu của mọi vũ khí
+                if kind ~= "Sea Beast" and now - hitAt > 6 and (S.handHits or 0) >= 3 then S.handHits = 0 end
+                if now - hitAt > 35 then
+                    S.bigFail[m] = (S.bigFail[m] or 0) + 1
+                    if kind == "Sea Beast" or S.bigFail[m] >= 2 then why = "35 giay khong mat mau" break end
+                    -- Lần đầu chưa bỏ: sang chiếc khác nếu có, không thì đổi chỗ đánh, đánh tiếp thêm một lượt
+                    S.Log(m.Name .. ": 35 giay khong mat mau -> doi chieu, doi cho danh, danh tiep")
+                    if S.spotOf then S.spotOf[m.Name] = nil end
+                    goodSpot, spotAt, S.handHits, S.miss = false, 0, 0, {}
+                    for id in pairs(S.tries) do S.tries[id] = 0 end
+                    nextOne(true)
+                    hitAt, turnAt = tick(), tick()
+                    continue
+                end
                 -- Đánh 9 giây không ăn thì đổi độ cao
                 if now - turnAt > 9 then hi, turnAt = hi % #heights + 1, now end
                 -- Máu thấp: vọt lên cao chờ hồi
@@ -26272,7 +26318,7 @@ end)()
                     -- Mỗi con đầu trận chỉ đánh tay 3 giây để biết nó có mất máu vì đòn tay không. Có thì chỉ dùng chiêu của món đang cầm, khỏi đổi qua đổi lại
                     local hands = (S.handHits or 0) >= 3
                     if handFor ~= m then handFor, S.handTries = m, (S.handTries or 0) + (hands and 0 or 1) end
-                    if (not hands and S.handTries <= 5 and now - fromAt2 < 3) or not S.Cast(part.Position, hold, hands) then
+                    if (not hands and S.handTries <= 5 and now - fromAt2 < 3) or not S.Cast(part.Position, hold, hands, true) then
                         -- Chiêu đang hồi hết: món đang cầm đánh tay được thì giữ nguyên, cầm súng / trái thì mới đổi lại vũ khí đánh tay
                         local held = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildWhichIsA("Tool")
                         if not held or held.ToolTip ~= "Melee" and held.ToolTip ~= "Sword" then CombatState.Main() end
@@ -26288,8 +26334,10 @@ end)()
         if not ok then S.Log("Loi danh " .. kind .. ": " .. tostring(err)) end
         local dead = ok and why == "xong" and low < max0 * 0.4
         S.Log(string.format("%s %s sau %d giay (%s, mau con %d/%d)", dead and "DA HA" or "Chua ha duoc", m.Name, tick() - fromAt, why, low, max0))
-        if not dead then S.bigSkip[m] = tick() + (why:find("35 giay", 1, true) and 90 or 20) end
-        S.bigAfter = tick() + (dead and 1 or 10)
+        local quit = why:find("35 giay", 1, true) ~= nil
+        local ship = kind ~= "Sea Beast"
+        if not dead then S.bigSkip[m] = tick() + (quit and 90 or ship and 2 or 20) end
+        S.bigAfter = tick() + ((dead or ship) and 1 or 10)
         S.valorAt = 0
         if BoatDrive.Lost(boat, fromAt) then BoatDrive.lostBoat = true end
         return true
@@ -26333,10 +26381,10 @@ end)()
         while not stop() do
             local gone = false
             local ok, err = pcall(SailBoat10000mStep, function()
-                gone = gone or (S.needXp == true and S.PlanksGone())
+                gone = gone or ((S.needXp == true or S.mending ~= nil) and S.PlanksGone())
                 return gone or stop()
             end, function(_, _, dist)
-                SetDojoStatus(string.format("🔨 %s | còn %d phút (%scá %d, valor %s, sửa %d lần)", title, math.ceil((endAt - tick()) / 60),
+                SetDojoStatus(string.format("🔨 %s%s | còn %d phút (%scá %d, valor %s, sửa %d lần)", title, tick() < (S.whyTill or 0) and " | chưa sửa: " .. S.whyNot or "", math.ceil((endAt - tick()) / 60),
                     S.levelNow and string.format("đang cấp %d%s, ", S.levelNow, S.expNow and " (" .. S.expNow .. " exp)" or "") or "",
                     CombatState.fishKills or 0, S.valorNow and tostring(S.valorNow) or "+" .. S.valorGot, S.repairs))
                 if tick() - (S.valorAt or 0) > 8 then S.valorAt, S.valorNow = tick(), S.Valor() end
@@ -26703,7 +26751,7 @@ end)()
                 task.spawn(function() S.levelNow = S.SubLevel() or S.levelNow end)
             end
             local enough = (S.valorNow or 0) >= goal
-            S.needXp = enough and lowLevel() -- chỉ còn thiếu cấp nghề mà hết ván thì mới cần bỏ chuyến về phá cây
+            S.needXp = lowLevel() -- chỉ còn thiếu cấp nghề mà hết ván thì mới cần bỏ chuyến về phá cây
             return enough and not lowLevel()
         end, true)
         local now = S.Valor() or 0
