@@ -11305,6 +11305,97 @@ function BoatNav.Rock(ix, iz)
     return m and m > v and m or v
 end
 
+-- ---------- BẢN ĐỒ TRÒN Ở GÓC MÀN HÌNH ----------
+-- Ra biển, game vẽ bản đồ tròn nhỏ (PlayerGui.Main.Compass) lên một tấm hình riêng và vẽ lại mỗi khung hình, kể cả khi đã tắt hình 3D.
+-- Trên LDPlayer, mỗi lần vẽ lại là card đồ họa giữ thêm một tấm mà không bỏ tấm cũ: mỗi tab phình 2-4 MB mỗi giây, đầy card thì ăn sang RAM máy.
+-- Nên luôn ẩn nó đi. Muốn hiện lại: getgenv().DojoCompass = true
+CombatState.RoundMap = { hid = {}, names = {} }
+;(function()
+    local R = CombatState.RoundMap
+    local apart = { CanvasGroup = true, ViewportFrame = true } -- loại khung được vẽ ra một tấm hình riêng
+
+    -- Ẩn một khung, game tự bật lại thì ẩn tiếp. dark: chỉ ẩn trong lúc đang tắt hình
+    function R.Fold(o, dark)
+        if not R.hid[o] then
+            if #R.names < 6 then R.names[#R.names + 1] = string.format("%s %s %dx%d", o.ClassName, o.Name, o.AbsoluteSize.X, o.AbsoluteSize.Y) end
+            R.hid[o] = {
+                dark = dark,
+                conn = o:GetPropertyChangedSignal("Visible"):Connect(function()
+                    if o.Visible and not R.open and R.hid[o] then
+                        R.back = (R.back or 0) + 1
+                        o.Visible = false
+                    end
+                end),
+            }
+        end
+        if o.Visible and not R.open then o.Visible = false end
+    end
+
+    function R.Mind()
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = gui and gui:FindFirstChild("Main")
+        local map = main and main:FindFirstChild("Compass")
+        local show, dark = getgenv().DojoCompass == true, CombatState.Dark and CombatState.Dark.on
+        for o, e in pairs(R.hid) do
+            local gone = not gui or not o:IsDescendantOf(gui)
+            if gone or show or e.dark and not dark then
+                R.hid[o] = nil
+                e.conn:Disconnect()
+                if not gone then o.Visible = true end
+            end
+        end
+        if show then return end
+        if map and map:IsA("GuiObject") then R.Fold(map) end
+        if dark and tick() - (R.spareAt or -999) > 120 then
+            R.spareAt = tick()
+            R.note = R.Spare(true)
+        end
+    end
+
+    -- Người lái thuyền đọc cấp biển và vách đá ghi trên đó: cứ 8 giây hiện lại nửa giây cho game cập nhật
+    function R.Peep()
+        if R.open or next(R.hid) == nil or tick() - (R.openAt or -99) < 8 then return end
+        R.open, R.openAt = true, tick()
+        for o, e in pairs(R.hid) do
+            if not e.dark then pcall(function() o.Visible = true end) end
+        end
+        task.delay(0.5, function()
+            R.open = false
+            for o in pairs(R.hid) do pcall(function() o.Visible = false end) end
+        end)
+    end
+
+    -- Các khung vẽ riêng khác đang hiện trên màn hình: kể tên để ghi vào nhật ký; loại xem vật 3D thì ẩn luôn trong lúc tắt hình
+    function R.Spare(dark)
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        local said, n = {}, 0
+        for _, o in ipairs(gui and gui:GetDescendants() or {}) do
+            if apart[o.ClassName] and not R.hid[o] then
+                local p, seen = o, true
+                while seen and p and p ~= gui do
+                    if p:IsA("GuiObject") and not p.Visible or p:IsA("LayerCollector") and not p.Enabled then seen = false end
+                    p = p.Parent
+                end
+                if seen then
+                    n = n + 1
+                    if #said < 4 then
+                        said[#said + 1] = string.format("%s %s < %s %dx%d", o.ClassName, o.Name, o.Parent and o.Parent.Name or "?", o.AbsoluteSize.X, o.AbsoluteSize.Y)
+                    end
+                    if dark and o.ClassName == "ViewportFrame" then R.Fold(o, true) end
+                end
+            end
+        end
+        return n == 0 and "khong" or n .. " (" .. table.concat(said, ", ") .. ")"
+    end
+
+    task.spawn(function()
+        while true do
+            pcall(R.Mind)
+            task.wait(2)
+        end
+    end)
+end)()
+
 -- ---------- ĐỌC BẢN ĐỒ TRÊN LA BÀN ----------
 -- La bàn vẽ sẵn vách đá / đảo ở xa hơn tầm nhìn: đưa vào bản đồ để tính đường vòng từ sớm
 function BoatNav.CompassLog(text)
@@ -11345,10 +11436,13 @@ function BoatNav.CompassDump(frame)
 end
 
 function BoatNav.Compass(pos)
+    CombatState.RoundMap.Peep()
     if getgenv().DojoCompassMap == false or BoatNav.mapOff or BoatNav.mapBusy or tick() - (BoatNav.mapAt or -99) < 10 then return end
+    if not CombatState.RoundMap.open and next(CombatState.RoundMap.hid) then return end -- đọc đúng lúc bản đồ đang hiện
     BoatNav.mapAt, BoatNav.mapBusy = tick(), true
     task.spawn(function()
         local ok, err = pcall(function()
+            task.wait(0.3)
             local main = LocalPlayer.PlayerGui:FindFirstChild("Main")
             local compass = main and main:FindFirstChild("Compass")
             if not compass then return end
@@ -27601,6 +27695,8 @@ end)()
                         end
                         V.Log(string.format("%s | %s | %s | tang: %s | kich ban: %s | tra RAM: %s | vat moi %.0f/s %s", a, b, tostring(V.stage), R.Up(8), R.Up(3, "scripts"), R.save.Text(),
                             CombatState.Lean.made or 0, CombatState.Lean.madeBy or ""))
+                        local map = CombatState.RoundMap
+                        V.Log(string.format("khung ve rieng da an: %s, game bat lai %d lan | dang hien: %s", #map.names > 0 and table.concat(map.names, ", ") or "khong", map.back or 0, map.note or map.Spare()))
                     end)
                 end
                 task.wait(tick() - from < 1800 and 180 or 300)
@@ -27609,8 +27705,56 @@ end)()
         end)
     end
 
+    -- Một acc thuyền viên (ID nhỏ nhất) thử 2 kiểu vẽ, mỗi kiểu 75 giây, một lần mỗi phiên, bắt đầu đúng phút chia hết cho 10:
+    -- 0:00 như thường | 1:15 hiện bản đồ tròn | 2:30 ẩn bản đồ, mở hình 3D sau nền đen | 3:45 xong. So với log của ram_ldplayer.py là biết kiểu nào làm card phình.
+    -- Tắt: getgenv().DojoDrawTest = false
+    function V.DrawTrial()
+        if V.trying or V.IsCaptain() or getgenv().DojoDrawTest == false then return end
+        V.trying = true
+        task.spawn(function()
+            local R, dark = CombatState.RoundMap, CombatState.Dark
+            local function chosen()
+                for id, rec in pairs(Meet.Records) do
+                    local lv = V.Of(rec)
+                    if lv and not lv.cap and Meet.Now() - rec.t < 60 and (tonumber(id) or 0) < (tonumber(Meet.me) or 0) then return false end
+                end
+                return true
+            end
+            local since = tick()
+            repeat
+                task.wait(1)
+                if not dark.on then since = tick() end
+            until not V.On() or (tick() - since > 240 and os.time() % 600 < 3)
+            if not V.On() or not chosen() then return end
+            V.Log("thu cach ve: bat dau, nhu thuong")
+            local from = os.time()
+            local function till(sec)
+                while os.time() - from < sec and dark.on and V.On() do task.wait(1) end
+                return dark.on and V.On()
+            end
+            if till(75) then
+                V.Log("thu cach ve: hien ban do tron")
+                R.open = true
+                for o, e in pairs(R.hid) do
+                    if not e.dark then pcall(function() o.Visible = true end) end
+                end
+                till(150)
+                R.open = false
+                for o in pairs(R.hid) do pcall(function() o.Visible = false end) end
+            end
+            if dark.on and V.On() then
+                V.Log("thu cach ve: an ban do, mo hinh 3D sau nen den")
+                dark.washing = true
+                till(225)
+                dark.washing = nil
+            end
+            V.Log("thu cach ve: xong")
+        end)
+    end
+
     function V.ShowSpy()
         V.RamWatch()
+        V.DrawTrial()
         if V.showing then return end
         V.showing = true
         task.spawn(function()
@@ -30314,7 +30458,11 @@ do
         if c and c.Visible ~= on then c.Visible = on end
     end
     function Dark.Set(on)
-        pcall(function() RunService:Set3dRenderingEnabled(not on or Dark.washing == true) end)
+        local draw = not on or Dark.washing == true
+        if Dark.drew ~= draw or tick() - (Dark.drewAt or -999) > 120 then
+            Dark.drew, Dark.drewAt = draw, tick()
+            pcall(function() RunService:Set3dRenderingEnabled(draw) end)
+        end
         pcall(Dark.Cover, on == true and getgenv().DojoCover ~= false)
         if on ~= Dark.on then
             Dark.on = on
